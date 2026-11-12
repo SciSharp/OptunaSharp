@@ -141,7 +141,14 @@ configurable backends compose into the container model (Redis via `OPTUNASHARP_R
   - the JANUS reference.
 - `package`: on every run, `pack_all.sh` packs all 20 packages, then the `verify_strong_name.cs` and
   `verify_packages.cs` gates run.
-- The release pipeline runs on `v*` tags.
+- `cli-binaries`: the portable single-file `optunasharp` binaries. `publish_cli.sh` builds one per RID
+  (all eight on tags and dispatch, linux-x64 and win-x64 otherwise) and `smoke_cli.sh` runs it with no
+  .NET in reach, on the runner and, for Linux, in a bare `almalinux:9` / `alpine:3.22` container.
+  - Run it locally the same way: `bash .github/scripts/publish_cli.sh artifacts/cli <version> <rid>`,
+    then `bash .github/scripts/smoke_cli.sh artifacts/cli/optunasharp-<rid>.<ext> <version>`.
+  - The smoke test proves the binary is self-contained, carries the version, and loads its bundled
+    SQLite and OpenBLAS (CMA-ES over `sqlite:///`). It does not compare values with Optuna.
+- The release pipeline runs on `v*` tags, and needs all of the above.
 
 The other workflows:
 - **docs**: DocFX compiles Core. The build job gates PRs; a separate `deploy` job deploys from the default branch (`main`).

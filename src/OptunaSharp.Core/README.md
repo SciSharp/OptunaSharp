@@ -62,7 +62,7 @@ depends only on NumSharp, its OpenBLAS backend and `Microsoft.Extensions.Depende
 | `OptunaSharp.Visualization.Plotly` | interactive figures for every `plot_*` function |
 | `OptunaSharp.Integration.LightGbm`, `.ML.NET` | `LightGBMTuner`, pruning callbacks and ML.NET-backed importance evaluators |
 | `OptunaSharp.Interop.pythonnet`, `.BoTorch`, `.PyCma`, `.Pymoo` | bridges that drive OptunaHub, BoTorch, pycma and pymoo in-process |
-| `OptunaSharp.Cli` | the `optunasharp` command-line tool (`dotnet tool install -g OptunaSharp.Cli`) |
+| `OptunaSharp.Cli` | the `optunasharp` command-line tool (`dotnet tool install -g OptunaSharp.Cli`); GitHub releases after 1.0.0 also carry it as a portable binary that needs no .NET installation |
 
 ## Compatibility target
 

@@ -10,11 +10,85 @@ dotnet tool install --global OptunaSharp.Cli
 optunasharp --help
 ```
 
+A machine without the .NET SDK can run the [portable binary](#portable-binary) instead: the same
+tool as one self-contained file.
+
 From a source checkout, the equivalent development entry point is:
 
 ```bash
 dotnet run --project src/OptunaSharp.Cli/OptunaSharp.Cli.csproj -f net8.0 -- --help
 ```
+
+## Portable binary
+
+Releases after 1.0.0 carry one self-contained executable per platform on their
+[GitHub release](https://github.com/SciSharp/OptunaSharp/releases/latest). It holds the .NET runtime
+and everything else the tool uses, so the machine needs no .NET installation: extract it into a
+folder on your `PATH` and run it. Its commands and output are those of the .NET tool.
+
+Linux and macOS:
+
+```bash
+rid="$(uname -s | sed 's/Linux/linux/; s/Darwin/osx/')-$(uname -m | sed 's/x86_64/x64/; s/aarch64/arm64/')"
+mkdir -p ~/.local/bin
+curl -fsSL "https://github.com/SciSharp/OptunaSharp/releases/latest/download/optunasharp-$rid.tar.gz" | tar -xz -C ~/.local/bin
+optunasharp --version
+```
+
+On Alpine, set `rid` to `linux-musl-x64` or `linux-musl-arm64`. If `~/.local/bin` is not on your `PATH`,
+add it, or extract into `/usr/local/bin` with `sudo`.
+
+Windows (PowerShell):
+
+```powershell
+$arch = if ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64') { 'arm64' } else { 'x64' }
+$dir = "$env:LOCALAPPDATA\Programs\optunasharp"
+curl.exe -fsSL -o "$env:TEMP\optunasharp.zip" "https://github.com/SciSharp/OptunaSharp/releases/latest/download/optunasharp-win-$arch.zip"
+Expand-Archive "$env:TEMP\optunasharp.zip" -DestinationPath $dir -Force
+[Environment]::SetEnvironmentVariable('Path', [Environment]::GetEnvironmentVariable('Path', 'User') + ";$dir", 'User')
+```
+
+Open a new terminal for the changed `PATH`, then run `optunasharp --version`.
+
+| Platform | Release asset |
+|---|---|
+| Linux x64, arm64 (glibc) | `optunasharp-linux-x64.tar.gz`, `optunasharp-linux-arm64.tar.gz` |
+| Linux x64, arm64 (musl: Alpine) | `optunasharp-linux-musl-x64.tar.gz`, `optunasharp-linux-musl-arm64.tar.gz` |
+| macOS Apple silicon, Intel | `optunasharp-osx-arm64.tar.gz`, `optunasharp-osx-x64.tar.gz` |
+| Windows x64, arm64 | `optunasharp-win-x64.zip`, `optunasharp-win-arm64.zip` |
+
+Each archive holds the one executable, and has its SHA-256 beside it in the release as `<asset>.sha256`.
+The asset names carry no version, so the `latest/download` address above always serves the newest
+release; for a specific one, use `download/v<version>` instead. Before a release is created, each
+binary is run on a machine of its own platform: it must report the release's version and complete a
+CMA-ES study in a SQLite file.
+
+What to know about it:
+
+- **Size.** About 57 to 67 MB to download and 152 to 178 MB on disk, depending on the platform. The archive is the compressed form; the
+  executable itself is not compressed, because a compressed one is unpacked into memory on every start.
+- **Start-up.** The binary is compiled ahead of time (ReadyToRun), which matters for a tool that starts a
+  process per command: an `ask` and a `tell` on a SQLite study driven by TPE took 0.78 s, against 1.06 s
+  for the .NET tool on the same machine. Results are the same, bit for bit, as the .NET tool's
+  ([start-up time](../docs/performance.md#start-up-time) has the measurements).
+- **First run.** The tool uses two native libraries, OpenBLAS and SQLite. The first run writes them
+  (22 MB on Windows x64, 28 MB on Linux x64) to `~/.net/optunasharp/` on Linux and macOS, or `%TEMP%\.net\optunasharp\` on Windows.
+  Set `DOTNET_BUNDLE_EXTRACT_BASE_DIR` to put them elsewhere, for example when the home folder is
+  read-only. Each version writes a folder of its own; the folders of older versions can be deleted.
+- **Linux: glibc.** The `linux-x64` and `linux-arm64` binaries need glibc 2.34 or newer, which the bundled
+  SQLite library requires: Ubuntu 22.04, Debian 12, RHEL 9 and their successors. On glibc 2.28 (RHEL 8)
+  the tool starts, and any `sqlite:///` storage fails to load. The .NET tool ships the same library and
+  has the same limit.
+- **Linux: ICU.** .NET looks for the ICU libraries at start. Desktop and server installations have them;
+  minimal container images do not, and the tool then stops with "Couldn't find a valid ICU package".
+  Install ICU (`libicu` on RHEL, a versioned package such as `libicu76` on Debian and Ubuntu, `icu-libs`
+  on Alpine), or set `DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1` to run without it.
+- **Alpine.** The `linux-musl` binaries need `apk add libstdc++ libgcc`, plus `icu-libs` or the variable
+  above.
+- **macOS.** The binaries are not notarized. `curl`, as above, downloads them without the quarantine
+  flag; a file downloaded with a browser is blocked until you clear it with
+  `xattr -d com.apple.quarantine optunasharp`.
+- **Uninstall.** Delete the executable and the `.net/optunasharp` folder.
 
 ## Storage selection
 

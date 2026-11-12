@@ -107,7 +107,7 @@ OptunaSharp/
 │   └── website-src/                 # DocFX site (docfx.json, conceptual docs, generated API ref)
 ├── .github/
 │   ├── workflows/                   # build-and-release · package-parity · docs · documentation · examples · benchmark
-│   ├── scripts/                     # pack_all.sh · verify_strong_name.cs · verify_packages.cs · check_documentation.cs
+│   ├── scripts/                     # pack_all.sh · verify_strong_name.cs · verify_packages.cs · check_documentation.cs · publish_cli.sh · smoke_cli.sh
 │   ├── ISSUE_TEMPLATE/ · PULL_REQUEST_TEMPLATE.md · FUNDING.yml · dependabot.yml
 ├── Directory.Build.props            # strong-naming + shared package metadata + version
 ├── Open.snk                         # Microsoft's published OSS key (shared across the SciSharp STACK)
@@ -215,6 +215,12 @@ bash .github/scripts/pack_all.sh artifacts/nuget 0.1.0-local.1
 dotnet run .github/scripts/verify_strong_name.cs -- artifacts/nuget
 dotnet run .github/scripts/verify_packages.cs -- artifacts/nuget --version 0.1.0-local.1 \
   --commit "$(git rev-parse HEAD)" --source-repository "$(git remote get-url origin)"
+
+# The PORTABLE `optunasharp` binary for one RID exactly as CI and the release build it, then run it with
+# no .NET in reach. Any host publishes any RID; only a host of that OS and architecture can run it.
+# (smoke_cli.sh is POSIX sh: start it with bash on a host, with `sh` inside a container.)
+bash .github/scripts/publish_cli.sh artifacts/cli 0.1.0-local.1 win-x64
+bash .github/scripts/smoke_cli.sh artifacts/cli/optunasharp-win-x64.zip 0.1.0-local.1
 ```
 
 `global.json` pins the SDK to the GA 10.0 line (`rollForward: latestFeature`, `allowPrerelease: false`):
@@ -314,6 +320,25 @@ dotnet run --project test/OptunaSharp.Benchmark/OptunaSharp.Benchmark.csproj -c 
 - **`RepositoryUrl` names the canonical public repo (`SciSharp/OptunaSharp`); SourceLink names the repo
   the build ran in** (git `origin`). The two agree only for a release built in the canonical repo, which
   is the one place a publish is allowed (`verify_packages.cs` reports `publishable`).
+- **The GitHub Release also carries the portable `optunasharp` binaries**: eight archives,
+  `optunasharp-<rid>.zip` (Windows) or `.tar.gz`, each holding ONE self-contained single-file executable
+  that needs no .NET installation. They are release assets only, not NuGet packages.
+  - RIDs: `linux-x64`, `linux-arm64`, `linux-musl-x64`, `linux-musl-arm64`, `osx-x64`, `osx-arm64`,
+    `win-x64`, `win-arm64`: the ones `NumSharp.Interop.OpenBLAS` ships a native library for.
+    `publish_cli.sh` refuses any other.
+  - The asset names carry no version, so `.../releases/latest/download/optunasharp-<rid>.<ext>` always
+    serves the newest release. The docs' install commands depend on those names.
+  - Built ReadyToRun with an UNCOMPRESSED bundle; the archive is the compression. A compressed bundle is
+    unpacked on every start and cancels the ReadyToRun gain (`ask` + `tell`: 1,585 ms compressed, 780 ms
+    uncompressed, 1,061 ms for the installed .NET tool; the table is in `publish_cli.sh`). Seeded trials
+    are bit-identical to JIT-compiled code (TPE, CMA-ES, GP, QMC and NSGA-II compared through the CLI).
+  - OpenBLAS and SQLite travel inside the file and are written to `~/.net/optunasharp/<id>/`
+    (`%TEMP%\.net\optunasharp\<id>\` on Windows) on the first run.
+  - The file is renamed to `optunasharp` AFTER publishing. `AssemblyName` must stay `OptunaSharp.Cli`:
+    Core's `InternalsVisibleTo` names it.
+  - Limits measured in bare containers: glibc 2.34+ (the bundled SQLite library; RHEL 8 fails on
+    `sqlite:///`), ICU or `DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1` on Linux, `libstdc++` + `libgcc` on
+    Alpine. `src/OptunaSharp.Cli/README.md` ("Portable binary") is the user-facing list.
 
 ---
 
@@ -411,10 +436,28 @@ Rules every workflow follows:
   the license, icon and readme present, no stale "early scaffolding" text, and PDBs SourceLinked to the
   commit with deterministic `/_/` paths. It outputs `publishable`. The job uploads the `nuget-packages`
   artifact.
-- **Release pipeline** (on `v*` tags): `validate-release` (needs every test job and `package`; the tag
+- **`cli-binaries`** — the portable `optunasharp` binaries (see Packaging), on **every push, PR and tag**
+  like `package`, from which it takes the version.
+  - Legs come from `setup`'s `cli` output: all eight RIDs on `v*` tags and dispatch, `linux-x64` and
+    `win-x64` otherwise. Each runs on a runner of the binary's own OS and architecture: `ubuntu-24.04`,
+    `ubuntu-24.04-arm`, `macos-26`, `macos-26-intel`, `windows-2025`, `windows-11-arm` (pinned labels,
+    like the rest).
+  - `publish_cli.sh` publishes and packs the binary, and fails unless the output is one file whose
+    PE / ELF / Mach-O header names the requested RID.
+  - `smoke_cli.sh` extracts the archive and runs the binary with `DOTNET_ROOT` pointing at an empty
+    folder and an empty home: its version, then nine CMA-ES `ask` + `tell` pairs on a `sqlite:///`
+    study, one process per command. A framework-dependent build, a missing OpenBLAS and a missing
+    SQLite each fail it (checked as negative controls).
+  - It runs on the runner, and for Linux also in a bare container: `almalinux:9` with nothing installed
+    and invariant globalization (glibc 2.34, the bundled SQLite's floor), `alpine:3.22` with
+    `libstdc++ libgcc icu-libs` for the musl binaries, which the glibc runner cannot run itself.
+  - Uploads `cli-binary-<rid>`, only after the binary ran.
+- **Release pipeline** (on `v*` tags): `validate-release` (needs every test job, `package` and
+  `cli-binaries`; the tag
   must be SemVer, on the repository's default branch, `main` on SciSharp/OptunaSharp and `master` on
   the Nucs mirror, and equal to the packed version) → `create-release` (the only
-  `contents: write` job; GitHub Release with every package plus checksums) and `publish-nuget`.
+  `contents: write` job; GitHub Release with every package and every portable binary plus checksums; it
+  fails when a binary `setup` listed did not arrive) and `publish-nuget`.
   `publish-nuget` runs in the `nuget` environment, which holds it until a required reviewer approves the
   deployment ("Review deployments" on the run; only `v*` tags may deploy there, and admins cannot bypass
   the review), so a tag's release pauses before anything reaches nuget.org. It publishes with

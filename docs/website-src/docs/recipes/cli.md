@@ -25,6 +25,9 @@ Install it as a global tool:
 dotnet tool install -g OptunaSharp.Cli
 ```
 
+Without the .NET SDK, use the [portable binary](../../integrations/cli.md#portable-binary): the same
+tool as one self-contained file per platform, attached to each GitHub release.
+
 ## When you *can* write the objective in code
 
 There is nothing wrong with a plain program — a tiny console app that optimizes and prints the best

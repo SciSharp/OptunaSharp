@@ -52,7 +52,8 @@ OptunaSharp is a complete 100% port of **Optuna 5.x** with full and backwards co
 - **Integrations** - a native [scikit-learn-style `OptunaSearchCV`][i-scikit-learn],
   [`LightGBMTuner`][i-lightgbm], [ML.NET][i-ml-net], [training-loop pruning callbacks][i-pruning],
   [Microsoft.Extensions.DependencyInjection registrations][api-extensions], and the
-  [`optunasharp` command-line tool][i-cli], a port of the `optuna` CLI.
+  [`optunasharp` command-line tool][i-cli], a port of the `optuna` CLI, as a .NET tool and as a
+  [portable binary][i-cli-portable] that needs no .NET installation.
 - **Python bridges** - [OptunaHub packages][i-optunahub], [BoTorch][i-botorch], [pycma][i-pycma] and
   [pymoo][i-pymoo], driven in-process through [pythonnet][i-pythonnet].
 - **Pruners** - Median, Percentile, SuccessiveHalving, Hyperband, Threshold, Patient, Wilcoxon and Nop.
@@ -436,4 +437,5 @@ MIT - see [LICENSE](LICENSE). OptunaSharp is a derivative of Optuna
 [i-r2]: https://scisharp.github.io/OptunaSharp/integrations/artifacts/r2.html
 [i-plotly]: https://scisharp.github.io/OptunaSharp/integrations/visualization/plotly.html
 [i-cli]: https://scisharp.github.io/OptunaSharp/integrations/cli.html
+[i-cli-portable]: https://scisharp.github.io/OptunaSharp/integrations/cli.html#portable-binary
 [api-extensions]: https://scisharp.github.io/OptunaSharp/api/OptunaSharp.Extensions.html

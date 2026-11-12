@@ -88,6 +88,24 @@ published ReadyToRun; the tool package itself is IL, because a .NET tool package
 `<InvariantGlobalization>true</InvariantGlobalization>` saved another 10 % of a cycle by not loading ICU, but it makes
 every culture invariant, which changes how an application formats and parses text, so the tool does not set it.
 
+The [portable binaries](../integrations/cli.md#portable-binary) on the GitHub release are built per platform, so they
+are published ReadyToRun, each as one self-contained file. The same `ask` and `tell`, measured in a separate run
+against the installed .NET tool (medians of 15 interleaved cycles):
+
+| Build of the command-line tool | File | `--version` | `ask` + `tell` |
+|---|---|---|---|
+| .NET tool: IL on the machine's .NET | | 186 ms | 1,061 ms |
+| Single file, IL, compressed bundle | 50 MB | 291 ms | 1,564 ms |
+| Single file, IL | 107 MB | 181 ms | 1,263 ms |
+| Single file, ReadyToRun, compressed bundle | 68 MB | 557 ms | 1,585 ms |
+| Single file, ReadyToRun: the portable binary | 152 MB | 138 ms | 780 ms |
+
+`EnableCompressionInSingleFile` makes the file smaller, but the bundle is then unpacked into memory on every start,
+which costs more than ReadyToRun saves. So the portable binary is left uncompressed and its download is compressed
+instead (a `.zip` or `.tar.gz` of about 60 MB). An application of your own published as a single file faces the same
+choice. The portable binary gives the same seeded trials as the IL build, bit for bit: TPE, CMA-ES, GP, QMC and
+NSGA-II studies were compared through the command line.
+
 Measured on the i9-13900K above with .NET 10, medians of 15 interleaved runs (the command-line tool: 10 cycles), on a
 machine running other work at 60–100 % load.
 
