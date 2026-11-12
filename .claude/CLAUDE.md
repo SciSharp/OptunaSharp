@@ -452,6 +452,10 @@ Rules every workflow follows:
     and invariant globalization (glibc 2.34, the bundled SQLite's floor), `alpine:3.22` with
     `libstdc++ libgcc icu-libs` for the musl binaries, which the glibc runner cannot run itself.
   - Uploads `cli-binary-<rid>`, only after the binary ran.
+  - First run on real runners: dispatch 43288596371 (2026-11-12, a CI-only branch off `main`), all eight
+    legs green in 110-400 s each (`osx-x64` the slowest), the first time the arm64 and macOS binaries
+    ran on hardware. A dispatch rehearses every leg and releases nothing; `create-release`'s own steps
+    (download, gate, checksums, notes table) only run on a tag.
 - **Release pipeline** (on `v*` tags): `validate-release` (needs every test job, `package` and
   `cli-binaries`; the tag
   must be SemVer, on the repository's default branch, `main` on SciSharp/OptunaSharp and `master` on
