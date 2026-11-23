@@ -29,3 +29,6 @@
 	path = refs/scikit-learn
 	url = https://github.com/scikit-learn/scikit-learn.git
 	branch = main
+[submodule "refs/rustuna"]
+	path = refs/rustuna
+	url = https://github.com/optuna/rustuna.git
