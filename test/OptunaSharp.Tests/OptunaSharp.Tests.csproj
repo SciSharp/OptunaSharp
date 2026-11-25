@@ -59,6 +59,11 @@
          oracle/gen_cpython_order_oracle.py). Copied next to the test assembly so Internal/CPythonOrderOracleTests
          replays it with NO Python. -->
     <None Include="oracle\cpython_order.json" CopyToOutputDirectory="PreserveNewest" />
+    <!-- Committed SciPy cephes oracle (bit patterns of SciPy 1.18.1's ndtr / chi2.ppf(df=1) / gammaincinv / gammainc /
+         gammaincc on win-amd64; regenerated on Windows by oracle/gen_scipy_cephes_oracle.py). Copied next to the test
+         assembly so Internal/ScipyCephesOracleTests replays it with NO Python. A Windows-only pin: the cephes code
+         calls the platform libm. -->
+    <None Include="oracle\scipy_cephes.json" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 
 </Project>

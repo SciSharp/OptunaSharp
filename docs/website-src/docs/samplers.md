@@ -218,8 +218,10 @@ These are the documented, tested differences from Optuna:
 - **TPESampler** rides the error-function path, so its float outputs match Python only to a few ULP
   (bit-exact off that path); certain argsort ties and repeated discrete observations in the
   multivariate estimator are order-sensitive.
-- **CmaEsSampler**'s with-margin variant is tolerance-bounded rather than bit-exact. Its optimizer state
-  is Optuna's own pickle, so C# and Python workers can share one CMA-ES study in any order; see
+- **CmaEsSampler** is bit-exact in every variant, with-margin included (since 2026-11-25: its margin
+  correction's SciPy `norm.cdf` / `chi2.ppf` are line-for-line ports of SciPy's cephes code, which call the
+  platform's exp/log/pow as .NET does). Its optimizer state is Optuna's own pickle, so C# and Python
+  workers can share one CMA-ES study in any order; see
   [mixed fleets](storage.md#concurrency-workers-studies-and-languages-on-one-journal).
 - **GridSampler** may order not-yet-visited grid points differently under concurrency (cosmetic).
 - **NSGAIIISampler** can differ on near-tie reference-point selection; **UNDXCrossover** uses a managed

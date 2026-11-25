@@ -160,9 +160,10 @@ public class CmaEsSamplerTests
     // ---- CMA-ES with Margin (with_margin → cmaes.CMAwM) ---------------------------------------
 
     // with_margin=True, seed=42, mixed float(x)/int(y)/float(z) over [-5,5], from live Optuna
-    // 5.0.0.dev + cmaes 0.13.0. The continuous params (x, z) and the values are bit-exact — the
-    // margin correction leaves mean[continuous]/C/sigma untouched, so those dims never ride the
-    // erf/chi² path; the int param (y) is snapped to the exact grid. See CmaWm's [Misaligned] note.
+    // 5.0.0.dev + cmaes 0.13.0, asserted to the file's portable tolerance (ShouldMatchPin). Since
+    // 2026-11-25 the margin correction's SciPy norm.cdf / chi2.ppf are bit-exact ports
+    // (Internal/ScipyCephes.cs); the interop suite's WithMargin_FullState_IsBitIdentical holds the
+    // with-margin sampler to live Optuna bit for bit on an x64 host.
     private static readonly (string X, long Y, string Z, string Value)[] MarginSeed42 =
     {
         ("32b31134d612f4bf", 5, "4a02cc653c8f0240", "eed9257f2cee4a40"),  // t0 gen=None (RandomSampler startup)
