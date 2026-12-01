@@ -398,7 +398,15 @@ BLAS/LAPACK drift from scipy's by ULPs — the documented GP boundary). The plot
   (`gen_catcmawm_oracle.py`, SciPy 1.18.1): 6 optimizer runs (every ask, every tell's state, every stored
   pickle's bytes, restores from C# and from Python pickles), 8 reference-sampler runs (every trial and the
   SHA-256 of every stored state equal, maximize included) and 2 Optuna `CmaEsSampler` runs (the opt-out,
-  trial for trial).
+  trial for trial). **Fix (2026-12-01): three of its sums were in order where numpy's are pairwise.** numpy
+  picks the order from the summed array's memory layout, so these three sum pairwise:
+  - the integer centering's bias, a fancy-indexed copy that numpy lays out in F order;
+  - y_w at N_mi = 1;
+  - rank_mu at N_mi = 1.
+
+  The two orders agree below 8 terms, so the six optimizer cases (mu < 8) passed. TraderLab's assembly port
+  found the trap. Three oracle cases now hold those shapes (`one_float_popsize_32`, `one_integer_popsize_24`,
+  `integers_around_zero_popsize_40`). Before the fix they failed at tells 1, 1 and 6; after it they pass.
 - **2.10 remainder — `box_decomposition.py`** ✅ **DONE** (Phase 3.2 part 3e-1): `get_non_dominated_box_bounds`
   ported into `Internal/Hypervolume.cs`, bit-exact vs Optuna, consumed by the GP `LogEHVI`/`LogCEHVI` acqfs.
 - **2.12 remainder — QMC scrambling** ✅ **DONE for BOTH engines** (see the 2.12 done-item): `QMCSampler`

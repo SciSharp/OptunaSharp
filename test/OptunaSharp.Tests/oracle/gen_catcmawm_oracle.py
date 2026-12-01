@@ -10,7 +10,8 @@ Python (Samplers/CatCmaWmOracleTests, Samplers/CmaEsSamplerCategoricalTests):
   is told and pickled, the optimizer's generator is reseeded, and one solution is asked. Each case records the
   seeds, every asked solution (`v_raw`, `x`, `z` and the one-hot `c`), the value told for it, the SHA-256 of every
   stored pickle (the full hex for the first two), a digest of the state after every tell, and the pickle of an
-  untold optimizer.
+  untold optimizer. Three cases hold the shapes where numpy sums pairwise and an in-order port parts once mu
+  reaches 8 (one numeric coordinate at populations 32 and 24; integer grids around 0 at population 40).
 - `sampler_cases`: OptunaHub's `samplers/catcmawm` CatCmawmSampler at registry commit 403c2a27 (vendored beside
   this script as optunahub_catcmawm_403c2a27.py; the registry pinned at refs/optunahub-registry predates its
   key-mapping fix) on in-memory studies: every trial's parameters and value, and the SHA-256 of every optimizer
@@ -210,6 +211,20 @@ OPTIMIZER_CASES = [
     ("integer_only", {"z_space": [[0.0, 1.0, 2.0], [-1.0, 0.0, 1.0, 2.0, 3.0]]}, 25, 6),
     ("popsize_given", {"x_space": [[-2.0, 2.0]], "z_space": [[0.0, 1.0, 2.0, 3.0]], "c_space": [5],
                        "population_size": 9}, 26, 6),
+    # The shapes where numpy sums pairwise, which only populations of 16 and more (mu >= 8) tell from an in-order
+    # sum (found by TraderLab's assembly port, 2026-12-01):
+    # - N_mi = 1 makes y_w's (1, mu) product and rank_mu's (popsize, 1, 1) stack contiguous along the population;
+    # - the integer centering's bias sums a fancy-indexed (F-ordered) copy column by column, pairwise for any N_in.
+    #   Its terms are int - v for the mutated rows only. They are multiples of v's ulp, so on a grid far from 0
+    #   (0..1000) a sum of a few is exact in any order. Grids around 0 mix binades, and this seed's bias parts from
+    #   an in-order sum at tell 6 (a scan of 12 runs found it).
+    ("one_float_popsize_32", {"x_space": [[-3.0, 3.0]], "c_space": [3, 2], "population_size": 32}, 27, 10),
+    ("one_integer_popsize_24", {"z_space": [[float(v) for v in range(-10, 11)]], "c_space": [3],
+                                "population_size": 24}, 28, 10),
+    ("integers_around_zero_popsize_40", {"x_space": [[-3.0, 3.0]],
+                                         "z_space": [[float(v) for v in range(-60, 61)],
+                                                     [float(v) for v in range(-30, 31)]],
+                                         "population_size": 40}, 34, 10),
 ]
 
 

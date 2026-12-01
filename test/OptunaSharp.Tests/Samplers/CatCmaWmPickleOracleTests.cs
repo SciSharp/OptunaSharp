@@ -34,7 +34,11 @@ public class CatCmaWmPickleOracleTests
     /// <summary>The oracle's optimizer cases: every shape the sampler hands CatCMAwM.</summary>
     /// <returns>One row per case name.</returns>
     public static IEnumerable<object[]> Cases()
-        => new[] { "mixed", "integer_categorical", "continuous_categorical", "categorical_only", "integer_only", "popsize_given" }
+        => new[]
+            {
+                "mixed", "integer_categorical", "continuous_categorical", "categorical_only", "integer_only", "popsize_given",
+                "one_float_popsize_32", "one_integer_popsize_24", "integers_around_zero_popsize_40",
+            }
             .Select(n => new object[] { n });
 
     /// <summary>

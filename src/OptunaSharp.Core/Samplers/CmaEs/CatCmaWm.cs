@@ -18,12 +18,21 @@ namespace OptunaSharp.Samplers.CmaEs;
 /// <remarks>
 ///     <para>
 ///         <b>Bit-exact to cmaes 0.13.1.</b> Every expression keeps numpy's evaluation order and reduction order: the
-///         contiguous sums are numpy's pairwise sums (<see cref="MathUtil.PairwiseSum(double[])" />), reductions over an
-///         outer axis are sequential, matrix products, 1-D dots and <c>eigh</c> go through NumSharp's OpenBLAS
+///         contiguous sums are numpy's pairwise sums (<see cref="MathUtil.PairwiseSum(double[])" />), reductions over a
+///         strided axis are sequential, matrix products, 1-D dots and <c>eigh</c> go through NumSharp's OpenBLAS
 ///         (<see cref="LinAlg" />), and the margin correction's <c>norm.cdf</c> and <c>chi2.ppf(df=1)</c> are SciPy's own
 ///         cephes routines (<see cref="ScipyCephes" />). Scalar powers call <see cref="Math.Pow" /> where Python's
 ///         <c>**</c> calls the C runtime's <c>pow</c>, and array <c>** 2</c> is a product (numpy's square fast path).
 ///         <c>gen_catcmawm_oracle.py</c> records real runs; <c>CatCmaWmOracleTests</c> replays them.
+///     </para>
+///     <para>
+///         <b>Footgun: the summed array's memory layout, not the expression's axis, decides pairwise or in order.</b>
+///         The integer centering's bias sums a fancy-indexed copy, which numpy lays out in F order, so its columns
+///         are contiguous and summed pairwise. With N_mi = 1, y_w's product and rank_mu's stack are contiguous along
+///         the population and summed pairwise too. The two orders agree below 8 terms, so a mismatch hides until mu
+///         reaches 8 (a population of 16 or more). The oracle's <c>one_float_popsize_32</c>,
+///         <c>one_integer_popsize_24</c> and <c>integers_around_zero_popsize_40</c> cases hold those shapes. The bias
+///         also needs terms of mixed binades: on a grid far from 0, a sum of a few is exact in any order.
 ///     </para>
 ///     <para>
 ///         <b>Two departures from the Python class, neither reachable from the sampler.</b> The integer space is
@@ -884,14 +893,17 @@ internal sealed partial class CatCmaWm
             }
         }
 
-        // bias = np.sum((v_raw - v_old)[:mu, discrete_idx], axis=0): the outer axis, summed in order.
+        // bias = np.sum((v_raw - v_old)[:mu, discrete_idx], axis=0). The fancy index builds an F-ORDERED copy (strides
+        // (8, mu * 8)), so each column is contiguous and numpy sums it pairwise, for any N_in. An in-order sum agrees
+        // below 8 terms and parts from mu >= 8 once the column mixes binades (oracle case
+        // integers_around_zero_popsize_40, tell 6; found by TraderLab's assembly port, 2026-12-01).
         var bias = new double[_nin];
+        var column = new double[_mu];
         for (int j = 0; j < _nin; j++)
         {
-            double s = 0;
             for (int i = 0; i < _mu; i++)
-                s += vRaw[i, _discreteIdx[j]] - vOld[i, _discreteIdx[j]];
-            bias[j] = s;
+                column[i] = vRaw[i, _discreteIdx[j]] - vOld[i, _discreteIdx[j]];
+            bias[j] = MathUtil.PairwiseSum(column);
         }
         var alphas = new double[_nin];
         foreach (double[] moves in new[] { mpos, mneg })
@@ -933,14 +945,26 @@ internal sealed partial class CatCmaWm
 
         var (b, d) = EigenDecomposition();
 
-        // Selection and recombination: y_w = np.sum(y_k[:mu].T * w[:mu], axis=1), a strided reduction (sequential).
+        // Selection and recombination: y_w = np.sum(y_k[:mu].T * w[:mu], axis=1). numpy lays the product out
+        // (N_mi, mu) in F order, so each row is strided and adds in order from +0.0; with N_mi = 1 the row is
+        // contiguous and numpy sums it pairwise (oracle cases one_float_popsize_32 / one_integer_popsize_24, tell 1).
         var yw = new double[_nmi];
-        for (int i = 0; i < _nmi; i++)
+        if (_nmi == 1)
         {
-            double s = 0;
+            var terms = new double[_mu];
             for (int k = 0; k < _mu; k++)
-                s += yk[k, i] * _weights[k];
-            yw[i] = s;
+                terms[k] = yk[k, 0] * _weights[k];
+            yw[0] = MathUtil.PairwiseSum(terms);
+        }
+        else
+        {
+            for (int i = 0; i < _nmi; i++)
+            {
+                double s = 0;
+                for (int k = 0; k < _mu; k++)
+                    s += yk[k, i] * _weights[k];
+                yw[i] = s;
+            }
         }
         double meanStep = _cm * _sigma;
         for (int i = 0; i < _nmi; i++)
@@ -1001,17 +1025,28 @@ internal sealed partial class CatCmaWm
             throw new InvalidOperationException("delta_h_sigma must be at most 1.");
 
         double[,] rankOne = LinAlg.Outer(_pc, _pc);
-        // rank_mu = np.sum([w * np.outer(y, y) for ...], axis=0): the outer product first, then the weight; the sum is
-        // over the outer axis, in order.
+        // rank_mu = np.sum([w * np.outer(y, y) for ...], axis=0): the outer product first, then the weight. The sum runs
+        // over the stack's outer axis, in order, while N_mi >= 2; at N_mi = 1 the (popsize, 1, 1) stack is contiguous
+        // along k and numpy sums it pairwise.
         var rankMu = new double[_nmi, _nmi];
-        for (int i = 0; i < _nmi; i++)
-            for (int j = 0; j < _nmi; j++)
-            {
-                double s = 0;
-                for (int k = 0; k < _popsize; k++)
-                    s += wio[k] * (yk[k, i] * yk[k, j]);
-                rankMu[i, j] = s;
-            }
+        if (_nmi == 1)
+        {
+            var terms = new double[_popsize];
+            for (int k = 0; k < _popsize; k++)
+                terms[k] = wio[k] * (yk[k, 0] * yk[k, 0]);
+            rankMu[0, 0] = MathUtil.PairwiseSum(terms);
+        }
+        else
+        {
+            for (int i = 0; i < _nmi; i++)
+                for (int j = 0; j < _nmi; j++)
+                {
+                    double s = 0;
+                    for (int k = 0; k < _popsize; k++)
+                        s += wio[k] * (yk[k, i] * yk[k, j]);
+                    rankMu[i, j] = s;
+                }
+        }
         double cCoef = 1 + _c1 * deltaHSigma - _c1 - _cmu * MathUtil.PairwiseSum(_weights);
         var cNew = new double[_nmi, _nmi];
         for (int i = 0; i < _nmi; i++)

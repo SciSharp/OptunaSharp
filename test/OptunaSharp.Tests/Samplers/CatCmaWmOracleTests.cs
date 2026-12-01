@@ -18,7 +18,10 @@ namespace OptunaSharp.Tests.Samplers;
 /// <remarks>
 ///     The cases cover each shape <see cref="CmaEsSampler" /> can hand the optimizer: continuous, integer and
 ///     categorical together; integer and categorical (a kernel study's space); continuous and categorical (the
-///     box-penalty path); categorical alone (no Gaussian at all); integer alone; and a given population size.
+///     box-penalty path); categorical alone (no Gaussian at all); integer alone; and a given population size. Three more
+///     hold the shapes where numpy sums pairwise and an in-order sum parts once mu reaches 8: one numeric coordinate at
+///     populations 32 and 24 (y_w and rank_mu), and integer grids around 0 at population 40 (the centering's bias).
+///     The last one fails at tell 6 when the bias is summed in order, and the other two fail at tell 1 when y_w is.
 /// </remarks>
 [TestClass]
 public class CatCmaWmOracleTests
@@ -41,6 +44,9 @@ public class CatCmaWmOracleTests
     [DataRow("categorical_only")]
     [DataRow("integer_only")]
     [DataRow("popsize_given")]
+    [DataRow("one_float_popsize_32")]
+    [DataRow("one_integer_popsize_24")]
+    [DataRow("integers_around_zero_popsize_40")]
     public void Replay_EveryAskAndTell_EqualsCmaes(string name)
     {
         RequireOracleHost();
