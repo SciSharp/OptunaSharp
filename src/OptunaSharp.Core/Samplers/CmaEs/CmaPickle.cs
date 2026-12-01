@@ -39,7 +39,7 @@ internal static class CmaPickle
     internal static string ToHex(ICmaOptimizer optimizer, bool restored)
         => Convert.ToHexString(Dumps(optimizer, restored)).ToLowerInvariant();
 
-    /// <summary>Pickles an optimizer as cmaes 0.13.1 would; see <see cref="ToHex" />.</summary>
+    /// <summary>Pickles an optimizer as cmaes 0.13.1 would; see <see cref="ToHex(ICmaOptimizer, bool)" />.</summary>
     /// <param name="optimizer">A <see cref="Cma" />, <see cref="SepCma" /> or <see cref="CmaWm" />.</param>
     /// <param name="restored">Whether the optimizer was restored from a stored state before its last tell.</param>
     /// <returns>The pickle's bytes.</returns>
@@ -67,6 +67,36 @@ internal static class CmaPickle
     ///     a cmaes optimizer state this version reads (see <see cref="Loads" />).
     /// </exception>
     internal static ICmaOptimizer FromHex(string hex) => Loads(FromHexString(hex));
+
+    /// <summary>
+    ///     Pickles a CatCMAwM the way cmaes 0.13.1 pickles it (its whole <c>__dict__</c>, the <c>RandomState</c>
+    ///     included), lowercase hex: what <see cref="CmaEsSampler" /> stores under <c>catcmawm:optimizer:{i}</c>.
+    /// </summary>
+    /// <param name="optimizer">The optimizer.</param>
+    /// <param name="restored">
+    ///     Whether the optimizer was restored from a stored state before its last tell: the arrays a tell keeps carry
+    ///     the dtype objects unpickling created, which decides the bytes, not the values (see <see cref="CmaPickleLayout" />).
+    /// </param>
+    /// <returns><c>pickle.dumps(optimizer).hex()</c> of the equivalent cmaes optimizer.</returns>
+    internal static string ToHex(CatCmaWm optimizer, bool restored)
+        => Convert.ToHexString(PythonPickle.Dumps(optimizer.ToPyInstance(new CmaPickleLayout(restored)))).ToLowerInvariant();
+
+    /// <summary>
+    ///     Restores a CatCMAwM from the hex text <see cref="ToHex(CatCmaWm, bool)" /> (or cmaes itself) wrote.
+    /// </summary>
+    /// <param name="hex">The concatenated <c>catcmawm:optimizer:{i}</c> chunks.</param>
+    /// <returns>The optimizer, its random generator in the pickled state.</returns>
+    /// <exception cref="ValueError">
+    ///     The text is not hexadecimal, the pickle is malformed or references anything but numpy and cmaes' CatCMAwM,
+    ///     or the state is not cmaes 0.13.1's (a missing, mistyped or misshapen attribute).
+    /// </exception>
+    internal static CatCmaWm CatCmaWmFromHex(string hex)
+        => PythonPickle.Loads(FromHexString(hex)) switch
+        {
+            PyInstance { Module: "cmaes._catcmawm", QualName: "CatCMAwM" } s => CatCmaWm.FromPyInstance(s),
+            var other => throw new ValueError(
+                $"The stored CatCMAwM optimizer state is not a cmaes CatCMAwM but {Describe(other)}."),
+        };
 
     /// <summary>Unpickles a cmaes optimizer state and restores the matching OptunaSharp optimizer.</summary>
     /// <param name="pickle">The pickle's bytes.</param>
@@ -279,7 +309,7 @@ internal static class CmaPickle
     /// <param name="key">The attribute name.</param>
     /// <param name="expected">What cmaes 0.13.1 stores there.</param>
     /// <returns>The exception to throw.</returns>
-    private static ValueError Mistyped(PyInstance s, string key, string expected)
+    internal static ValueError Mistyped(PyInstance s, string key, string expected)
         => new($"The pickled {s.Module}.{s.QualName} attribute '{key}' is not {expected}.");
 
     // ---- value helpers shared by the optimizers' state mappings --------------------------------
@@ -416,4 +446,40 @@ internal sealed class CmaPickleLayout
     /// <param name="v">The elements; copied.</param>
     /// <returns>The array, on the shared int64 dtype.</returns>
     internal NpArray Int64Vector(long[] v) => new(Int64, new[] { v.Length }, (long[])v.Clone());
+
+    // ---- CatCMAwM: it pickles int64 and bool values beside its int64 arrays, and its RandomState ----------------
+
+    /// <summary>
+    ///     The int64 dtype object unpickling created, kept by CatCMAwM's int64 arrays (indices, category counts) in a
+    ///     restored optimizer. Its int64 scalars (<c>_Kmax</c>, <c>_param_sum</c>) stay on the builtin
+    ///     <see cref="Int64" />, so a restored CatCMAwM state holds two int64 dtype objects; a fresh one holds one.
+    /// </summary>
+    internal NpDtype CarriedInt64 { get; } = new("i8");
+
+    /// <summary>numpy's builtin bool dtype: CatCMAwM's <c>_int_succ</c>, which every tell rebuilds.</summary>
+    internal NpDtype Bool { get; } = new("b1");
+
+    /// <summary>numpy's builtin uint32 dtype: the two MT19937 key arrays a pickled <c>RandomState</c> builds.</summary>
+    internal NpDtype UInt32 { get; } = new("u4");
+
+    /// <summary>A one-dimensional int64 array no tell rebuilds (CatCMAwM's indices and category counts).</summary>
+    /// <param name="v">The elements.</param>
+    /// <returns>The array: on <see cref="CarriedInt64" /> in a restored optimizer, else on <see cref="Int64" />.</returns>
+    internal NpArray KeptInt64Vector(int[] v)
+    {
+        var data = new long[v.Length];
+        for (int i = 0; i < v.Length; i++)
+            data[i] = v[i];
+        return new NpArray(Restored ? CarriedInt64 : Int64, new[] { v.Length }, data);
+    }
+
+    /// <summary>A <c>numpy.int64</c> scalar (always the builtin dtype).</summary>
+    /// <param name="v">The value.</param>
+    /// <returns>A new scalar.</returns>
+    internal NpInt64 IntScalar(long v) => new(v, Int64);
+
+    /// <summary>A one-dimensional bool array (on the builtin bool dtype).</summary>
+    /// <param name="v">The elements; copied.</param>
+    /// <returns>The array.</returns>
+    internal NpArray BoolVector(bool[] v) => new(Bool, new[] { v.Length }, (bool[])v.Clone());
 }

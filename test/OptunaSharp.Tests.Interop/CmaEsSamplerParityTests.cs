@@ -284,10 +284,11 @@ public class CmaEsSamplerParityTests : OptunaInteropTestBase
     {
         PythonSession.EnsureBitExactHostOrInconclusive();
 
-        // float (relative CMA) + int (relative CMA) + categorical (independent RandomSampler).
+        // float (relative CMA) + int (relative CMA) + categorical (independent RandomSampler). Optuna's behavior on a
+        // space with a categorical parameter is OptunaSharp's opt-out: by default CatCMA would learn `dd` instead.
         var csStudy = Optuna.CreateStudy(
             storage: new InMemoryStorage(), studyName: "cma",
-            sampler: new CmaEsSampler(seed: 5));
+            sampler: new CmaEsSampler(seed: 5, learnCategoricals: false));
         csStudy.Optimize(t =>
         {
             double a = t.SuggestFloat("a", -4, 4);

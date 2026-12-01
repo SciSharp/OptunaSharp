@@ -2,6 +2,7 @@ using System;
 using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using System.Numerics;
 using System.Text;
 using NumSharp;
@@ -53,17 +54,101 @@ internal sealed class NpFloat64
 internal sealed class NpDtype
 {
     /// <summary>Creates a dtype identity with the given numpy type code.</summary>
-    /// <param name="code"><c>f8</c> (float64) or <c>i8</c> (int64), the codes numpy pickles.</param>
-    /// <exception cref="ArgumentException"><paramref name="code" /> is not one of the two supported codes.</exception>
+    /// <param name="code">
+    ///     <c>f8</c> (float64), <c>i8</c> (int64), <c>b1</c> (bool: CatCMAwM's <c>_int_succ</c>) or <c>u4</c> (uint32: a
+    ///     pickled <c>RandomState</c>'s MT19937 key), the codes numpy pickles.
+    /// </param>
+    /// <exception cref="ArgumentException"><paramref name="code" /> is not one of the supported codes.</exception>
     internal NpDtype(string code)
     {
-        if (code is not ("f8" or "i8"))
-            throw new ArgumentException($"Unsupported numpy dtype code '{code}'; only 'f8' and 'i8' are supported.", nameof(code));
+        if (code is not ("f8" or "i8" or "b1" or "u4"))
+            throw new ArgumentException(
+                $"Unsupported numpy dtype code '{code}'; only 'f8', 'i8', 'b1' and 'u4' are supported.", nameof(code));
         Code = code;
     }
 
-    /// <summary>The numpy type code: <c>f8</c> or <c>i8</c>.</summary>
+    /// <summary>The numpy type code: <c>f8</c>, <c>i8</c>, <c>b1</c> or <c>u4</c>.</summary>
     internal string Code { get; }
+
+    /// <summary>
+    ///     The byte-order character of the dtype's pickled state: <c>|</c> for bool (a one-byte type has no byte
+    ///     order), <c>&lt;</c> (little-endian) for the others.
+    /// </summary>
+    internal string ByteOrder => Code == "b1" ? "|" : "<";
+
+    /// <summary>The element size in bytes: 1 for bool, 4 for uint32, 8 for float64 and int64.</summary>
+    internal int ItemSize => Code switch { "b1" => 1, "u4" => 4, _ => 8 };
+}
+
+/// <summary>
+///     A numpy <c>int64</c> scalar, as opposed to a Python <c>int</c>: CatCMAwM's <c>_Kmax</c> and <c>_param_sum</c>
+///     (<c>np.max</c> and <c>np.sum</c> of an int64 array). Pickled as <c>scalar(dtype, 8 bytes)</c>.
+/// </summary>
+/// <remarks>A class, so pickle's memo-by-identity can be reproduced, as for <see cref="NpFloat64" />.</remarks>
+internal sealed class NpInt64
+{
+    /// <summary>Wraps a long as a numpy int64 scalar.</summary>
+    /// <param name="value">The scalar's value.</param>
+    /// <param name="dtype">The dtype object the scalar's pickle references; its code must be <c>i8</c>.</param>
+    /// <exception cref="ArgumentNullException"><paramref name="dtype" /> is <c>null</c>.</exception>
+    /// <exception cref="ArgumentException">The dtype is not int64.</exception>
+    internal NpInt64(long value, NpDtype dtype)
+    {
+        Dtype = dtype ?? throw new ArgumentNullException(nameof(dtype));
+        if (dtype.Code != "i8")
+            throw new ArgumentException("An int64 scalar needs an i8 dtype.", nameof(dtype));
+        Value = value;
+    }
+
+    /// <summary>The scalar's value.</summary>
+    internal long Value { get; }
+
+    /// <summary>The dtype object this scalar's pickle references.</summary>
+    internal NpDtype Dtype { get; }
+}
+
+/// <summary>
+///     A numpy legacy <c>RandomState</c> over MT19937, the generator CatCMAwM keeps in its pickled <c>__dict__</c>:
+///     its key, position and Gaussian cache. numpy pickles it as <c>__randomstate_ctor(bit_generator)</c> with the
+///     bit generator <c>__bit_generator_ctor(MT19937)</c> built from <c>({'bit_generator', 'state'}, None)</c>, then
+///     the generator's own state dict; the key array is written twice, once in each state.
+/// </summary>
+internal sealed class NpRandomState
+{
+    /// <summary>Describes a generator state.</summary>
+    /// <param name="key">The 624 MT19937 words.</param>
+    /// <param name="pos">The position in the key (0 to 624).</param>
+    /// <param name="hasGauss">Whether a Gaussian draw is cached (0 or 1).</param>
+    /// <param name="gauss">The cached Gaussian draw (0.0 when none).</param>
+    /// <param name="keyDtype">The uint32 dtype object both key arrays share.</param>
+    /// <exception cref="ArgumentException">The key is not 624 words, or the dtype is not uint32.</exception>
+    internal NpRandomState(uint[] key, long pos, long hasGauss, double gauss, NpDtype keyDtype)
+    {
+        if (key.Length != 624)
+            throw new ArgumentException("An MT19937 key holds 624 words.", nameof(key));
+        if (keyDtype.Code != "u4")
+            throw new ArgumentException("An MT19937 key needs a u4 dtype.", nameof(keyDtype));
+        Key = key;
+        Pos = pos;
+        HasGauss = hasGauss;
+        Gauss = gauss;
+        KeyDtype = keyDtype;
+    }
+
+    /// <summary>The 624 MT19937 words.</summary>
+    internal uint[] Key { get; }
+
+    /// <summary>The position in the key.</summary>
+    internal long Pos { get; }
+
+    /// <summary>Whether a Gaussian draw is cached (0 or 1).</summary>
+    internal long HasGauss { get; }
+
+    /// <summary>The cached Gaussian draw.</summary>
+    internal double Gauss { get; }
+
+    /// <summary>The uint32 dtype object of the key arrays.</summary>
+    internal NpDtype KeyDtype { get; }
 }
 
 /// <summary>A C-contiguous numpy array of float64 (<see cref="Doubles" />) or int64 (<see cref="Longs" />) values.</summary>
@@ -101,17 +186,55 @@ internal sealed class NpArray
         CheckLength(data.Length);
     }
 
+    /// <summary>Creates a bool array.</summary>
+    /// <param name="dtype">The array's dtype object; its code must be <c>b1</c>.</param>
+    /// <param name="shape">The array's shape, outermost dimension first.</param>
+    /// <param name="data">The elements in C (row-major) order; its length must be the product of <paramref name="shape" />.</param>
+    /// <exception cref="ArgumentException">The dtype is not bool, or the data length does not match the shape.</exception>
+    /// <exception cref="OverflowException">The shape's element count does not fit 64 bits.</exception>
+    internal NpArray(NpDtype dtype, int[] shape, bool[] data)
+    {
+        if (dtype.Code != "b1")
+            throw new ArgumentException("A bool[] array needs a b1 dtype.", nameof(dtype));
+        Dtype = dtype;
+        Shape = shape;
+        Bools = data;
+        CheckLength(data.Length);
+    }
+
+    /// <summary>Creates a uint32 array.</summary>
+    /// <param name="dtype">The array's dtype object; its code must be <c>u4</c>.</param>
+    /// <param name="shape">The array's shape, outermost dimension first.</param>
+    /// <param name="data">The elements in C (row-major) order; its length must be the product of <paramref name="shape" />.</param>
+    /// <exception cref="ArgumentException">The dtype is not uint32, or the data length does not match the shape.</exception>
+    /// <exception cref="OverflowException">The shape's element count does not fit 64 bits.</exception>
+    internal NpArray(NpDtype dtype, int[] shape, uint[] data)
+    {
+        if (dtype.Code != "u4")
+            throw new ArgumentException("A uint[] array needs a u4 dtype.", nameof(dtype));
+        Dtype = dtype;
+        Shape = shape;
+        UInts = data;
+        CheckLength(data.Length);
+    }
+
     /// <summary>The array's dtype object.</summary>
     internal NpDtype Dtype { get; }
 
     /// <summary>The array's shape, outermost dimension first.</summary>
     internal int[] Shape { get; }
 
-    /// <summary>The float64 elements in C order, or <c>null</c> for an int64 array.</summary>
+    /// <summary>The float64 elements in C order, or <c>null</c> for an array of another type.</summary>
     internal double[]? Doubles { get; }
 
-    /// <summary>The int64 elements in C order, or <c>null</c> for a float64 array.</summary>
+    /// <summary>The int64 elements in C order, or <c>null</c> for an array of another type.</summary>
     internal long[]? Longs { get; }
+
+    /// <summary>The bool elements in C order, or <c>null</c> for an array of another type.</summary>
+    internal bool[]? Bools { get; }
+
+    /// <summary>The uint32 elements in C order, or <c>null</c> for an array of another type.</summary>
+    internal uint[]? UInts { get; }
 
     /// <summary>Rejects data whose length disagrees with the shape, which numpy could never have pickled.</summary>
     /// <param name="length">The element count of the data.</param>
@@ -397,6 +520,9 @@ internal static class PythonPickle
                 case NpFloat64 scalar:
                     SaveScalar(scalar);
                     return;
+                case NpInt64 intScalar:
+                    SaveIntScalar(intScalar);
+                    return;
                 case NpArray array:
                     SaveArray(array);
                     return;
@@ -405,6 +531,12 @@ internal static class PythonPickle
                     return;
                 case PyInstance instance:
                     SaveInstance(instance);
+                    return;
+                case List<object?> list:
+                    SaveList(list);
+                    return;
+                case NpRandomState randomState:
+                    SaveRandomState(randomState);
                     return;
                 default:
                     throw new ArgumentException($"Cannot pickle a value of type {value.GetType().Name}.", nameof(value));
@@ -613,8 +745,8 @@ internal static class PythonPickle
 
         /// <summary>
         ///     Saves a numpy dtype as numpy's <c>__reduce__</c> describes it:
-        ///     <c>dtype(code, False, True)</c>, then <c>BUILD</c> with <c>(3, '&lt;', None, None, None, -1, -1, 0)</c>.
-        ///     Memoized by identity, so arrays sharing the object reference it.
+        ///     <c>dtype(code, False, True)</c>, then <c>BUILD</c> with <c>(3, byteorder, None, None, None, -1, -1, 0)</c>
+        ///     (<c>'&lt;'</c>, or <c>'|'</c> for bool). Memoized by identity, so arrays sharing the object reference it.
         /// </summary>
         /// <param name="dtype">The dtype object.</param>
         private void SaveDtype(NpDtype dtype)
@@ -630,9 +762,147 @@ internal static class PythonPickle
             Write(Reduce);
             _memoByRef[dtype] = MemoPut();
             SaveTuple(
-                () => SaveLong(3), () => SaveString("<"), () => Save(null), () => Save(null), () => Save(null),
+                () => SaveLong(3), () => SaveString(dtype.ByteOrder), () => Save(null), () => Save(null), () => Save(null),
                 () => SaveLong(-1), () => SaveLong(-1), () => SaveLong(0));
             Write(Build);
+        }
+
+        /// <summary>
+        ///     Saves a numpy int64 scalar as numpy's <c>__reduce__</c> does: <c>scalar(dtype, raw little-endian bytes)</c>,
+        ///     memoized by identity.
+        /// </summary>
+        /// <param name="scalar">The scalar.</param>
+        private void SaveIntScalar(NpInt64 scalar)
+        {
+            Boundary();
+            if (_memoByRef.TryGetValue(scalar, out int index))
+            {
+                Get(index);
+                return;
+            }
+            SaveGlobal(NumpyMultiarray, "scalar");
+            var raw = new byte[8];
+            BinaryPrimitives.WriteInt64LittleEndian(raw, scalar.Value);
+            SaveTuple(() => SaveDtype(scalar.Dtype), () => SaveBytes(raw));
+            Write(Reduce);
+            _memoByRef[scalar] = MemoPut();
+        }
+
+        /// <summary>
+        ///     Saves a Python list as CPython's <c>save_list</c>/<c>batch_list_exact</c> do: <c>EMPTY_LIST</c>, memoized,
+        ///     then nothing for an empty list, the item and <c>APPEND</c> for one, or <c>MARK … APPENDS</c> batches of
+        ///     1000 items. Memoized by identity, so a list referenced twice is written once.
+        /// </summary>
+        /// <param name="list">The list's items in order.</param>
+        /// <exception cref="ArgumentException">An item's type is not supported (see <see cref="Save" />).</exception>
+        private void SaveList(List<object?> list)
+        {
+            Boundary();
+            if (_memoByRef.TryGetValue(list, out int index))
+            {
+                Get(index);
+                return;
+            }
+            Write(EmptyList);
+            _memoByRef[list] = MemoPut();
+            if (list.Count == 0)
+                return;
+            if (list.Count == 1)
+            {
+                Save(list[0]);
+                Write(Append);
+                return;
+            }
+            // CPython's loop: a batch that fills all 1000 slots is followed by the next; a batch of exactly one item
+            // after a full batch is an APPEND, as CPython writes it.
+            int start = 0;
+            while (start < list.Count)
+            {
+                int batch = Math.Min(1000, list.Count - start);
+                if (batch > 1)
+                {
+                    Write(Mark);
+                    for (int i = start; i < start + batch; i++)
+                        Save(list[i]);
+                    Write(Appends);
+                }
+                else
+                {
+                    Save(list[start]);
+                    Write(Append);
+                }
+                start += batch;
+            }
+        }
+
+        /// <summary>
+        ///     Saves a numpy legacy <c>RandomState</c> exactly as numpy 2's <c>__reduce__</c> chain pickles it:
+        ///     <c>__randomstate_ctor((__bit_generator_ctor(MT19937) BUILD ({'bit_generator': 'MT19937', 'state':
+        ///     {'key', 'pos'}}, None),))</c>, then <c>BUILD</c> with <c>{'bit_generator', 'state': {'key', 'pos'},
+        ///     'has_gauss', 'gauss'}</c>.
+        /// </summary>
+        /// <param name="rs">The generator state.</param>
+        /// <remarks>
+        ///     Each state dict holds its own key array (two new arrays on one uint32 dtype object) and its own
+        ///     <c>'MT19937'</c> string object (Python builds the name anew, so neither is a memo reference to the class
+        ///     name), while the dict keys are interned strings shared through the memo.
+        /// </remarks>
+        private void SaveRandomState(NpRandomState rs)
+        {
+            Boundary();
+            if (_memoByRef.TryGetValue(rs, out int index))
+            {
+                Get(index);
+                return;
+            }
+            SaveGlobal("numpy.random._pickle", "__randomstate_ctor");
+            SaveTuple(() =>
+            {
+                // The bit generator: __bit_generator_ctor(MT19937), then BUILD with (state, seed sequence None).
+                SaveGlobal("numpy.random._pickle", "__bit_generator_ctor");
+                SaveTuple(() => SaveGlobal("numpy.random._mt19937", "MT19937"));
+                Write(Reduce);
+                MemoPut();
+                SaveTuple(() => SaveGeneratorState(rs, withGauss: false), () => Save(null));
+                Write(Build);
+            });
+            Write(Reduce);
+            _memoByRef[rs] = MemoPut();
+            SaveGeneratorState(rs, withGauss: true);
+            Write(Build);
+        }
+
+        /// <summary>
+        ///     Writes one of a <c>RandomState</c>'s two state dicts: <c>'bit_generator'</c> and <c>'state'</c> (the key
+        ///     array and position), plus <c>'has_gauss'</c> and <c>'gauss'</c> for the generator's own.
+        /// </summary>
+        /// <param name="rs">The generator state.</param>
+        /// <param name="withGauss">Whether to add the Gaussian cache (the <c>RandomState</c>'s dict, not the bit generator's).</param>
+        private void SaveGeneratorState(NpRandomState rs, bool withGauss)
+        {
+            Boundary();
+            Write(EmptyDict);
+            MemoPut();
+            Write(Mark);
+            SaveString("bit_generator");
+            SaveFreshString("MT19937");
+            SaveString("state");
+            Write(EmptyDict);
+            MemoPut();
+            Write(Mark);
+            SaveString("key");
+            SaveArray(new NpArray(rs.KeyDtype, new[] { rs.Key.Length }, rs.Key));
+            SaveString("pos");
+            SaveLong(rs.Pos);
+            Write(SetItems);
+            if (withGauss)
+            {
+                SaveString("has_gauss");
+                SaveLong(rs.HasGauss);
+                SaveString("gauss");
+                SaveFloat(rs.Gauss);
+            }
+            Write(SetItems);
         }
 
         /// <summary>
@@ -748,6 +1018,21 @@ internal static class PythonPickle
                     BinaryPrimitives.WriteDoubleLittleEndian(raw.AsSpan(i * 8), doubles[i]);
                 return raw;
             }
+            if (array.Bools is { } bools)
+            {
+                // numpy's bool is one byte, 0 or 1.
+                var rawBools = new byte[bools.Length];
+                for (int i = 0; i < bools.Length; i++)
+                    rawBools[i] = bools[i] ? (byte)1 : (byte)0;
+                return rawBools;
+            }
+            if (array.UInts is { } uints)
+            {
+                var rawUInts = new byte[uints.Length * 4];
+                for (int i = 0; i < uints.Length; i++)
+                    BinaryPrimitives.WriteUInt32LittleEndian(rawUInts.AsSpan(i * 4), uints[i]);
+                return rawUInts;
+            }
             long[] longs = array.Longs!;
             var rawLongs = new byte[longs.Length * 8];
             for (int i = 0; i < longs.Length; i++)
@@ -810,6 +1095,19 @@ internal static class PythonPickle
         {
             /// <summary>The array once <c>BUILD</c> has filled it.</summary>
             internal NpArray? Built;
+        }
+
+        /// <summary>
+        ///     The MT19937 bit generator <c>__bit_generator_ctor</c> created; only the <c>RandomState</c> wrapping it is
+        ///     kept, since that generator's own state repeats the bit generator's.
+        /// </summary>
+        private sealed class BitGeneratorShell;
+
+        /// <summary>A <c>RandomState</c> <c>__randomstate_ctor</c> created; <c>BUILD</c> fills its state.</summary>
+        private sealed class RandomStateShell
+        {
+            /// <summary>The generator state once <c>BUILD</c> has filled it.</summary>
+            internal NpRandomState? Built;
         }
 
         /// <summary>Runs the pickle machine to <c>STOP</c>.</summary>
@@ -1020,6 +1318,10 @@ internal static class PythonPickle
                 ("numpy._core.numeric" or "numpy.core.numeric", "_frombuffer") => true,
                 ("numpy", "ndarray" or "dtype") => true,
                 ("cmaes._cma", "CMA") or ("cmaes._sepcma", "SepCMA") or ("cmaes._cmawm", "CMAwM") => true,
+                // CatCMAwM pickles its whole __dict__, its numpy RandomState included.
+                ("cmaes._catcmawm", "CatCMAwM") => true,
+                ("numpy.random._pickle", "__randomstate_ctor" or "__bit_generator_ctor") => true,
+                ("numpy.random._mt19937", "MT19937") => true,
                 _ => false,
             };
             if (!allowed)
@@ -1053,8 +1355,15 @@ internal static class PythonPickle
                     {
                         "f8" or "float64" => new NpDtype("f8"),
                         "i8" or "int64" => new NpDtype("i8"),
+                        "b1" or "bool" => new NpDtype("b1"),
+                        "u4" or "uint32" => new NpDtype("u4"),
                         _ => throw Error($"unsupported numpy dtype '{code}'"),
                     };
+                case "__bit_generator_ctor" when args.Length == 1 && args[0] is GlobalRef { Name: "MT19937" }:
+                    return new BitGeneratorShell();
+                case "__randomstate_ctor" when args.Length >= 1 && args[0] is BitGeneratorShell or "MT19937":
+                    // numpy 2 passes the bit generator object; numpy 1.x passed its name (and the constructor).
+                    return new RandomStateShell();
                 case "_frombuffer" when args.Length == 4 && args[0] is byte[] buffer && args[1] is NpDtype dtype && args[2] is object?[] shape:
                     if (args[3] is string order && order != "C")
                         throw Error("only C-ordered numpy arrays are supported");
@@ -1123,17 +1432,60 @@ internal static class PythonPickle
                     }
                     return;
                 }
+                case BitGeneratorShell:
+                    // Its state duplicates the RandomState's own (the key and position), which the generator's BUILD
+                    // carries with the Gaussian cache; it only needs to be well-formed: (dict, seed sequence) or a dict.
+                    if (state is not (PyDict or object?[] { Length: 2 } and [PyDict, _]))
+                        throw Error("an MT19937 bit generator's state must be a dict");
+                    return;
+                case RandomStateShell rs:
+                    rs.Built = ReadRandomState(state);
+                    return;
                 default:
                     throw Error("BUILD on an unsupported object");
             }
         }
 
-        /// <summary>Replaces array shells by the arrays <c>BUILD</c> made; other values pass through.</summary>
+        /// <summary>
+        ///     Reads a <c>RandomState</c>'s <c>BUILD</c> state: <c>{'bit_generator': 'MT19937', 'state': {'key': uint32[624],
+        ///     'pos': int}, 'has_gauss': int, 'gauss': float}</c>.
+        /// </summary>
+        /// <param name="state">The state from the stack.</param>
+        /// <returns>The generator state.</returns>
+        /// <exception cref="ValueError">The state is not an MT19937 legacy state.</exception>
+        private NpRandomState ReadRandomState(object? state)
+        {
+            if (state is not PyDict dict)
+                throw Error("a RandomState's state must be a dict");
+            object? Field(PyDict d, string name)
+            {
+                foreach (var kv in d.Items)
+                    if (kv.Key is string k && k == name)
+                        return Finish(kv.Value);
+                throw Error($"a RandomState's state has no '{name}'");
+            }
+            if (Field(dict, "bit_generator") is not "MT19937")
+                throw Error("only MT19937 RandomStates are supported");
+            if (Field(dict, "state") is not PyDict inner
+                || Field(inner, "key") is not NpArray { UInts: { Length: 624 } key } keyArray
+                || Field(inner, "pos") is not long pos
+                || Field(dict, "has_gauss") is not long hasGauss
+                || Field(dict, "gauss") is not double gauss)
+                throw Error("a RandomState's state must hold a 624-word uint32 key, its position and the Gaussian cache");
+            return new NpRandomState(key, pos, hasGauss, gauss, keyArray.Dtype);
+        }
+
+        /// <summary>Replaces array and generator shells by the values <c>BUILD</c> made; other values pass through.</summary>
         /// <param name="value">A value from the machine.</param>
         /// <returns>The value as the model represents it.</returns>
-        /// <exception cref="ValueError">An array was never built.</exception>
-        private object? Finish(object? value)
-            => value is ArrayShell shell ? shell.Built ?? throw Error("an array was never built") : value;
+        /// <exception cref="ValueError">An array or a generator was never built.</exception>
+        private object? Finish(object? value) => value switch
+        {
+            ArrayShell shell => shell.Built ?? throw Error("an array was never built"),
+            RandomStateShell rs => rs.Built ?? throw Error("a RandomState was never built"),
+            List<object?> list => list.Select(Finish).ToList(),
+            _ => value,
+        };
 
         /// <summary>Builds an array from raw little-endian bytes.</summary>
         /// <param name="dtype">The array's dtype object.</param>
@@ -1143,17 +1495,19 @@ internal static class PythonPickle
         /// <exception cref="ValueError">The data length does not match the shape.</exception>
         private NpArray MakeArray(NpDtype dtype, int[] shape, byte[] raw)
         {
-            // The element count must equal the data's 8-byte words. The product is bounded by that count as it is
-            // formed, so a hostile shape (say three dimensions of 2^31 - 1) fails here instead of overflowing into
-            // a size that matches by accident or into a huge allocation. A zero dimension makes any other legal.
-            long count = 1, words = raw.Length / 8;
+            // The element count must equal the data's words of the dtype's item size. The product is bounded by that
+            // count as it is formed, so a hostile shape (say three dimensions of 2^31 - 1) fails here instead of
+            // overflowing into a size that matches by accident or into a huge allocation. A zero dimension makes any
+            // other legal.
+            int itemSize = dtype.ItemSize;
+            long count = 1, words = raw.Length / itemSize;
             if (Array.IndexOf(shape, 0) >= 0)
                 count = 0;
             else
                 foreach (int d in shape)
                     if ((count *= d) > words)
                         throw Error("an array's data does not match its shape");
-            if (raw.Length != count * 8)
+            if (raw.Length != count * itemSize)
                 throw Error("an array's data does not match its shape");
             if (dtype.Code == "f8")
             {
@@ -1161,6 +1515,25 @@ internal static class PythonPickle
                 for (int i = 0; i < values.Length; i++)
                     values[i] = BinaryPrimitives.ReadDoubleLittleEndian(raw.AsSpan(i * 8));
                 return new NpArray(dtype, shape, values);
+            }
+            if (dtype.Code == "b1")
+            {
+                var bools = new bool[count];
+                for (int i = 0; i < bools.Length; i++)
+                    bools[i] = raw[i] switch
+                    {
+                        0 => false,
+                        1 => true,
+                        _ => throw Error("a numpy bool array holds a byte other than 0 or 1"),
+                    };
+                return new NpArray(dtype, shape, bools);
+            }
+            if (dtype.Code == "u4")
+            {
+                var uints = new uint[count];
+                for (int i = 0; i < uints.Length; i++)
+                    uints[i] = BinaryPrimitives.ReadUInt32LittleEndian(raw.AsSpan(i * 4));
+                return new NpArray(dtype, shape, uints);
             }
             var longs = new long[count];
             for (int i = 0; i < longs.Length; i++)

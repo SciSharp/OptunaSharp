@@ -76,9 +76,11 @@ primitives. `verbose` defaults to `-2` when absent. There is no generic Python c
 
 ## Parameter mapping
 
-Unlike the native `CmaEsSampler`, this bridge keeps categoricals in the relative search space and
-maps each choice to an ordinal coordinate. A category is recovered by rounding to its choice index;
-the ordering of choices therefore participates in the search geometry.
+Unlike the native `CmaEsSampler`, which learns each categorical as a categorical distribution with
+CatCMA with margin (or, with `learnCategoricals: false`, leaves it to the independent sampler, as Optuna
+does), this bridge keeps categoricals in the relative search space and maps each choice to an ordinal
+coordinate. A category is recovered by rounding to its choice index; the ordering of choices therefore
+participates in the search geometry.
 
 Log distributions are optimized in log space. Stepped floats use an offset coordinate, while integer
 and stepped values are rounded back onto their grids. Single-value distributions are skipped, and

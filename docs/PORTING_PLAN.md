@@ -379,6 +379,26 @@ BLAS/LAPACK drift from scipy's by ULPs — the documented GP boundary). The plot
   steps/margin/`_A`. IPOP/BIPOP restarts are deprecated→None in cmaes 0.13.0 and drop out. 6 unit tests
   (seed=42 mixed trajectory, reproducibility, minimization, `cmawm:`-prefix + `x_for_tell` attribution,
   `CmaWmState` round-trip idempotency), the SciPy oracle replay, and 5 live full-state parity runs.
+- ✅ **2.16 part 3 — categorical parameters learned (`learnCategoricals`, an OptunaSharp extension,
+  2026-12-01; `[Misaligned]` by design).** Optuna's `CmaEsSampler` hands every categorical parameter to the
+  independent sampler, so CMA-ES never learns them (TraderLab's hybrid audit measured the random draw
+  explaining 67-82 % of how CMA-ES ranks its samples). Ported cmaes 0.13.1's `CatCMAwM` (CatCMA with
+  margin, Hamano et al. 2025, arXiv:2504.07884; `Samplers/CmaEs/CatCmaWm.cs`, bit-exact over the same
+  numeric idioms and `ScipyCephes`) with its pickle (`CatCmaWm.Pickle.cs`: byte-identical to Python's,
+  `RandomState` included, through `PythonPickle`'s new int64/bool/uint32 arrays, int64 scalars, lists and
+  MT19937 `RandomState` support), and drove it from `CmaEsSampler` (`CmaEsSampler.CatCma.cs`) exactly as
+  OptunaHub's `samplers/catcmawm` does at registry commit `403c2a27` (vendored as
+  `test/OptunaSharp.Tests/oracle/optunahub_catcmawm_403c2a27.py`; the registry pinned at
+  `refs/optunahub-registry` predates its key-mapping fix). On by default for spaces with a categorical
+  parameter; numeric-only spaces run Optuna's CMA-ES unchanged; `learnCategoricals: false` is Optuna 5.0
+  exactly. State under `catcmawm:optimizer:{i}` / `catcmawm:generation`, the tell's raw samples under
+  `catcmawm:v_raw` / `catcmawm:c`. `x0` / `use_separable_cma` / `lr_adapt` / `source_trials` keep Optuna's
+  behavior with a warning; a space whose padded integer grids exceed 65,536 cells (CatCMAwM pickles every
+  grid point each generation) falls back to Optuna's path. Oracle `oracle/catcmawm_oracle.json`
+  (`gen_catcmawm_oracle.py`, SciPy 1.18.1): 6 optimizer runs (every ask, every tell's state, every stored
+  pickle's bytes, restores from C# and from Python pickles), 8 reference-sampler runs (every trial and the
+  SHA-256 of every stored state equal, maximize included) and 2 Optuna `CmaEsSampler` runs (the opt-out,
+  trial for trial).
 - **2.10 remainder — `box_decomposition.py`** ✅ **DONE** (Phase 3.2 part 3e-1): `get_non_dominated_box_bounds`
   ported into `Internal/Hypervolume.cs`, bit-exact vs Optuna, consumed by the GP `LogEHVI`/`LogCEHVI` acqfs.
 - **2.12 remainder — QMC scrambling** ✅ **DONE for BOTH engines** (see the 2.12 done-item): `QMCSampler`
