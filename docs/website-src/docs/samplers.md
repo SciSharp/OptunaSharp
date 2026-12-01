@@ -164,6 +164,11 @@ var asOptuna = new CmaEsSampler(seed: 42, learnCategoricals: false);
 does a space whose integer ranges are too wide for CatCMA's stored state (it stores every grid value in
 each generation's state: more than 65,536 cells, counted as parameters × the widest range).
 
+`catCmaEverySpace: true` hands numeric-only spaces of two or more parameters to CatCMA too, so its integers
+get CatCMA's margin, `1 - 0.73^(1/N)`, which does not shrink as the population grows. It is off by default:
+numeric-only spaces then run Optuna's CMA-ES, trial for trial. TraderLab's hybrid runs CatCMA this way, as
+the candidate for its CMA-ES child.
+
 ### GPSampler
 
 Gaussian-process Bayesian optimization for expensive objectives with small budgets. The full stack —

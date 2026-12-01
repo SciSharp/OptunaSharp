@@ -70,7 +70,11 @@ public class CmaEsSamplerCategoricalTests
         CatCmaWmOracleTests.RequireOracleHost();
         JsonElement c = OracleDoc.Value.GetProperty("sampler_cases")[index];
         var direction = c.GetProperty("direction").GetString() == "maximize" ? StudyDirection.Maximize : StudyDirection.Minimize;
-        var study = Optuna.CreateStudy(sampler: new CmaEsSampler(seed: c.GetProperty("seed").GetInt32()), direction: direction);
+        // A numeric-only space is CatCMA's only under catCmaEverySpace (TraderLab's hybrid); every other case runs the
+        // defaults.
+        bool numericOnly = c.GetProperty("objective").GetString() == "numeric";
+        var study = Optuna.CreateStudy(
+            sampler: new CmaEsSampler(seed: c.GetProperty("seed").GetInt32(), catCmaEverySpace: numericOnly), direction: direction);
 
         study.Optimize(Objective(c.GetProperty("objective").GetString()!), nTrials: c.GetProperty("n_trials").GetInt32());
 
@@ -288,6 +292,34 @@ public class CmaEsSamplerCategoricalTests
             .Should().OnlyContain(t => ((System.Collections.IList)t.SystemAttrs["catcmawm:v_raw"]!).Count == 2);
     }
 
+    /// <summary>
+    ///     Which numeric-only spaces CatCMA takes: none by default (Optuna's CMA-ES, as every numeric parity test pins);
+    ///     with <c>catCmaEverySpace</c> a space of two or more parameters, but not a single parameter, which Optuna's
+    ///     CMA-ES searches and CatCMA's reference refuses.
+    /// </summary>
+    [TestMethod]
+    public void NumericSpaces_AreCatCmasOnlyWithCatCmaEverySpace()
+    {
+        static IEnumerable<string> KeysOf(Study study) => study.Trials.SelectMany(t => t.SystemAttrs.Keys);
+
+        var byDefault = Optuna.CreateStudy(sampler: new CmaEsSampler(seed: 9));
+        byDefault.Optimize(Numeric, nTrials: 15);
+        KeysOf(byDefault).Should().NotContain(k => k.StartsWith("catcmawm:", StringComparison.Ordinal));
+        KeysOf(byDefault).Should().Contain(k => k.StartsWith("cma:", StringComparison.Ordinal));
+
+        var everySpace = Optuna.CreateStudy(sampler: new CmaEsSampler(seed: 9, catCmaEverySpace: true));
+        everySpace.Optimize(Numeric, nTrials: 15);
+        KeysOf(everySpace).Should().Contain(k => k.StartsWith("catcmawm:", StringComparison.Ordinal));
+        KeysOf(everySpace).Should().NotContain(k => k.StartsWith("cma:", StringComparison.Ordinal));
+        everySpace.Trials.Skip(1).Should().OnlyContain(t => !t.SystemAttrs.ContainsKey("catcmawm:c"),
+            "a numeric-only space keeps no categorical sample");
+
+        var oneParameter = Optuna.CreateStudy(sampler: new CmaEsSampler(seed: 9, catCmaEverySpace: true));
+        oneParameter.Optimize(t => t.SuggestFloat("x", -1, 1) * t.SuggestFloat("x", -1, 1), nTrials: 15);
+        KeysOf(oneParameter).Should().NotContain(k => k.StartsWith("catcmawm:", StringComparison.Ordinal));
+        KeysOf(oneParameter).Should().Contain(k => k.StartsWith("cma:", StringComparison.Ordinal));
+    }
+
     /// <summary>A worker instance (per-worker concurrency) keeps the opt-out: it is configuration, not state.</summary>
     [TestMethod]
     public void WorkerInstance_KeepsTheOptOut()
@@ -338,6 +370,7 @@ public class CmaEsSamplerCategoricalTests
         "float_cat" => FloatCat,
         "neg_float_cat" => t => -FloatCat(t),
         "single_cat" => t => t.SuggestCategorical("c", new[] { "a", "b", "c" }) == "b" ? 0.0 : 1.0,
+        "numeric" => Numeric,
         _ => throw new ArgumentException($"no objective named {name}", nameof(name)),
     };
 
@@ -357,6 +390,18 @@ public class CmaEsSamplerCategoricalTests
         double v = (x - 1.0) * (x - 1.0) + (lx - 1.0) * (lx - 1.0) + (i - 1.0) * (i - 1.0) + (j - 4.0) * (j - 4.0) / 4.0;
         v = v + (li - 8.0) * (li - 8.0) / 16.0 + (y - 0.5) * (y - 0.5);
         return v + (c == "b" ? 0.0 : 3.0) + (d == 3 ? 0.0 : 2.0);
+    }
+
+    /// <summary>The oracle's <c>numeric_objective</c>: a numeric-only space (CatCMA's under <c>catCmaEverySpace</c>).</summary>
+    /// <param name="t">The trial.</param>
+    /// <returns>The value.</returns>
+    private static double Numeric(Trial t)
+    {
+        double x = t.SuggestFloat("x", -3.0, 3.0);
+        double lx = t.SuggestFloat("lx", 0.01, 100.0, log: true);
+        long n = t.SuggestInt("n", 0, 20);
+        double s = t.SuggestFloat("s", -1.0, 1.0, step: 0.1);
+        return (x - 0.5) * (x - 0.5) + (lx - 2.0) * (lx - 2.0) / 10.0 + (n - 13.0) * (n - 13.0) / 4.0 + (s - 0.3) * (s - 0.3);
     }
 
     /// <summary>The oracle's <c>kernel_objective</c>: grids and categoricals only.</summary>

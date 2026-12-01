@@ -297,6 +297,22 @@ def single_cat_objective(t):
     return 0.0 if c == "b" else 1.0
 
 
+def numeric_objective(t):
+    """A numeric-only space: CmaEsSampler samples it with CatCMA under ``catCmaEverySpace`` (TraderLab's hybrid).
+
+    Args:
+        t: The running trial.
+
+    Returns:
+        A bowl over a float, a log float, an int and a stepped float.
+    """
+    x = t.suggest_float("x", -3.0, 3.0)
+    lx = t.suggest_float("lx", 0.01, 100.0, log=True)
+    n = t.suggest_int("n", 0, 20)
+    s = t.suggest_float("s", -1.0, 1.0, step=0.1)
+    return (x - 0.5) * (x - 0.5) + (lx - 2.0) * (lx - 2.0) / 10.0 + (n - 13.0) * (n - 13.0) / 4.0 + (s - 0.3) * (s - 0.3)
+
+
 def neg_float_cat_objective(t):
     """`float_cat_objective` negated, for a study that maximizes (the sampler tells CatCMAwM the negated value).
 
@@ -319,6 +335,7 @@ SAMPLER_CASES = [
     ("float_cat", float_cat_objective, 3, 70, "minimize"),
     ("neg_float_cat", neg_float_cat_objective, 11, 60, "maximize"),
     ("single_cat", single_cat_objective, 5, 20, "minimize"),
+    ("numeric", numeric_objective, 4, 90, "minimize"),
 ]
 
 # Optuna's own CmaEsSampler on categorical spaces: what OptunaSharp's `learnCategoricals: false` must reproduce.

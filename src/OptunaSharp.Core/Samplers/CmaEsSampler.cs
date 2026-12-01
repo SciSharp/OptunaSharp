@@ -162,6 +162,16 @@ public partial class CmaEsSampler : BaseSampler
     ///     range, a fifth of each integer range), unlike Optuna's <c>sigma0</c>, a step in the space scaled to [0, 1].
     ///     An OptunaSharp extension, so it comes after every Optuna parameter.
     /// </param>
+    /// <param name="catCmaEverySpace">
+    ///     <b>Off by default.</b> When on (with <paramref name="learnCategoricals" />), a space of two or more parameters
+    ///     WITHOUT a categorical is sampled by CatCMA with margin too, instead of Optuna's CMA-ES: TraderLab's hybrid,
+    ///     whose candidate CMA-ES child is CatCMA with margin on every space, runs this way. CatCMA then handles the
+    ///     integers with its own margin (<c>1 - 0.73^(1/N)</c>, independent of the population) and the floats in their
+    ///     raw bounds with a box penalty; a single numerical parameter, and a space whose integer grids exceed
+    ///     <see cref="CatCmaSearchSpace.MaxGridCells" /> padded cells, stay with Optuna's CMA-ES. Ignored when
+    ///     <paramref name="learnCategoricals" /> is off or an option CatCMA has no counterpart for is set. An OptunaSharp
+    ///     extension.
+    /// </param>
     /// <summary>Configures covariance-matrix adaptation and its independent startup and unsupported-parameter fallback.</summary>
     /// <exception cref="NumSharp.ValueError">Source-trial initialization, explicit initial parameters, separable adaptation, margin correction, or learning-rate adaptation are combined incompatibly.</exception>
     public CmaEsSampler(
@@ -180,7 +190,8 @@ public partial class CmaEsSampler : BaseSampler
         bool lrAdapt = false,
         List<FrozenTrial>? sourceTrials = null,
         bool reuseToldOptimizer = false,
-        bool learnCategoricals = true)
+        bool learnCategoricals = true,
+        bool catCmaEverySpace = false)
     {
         if (restartStrategy != null || incPopsize != -1)
         {
@@ -212,6 +223,7 @@ public partial class CmaEsSampler : BaseSampler
         _sourceTrials = sourceTrials;
         _reuseToldOptimizer = reuseToldOptimizer;
         _learnCategoricals = learnCategoricals;
+        _catCmaEverySpace = catCmaEverySpace;
 
         _attrPrefix = useSeparableCma ? "sepcma:" : withMargin ? "cmawm:" : "cma:";
         _history = new CmaTrialHistory(AsSamplerTrial, AttrKeyGeneration, AttrKeyOptimizer);
@@ -335,6 +347,7 @@ public partial class CmaEsSampler : BaseSampler
         _attrPrefix = prototype._attrPrefix;
         _reuseToldOptimizer = prototype._reuseToldOptimizer;
         _learnCategoricals = prototype._learnCategoricals;
+        _catCmaEverySpace = prototype._catCmaEverySpace;
         // A history and an optimizer cache of its own: each worker folds the shared study by itself.
         _history = new CmaTrialHistory(AsSamplerTrial, AttrKeyGeneration, AttrKeyOptimizer);
         _catHistory = new CmaTrialHistory(AsSamplerTrial, CatAttrKeyGeneration, CatAttrKeyOptimizer);
@@ -428,9 +441,10 @@ public partial class CmaEsSampler : BaseSampler
         if (searchSpace.Count == 0)
             return new OrderedDict<string, object?>();
 
-        // OptunaSharp: a space with a categorical parameter is CatCMA's (learnCategoricals, the default); every other
+        // OptunaSharp: a space with a categorical parameter is CatCMA's (learnCategoricals, the default), and so is a
+        // numeric-only space of two or more parameters with catCmaEverySpace when CatCMA can hold its grids; every other
         // space, and every space when categoricals are not learned, takes Optuna's path below unchanged.
-        if (LearnsCategoricals && searchSpace.Values.Any(d => d is CategoricalDistribution))
+        if (LearnsCategoricals && (searchSpace.Values.Any(d => d is CategoricalDistribution) || TakesNumericSpace(searchSpace)))
             return SampleRelativeCatCma(study, trial, searchSpace);
 
         // Optuna's `completed_trials = self._get_trials(study)`, read incrementally: the history folds each finished

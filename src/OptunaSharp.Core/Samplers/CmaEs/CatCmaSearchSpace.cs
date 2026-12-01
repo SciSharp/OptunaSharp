@@ -169,7 +169,7 @@ internal sealed class CatCmaSearchSpace
             values[_continuous[i].Name] = UntransformX(solution.X![i], _continuous[i].Distribution);
         for (int i = 0; i < _gridded.Length; i++)
             values[_gridded[i].Name] = UntransformZ(solution.Z![i], _gridded[i].Distribution);
-        bool[,] c = solution.C!;
+        bool[,]? c = solution.C;  // null without categoricals (a numeric-only space under catCmaEverySpace): no row to read
         for (int i = 0; i < _categorical.Length; i++)
         {
             // numpy's argmax of a bool row: the first true column, or 0 when the row has none (a draw that the

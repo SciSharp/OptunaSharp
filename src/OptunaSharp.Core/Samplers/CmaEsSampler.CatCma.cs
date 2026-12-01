@@ -75,6 +75,15 @@ public partial class CmaEsSampler
     private bool _warnedCategoricalsNotLearned;
 
     /// <summary>
+    ///     Whether numeric-only spaces of two or more parameters are CatCMA's too (the <c>catCmaEverySpace</c> argument:
+    ///     TraderLab's hybrid's candidate child, CatCMA on every space).
+    /// </summary>
+    private readonly bool _catCmaEverySpace;
+
+    /// <summary>Whether this instance already warned that a numeric-only space was too large for CatCMA.</summary>
+    private bool _warnedNumericSpaceRefused;
+
+    /// <summary>
     ///     How many stored CatCMAwM states this instance deserialized: one in a sequential run (the told optimizer is
     ///     kept), more when other workers store states. Lets the tests assert the cache's contract.
     /// </summary>
@@ -86,6 +95,28 @@ public partial class CmaEsSampler
     /// </summary>
     private bool LearnsCategoricals
         => _learnCategoricals && _x0 is null && !_useSeparableCma && !_lrAdapt && _sourceTrials is null;
+
+    /// <summary>
+    ///     Whether a numeric-only space goes to CatCMA (<c>catCmaEverySpace</c>): two or more parameters (one stays with
+    ///     Optuna's CMA-ES, which searches a single dimension where CatCMA's reference refuses it) whose grids CatCMA's
+    ///     state can hold; a refused space stays with Optuna's CMA-ES, with a one-time warning.
+    /// </summary>
+    /// <param name="searchSpace">The relative space, without a categorical parameter.</param>
+    /// <returns>True when CatCMA samples it.</returns>
+    /// <exception cref="ArgumentException">A distribution that is neither a float nor an integer one.</exception>
+    private bool TakesNumericSpace(OrderedDict<string, BaseDistribution> searchSpace)
+    {
+        if (!_catCmaEverySpace || searchSpace.Count < 2)
+            return false;
+        if (CatCmaSearchSpace.TryCreate(searchSpace, out _, out string? refusal))
+            return true;
+        if (!_warnedNumericSpaceRefused)
+        {
+            _warnedNumericSpaceRefused = true;
+            Logger.Warning($"`CmaEsSampler` cannot sample this space with CatCMA: {refusal}. Optuna's CMA-ES samples it.");
+        }
+        return false;
+    }
 
     /// <summary>
     ///     Samples a search space holding a categorical parameter with CatCMA with margin, as the reference sampler does
@@ -188,7 +219,9 @@ public partial class CmaEsSampler
         study.Storage.SetTrialSystemAttr(trial.TrialId, CatAttrKeyGeneration, optimizer.Generation);
         if (solution.VRaw is not null)
             study.Storage.SetTrialSystemAttr(trial.TrialId, CatAttrKeyVRaw, solution.VRaw.Select(v => (object?)v).ToList());
-        study.Storage.SetTrialSystemAttr(trial.TrialId, CatAttrKeyC, OneHotRows(solution.C!));
+        // A numeric-only space (catCmaEverySpace) has no categorical sample to keep.
+        if (solution.C is not null)
+            study.Storage.SetTrialSystemAttr(trial.TrialId, CatAttrKeyC, OneHotRows(solution.C));
 
         return space.Untransform(solution);
     }
@@ -269,7 +302,14 @@ public partial class CmaEsSampler
         }
 
         IReadOnlyList<int> categories = optimizer.Categories;
+        if (categories.Count == 0)
+        {
+            // A numeric-only space (catCmaEverySpace): a stored one-hot sample would be another shape's.
+            return trial.SystemAttrs.ContainsKey(CatAttrKeyC) ? null : new CatCmaWm.Solution(null, null, null, vRaw);
+        }
         int kmax = categories.Max();
+        if (!trial.SystemAttrs.ContainsKey(CatAttrKeyC))
+            return null;  // asked for a space without categoricals
         var rows = StoredList(trial, CatAttrKeyC);
         if (rows.Count != categories.Count)
             return null;
