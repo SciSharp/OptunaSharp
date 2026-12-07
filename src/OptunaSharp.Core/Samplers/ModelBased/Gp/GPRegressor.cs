@@ -666,10 +666,10 @@ internal sealed class GPRegressor
         double loss = -mll - logPrior;
 
         // ---- backward: C⁻¹ = L⁻ᵀL⁻¹, α = C⁻¹y, G = ½(ααᵀ - C⁻¹) ----
-        // The identity is built once per regressor; the solve only reads it. C⁻¹ = L⁻ᵀL⁻¹ is the solve with L, then Lᵀ,
-        // of the identity, the two triangular solves this used to spell out, fused on one block (plan 15).
-        double[,] identity = _fitScratch.Identity;
-        double[,] cInv = LinAlg.CholeskySolve(l, identity, left: true, _fitScratch.CInv);   // L⁻ᵀL⁻¹ = C⁻¹
+        // C⁻¹ = L⁻ᵀL⁻¹ is the solve with L, then Lᵀ, of the identity, the two triangular solves this used to spell out,
+        // fused on one block (plan 15). Since the 2026-12-07 perf pass CholeskyInverse runs them without an identity
+        // matrix and without the first sweep's arithmetic on L⁻¹'s structural zeros, bit for bit the same solve.
+        double[,] cInv = LinAlg.CholeskyInverse(l, _fitScratch.CInv);   // L⁻ᵀL⁻¹ = C⁻¹
         double[] alpha = LinAlg.Dot(cInv, _yTrain);
 
         // ∂MLL/∂ν = ½(α·α - tr(C⁻¹))
@@ -815,7 +815,7 @@ internal sealed class GPRegressor
 
     /// <summary>
     ///     Drops <see cref="LossAndGrad" />'s n × n scratch once a fit has finished evaluating the loss, so a regressor
-    ///     kept for its posterior (or as the next fit's warm start) does not keep nine n × n arrays alive with it.
+    ///     kept for its posterior (or as the next fit's warm start) does not keep ten n × n arrays alive with it.
     /// </summary>
     /// <remarks>A later <see cref="LossAndGrad" /> call simply allocates the scratch again.</remarks>
     internal void ReleaseFitScratch() => _fitScratch = null;
@@ -834,9 +834,6 @@ internal sealed class GPRegressor
 
         /// <summary>The covariance C = s·M(S) + ν·I.</summary>
         internal readonly double[,] C;
-
-        /// <summary>The identity, the right-hand side whose solve gives L⁻¹; never written after construction.</summary>
-        internal readonly double[,] Identity;
 
         /// <summary>G = ½(ααᵀ - C⁻¹).</summary>
         internal readonly double[,] G;
@@ -864,9 +861,6 @@ internal sealed class GPRegressor
             K0 = new double[n, n];
             Mp = new double[n, n];
             C = new double[n, n];
-            Identity = new double[n, n];
-            for (int i = 0; i < n; i++)
-                Identity[i, i] = 1.0;
             G = new double[n, n];
             GK0 = new double[n * n];
             P = new double[n, n];

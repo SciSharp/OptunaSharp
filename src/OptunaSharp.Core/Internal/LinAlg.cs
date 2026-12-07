@@ -451,6 +451,92 @@ internal static class LinAlg
     }
 
     /// <summary>
+    ///     <c>C⁻¹ = L⁻ᵀL⁻¹</c> from the Cholesky factor of C, into a caller's n × n buffer: bit for bit
+    ///     <see cref="CholeskySolve(double[,], double[,], bool, double[,])" /> of the identity on the left, without an
+    ///     identity matrix and without the forward sweep's arithmetic on <c>L⁻¹</c>'s structural zeros (2026-12-07 perf
+    ///     pass: the GP fit inverts its covariance on every loss evaluation, and the inverse is its largest O(n³) step).
+    /// </summary>
+    /// <param name="l">The lower-triangular Cholesky factor L of C, n × n; its upper triangle is not read.</param>
+    /// <param name="result">An n × n buffer, distinct from <paramref name="l" />, that receives C⁻¹; every element is overwritten.</param>
+    /// <returns><paramref name="result" />.</returns>
+    /// <exception cref="ArgumentException"><paramref name="l" /> is not square, or <paramref name="result" /> is not n × n.</exception>
+    /// <remarks>
+    ///     <para>
+    ///         The first sweep solves <c>L Y = I</c>. Column c of the identity is zero above row c, and forward
+    ///         substitution keeps it exactly zero there: each such <c>y[i, c]</c> starts as +0.0, every term it subtracts
+    ///         is <c>L[i, j] × (+0.0)</c>, a signed zero when <c>L[i, j]</c> is finite, +0.0 minus a signed zero is +0.0,
+    ///         and the division by a positive <c>L[i, i]</c> keeps +0.0. So for a block of columns starting at column
+    ///         <c>c0</c>, the rows above <c>c0</c> stay the +0.0 the buffer already holds, and in every lower row the terms
+    ///         <c>j &lt; c0</c> leave the starting value (+0.0, or the diagonal's 1.0) unchanged: the sweep skips both and
+    ///         computes everything else with the same operations in the same order (<see cref="SweepTriangular" />'s
+    ///         <c>identityRightHandSides</c>). That is about half of the first sweep; the second (<c>Lᵀ</c>, backward) has
+    ///         no zeros to skip and runs in full.
+    ///     </para>
+    ///     <para>
+    ///         The argument needs every entry below the diagonal finite and every diagonal entry above zero (+∞
+    ///         included). A factor from <see cref="Cholesky(double[,], double[,])" /> whose diagonal holds no NaN always
+    ///         qualifies (a non-finite entry in row i makes row i's diagonal NaN or fails the factorization), but the
+    ///         method does not rely on that: it checks the condition (O(n²) reads before the O(n³) sweeps) and otherwise
+    ///         sweeps the identity in full, exactly as CholeskySolve does. The result therefore equals CholeskySolve's for
+    ///         every input, NaN payloads included.
+    ///     </para>
+    /// </remarks>
+    internal static double[,] CholeskyInverse(double[,] l, double[,] result)
+    {
+        int n = l.GetLength(0);
+        if (l.GetLength(1) != n)
+            throw new ArgumentException("The Cholesky factor must be square.", nameof(l));
+        if (result.GetLength(0) != n || result.GetLength(1) != n)
+            throw new ArgumentException("The result must be n x n.", nameof(result));
+        double[] blockBuffer = System.Buffers.ArrayPool<double>.Shared.Rent(Math.Max(n * n, 1));
+        try
+        {
+            // The identity, one right-hand side per column, as CholeskySolve lays out b on the left. The rented buffer
+            // holds stale values, so the zeros are written too: the skipped rows rely on holding exactly +0.0.
+            var y = new Span<double>(blockBuffer, 0, n * n);
+            y.Clear();
+            for (int i = 0; i < n; i++)
+                y[i * n + i] = 1.0;
+
+            // L, forward: the structural zeros are skipped only when the factor keeps them exactly +0.0 (see remarks).
+            SweepTriangular(l, upper: false, transpose: false, y, n, n, identityRightHandSides: KeepsZerosExactly(l, n));
+            SweepTriangular(l, upper: false, transpose: true, y, n, n);    // Lᵀ, backward, in full
+
+            for (int i = 0; i < n; i++)
+                for (int c = 0; c < n; c++)
+                    result[i, c] = y[i * n + c];
+        }
+        finally
+        {
+            System.Buffers.ArrayPool<double>.Shared.Return(blockBuffer);
+        }
+        return result;
+    }
+
+    /// <summary>
+    ///     Whether forward substitution with the lower-triangular <paramref name="l" /> keeps a +0.0 right-hand side
+    ///     exactly +0.0 above the diagonal: every entry below the diagonal finite (its product with +0.0 is a signed zero,
+    ///     never NaN) and every diagonal entry above zero, +∞ included (the division keeps +0.0's sign). NaN, zero or a
+    ///     negative diagonal entry, or a non-finite entry below it, answers false.
+    /// </summary>
+    /// <param name="l">The lower-triangular factor, at least n × n.</param>
+    /// <param name="n">The order read.</param>
+    /// <returns>True when <see cref="CholeskyInverse" /> may skip the structural zeros.</returns>
+    private static bool KeepsZerosExactly(double[,] l, int n)
+    {
+        for (int i = 0; i < n; i++)
+        {
+            // Written as a negated comparison so that NaN fails it too.
+            if (!(l[i, i] > 0.0))
+                return false;
+            for (int j = 0; j < i; j++)
+                if (!double.IsFinite(l[i, j]))
+                    return false;
+        }
+        return true;
+    }
+
+    /// <summary>
     ///     The right-side solve <c>V = B C⁻¹</c> of <see cref="CholeskySolve(double[,], double[,], bool)" /> for
     ///     <paramref name="rows" /> right-hand sides held row-major in a span, left in the transposed block: on return
     ///     <c>block[j * rows + r]</c> is <c>V[r, j]</c>. For a caller that solves a long list of rows a slice at a time
@@ -490,9 +576,17 @@ internal static class LinAlg
     /// <param name="y">The block, <paramref name="n" /> rows (unknowns) of <paramref name="width" /> right-hand sides, row-major.</param>
     /// <param name="n">The number of unknowns per right-hand side; <paramref name="a" /> is at least n × n.</param>
     /// <param name="width">The number of right-hand sides.</param>
+    /// <param name="identityRightHandSides">
+    ///     True only for <see cref="CholeskyInverse" />'s forward sweep of the identity (width = n), with a factor
+    ///     <see cref="KeepsZerosExactly" /> accepted: each column block then skips the rows above its first column, which
+    ///     stay +0.0, and the terms of those rows, which change nothing (see <see cref="CholeskyInverse" />).
+    /// </param>
     /// <exception cref="IndexOutOfRangeException">
     ///     <paramref name="a" /> is smaller than n × n or <paramref name="y" /> is shorter than n × width; checked before
     ///     anything is written.
+    /// </exception>
+    /// <exception cref="ArgumentException">
+    ///     <paramref name="identityRightHandSides" /> is set for a backward sweep or a block that is not n × n.
     /// </exception>
     /// <remarks>
     ///     <para>
@@ -512,7 +606,8 @@ internal static class LinAlg
     ///         the row-at-a-time sweep's. The GP posterior's 64-candidate slices and the fit's <c>C⁻¹</c> run through here.
     ///     </para>
     /// </remarks>
-    private static void SweepTriangular(double[,] a, bool upper, bool transpose, Span<double> y, int n, int width)
+    private static void SweepTriangular(
+        double[,] a, bool upper, bool transpose, Span<double> y, int n, int width, bool identityRightHandSides = false)
     {
         // Every read below is unchecked, so the sizes are checked first; nothing is written when they are wrong.
         if (n < 0 || width < 0 || (long)y.Length < (long)n * width || a.GetLength(0) < n || a.GetLength(1) < n)
@@ -523,6 +618,10 @@ internal static class LinAlg
         // Transposition reverses which triangle holds the dependencies; XOR picks the substitution direction without
         // materializing the transposed coefficient matrix, as TriSolveVec does.
         bool effectiveUpper = upper ^ transpose;
+        // The identity's structural zeros exist only above the diagonal of a forward sweep's n x n block; skipping them
+        // anywhere else would drop real arithmetic.
+        if (identityRightHandSides && (effectiveUpper || width != n))
+            throw new ArgumentException("Only a forward sweep of the n x n identity has structural zeros to skip.");
         int column = 0;
         if (System.Numerics.Vector.IsHardwareAccelerated && width >= System.Numerics.Vector<double>.Count)
         {
@@ -530,13 +629,13 @@ internal static class LinAlg
             // scalar path below.
             int vectorWidth = System.Numerics.Vector<double>.Count;
             for (; column <= width - 8 * vectorWidth; column += 8 * vectorWidth)
-                SweepColumnsEightVectors(a, effectiveUpper, transpose, y, n, width, column);
+                SweepColumnsEightVectors(a, effectiveUpper, transpose, y, n, width, column, identityRightHandSides ? column : 0);
             for (; column <= width - vectorWidth; column += vectorWidth)
-                SweepColumnsOneVector(a, effectiveUpper, transpose, y, n, width, column);
+                SweepColumnsOneVector(a, effectiveUpper, transpose, y, n, width, column, identityRightHandSides ? column : 0);
         }
         // Scalar path: the remaining columns (all of them without vector hardware or for a block narrower than a vector).
         for (; column < width; column++)
-            SweepColumnScalar(a, effectiveUpper, transpose, y, n, width, column);
+            SweepColumnScalar(a, effectiveUpper, transpose, y, n, width, column, identityRightHandSides ? column : 0);
     }
 
     /// <summary>
@@ -562,13 +661,18 @@ internal static class LinAlg
     /// <param name="n">The number of unknowns (rows).</param>
     /// <param name="width">The block's row length.</param>
     /// <param name="column">The first column of the eight vectors; the block's columns up to <c>column + 8 * Vector.Count</c> exist.</param>
+    /// <param name="skip">
+    ///     Forward sweeps only: the leading rows left as they are and the leading terms not subtracted, because they are
+    ///     the identity's structural zeros (the block's first column for <see cref="CholeskyInverse" />); 0 otherwise.
+    /// </param>
     private static void SweepColumnsEightVectors(
-        double[,] a, bool effectiveUpper, bool transpose, Span<double> y, int n, int width, int column)
+        double[,] a, bool effectiveUpper, bool transpose, Span<double> y, int n, int width, int column, int skip)
     {
         int w = System.Numerics.Vector<double>.Count;
         ref double y0 = ref System.Runtime.InteropServices.MemoryMarshal.GetReference(y);
-        int first = effectiveUpper ? n - 1 : 0, step = effectiveUpper ? -1 : 1;
-        for (int t = 0, i = first; t < n; t++, i += step)
+        // With skip = 0 these are every row in substitution order; a forward sweep's skipped rows are never visited.
+        int first = effectiveUpper ? n - 1 : skip, step = effectiveUpper ? -1 : 1, rowsSwept = n - skip;
+        for (int t = 0, i = first; t < rowsSwept; t++, i += step)
         {
             nuint at = (nuint)i * (nuint)width + (nuint)column;
             var x0 = System.Numerics.Vector.LoadUnsafe(ref y0, at);
@@ -579,8 +683,9 @@ internal static class LinAlg
             var x5 = System.Numerics.Vector.LoadUnsafe(ref y0, at + (nuint)(5 * w));
             var x6 = System.Numerics.Vector.LoadUnsafe(ref y0, at + (nuint)(6 * w));
             var x7 = System.Numerics.Vector.LoadUnsafe(ref y0, at + (nuint)(7 * w));
-            // The solved rows in ascending order: before i for forward substitution, after i for back substitution.
-            int jStart = effectiveUpper ? i + 1 : 0, jEnd = effectiveUpper ? n : i;
+            // The solved rows in ascending order: before i for forward substitution (from the first one not skipped),
+            // after i for back substitution.
+            int jStart = effectiveUpper ? i + 1 : skip, jEnd = effectiveUpper ? n : i;
             for (int j = jStart; j < jEnd; j++)
             {
                 var c = new System.Numerics.Vector<double>(SweepCoefficient(a, transpose, i, j));
@@ -618,16 +723,20 @@ internal static class LinAlg
     /// <param name="n">The number of unknowns (rows).</param>
     /// <param name="width">The block's row length.</param>
     /// <param name="column">The first column of the vector; the block's columns up to <c>column + Vector.Count</c> exist.</param>
+    /// <param name="skip">
+    ///     Forward sweeps only: the leading rows left as they are and the leading terms not subtracted, because they are
+    ///     the identity's structural zeros (the block's first column for <see cref="CholeskyInverse" />); 0 otherwise.
+    /// </param>
     private static void SweepColumnsOneVector(
-        double[,] a, bool effectiveUpper, bool transpose, Span<double> y, int n, int width, int column)
+        double[,] a, bool effectiveUpper, bool transpose, Span<double> y, int n, int width, int column, int skip)
     {
         ref double y0 = ref System.Runtime.InteropServices.MemoryMarshal.GetReference(y);
-        int first = effectiveUpper ? n - 1 : 0, step = effectiveUpper ? -1 : 1;
-        for (int t = 0, i = first; t < n; t++, i += step)
+        int first = effectiveUpper ? n - 1 : skip, step = effectiveUpper ? -1 : 1, rowsSwept = n - skip;
+        for (int t = 0, i = first; t < rowsSwept; t++, i += step)
         {
             nuint at = (nuint)i * (nuint)width + (nuint)column;
             var x = System.Numerics.Vector.LoadUnsafe(ref y0, at);
-            int jStart = effectiveUpper ? i + 1 : 0, jEnd = effectiveUpper ? n : i;
+            int jStart = effectiveUpper ? i + 1 : skip, jEnd = effectiveUpper ? n : i;
             for (int j = jStart; j < jEnd; j++)
             {
                 var c = new System.Numerics.Vector<double>(SweepCoefficient(a, transpose, i, j));
@@ -648,14 +757,18 @@ internal static class LinAlg
     /// <param name="n">The number of unknowns (rows).</param>
     /// <param name="width">The block's row length.</param>
     /// <param name="column">The column swept.</param>
+    /// <param name="skip">
+    ///     Forward sweeps only: the leading rows left as they are and the leading terms not subtracted, because they are
+    ///     the identity's structural zeros (the block's first column for <see cref="CholeskyInverse" />); 0 otherwise.
+    /// </param>
     private static void SweepColumnScalar(
-        double[,] a, bool effectiveUpper, bool transpose, Span<double> y, int n, int width, int column)
+        double[,] a, bool effectiveUpper, bool transpose, Span<double> y, int n, int width, int column, int skip)
     {
-        int first = effectiveUpper ? n - 1 : 0, step = effectiveUpper ? -1 : 1;
-        for (int t = 0, i = first; t < n; t++, i += step)
+        int first = effectiveUpper ? n - 1 : skip, step = effectiveUpper ? -1 : 1, rowsSwept = n - skip;
+        for (int t = 0, i = first; t < rowsSwept; t++, i += step)
         {
             double x = y[i * width + column];
-            int jStart = effectiveUpper ? i + 1 : 0, jEnd = effectiveUpper ? n : i;
+            int jStart = effectiveUpper ? i + 1 : skip, jEnd = effectiveUpper ? n : i;
             for (int j = jStart; j < jEnd; j++)
                 x -= SweepCoefficient(a, transpose, i, j) * y[j * width + column];
             y[i * width + column] = x / a[i, i];

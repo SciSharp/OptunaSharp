@@ -148,6 +148,107 @@ public class LinAlgTests
         }
     }
 
+    /// <summary>
+    ///     <see cref="LinAlg.CholeskyInverse" /> (2026-12-07 perf pass: the forward sweep skips <c>L⁻¹</c>'s structural
+    ///     zeros) gives exactly <see cref="LinAlg.CholeskySolve(double[,], double[,], bool)" /> of the identity, bit for bit,
+    ///     for orders around every block boundary (eight-vector blocks, single vectors, scalar tails on any vector width),
+    ///     with NaN garbage in the factor's unread upper triangle and in the result buffer before the call.
+    /// </summary>
+    [TestMethod]
+    public void CholeskyInverse_MatchesTheIdentitySolve_BitForBit()
+    {
+        var rng = new Random(20261208);
+        foreach (int n in new[] { 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 32, 33, 36, 40, 63, 64, 65, 70, 100 })
+        {
+            // A random symmetric positive-definite matrix: M Mᵀ + n I, factored by the production Cholesky.
+            var m = RandomMatrix(rng, n, n);
+            var spd = new double[n, n];
+            for (int i = 0; i < n; i++)
+                for (int j = 0; j < n; j++)
+                {
+                    double sum = 0.0;
+                    for (int k = 0; k < n; k++)
+                        sum += m[i, k] * m[j, k];
+                    spd[i, j] = sum + (i == j ? n : 0.0);
+                }
+            var l = LinAlg.Cholesky(spd);
+            // The upper triangle is never read by either solve; garbage there would show if it were.
+            for (int i = 0; i < n; i++)
+                for (int j = i + 1; j < n; j++)
+                    l[i, j] = double.NaN;
+
+            AssertSameAsIdentitySolve(l, $"n={n}");
+        }
+    }
+
+    /// <summary>
+    ///     A factor that does not keep the structural zeros exactly +0.0 (NaN, zero or negative on the diagonal, a
+    ///     non-finite entry below it) takes the full sweep, so the result is still the identity solve's, bit for bit, NaN
+    ///     payloads included; a +∞ diagonal keeps the zeros (+0.0 / +∞ = +0.0) and takes the skipping sweep.
+    /// </summary>
+    [TestMethod]
+    public void CholeskyInverse_FactorsOutsideTheSkipCondition_MatchTheIdentitySolve_BitForBit()
+    {
+        var rng = new Random(7);
+        foreach (int n in new[] { 3, 9, 40 })
+        {
+            foreach (string defect in new[] { "nan-diagonal", "zero-diagonal", "negative-diagonal", "inf-below", "nan-below", "inf-diagonal" })
+            {
+                var l = new double[n, n];
+                for (int i = 0; i < n; i++)
+                {
+                    for (int j = 0; j < i; j++)
+                        l[i, j] = rng.NextDouble() * 2 - 1;
+                    l[i, i] = 1.5 + rng.NextDouble();
+                }
+                int at = n / 2;
+                switch (defect)
+                {
+                    case "nan-diagonal": l[at, at] = double.NaN; break;
+                    case "zero-diagonal": l[at, at] = 0.0; break;
+                    case "negative-diagonal": l[at, at] = -2.0; break;
+                    case "inf-below": l[at, 0] = double.PositiveInfinity; break;
+                    case "nan-below": l[n - 1, at] = double.NaN; break;
+                    case "inf-diagonal": l[at, at] = double.PositiveInfinity; break;
+                }
+                AssertSameAsIdentitySolve(l, $"n={n} {defect}");
+            }
+        }
+    }
+
+    /// <summary><see cref="LinAlg.CholeskyInverse" /> refuses a non-square factor and a result of the wrong shape.</summary>
+    [TestMethod]
+    public void CholeskyInverse_WrongShapes_Throw()
+    {
+        ((Action)(() => LinAlg.CholeskyInverse(new double[3, 4], new double[3, 3]))).Should().Throw<ArgumentException>();
+        ((Action)(() => LinAlg.CholeskyInverse(new double[3, 3], new double[3, 4]))).Should().Throw<ArgumentException>();
+        ((Action)(() => LinAlg.CholeskyInverse(new double[3, 3], new double[2, 2]))).Should().Throw<ArgumentException>();
+    }
+
+    /// <summary>
+    ///     Asserts that <see cref="LinAlg.CholeskyInverse" /> of <paramref name="l" /> equals the identity solve bit for
+    ///     bit, writing every element of a NaN-filled result buffer.
+    /// </summary>
+    /// <param name="l">The lower-triangular factor.</param>
+    /// <param name="because">The case, for the failure message.</param>
+    private static void AssertSameAsIdentitySolve(double[,] l, string because)
+    {
+        int n = l.GetLength(0);
+        var identity = new double[n, n];
+        for (int i = 0; i < n; i++)
+            identity[i, i] = 1.0;
+        var expected = LinAlg.CholeskySolve(l, identity, left: true);
+        var actual = new double[n, n];
+        for (int i = 0; i < n; i++)
+            for (int j = 0; j < n; j++)
+                actual[i, j] = double.NaN;
+        LinAlg.CholeskyInverse(l, actual).Should().BeSameAs(actual);
+        for (int i = 0; i < n; i++)
+            for (int j = 0; j < n; j++)
+                BitConverter.DoubleToInt64Bits(actual[i, j]).Should().Be(
+                    BitConverter.DoubleToInt64Bits(expected[i, j]), $"{because} ({i},{j})");
+    }
+
     /// <summary>A rows × cols matrix of uniform values in [-1, 1).</summary>
     /// <param name="rng">The generator.</param>
     /// <param name="rows">The row count.</param>
