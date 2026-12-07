@@ -251,39 +251,53 @@ internal sealed class MixtureOfProductDistribution
         {
             int nNum = numericalDists.Count;
             int total = nNum * batchSize;
-            // _truncnorm.rvs draws random_state.uniform(0, 1, size=(n_num, batch)) in C order.
-            var quantiles = NumPyDraws.RandomSample(rng.Rng, total);
-
-            var aFlat = new double[total];
-            var bFlat = new double[total];
-            var loc = new double[total];
-            var scale = new double[total];
-            for (int d = 0; d < nNum; d++)
+            // The quantiles, the standardized bounds, loc, scale and the ppf results: six grids of `total` in one rented
+            // buffer, each used through a span of exactly that length (2026-12-07 perf pass: six arrays per ask before).
+            // Every grid is fully written before it is read, and the ppf sees the same `total` elements as before.
+            double[] grids = System.Buffers.ArrayPool<double>.Shared.Rent(Math.Max(6 * total, 1));
+            try
             {
-                var nd = numericalDists[d];
-                double adaptedLow = nd.AdaptedLow;
-                double adaptedHigh = nd.AdaptedHigh;
-                for (int s = 0; s < batchSize; s++)
+                var quantiles = new Span<double>(grids, 0, total);
+                var aFlat = new Span<double>(grids, total, total);
+                var bFlat = new Span<double>(grids, 2 * total, total);
+                var loc = new Span<double>(grids, 3 * total, total);
+                var scale = new Span<double>(grids, 4 * total, total);
+                var ppf = new Span<double>(grids, 5 * total, total);
+
+                // _truncnorm.rvs draws random_state.uniform(0, 1, size=(n_num, batch)) in C order.
+                NumPyDraws.RandomSample(rng.Rng, quantiles);
+
+                for (int d = 0; d < nNum; d++)
                 {
-                    int idx = d * batchSize + s;
-                    double mu = nd.Mu[activeIndices[s]];
-                    double sigma = nd.Sigma[activeIndices[s]];
-                    aFlat[idx] = (adaptedLow - mu) / sigma;
-                    bFlat[idx] = (adaptedHigh - mu) / sigma;
-                    loc[idx] = mu;
-                    scale[idx] = sigma;
+                    var nd = numericalDists[d];
+                    double adaptedLow = nd.AdaptedLow;
+                    double adaptedHigh = nd.AdaptedHigh;
+                    for (int s = 0; s < batchSize; s++)
+                    {
+                        int idx = d * batchSize + s;
+                        double mu = nd.Mu[activeIndices[s]];
+                        double sigma = nd.Sigma[activeIndices[s]];
+                        aFlat[idx] = (adaptedLow - mu) / sigma;
+                        bFlat[idx] = (adaptedHigh - mu) / sigma;
+                        loc[idx] = mu;
+                        scale[idx] = sigma;
+                    }
+                }
+
+                TruncNorm.Ppf(quantiles, aFlat, bFlat, ppf);
+                for (int d = 0; d < nNum; d++)
+                {
+                    int col = numericalInds[d];
+                    for (int s = 0; s < batchSize; s++)
+                    {
+                        int idx = d * batchSize + s;
+                        ret[s, col] = ppf[idx] * scale[idx] + loc[idx];
+                    }
                 }
             }
-
-            var ppf = TruncNorm.Ppf(quantiles, aFlat, bFlat);
-            for (int d = 0; d < nNum; d++)
+            finally
             {
-                int col = numericalInds[d];
-                for (int s = 0; s < batchSize; s++)
-                {
-                    int idx = d * batchSize + s;
-                    ret[s, col] = ppf[idx] * scale[idx] + loc[idx];
-                }
+                System.Buffers.ArrayPool<double>.Shared.Return(grids);
             }
 
             // ret[:, log_inds] = np.exp(ret[:, log_inds]) — undo the log transform.
@@ -323,25 +337,42 @@ internal sealed class MixtureOfProductDistribution
     /// <param name="weights">Nonnegative weights aligned with mixture components.</param>
     /// <param name="size">Number of candidate samples to draw.</param>
     /// <returns>Mixture-component indices sampled according to the supplied probabilities.</returns>
+    /// <exception cref="IndexOutOfRangeException"><paramref name="weights" /> is empty.</exception>
+    /// <exception cref="NumSharp.ValueError"><paramref name="size" /> is negative (NumPy's negative-dimension error); nothing is drawn.</exception>
     private static int[] Choice(LazyRandomState rng, double[] weights, int size)
     {
         int n = weights.Length;
-        var cdf = new double[n];
-        double acc = 0.0;
-        for (int i = 0; i < n; i++)
+        // The cdf and the uniforms in one rented buffer, each used through a span of its exact length (2026-12-07 perf
+        // pass: two arrays per ask, the cdf as long as the history); the values and the draws are the same.
+        double[] buffer = System.Buffers.ArrayPool<double>.Shared.Rent(Math.Max(n + size, 1));
+        try
         {
-            acc += weights[i];  // np.cumsum: sequential prefix sum.
-            cdf[i] = acc;
-        }
-        double last = cdf[n - 1];
-        for (int i = 0; i < n; i++)
-            cdf[i] /= last;
+            var cdf = new Span<double>(buffer, 0, n);
+            double acc = 0.0;
+            for (int i = 0; i < n; i++)
+            {
+                acc += weights[i];  // np.cumsum: sequential prefix sum.
+                cdf[i] = acc;
+            }
+            // weights is never empty here (the prior kernel is always present); an empty one throws as cdf[n - 1] did.
+            double last = cdf[n - 1];
+            for (int i = 0; i < n; i++)
+                cdf[i] /= last;
 
-        var u = NumPyDraws.RandomSample(rng.Rng, size);
-        var result = new int[size];
-        for (int j = 0; j < size; j++)
-            result[j] = BisectRight(cdf, u[j]);
-        return result;
+            // NumPy's error for a negative size, raised before any draw, as the array draw raised it.
+            if (size < 0)
+                throw new NumSharp.ValueError("negative dimensions are not allowed");
+            var u = new Span<double>(buffer, n, size);
+            NumPyDraws.RandomSample(rng.Rng, u);
+            var result = new int[size];
+            for (int j = 0; j < size; j++)
+                result[j] = BisectRight(cdf, u[j]);
+            return result;
+        }
+        finally
+        {
+            System.Buffers.ArrayPool<double>.Shared.Return(buffer);
+        }
     }
 
     /// <summary>Python <c>_MixtureOfProductDistribution.log_pdf(x)</c>, with <c>x</c> shape <c>(n_samples, dim)</c>.</summary>
@@ -414,40 +445,52 @@ internal sealed class MixtureOfProductDistribution
             if (contDists.Count > 0)
                 AddContinuousLogPdf(x, weightedLogPdf, contDists, contCols);
 
-            // weighted_log_pdf += np.log(self.weights[np.newaxis]). Each kernel's log weight is the same for every sample,
-            // so it is taken once per kernel (plan 13, item S6); Math.Log is deterministic, so the sums keep their bits.
-            var logWeights = new double[nKernels];
-            for (int k = 0; k < nKernels; k++)
-                logWeights[k] = Math.Log(Weights[k]);
-            for (int s = 0; s < nSamples; s++)
+            // The kernels' log weights (first n_kernels) and one candidate's exp terms (next n_kernels) share one rented
+            // buffer (2026-12-07 perf pass: two history-sized arrays per call before). Both are fully written before they
+            // are read, and the pairwise sum reads exactly the candidate's n_kernels terms, as it read the whole array.
+            double[] kernelRows = System.Buffers.ArrayPool<double>.Shared.Rent(Math.Max(2 * nKernels, 1));
+            try
             {
+                // weighted_log_pdf += np.log(self.weights[np.newaxis]). Each kernel's log weight is the same for every
+                // sample, so it is taken once per kernel (plan 13, item S6); Math.Log is deterministic, so the sums keep
+                // their bits.
+                var logWeights = new Span<double>(kernelRows, 0, nKernels);
                 for (int k = 0; k < nKernels; k++)
-                    weightedLogPdf[s * nKernels + k] += logWeights[k];
-            }
-
-            // np.log(np.exp(weighted_log_pdf - max_[:, None]).sum(axis=1)) + max_, with -inf max_ -> 0.
-            var result = new double[nSamples];
-            var expBuf = new double[nKernels];
-            for (int s = 0; s < nSamples; s++)
-            {
-                double max = double.NegativeInfinity;
-                for (int k = 0; k < nKernels; k++)
-                    max = Math.Max(max, weightedLogPdf[s * nKernels + k]);
-                if (double.IsNegativeInfinity(max))
-                    max = 0.0;
-                for (int k = 0; k < nKernels; k++)
+                    logWeights[k] = Math.Log(Weights[k]);
+                for (int s = 0; s < nSamples; s++)
                 {
-                    // exp(z) is exactly +0.0 for every z below the underflow point (about -745.13: the result is under half
-                    // the smallest subnormal), so the call is skipped well below it (plan 14): kernels far from a candidate
-                    // are most of a long history and each exp was a few nanoseconds of the hottest loop. The zero still
-                    // goes into the buffer, so the pairwise sum sees the same elements; NaN fails the test and still
-                    // reaches Math.Exp, as everything at or above the bound does.
-                    double z = weightedLogPdf[s * nKernels + k] - max;
-                    expBuf[k] = z < ExpIsZeroBelow ? 0.0 : Math.Exp(z);
+                    for (int k = 0; k < nKernels; k++)
+                        weightedLogPdf[s * nKernels + k] += logWeights[k];
                 }
-                result[s] = Math.Log(MathUtil.PairwiseSum(expBuf)) + max;
+
+                // np.log(np.exp(weighted_log_pdf - max_[:, None]).sum(axis=1)) + max_, with -inf max_ -> 0.
+                var result = new double[nSamples];
+                var expBuf = new Span<double>(kernelRows, nKernels, nKernels);
+                for (int s = 0; s < nSamples; s++)
+                {
+                    double max = double.NegativeInfinity;
+                    for (int k = 0; k < nKernels; k++)
+                        max = Math.Max(max, weightedLogPdf[s * nKernels + k]);
+                    if (double.IsNegativeInfinity(max))
+                        max = 0.0;
+                    for (int k = 0; k < nKernels; k++)
+                    {
+                        // exp(z) is exactly +0.0 for every z below the underflow point (about -745.13: the result is under
+                        // half the smallest subnormal), so the call is skipped well below it (plan 14): kernels far from a
+                        // candidate are most of a long history and each exp was a few nanoseconds of the hottest loop. The
+                        // zero still goes into the buffer, so the pairwise sum sees the same elements; NaN fails the test
+                        // and still reaches Math.Exp, as everything at or above the bound does.
+                        double z = weightedLogPdf[s * nKernels + k] - max;
+                        expBuf[k] = z < ExpIsZeroBelow ? 0.0 : Math.Exp(z);
+                    }
+                    result[s] = Math.Log(MathUtil.PairwiseSum(kernelRows, nKernels, nKernels)) + max;
+                }
+                return result;
             }
-            return result;
+            finally
+            {
+                System.Buffers.ArrayPool<double>.Shared.Return(kernelRows);
+            }
         }
         finally
         {
@@ -980,10 +1023,10 @@ internal sealed class MixtureOfProductDistribution
     }
 
     /// <summary>NumPy <c>searchsorted(cdf, v, side='right')</c> for an ascending array (bisect right).</summary>
-    /// <param name="a">First numerical array operand.</param>
+    /// <param name="a">The ascending values, exactly the searched elements (a rented buffer is passed as a span of its logical length).</param>
     /// <param name="v">Scalar operand used in the comparison or numerical transformation.</param>
     /// <returns>The insertion position after all entries equal to the target.</returns>
-    private static int BisectRight(double[] a, double v)
+    private static int BisectRight(ReadOnlySpan<double> a, double v)
     {
         int lo = 0, hi = a.Length;
         while (lo < hi)

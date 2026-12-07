@@ -64,6 +64,24 @@ internal static class NumPyDraws
         return draws;
     }
 
+    /// <summary>
+    ///     NumPy <c>rng.random_sample(n)</c> into a caller's buffer, <c>n</c> being <paramref name="destination" />'s
+    ///     length: the same draws in the same order as <see cref="RandomSample(NumPyRandom, long)" /> (2026-12-07 perf
+    ///     pass: TPE's candidate sampling draws into rented buffers).
+    /// </summary>
+    /// <param name="rng">The generator to draw from; its state advances exactly as <c>rng.random_sample(n)</c> advances it.</param>
+    /// <param name="destination">Receives the draws, one per element, in draw order; an empty span draws nothing.</param>
+    internal static void RandomSample(NumPyRandom rng, Span<double> destination)
+    {
+        BitGenerator bitGenerator = rng.get_bit_generator();
+        // One lock for the whole fill, as the array version holds it: the values are consecutive in the stream.
+        lock (bitGenerator.@lock)
+        {
+            for (int i = 0; i < destination.Length; i++)
+                destination[i] = bitGenerator.NextDouble();
+        }
+    }
+
     /// <summary>NumPy <c>rng.randint(low, high)</c>: one integer draw in [<paramref name="low" />, <paramref name="high" />).</summary>
     /// <param name="rng">The generator to draw from; its state advances exactly as <c>rng.randint(low, high)</c> advances it.</param>
     /// <param name="low">The smallest value that can be drawn.</param>

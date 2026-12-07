@@ -67,12 +67,25 @@ internal static class ConstrainedOptimization
     /// <param name="systemAttrs">A trial's system attributes.</param>
     /// <returns>False exactly when the constraints dictionary would be empty.</returns>
     /// <remarks>
-    ///     The same two tests the dictionary's construction makes before adding an entry, so a false answer means that
-    ///     dictionary would be empty (an old-format list that is present but empty also reads as constraints here, and
-    ///     the caller then builds the empty dictionary as before).
+    ///     <para>
+    ///         The same two tests the dictionary's construction makes before adding an entry, so a false answer means that
+    ///         dictionary would be empty (an old-format list that is present but empty also reads as constraints here, and
+    ///         the caller then builds the empty dictionary as before).
+    ///     </para>
+    ///     <para>
+    ///         An ordinal <see cref="OptunaSharp.Collections.OrderedDict{TKey, TValue}" /> (every trial's own attributes)
+    ///         is answered in one pass over its entries (2026-12-07 perf pass): TPE's split asks this for every trial of the
+    ///         history on every ask, and the lookup hashed <c>"constraints"</c> each time before walking the keys anyway.
+    ///         Under ordinal equality the key <c>"constraints"</c> is exactly the entry of that length that starts with it,
+    ///         so the pass makes the same two tests; any other dictionary takes the lookup and the walk.
+    ///     </para>
     /// </remarks>
     internal static bool HasConstraints(IReadOnlyDictionary<string, object?> systemAttrs)
     {
+        if (systemAttrs is OptunaSharp.Collections.OrderedDict<string, object?> ordered
+            && (ReferenceEquals(ordered.Comparer, EqualityComparer<string>.Default)
+                || ReferenceEquals(ordered.Comparer, System.StringComparer.Ordinal)))
+            return HasConstraintsOrdinal(ordered);
         if (systemAttrs.TryGetValue(ConstraintsKey, out var con) && con is not null)
             return true;
         string prefix = ConstraintsKey + ":";
@@ -80,6 +93,40 @@ internal static class ConstrainedOptimization
         {
             if (key.StartsWith(prefix, System.StringComparison.Ordinal))
                 return true;
+        }
+        return false;
+    }
+
+    /// <summary>
+    ///     <see cref="HasConstraints" /> for a dictionary whose keys compare ordinally: one pass over the entries, by index.
+    /// </summary>
+    /// <param name="systemAttrs">A trial's system attributes, compared with ordinal string equality.</param>
+    /// <returns>
+    ///     True when the key <c>"constraints"</c> holds a non-null value or some key starts with <c>"constraints:"</c>;
+    ///     the same answer as the lookup and the key walk.
+    /// </returns>
+    /// <remarks>
+    ///     A key that starts with <c>"constraints"</c> is either the old-format key itself (exactly that length, a match
+    ///     only when its value is not null) or longer, a match only when the next character is the prefix's <c>':'</c>.
+    ///     Every other key fails at its length or its first characters, so a trial without constraints costs a few
+    ///     character comparisons per attribute and no hashing.
+    /// </remarks>
+    private static bool HasConstraintsOrdinal(OptunaSharp.Collections.OrderedDict<string, object?> systemAttrs)
+    {
+        for (int i = 0; i < systemAttrs.Count; i++)
+        {
+            var (key, value) = systemAttrs.GetAt(i);
+            if (key.Length < ConstraintsKey.Length || !key.StartsWith(ConstraintsKey, System.StringComparison.Ordinal))
+                continue;
+            if (key.Length == ConstraintsKey.Length)
+            {
+                if (value is not null)
+                    return true;
+            }
+            else if (key[ConstraintsKey.Length] == ':')
+            {
+                return true;
+            }
         }
         return false;
     }

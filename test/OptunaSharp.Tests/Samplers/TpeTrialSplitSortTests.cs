@@ -51,6 +51,93 @@ public class TpeTrialSplitSortTests
     }
 
     /// <summary>
+    ///     The 2026-12-07 selection path (a preferred group of at most 64 trials, picked in one pass without sorting the
+    ///     history) and the sorting path above it give the replaced code's split, trial for trial: on a history read in
+    ///     trial-number order, as the sampler reads it, and on a shuffled one, for every group size from 0 to the whole
+    ///     history, both directions, with ties, both zeros, both infinities and NaN in the values.
+    /// </summary>
+    /// <param name="seed">Seeds the history.</param>
+    /// <param name="shuffled">Whether the history is shuffled instead of in trial-number order.</param>
+    [TestMethod]
+    [DataRow(11, false)]
+    [DataRow(12, true)]
+    [DataRow(13, false)]
+    public void SelectionAndSortingPaths_MatchTheReplacedSplit_ForEveryGroupSize(int seed, bool shuffled)
+    {
+        var rng = new Random(seed);
+        double[] pool = { -1.0, -0.0, 0.0, 0.5, 2.0, double.PositiveInfinity, double.NegativeInfinity, double.NaN, 1e-300, 3.25 };
+        int n = 150;
+        var numbers = Enumerable.Range(0, n).ToArray();
+        if (shuffled)
+            numbers = numbers.OrderBy(_ => rng.Next()).ToArray();
+        var trials = new List<FrozenTrial>(n);
+        foreach (int number in numbers)
+        {
+            // Half the values from the small pool (ties everywhere), half distinct.
+            double value = rng.Next(2) == 0 ? pool[rng.Next(pool.Length)] : rng.NextDouble() * 10 - 5;
+            trials.Add(Trial(number, value));
+        }
+
+        foreach (StudyDirection direction in new[] { StudyDirection.Minimize, StudyDirection.Maximize })
+        {
+            Study study = Optuna.CreateStudy(direction: direction);
+            for (int nBelow = 0; nBelow <= n + 2; nBelow++)
+            {
+                var (below, above) = TpeTrialSplit.SplitTrials(study, trials, nBelow);
+                var (expectedBelow, expectedAbove) = ReplacedSplit(trials, direction, nBelow);
+                below.Select(t => t.Number).Should().Equal(expectedBelow.Select(t => t.Number), $"{direction}, n_below={nBelow}");
+                above.Select(t => t.Number).Should().Equal(expectedAbove.Select(t => t.Number), $"{direction}, n_below={nBelow}");
+            }
+        }
+    }
+
+    /// <summary>
+    ///     The ordinal one-pass constraint test (2026-12-07) answers as the lookup-and-walk does, which a plain
+    ///     <see cref="Dictionary{TKey, TValue}" /> with the same entries still takes: the old-format key with and without a
+    ///     value, per-constraint keys, and near misses on the length, the case and the separator.
+    /// </summary>
+    [TestMethod]
+    public void HasConstraints_OrdinalPass_AnswersAsTheLookupAndWalk()
+    {
+        var cases = new List<(string Key, object? Value)[]>
+        {
+            System.Array.Empty<(string, object?)>(),
+            new[] { ("constraints", (object?)null) },
+            new[] { ("constraints", (object?)new List<object?> { 1.0 }) },
+            new[] { ("constraints", (object?)new List<object?>()) },
+            new[] { ("constraints:c", (object?)2.0) },
+            new[] { ("constraints:", (object?)null) },
+            new[] { ("constraint", (object?)1.0), ("constraintsX", (object?)1.0), ("Constraints", (object?)1.0) },
+            new[] { ("tpe:relative_params:0", (object?)"{}"), ("constraints", (object?)null), ("constraints:z", (object?)null) },
+            new[] { ("a", (object?)1), ("constraints_", (object?)1), ("constraints;c", (object?)1) },
+        };
+        foreach (var entries in cases)
+        {
+            var ordered = new OrderedDict<string, object?>();
+            var plain = new Dictionary<string, object?>();
+            foreach (var (key, value) in entries)
+            {
+                ordered[key] = value;
+                plain[key] = value;
+            }
+            string description = string.Join(", ", entries.Select(e => $"{e.Key}={e.Value ?? "null"}"));
+            ConstrainedOptimization.HasConstraints(ordered).Should().Be(
+                ConstrainedOptimization.HasConstraints(plain), description);
+        }
+
+        // The answers themselves, so both paths cannot agree on a wrong one.
+        ConstrainedOptimization.HasConstraints(new OrderedDict<string, object?> { ["constraints"] = null }).Should().BeFalse();
+        ConstrainedOptimization.HasConstraints(new OrderedDict<string, object?> { ["constraints"] = new List<object?>() }).Should().BeTrue();
+        ConstrainedOptimization.HasConstraints(new OrderedDict<string, object?> { ["constraints:"] = null }).Should().BeTrue();
+        ConstrainedOptimization.HasConstraints(new OrderedDict<string, object?> { ["constraintsX"] = 1.0 }).Should().BeFalse();
+
+        // The one-pass path is the one a trial's own attributes take: a dictionary built without a comparer is ordinal.
+        var comparer = new OrderedDict<string, object?>().Comparer;
+        (ReferenceEquals(comparer, EqualityComparer<string>.Default) || ReferenceEquals(comparer, StringComparer.Ordinal))
+            .Should().BeTrue("the ordinal one-pass test is reached only through one of these two comparers");
+    }
+
+    /// <summary>
     ///     A trial with a constraint, in the per-key format or the old list format, still scores as infeasible and goes
     ///     above; the fast path only skips trials that record no constraint at all.
     /// </summary>

@@ -322,53 +322,86 @@ internal static class TruncNorm
     /// <returns>Standard-normal quantiles evaluated from log probabilities.</returns>
     internal static double[] NdtriExp(double[] y)
     {
+        var x = new double[y.Length];
+        NdtriExp(y, x);
+        return x;
+    }
+
+    /// <summary>
+    ///     <see cref="NdtriExp(double[])" /> into a caller's buffer, with its working arrays rented from the shared pool
+    ///     (2026-12-07 perf pass): the same iteration, element for element and step for step.
+    /// </summary>
+    /// <param name="y">The log probabilities; the iteration runs over exactly these elements.</param>
+    /// <param name="x">Receives one quantile per element of <paramref name="y" />; at least as long, not overlapping it.</param>
+    /// <exception cref="IndexOutOfRangeException"><paramref name="x" /> is shorter than <paramref name="y" />.</exception>
+    /// <remarks>
+    ///     Each Newton step used to evaluate <c>log_ndtr</c> of the whole array into a new array before the update loop,
+    ///     one allocation per step (TPE's candidate sampling takes about five steps over 144 elements per ask). The update
+    ///     of element <c>i</c> reads only <c>x[i]</c>, <c>z[i]</c> and its own <c>log_ndtr(x[i])</c>, and when the loop
+    ///     reaches element <c>i</c> no update of this step has touched <c>x[i]</c> yet, so evaluating
+    ///     <see cref="LogNdtrSingle" /> there gives the very value the array held. The convergence test is still the
+    ///     conjunction over every element of the step, so every element takes the same number of steps as before.
+    /// </remarks>
+    internal static void NdtriExp(ReadOnlySpan<double> y, Span<double> x)
+    {
         int n = y.Length;
-        var flipped = new bool[n];
-        var z = new double[n];
-        for (int i = 0; i < n; i++)
+        double[] zBuffer = System.Buffers.ArrayPool<double>.Shared.Rent(Math.Max(n, 1));
+        bool[] flippedBuffer = System.Buffers.ArrayPool<bool>.Shared.Rent(Math.Max(n, 1));
+        try
         {
-            z[i] = y[i];
-            if (y[i] > -1e-2)
-            {
-                // Flip the sign near zero for stability: z = log(-expm1(y)).
-                flipped[i] = true;
-                z[i] = Math.Log(-MathUtil.Expm1(y[i]));
-            }
-        }
-
-        var x = new double[n];
-        for (int i = 0; i < n; i++)
-        {
-            if (z[i] < -5.0)
-                x[i] = -Math.Sqrt(-2.0 * (z[i] + NormPdfLogC));
-            else
-                x[i] = -NdtriExpApproxC * Math.Log(MathUtil.Expm1(-z[i]));
-        }
-
-        for (int iter = 0; iter < 100; iter++)
-        {
-            var logNdtrX = LogNdtr(x);
-            bool allConverged = true;
+            var z = new Span<double>(zBuffer, 0, n);
+            // A rented array keeps old contents, so every element is written: false unless flipped below.
+            var flipped = new Span<bool>(flippedBuffer, 0, n);
             for (int i = 0; i < n; i++)
             {
-                double x2 = x[i] * x[i];
-                double logNormPdfX = -0.5 * x2 - NormPdfLogC;
-                // exp(log_ndtr_x - log_norm_pdf_x) instead of ndtr/norm_pdf for numerical stability.
-                double dx = (logNdtrX[i] - z[i]) * Math.Exp(logNdtrX[i] - logNormPdfX);
-                x[i] -= dx;
-                if (!(Math.Abs(dx) < 1e-8 * Math.Abs(x[i])))
-                    allConverged = false;
+                z[i] = y[i];
+                flipped[i] = false;
+                if (y[i] > -1e-2)
+                {
+                    // Flip the sign near zero for stability: z = log(-expm1(y)).
+                    flipped[i] = true;
+                    z[i] = Math.Log(-MathUtil.Expm1(y[i]));
+                }
             }
-            if (allConverged)
-                break;
-        }
 
-        for (int i = 0; i < n; i++)
-        {
-            if (flipped[i])
-                x[i] = -x[i];
+            for (int i = 0; i < n; i++)
+            {
+                if (z[i] < -5.0)
+                    x[i] = -Math.Sqrt(-2.0 * (z[i] + NormPdfLogC));
+                else
+                    x[i] = -NdtriExpApproxC * Math.Log(MathUtil.Expm1(-z[i]));
+            }
+
+            for (int iter = 0; iter < 100; iter++)
+            {
+                bool allConverged = true;
+                for (int i = 0; i < n; i++)
+                {
+                    // log_ndtr(x) of this step, from x[i] before its update (see the remarks).
+                    double logNdtrX = LogNdtrSingle(x[i]);
+                    double x2 = x[i] * x[i];
+                    double logNormPdfX = -0.5 * x2 - NormPdfLogC;
+                    // exp(log_ndtr_x - log_norm_pdf_x) instead of ndtr/norm_pdf for numerical stability.
+                    double dx = (logNdtrX - z[i]) * Math.Exp(logNdtrX - logNormPdfX);
+                    x[i] -= dx;
+                    if (!(Math.Abs(dx) < 1e-8 * Math.Abs(x[i])))
+                        allConverged = false;
+                }
+                if (allConverged)
+                    break;
+            }
+
+            for (int i = 0; i < n; i++)
+            {
+                if (flipped[i])
+                    x[i] = -x[i];
+            }
         }
-        return x;
+        finally
+        {
+            System.Buffers.ArrayPool<double>.Shared.Return(zBuffer);
+            System.Buffers.ArrayPool<bool>.Shared.Return(flippedBuffer);
+        }
     }
 
     /// <summary>
@@ -383,60 +416,99 @@ internal static class TruncNorm
     /// <returns>The truncated-normal quantile at each supplied probability and interval.</returns>
     internal static double[] Ppf(double[] q, double[] a, double[] b)
     {
-        int n = q.Length;
-        var logMass = LogGaussMass(a, b);
-        var outArr = new double[n];
-
-        var leftIdx = new List<int>();
-        var rightIdx = new List<int>();
-        for (int i = 0; i < n; i++)
-        {
-            if (a[i] < 0.0)
-                leftIdx.Add(i);
-            else
-                rightIdx.Add(i);
-        }
-
-        if (leftIdx.Count > 0)
-        {
-            // ppf_left: _ndtri_exp(_log_sum(_log_ndtr(a), log(q) + log_mass)).
-            var aSub = new double[leftIdx.Count];
-            for (int k = 0; k < leftIdx.Count; k++)
-                aSub[k] = a[leftIdx[k]];
-            var logNdtrA = LogNdtr(aSub);
-            var arg = new double[leftIdx.Count];
-            for (int k = 0; k < leftIdx.Count; k++)
-                arg[k] = MathUtil.LogAddExp(logNdtrA[k], Math.Log(q[leftIdx[k]]) + logMass[leftIdx[k]]);
-            var res = NdtriExp(arg);
-            for (int k = 0; k < leftIdx.Count; k++)
-                outArr[leftIdx[k]] = res[k];
-        }
-
-        if (rightIdx.Count > 0)
-        {
-            // ppf_right: -_ndtri_exp(_log_sum(_log_ndtr(-b), log1p(-q) + log_mass)).
-            var negBSub = new double[rightIdx.Count];
-            for (int k = 0; k < rightIdx.Count; k++)
-                negBSub[k] = -b[rightIdx[k]];
-            var logNdtrNegB = LogNdtr(negBSub);
-            var arg = new double[rightIdx.Count];
-            for (int k = 0; k < rightIdx.Count; k++)
-                arg[k] = MathUtil.LogAddExp(logNdtrNegB[k], MathUtil.Log1p(-q[rightIdx[k]]) + logMass[rightIdx[k]]);
-            var res = NdtriExp(arg);
-            for (int k = 0; k < rightIdx.Count; k++)
-                outArr[rightIdx[k]] = -res[k];
-        }
-
-        // out[q == 0] = a; out[q == 1] = b; out[a == b] = nan (applied sequentially, in this order).
-        for (int i = 0; i < n; i++)
-        {
-            if (q[i] == 0.0)
-                outArr[i] = a[i];
-            if (q[i] == 1.0)
-                outArr[i] = b[i];
-            if (a[i] == b[i])
-                outArr[i] = double.NaN;
-        }
+        var outArr = new double[q.Length];
+        Ppf(q, a, b, outArr);
         return outArr;
+    }
+
+    /// <summary>
+    ///     <see cref="Ppf(double[], double[], double[])" /> into a caller's buffer, every temporary rented from the shared
+    ///     pool (2026-12-07 perf pass: TPE samples its candidates through it on every ask, and its index lists, subsets and
+    ///     intermediate arrays were about a sixth of a 6-parameter TPE study's allocation).
+    /// </summary>
+    /// <param name="q">The probabilities at which truncated-normal quantiles are requested; their count is the call's length.</param>
+    /// <param name="a">The standardized lower truncation bound for each requested quantile; at least as long as <paramref name="q" />.</param>
+    /// <param name="b">The standardized upper truncation bound for each requested quantile; at least as long as <paramref name="q" />.</param>
+    /// <param name="outArr">Receives one quantile per probability; at least as long as <paramref name="q" />, not overlapping the inputs.</param>
+    /// <exception cref="ArgumentOutOfRangeException"><paramref name="a" /> or <paramref name="b" /> is shorter than <paramref name="q" />.</exception>
+    /// <exception cref="IndexOutOfRangeException"><paramref name="outArr" /> is shorter than <paramref name="q" />.</exception>
+    /// <remarks>
+    ///     The same values as the array version had: the log masses come from the span
+    ///     <see cref="LogGaussMass(ReadOnlySpan{double}, ReadOnlySpan{double}, Span{double})" /> over exactly the call's
+    ///     elements (the vectorized-<c>erf</c> switch sees the same count); each subset's <c>log_ndtr</c> of its bound, which
+    ///     the array version took into an array of its own first, is the elementwise <see cref="LogNdtrSingle" /> of the
+    ///     same element; and each subset still goes through one <see cref="NdtriExp(ReadOnlySpan{double}, Span{double})" />
+    ///     call over exactly its elements in index order, so the global Newton iteration steps the same elements together.
+    /// </remarks>
+    internal static void Ppf(ReadOnlySpan<double> q, ReadOnlySpan<double> a, ReadOnlySpan<double> b, Span<double> outArr)
+    {
+        int n = q.Length;
+        int rent = Math.Max(n, 1);
+        // Three n-element grids in one rented buffer: the log masses, a subset's arguments and that subset's results.
+        double[] work = System.Buffers.ArrayPool<double>.Shared.Rent(3 * rent);
+        // The two subsets' element indices, each in index order (the order NumPy's boolean masks select them in).
+        int[] leftIdx = System.Buffers.ArrayPool<int>.Shared.Rent(rent);
+        int[] rightIdx = System.Buffers.ArrayPool<int>.Shared.Rent(rent);
+        try
+        {
+            var logMass = new Span<double>(work, 0, n);
+            LogGaussMass(a.Slice(0, n), b.Slice(0, n), logMass);
+
+            int leftCount = 0, rightCount = 0;
+            for (int i = 0; i < n; i++)
+            {
+                if (a[i] < 0.0)
+                    leftIdx[leftCount++] = i;
+                else
+                    rightIdx[rightCount++] = i;
+            }
+
+            if (leftCount > 0)
+            {
+                // ppf_left: _ndtri_exp(_log_sum(_log_ndtr(a), log(q) + log_mass)).
+                var arg = new Span<double>(work, rent, leftCount);
+                var res = new Span<double>(work, 2 * rent, leftCount);
+                for (int k = 0; k < leftCount; k++)
+                {
+                    int i = leftIdx[k];
+                    arg[k] = MathUtil.LogAddExp(LogNdtrSingle(a[i]), Math.Log(q[i]) + logMass[i]);
+                }
+                NdtriExp(arg, res);
+                for (int k = 0; k < leftCount; k++)
+                    outArr[leftIdx[k]] = res[k];
+            }
+
+            if (rightCount > 0)
+            {
+                // ppf_right: -_ndtri_exp(_log_sum(_log_ndtr(-b), log1p(-q) + log_mass)).
+                var arg = new Span<double>(work, rent, rightCount);
+                var res = new Span<double>(work, 2 * rent, rightCount);
+                for (int k = 0; k < rightCount; k++)
+                {
+                    int i = rightIdx[k];
+                    arg[k] = MathUtil.LogAddExp(LogNdtrSingle(-b[i]), MathUtil.Log1p(-q[i]) + logMass[i]);
+                }
+                NdtriExp(arg, res);
+                for (int k = 0; k < rightCount; k++)
+                    outArr[rightIdx[k]] = -res[k];
+            }
+
+            // out[q == 0] = a; out[q == 1] = b; out[a == b] = nan (applied sequentially, in this order).
+            for (int i = 0; i < n; i++)
+            {
+                if (q[i] == 0.0)
+                    outArr[i] = a[i];
+                if (q[i] == 1.0)
+                    outArr[i] = b[i];
+                if (a[i] == b[i])
+                    outArr[i] = double.NaN;
+            }
+        }
+        finally
+        {
+            System.Buffers.ArrayPool<double>.Shared.Return(work);
+            System.Buffers.ArrayPool<int>.Shared.Return(leftIdx);
+            System.Buffers.ArrayPool<int>.Shared.Return(rightIdx);
+        }
     }
 }
