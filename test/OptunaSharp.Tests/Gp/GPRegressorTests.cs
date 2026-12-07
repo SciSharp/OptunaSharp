@@ -169,4 +169,59 @@ public class GPRegressorTests
         l1.Should().Be(l2);
         g1.Should().BeEquivalentTo(g2);
     }
+
+    /// <summary>
+    ///     The distance planes are built on first use from the shared pool and go back to it when a fit is done (2026-12-07
+    ///     perf pass). A fitted regressor's kernel, marginal likelihood and loss, read after the release (which rebuilds
+    ///     the planes), equal bit for bit those of a regressor built with the fitted parameters that never released them,
+    ///     even after the pool has handed the returned arrays out dirty in between.
+    /// </summary>
+    [TestMethod]
+    public void FittedRegressor_RebuildsItsReleasedPlanes_BitForBit()
+    {
+        var rng = new Random(17);
+        int n = 60, dims = 6;
+        var x = new double[n, dims];
+        var y = new double[n];
+        for (int i = 0; i < n; i++)
+        {
+            for (int d = 0; d < dims; d++)
+                x[i, d] = rng.NextDouble();
+            y[i] = rng.NextDouble() * 2 - 1;
+        }
+        var isCategorical = new[] { false, false, true, false, false, false };
+        for (int i = 0; i < n; i++)
+            x[i, 2] = rng.Next(3) / 2.0;   // a categorical dimension's Hamming indicator plane too
+
+        GPRegressor fitted = GPRegressor.FitKernelParams(x, y, isCategorical, MinNoise, false, null, 1e-2);
+
+        // Dirty the pool's arrays of the planes' size so a rebuild that skipped an element would show it.
+        for (int k = 0; k < 4; k++)
+        {
+            double[] dirty = System.Buffers.ArrayPool<double>.Shared.Rent(dims * n * n);
+            Array.Fill(dirty, double.NaN);
+            System.Buffers.ArrayPool<double>.Shared.Return(dirty);
+        }
+
+        var reference = new GPRegressor(
+            isCategorical, x, y, (double[])fitted.InverseSquaredLengthscales.Clone(), fitted.KernelScale, fitted.NoiseVar);
+        double[,] kFitted = fitted.Kernel();
+        double[,] kReference = reference.Kernel();
+        for (int i = 0; i < n; i++)
+            for (int j = 0; j < n; j++)
+                BitConverter.DoubleToInt64Bits(kFitted[i, j]).Should().Be(BitConverter.DoubleToInt64Bits(kReference[i, j]), $"K[{i},{j}]");
+        BitConverter.DoubleToInt64Bits(fitted.MarginalLogLikelihood()).Should().Be(
+            BitConverter.DoubleToInt64Bits(reference.MarginalLogLikelihood()));
+
+        var raw = new double[dims + 2];
+        for (int d = 0; d < dims; d++)
+            raw[d] = Math.Log(fitted.InverseSquaredLengthscales[d]);
+        raw[dims] = Math.Log(fitted.KernelScale);
+        raw[dims + 1] = -6.0;
+        (double lossFitted, double[] gradFitted) = fitted.LossAndGrad((double[])raw.Clone(), MinNoise, false);
+        (double lossReference, double[] gradReference) = reference.LossAndGrad((double[])raw.Clone(), MinNoise, false);
+        BitConverter.DoubleToInt64Bits(lossFitted).Should().Be(BitConverter.DoubleToInt64Bits(lossReference));
+        for (int k = 0; k < gradFitted.Length; k++)
+            BitConverter.DoubleToInt64Bits(gradFitted[k]).Should().Be(BitConverter.DoubleToInt64Bits(gradReference[k]), $"grad[{k}]");
+    }
 }

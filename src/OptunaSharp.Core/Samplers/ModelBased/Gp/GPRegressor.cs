@@ -60,8 +60,10 @@ internal sealed class GPRegressor
     private readonly double[] _yTrain;     // (N,)
     // squared_X_diff[i, j, d] as n_params planes of N × N, plane d at d * N * N, row-major (2026-12-07 perf pass): the
     // fit's distance sum and its length-scale gradient read one dimension's plane contiguously, in vectors, instead of a
-    // (N, N, n_params) cube strided by n_params. The values are the cube's; only the layout differs.
-    private readonly double[] _squaredXDiffPlanes;
+    // (N, N, n_params) cube strided by n_params. The values are the cube's; only the layout differs. Built on first use
+    // (SquaredXDiffPlanes), rented from the shared pool, and returned once a fit no longer needs it
+    // (ReleaseSquaredXDiffPlanes); null in between. See SquaredXDiffPlanes for why.
+    private double[]? _squaredXDiffPlanes;
     private readonly int _n;               // number of training (completed) points
     private readonly int _nParams;
 
@@ -134,16 +136,62 @@ internal sealed class GPRegressor
         KernelScale = kernelScale;
         NoiseVar = noiseVar;
 
-        // squared_X_diff[i,j,d] = (X[i,d] - X[j,d])**2, or the Hamming indicator for categoricals, one plane per dimension.
-        _squaredXDiffPlanes = new double[_nParams * _n * _n];
+        // squared_X_diff is built on first use (SquaredXDiffPlanes): a regressor built only for its kernel parameters
+        // (fit_kernel_params' default warm start) never computes it.
+    }
+
+    /// <summary>
+    ///     <c>squared_X_diff[i, j, d] = (X[i,d] - X[j,d])**2</c> (the Hamming indicator for categoricals), one N × N plane
+    ///     per dimension, built from the training rows on first use with the constructor's former loop.
+    /// </summary>
+    /// <remarks>
+    ///     <para>
+    ///         2026-12-07 perf pass. <see cref="FitKernelParams" /> builds a default regressor on every call whether or not
+    ///         the fit from the warm start succeeds, and the planes (N² × n_params values: 480 KB for 100 six-dimensional
+    ///         points) were built eagerly for each, a large-object-heap allocation from about 42 such points on, collected
+    ///         only with generation 2. They are now built when a fit or <see cref="Kernel()" /> first reads them, from
+    ///         <see cref="System.Buffers.ArrayPool{T}.Shared" />, and returned by <see cref="ReleaseSquaredXDiffPlanes" />
+    ///         when the fit is done with them, so consecutive trials reuse one array.
+    ///     </para>
+    ///     <para>
+    ///         The values are the constructor's: the same loop over the training rows, which the constructor's contract
+    ///         keeps stable while the model is in use. A rented array can be longer than N² × n_params; nothing reads
+    ///         past that length.
+    ///     </para>
+    /// </remarks>
+    private double[] SquaredXDiffPlanes => _squaredXDiffPlanes ??= BuildSquaredXDiffPlanes();
+
+    /// <summary>Builds <see cref="SquaredXDiffPlanes" /> into an array rented from the shared pool.</summary>
+    /// <returns>The planes; the first N² × n_params values are written, any further ones are stale and never read.</returns>
+    private double[] BuildSquaredXDiffPlanes()
+    {
+        double[] planes = System.Buffers.ArrayPool<double>.Shared.Rent(Math.Max(_nParams * _n * _n, 1));
         for (int i = 0; i < _n; i++)
             for (int j = 0; j < _n; j++)
                 for (int d = 0; d < _nParams; d++)
                 {
                     double diff = _xTrain[i, d] - _xTrain[j, d];
                     double sq = diff * diff;
-                    _squaredXDiffPlanes[(d * _n + i) * _n + j] = _isCategorical[d] ? (sq > 0.0 ? 1.0 : 0.0) : sq;
+                    planes[(d * _n + i) * _n + j] = _isCategorical[d] ? (sq > 0.0 ? 1.0 : 0.0) : sq;
                 }
+        return planes;
+    }
+
+    /// <summary>
+    ///     Returns <see cref="SquaredXDiffPlanes" />' array to the shared pool and forgets it; a later read builds it again.
+    /// </summary>
+    /// <remarks>
+    ///     Called only by <see cref="FitInner" /> on the regressor it is fitting, which nothing else holds yet, so no
+    ///     reader can still be using the returned array. The field is cleared before the return, so the array is never
+    ///     returned twice.
+    /// </remarks>
+    private void ReleaseSquaredXDiffPlanes()
+    {
+        double[]? planes = _squaredXDiffPlanes;
+        if (planes is null)
+            return;
+        _squaredXDiffPlanes = null;
+        System.Buffers.ArrayPool<double>.Shared.Return(planes);
     }
 
     /// <summary>
@@ -193,7 +241,8 @@ internal sealed class GPRegressor
         double[] w = InverseSquaredLengthscales;
         int nn = _n * _n;
         int lanes = System.Numerics.Vector<double>.Count;
-        ref double planes = ref System.Runtime.InteropServices.MemoryMarshal.GetArrayDataReference(_squaredXDiffPlanes);
+        double[] planeValues = SquaredXDiffPlanes;
+        ref double planes = ref System.Runtime.InteropServices.MemoryMarshal.GetArrayDataReference(planeValues);
         for (int i = 0; i < _n; i++)
         {
             int j = i;
@@ -218,7 +267,7 @@ internal sealed class GPRegressor
             {
                 double acc = 0.0;
                 for (int d = 0; d < _nParams; d++)
-                    acc += _squaredXDiffPlanes[d * nn + i * _n + j] * w[d];
+                    acc += planeValues[d * nn + i * _n + j] * w[d];
                 s[i, j] = acc;
                 s[j, i] = acc;
             }
@@ -784,13 +833,14 @@ internal sealed class GPRegressor
     {
         int nn = _n * _n;
         int planeStart = d * nn;
+        double[] planeValues = SquaredXDiffPlanes;
         int k = 0;
         if (System.Numerics.Vector.IsHardwareAccelerated && nn >= System.Numerics.Vector<double>.Count)
         {
             // Vector path: P is one contiguous row-major block, as is the plane.
             int lanes = System.Numerics.Vector<double>.Count;
             ref double p0 = ref p[0, 0];
-            ref double plane = ref _squaredXDiffPlanes[planeStart];
+            ref double plane = ref planeValues[planeStart];
             ref double out0 = ref pd[0];
             for (; k <= nn - lanes; k += lanes)
                 System.Numerics.Vector.StoreUnsafe(
@@ -799,7 +849,7 @@ internal sealed class GPRegressor
         }
         // Scalar path: the elements after the last whole vector, or all of them.
         for (; k < nn; k++)
-            pd[k] = p[k / _n, k % _n] * _squaredXDiffPlanes[planeStart + k];
+            pd[k] = p[k / _n, k % _n] * planeValues[planeStart + k];
     }
 
     /// <summary>
@@ -1085,7 +1135,11 @@ internal sealed class GPRegressor
             ReleaseFitScratch();
         }
         if (res.WarnFlag != 0)
+        {
+            // The regressor is discarded (fit_kernel_params retries from the defaults); its planes go back now.
+            ReleaseSquaredXDiffPlanes();
             throw new InvalidOperationException("Optimization failed");
+        }
 
         double[] xOpt = res.X;
         for (int d = 0; d < nParams; d++)
@@ -1093,6 +1147,9 @@ internal sealed class GPRegressor
         KernelScale = Math.Exp(xOpt[nParams]);
         NoiseVar = deterministicObjective ? minimumNoise : minimumNoise + Math.Exp(xOpt[nParams + 1]);
         CacheMatrix();
+        // The fitted regressor serves posterior queries (the cross-kernel reads the rows, not the planes) and the next
+        // trial's warm start (its parameters only): the planes go back to the pool, and a later Kernel() rebuilds them.
+        ReleaseSquaredXDiffPlanes();
         return this;
     }
 
