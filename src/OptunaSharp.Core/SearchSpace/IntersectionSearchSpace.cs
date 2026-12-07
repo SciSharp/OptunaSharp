@@ -24,22 +24,18 @@ public static class SearchSpaceFunctions
         OrderedDict<string, BaseDistribution>? searchSpace = null,
         int cachedTrialNumber = -1)
     {
-        var statesOfInterest = new List<TrialState>
-        {
-            TrialState.Complete,
-            TrialState.Waiting,
-            TrialState.Running,
-        };
-
-        if (includePruned)
-            statesOfInterest.Add(TrialState.Pruned);
+        // Python's states_of_interest list as a test (2026-12-07 perf pass): the same membership, no list per call. Waiting
+        // and running trials are of interest because they hold the cache boundary back until they finish.
+        static bool IsOfInterest(TrialState state, bool includePruned)
+            => state is TrialState.Complete or TrialState.Waiting or TrialState.Running
+               || (includePruned && state == TrialState.Pruned);
 
         int nextCachedTrialNumber = -1;
 
         for (int i = trials.Count - 1; i >= 0; i--)
         {
             var trial = trials[i];
-            if (!statesOfInterest.Contains(trial.State))
+            if (!IsOfInterest(trial.State, includePruned))
                 continue;
 
             if (nextCachedTrialNumber == -1)
@@ -62,7 +58,15 @@ public static class SearchSpaceFunctions
                 continue;
             }
 
-            var next = new OrderedDict<string, BaseDistribution>();
+            // The intersection only shrinks. A trial that keeps every entry (the usual case: every trial suggests the same
+            // parameters) leaves the space as it is, and the dictionary is kept instead of rebuilt as an equal copy; a first
+            // pass that allocates nothing decides (2026-12-07 perf pass). Nothing else holds this dictionary: the callers'
+            // caches replace it with what this returns, and the public result is a sorted copy.
+            if (KeepsEveryEntry(searchSpace, trial.Distributions))
+                continue;
+
+            // Sized for the most it can keep.
+            var next = new OrderedDict<string, BaseDistribution>(searchSpace.Count);
             foreach (var (name, distribution) in searchSpace)
             {
                 if (trial.Distributions.TryGetValue(name, out var trialDist) && trialDist.Equals(distribution))
@@ -72,6 +76,22 @@ public static class SearchSpaceFunctions
         }
 
         return (searchSpace, nextCachedTrialNumber);
+    }
+
+    /// <summary>Whether intersecting <paramref name="searchSpace" /> with a trial's distributions keeps every entry.</summary>
+    /// <param name="searchSpace">The intersection so far.</param>
+    /// <param name="trialDistributions">The next finished trial's distributions.</param>
+    /// <returns><c>true</c> when every entry's name is in the trial with an equal distribution: the intersection is unchanged.</returns>
+    /// <remarks>The intersection loop's own test, entry by entry, stopping at the first entry that would leave.</remarks>
+    private static bool KeepsEveryEntry(
+        OrderedDict<string, BaseDistribution> searchSpace, IReadOnlyDictionary<string, BaseDistribution> trialDistributions)
+    {
+        foreach (var (name, distribution) in searchSpace)
+        {
+            if (!(trialDistributions.TryGetValue(name, out var trialDist) && trialDist.Equals(distribution)))
+                return false;
+        }
+        return true;
     }
 
     /// <summary>
@@ -99,12 +119,46 @@ public static class SearchSpaceFunctions
     /// <summary>Returns a new insertion-ordered dictionary sorted by ordinal parameter name.</summary>
     /// <param name="searchSpace">The parameter distributions in the column order used by the transform or model.</param>
     /// <returns>A new insertion-ordered dictionary sorted by ordinal parameter name.</returns>
+    /// <remarks>
+    ///     Without LINQ (2026-12-07 perf pass: every relative sampler sorts its search space on every trial). The keys of a
+    ///     dictionary are distinct, so their ordinal order is unique and any correct sort gives the order
+    ///     <c>OrderBy(key, StringComparer.Ordinal)</c> gave. A space already in ordinal order (parameters suggested in name
+    ///     order) is copied as it is; any other is sorted through one key array.
+    /// </remarks>
     internal static OrderedDict<string, BaseDistribution> Sorted(OrderedDict<string, BaseDistribution> searchSpace)
     {
-        var result = new OrderedDict<string, BaseDistribution>(searchSpace.Count);
-        foreach (var kv in searchSpace.OrderBy(kv => kv.Key, StringComparer.Ordinal))
-            result[kv.Key] = kv.Value;
+        int count = searchSpace.Count;
+        var result = new OrderedDict<string, BaseDistribution>(count);
+        if (IsOrdinallySorted(searchSpace))
+        {
+            foreach (var kv in searchSpace)
+                result[kv.Key] = kv.Value;
+            return result;
+        }
+
+        var keys = new string[count];
+        int k = 0;
+        foreach (var kv in searchSpace)
+            keys[k++] = kv.Key;
+        Array.Sort(keys, StringComparer.Ordinal);
+        foreach (string key in keys)
+            result[key] = searchSpace[key];
         return result;
+    }
+
+    /// <summary>Whether <paramref name="searchSpace" />'s keys are in strictly increasing ordinal order.</summary>
+    /// <param name="searchSpace">The dictionary whose insertion order is tested.</param>
+    /// <returns><c>true</c> when copying in insertion order already yields the sorted dictionary.</returns>
+    private static bool IsOrdinallySorted(OrderedDict<string, BaseDistribution> searchSpace)
+    {
+        string? previous = null;
+        foreach (var kv in searchSpace)
+        {
+            if (previous is not null && string.CompareOrdinal(previous, kv.Key) >= 0)
+                return false;
+            previous = kv.Key;
+        }
+        return true;
     }
 }
 

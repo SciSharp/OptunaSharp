@@ -95,6 +95,34 @@ public abstract class BaseStorage
         }
     }
 
+    /// <summary>
+    ///     <see cref="TellLocked{T}(int, Func{T})" /> with the body's arguments passed in <paramref name="state" />, so the
+    ///     body can be a <see langword="static" /> lambda: no closure or delegate per tell (2026-12-07 perf pass; the
+    ///     optimize loop tells every trial through here).
+    /// </summary>
+    /// <typeparam name="TState">The arguments the body needs, usually a value tuple, passed by value.</typeparam>
+    /// <typeparam name="T">The tell's result type.</typeparam>
+    /// <param name="trialId">The storage identifier of the trial being told.</param>
+    /// <param name="state">The body's arguments.</param>
+    /// <param name="body">The read-check-write of the tell.</param>
+    /// <returns>What <paramref name="body" /> returned.</returns>
+    /// <exception cref="Exception">Whatever <paramref name="body" /> throws; the monitor is released first.</exception>
+    internal T TellLocked<TState, T>(int trialId, TState state, Func<TState, T> body)
+    {
+        object monitor = TellLockFor(trialId);
+        bool taken = false;
+        try
+        {
+            OptunaSharp.Internal.MonitorGate.Enter(monitor, ref taken);
+            return body(state);
+        }
+        finally
+        {
+            if (taken)
+                System.Threading.Monitor.Exit(monitor);
+        }
+    }
+
     // ------------------------------------------------------------------ study manipulation
 
     /// <summary>

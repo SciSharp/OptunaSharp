@@ -187,7 +187,12 @@ public class NumPyDrawsTests
         AssertInStep(helper, reference);
     }
 
-    /// <summary>Integer draws equal NumSharp's <c>randint(low, high)</c>, including the seed ranges CMA-ES and GP draw from.</summary>
+    /// <summary>
+    ///     Integer draws equal NumSharp's <c>randint(low, high)</c>, including the seed ranges CMA-ES and GP draw from, and
+    ///     every branch of the in-register masked rejection (2026-12-07): a single value (no draw), 32-bit ranges with
+    ///     negative and positive offsets, the full 32-bit range (the raw word), ranges just past 32 bits and up to the whole
+    ///     int64 interval (64-bit words), each followed by the stream-position check.
+    /// </summary>
     /// <param name="low">The smallest value that can be drawn.</param>
     /// <param name="high">One past the largest value that can be drawn.</param>
     [TestMethod]
@@ -195,6 +200,19 @@ public class NumPyDrawsTests
     [DataRow(0L, 50L)]
     [DataRow(1L, 65536L)]
     [DataRow(1L, 2147483646L)]
+    [DataRow(0L, 1L)]
+    [DataRow(5L, 6L)]
+    [DataRow(-5L, 5L)]
+    [DataRow(-2147483648L, 2147483647L)]
+    [DataRow(0L, 4294967296L)]
+    [DataRow(-7L, 4294967289L)]
+    [DataRow(0L, 4294967297L)]
+    [DataRow(123L, 1000000007L)]
+    [DataRow(0L, 1099511627776L)]
+    [DataRow(-1099511627776L, 3L)]
+    [DataRow(long.MinValue, 0L)]
+    [DataRow(long.MinValue, long.MaxValue)]
+    [DataRow(long.MaxValue - 1, long.MaxValue)]
     public void RandInt_MatchesNumSharpRandint(long low, long high)
     {
         var (helper, reference) = Pair(11);
@@ -203,6 +221,25 @@ public class NumPyDrawsTests
             using NDArray expected = reference.randint(low, high);
             NumPyDraws.RandInt(helper, low, high).Should().Be((long)expected, $"draw {i}");
         }
+        AssertInStep(helper, reference);
+    }
+
+    /// <summary>
+    ///     An empty interval raises NumPy's error through NumSharp, with NumPy's message, and draws nothing: the in-register
+    ///     path hands it to <c>randint</c> before touching the stream.
+    /// </summary>
+    /// <param name="low">The smallest value that can be drawn.</param>
+    /// <param name="high">One past the largest value, not above <paramref name="low" />.</param>
+    /// <param name="message">NumPy's message for the interval.</param>
+    [TestMethod]
+    [DataRow(0L, 0L, "high <= 0")]
+    [DataRow(3L, 3L, "low >= high")]
+    [DataRow(4L, -2L, "low >= high")]
+    public void RandInt_EmptyInterval_RaisesNumPysError_AndDrawsNothing(long low, long high, string message)
+    {
+        var (helper, reference) = Pair(5);
+        Action draw = () => NumPyDraws.RandInt(helper, low, high);
+        draw.Should().Throw<ValueError>().WithMessage(message);
         AssertInStep(helper, reference);
     }
 

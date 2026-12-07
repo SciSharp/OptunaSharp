@@ -45,6 +45,32 @@ public abstract class BasePruner
     }
 
     /// <summary>
+    ///     Runs <paramref name="body" /> on <paramref name="state" /> under <see cref="SyncRoot" />, entered through
+    ///     <c>MonitorGate</c>, and returns its result: <see cref="Locked{T}(Func{T})" /> without a closure.
+    /// </summary>
+    /// <typeparam name="TState">The arguments the call needs, usually a value tuple, passed by value.</typeparam>
+    /// <typeparam name="TResult">The call's result type.</typeparam>
+    /// <param name="state">The call's arguments.</param>
+    /// <param name="body">The study-driven pruner call; a <see langword="static" /> lambda, so no delegate is allocated per call.</param>
+    /// <returns>What <paramref name="body" /> returned.</returns>
+    /// <exception cref="Exception">Whatever <paramref name="body" /> throws; the monitor is released first.</exception>
+    /// <remarks>For <see cref="PrunerHelpers.FilterStudy" />, which runs on every suggestion (2026-12-07 perf pass).</remarks>
+    internal TResult Locked<TState, TResult>(TState state, Func<TState, TResult> body)
+    {
+        bool taken = false;
+        try
+        {
+            OptunaSharp.Internal.MonitorGate.Enter(SyncRoot, ref taken);
+            return body(state);
+        }
+        finally
+        {
+            if (taken)
+                Monitor.Exit(SyncRoot);
+        }
+    }
+
+    /// <summary>
     ///     Judge whether the trial should be pruned based on the reported values.
     ///
     ///     Note that this method is not supposed to be called by library users. Instead,
@@ -96,6 +122,8 @@ internal static class PrunerHelpers
         // The base FilterStudy is the identity and reads no pruner state: no monitor needed (FiltersStudy's remarks).
         if (!pruner.FiltersStudy)
             return study;
-        return pruner.Locked(() => pruner.FilterStudy(study, trial));
+        // A static lambda over the arguments (2026-12-07 perf pass): a lambda capturing this method's parameters made the
+        // compiler allocate its closure at the method's entry, so the identity path above paid for it on every call too.
+        return pruner.Locked((pruner, study, trial), static s => s.pruner.FilterStudy(s.study, s.trial));
     }
 }

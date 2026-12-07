@@ -14,8 +14,36 @@ internal static class ConstrainedOptimization
     /// <summary>Return whether the given trials are created in constrained optimization.</summary>
     /// <param name="trials">Trial snapshots to inspect; their order is preserved unless the operation explicitly ranks them.</param>
     /// <returns>True when at least one trial contains constraint values.</returns>
+    /// <remarks>
+    ///     Python's <c>any(len(trial.constraints) &gt; 0 for trial in trials)</c>, in the same order and stopping at the same
+    ///     trial. A trial whose system attributes carry no constraint key (<see cref="MayHaveConstraints" />) is passed over
+    ///     without building its empty constraints dictionary: NSGA-II asks this of its whole parent population on every trial,
+    ///     which was a sixth of an unconstrained NSGA-II study's allocation (2026-12-07 perf pass).
+    /// </remarks>
     internal static bool IsConstrainedOptimization(IEnumerable<FrozenTrial> trials)
-        => trials.Any(trial => trial.Constraints.Count > 0);
+    {
+        foreach (FrozenTrial trial in trials)
+        {
+            if (MayHaveConstraints(trial) && trial.Constraints.Count > 0)
+                return true;
+        }
+        return false;
+    }
+
+    /// <summary>
+    ///     Whether <paramref name="trial" />'s <see cref="FrozenTrial.Constraints" /> can hold any entry: <c>false</c> only for
+    ///     a plain <see cref="FrozenTrial" /> whose system attributes carry no constraint key, whose constraints dictionary
+    ///     would be empty (<see cref="HasConstraints" />).
+    /// </summary>
+    /// <param name="trial">The trial to test.</param>
+    /// <returns><c>false</c> when the constraints are known to be empty without building them.</returns>
+    /// <remarks>
+    ///     Only the exact <see cref="FrozenTrial" /> type is short-cut: its <c>Constraints</c> reads exactly its system
+    ///     attributes, which a subclass's override need not. Building the empty dictionary has no other effect (its only
+    ///     warning needs two constraint keys), so skipping it changes nothing a caller observes.
+    /// </remarks>
+    internal static bool MayHaveConstraints(FrozenTrial trial)
+        => trial.GetType() != typeof(FrozenTrial) || HasConstraints(trial.SystemAttrs);
 
     /// <summary>Return feasible trials from given trials.</summary>
     /// <param name="trials">Trial snapshots to inspect; their order is preserved unless the operation explicitly ranks them.</param>
@@ -25,7 +53,8 @@ internal static class ConstrainedOptimization
         var feasibleTrials = new List<FrozenTrial>();
         foreach (var trial in trials)
         {
-            if (trial.Constraints.Values.All(x => x <= 0.0))
+            // A trial without constraints is feasible (all() of nothing), known without building its empty dictionary.
+            if (!MayHaveConstraints(trial) || trial.Constraints.Values.All(x => x <= 0.0))
                 feasibleTrials.Add(trial);
         }
         return feasibleTrials;

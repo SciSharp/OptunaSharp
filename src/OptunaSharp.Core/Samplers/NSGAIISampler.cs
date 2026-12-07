@@ -134,6 +134,12 @@ public class NSGAIISampler : BaseGASampler
     public override OrderedDict<string, BaseDistribution> InferRelativeSearchSpace(Study study, FrozenTrial trial)
     {
         var calculated = _searchSpace.Calculate(study);
+        // Calculate returns a sorted dictionary of its own on every call. When none of its distributions is a single value
+        // (the usual case) it already is the result, entry for entry, and is handed out instead of copied (2026-12-07 perf
+        // pass); nothing else holds it.
+        if (!HasSingleValueDistribution(calculated))
+            return calculated;
+
         // Sized for the whole calculated space: this runs on every trial, and growing the result from empty reallocated
         // it several times for a few dozen parameters (plan 14).
         var searchSpace = new OrderedDict<string, BaseDistribution>(calculated.Count);
@@ -146,6 +152,19 @@ public class NSGAIISampler : BaseGASampler
             searchSpace[name] = distribution;
         }
         return searchSpace;
+    }
+
+    /// <summary>Whether any distribution of <paramref name="searchSpace" /> is a single value, which relative sampling skips.</summary>
+    /// <param name="searchSpace">The calculated intersection search space.</param>
+    /// <returns><c>true</c> when the relative search space must be a filtered copy.</returns>
+    private static bool HasSingleValueDistribution(OrderedDict<string, BaseDistribution> searchSpace)
+    {
+        foreach (var (_, distribution) in searchSpace)
+        {
+            if (distribution.Single())
+                return true;
+        }
+        return false;
     }
 
     /// <inheritdoc />
@@ -168,8 +187,11 @@ public class NSGAIISampler : BaseGASampler
         // Two trials asked at once that draw the same parents and crossover mask, with no mutation, build one child;
         // generate again while a running trial holds it. Never redraws sequentially, so seeded runs match Optuna. When
         // every redraw is held (a population collapsed onto one point), the trial is sampled independently instead.
+        // The redraw's arguments travel as a value tuple to a static lambda (2026-12-07 perf pass): a lambda capturing this
+        // method's parameters allocated a closure at the method's entry on every trial, though a sequential run never redraws.
         return HandedOutChildren.Claim(study, trial, child,
-                   () => _childGenerationStrategy(study, searchSpace, parentPopulation))
+                   (strategy: _childGenerationStrategy, study, searchSpace, parentPopulation),
+                   static s => s.strategy(s.study, s.searchSpace, s.parentPopulation))
                ?? new OrderedDict<string, object?>();
     }
 

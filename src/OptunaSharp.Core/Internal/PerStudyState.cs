@@ -61,6 +61,29 @@ internal sealed class PerStudyState<TState> where TState : class
         states[study.StudyId] = state;
         return state;
     }
+
+    /// <summary>
+    ///     <see cref="Resolve(Study, Func{TState}, Func{TState, bool})" /> with the staleness test's argument passed in
+    ///     <paramref name="arg" />, so the test can be a <see langword="static" /> lambda: no closure or delegate per call
+    ///     (2026-12-07 perf pass: the GA samplers resolve their tracker several times per trial).
+    /// </summary>
+    /// <typeparam name="TArg">The test's argument, such as the study's current trial list.</typeparam>
+    /// <param name="study">The study whose state is requested; keyed by its storage object and study id.</param>
+    /// <param name="create">Builds an empty state. Called on first use and after a stale state is dropped.</param>
+    /// <param name="arg">What <paramref name="isCurrent" /> receives with the stored state.</param>
+    /// <param name="isCurrent">Whether a stored state still belongs to the study now stored under this id; see the other overload.</param>
+    /// <returns>The current state of the study; the caller may mutate it under its own lock.</returns>
+    /// <exception cref="System.Exception">A <paramref name="create" /> or <paramref name="isCurrent" /> callback fails; its exception propagates and nothing is stored.</exception>
+    internal TState Resolve<TArg>(Study study, Func<TState> create, TArg arg, Func<TState, TArg, bool> isCurrent)
+    {
+        Dictionary<int, TState> states = _byStorage.GetValue(study.Storage, static _ => new Dictionary<int, TState>());
+        if (states.TryGetValue(study.StudyId, out TState? state) && isCurrent(state, arg))
+            return state;
+
+        state = create();
+        states[study.StudyId] = state;
+        return state;
+    }
 }
 
 /// <summary>

@@ -292,13 +292,29 @@ internal static class MultiObjective
         if (values0.Count != directions.Count)
             throw new ValueError("The number of the values and the number of the objectives are mismatched.");
 
-        var normalized0 = values0.Select((v, i) => NormalizeValue(v, directions[i])).ToArray();
-        var normalized1 = values1.Select((v, i) => NormalizeValue(v, directions[i])).ToArray();
-
-        if (normalized0.SequenceEqual(normalized1))
+        // Python builds the two normalized lists, compares them, then takes all(v0 <= v1). The same tests run element by
+        // element on the normalized values, with no list, iterator or closure (2026-12-07 perf pass: NSGA-II's parent
+        // tournament calls this twice per trial). Equality is double.Equals, what SequenceEqual's default comparer used
+        // (NaN equals NaN, 0.0 equals -0.0), so the answer is the one the arrays gave.
+        int count = values0.Count;
+        bool equal = true;
+        for (int i = 0; i < count; i++)
+        {
+            if (!NormalizeValue(values0[i], directions[i]).Equals(NormalizeValue(values1[i], directions[i])))
+            {
+                equal = false;
+                break;
+            }
+        }
+        if (equal)
             return false;
 
-        return normalized0.Zip(normalized1, (v0, v1) => v0 <= v1).All(x => x);
+        for (int i = 0; i < count; i++)
+        {
+            if (!(NormalizeValue(values0[i], directions[i]) <= NormalizeValue(values1[i], directions[i])))
+                return false;
+        }
+        return true;
     }
 
     /// <summary>Python <c>_normalize_value</c>.</summary>
