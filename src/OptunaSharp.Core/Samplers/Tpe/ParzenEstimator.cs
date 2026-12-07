@@ -605,14 +605,83 @@ internal sealed class ParzenEstimator
         return indices;
     }
 
+    /// <summary>The method behind the default weights delegate, which <see cref="CallWeightsFunc" /> recognizes by it.</summary>
+    private static readonly System.Reflection.MethodInfo DefaultWeightsMethod =
+        ((Func<int, double[]>)TpeTrialSplit.DefaultWeights).Method;
+
+    /// <summary>
+    ///     A <see cref="TpeTrialSplit.DefaultWeights" /> result and its argument; immutable once published, so any thread
+    ///     may read an entry another thread wrote.
+    /// </summary>
+    private sealed class DefaultWeightsEntry
+    {
+        /// <summary>The argument the weights were computed for.</summary>
+        internal readonly int N;
+
+        /// <summary>The weights; never written after construction.</summary>
+        internal readonly double[] Weights;
+
+        /// <summary>Records one result.</summary>
+        /// <param name="n">The argument.</param>
+        /// <param name="weights">The weights computed for it.</param>
+        internal DefaultWeightsEntry(int n, double[] weights)
+        {
+            N = n;
+            Weights = weights;
+        }
+    }
+
+    /// <summary>
+    ///     The two most recent default-weight results (the below and above estimators of a trial ask for two sizes); a slot
+    ///     is replaced as a whole, so a race between threads can only cost a recomputation.
+    /// </summary>
+    private static readonly DefaultWeightsEntry?[] RecentDefaultWeights = new DefaultWeightsEntry?[2];
+
+    /// <summary>The slot the next new default-weight result replaces, alternating between the two.</summary>
+    private static int _nextDefaultWeightsSlot;
+
+    /// <summary>
+    ///     <see cref="TpeTrialSplit.DefaultWeights" />(<paramref name="n" />), from <see cref="RecentDefaultWeights" />
+    ///     when one of the two recent results is for <paramref name="n" />.
+    /// </summary>
+    /// <param name="n">The number of observations.</param>
+    /// <returns>The default weights for <paramref name="n" /> observations; the caller must not write the array.</returns>
+    private static double[] CachedDefaultWeights(int n)
+    {
+        for (int slot = 0; slot < RecentDefaultWeights.Length; slot++)
+        {
+            DefaultWeightsEntry? entry = System.Threading.Volatile.Read(ref RecentDefaultWeights[slot]);
+            if (entry is not null && entry.N == n)
+                return entry.Weights;
+        }
+        double[] weights = TpeTrialSplit.DefaultWeights(n);
+        // The replaced slot alternates, so the other recent size stays; the index needs no lock (a lost update only
+        // replaces the same slot twice).
+        int replace = _nextDefaultWeightsSlot;
+        _nextDefaultWeightsSlot = 1 - replace;
+        System.Threading.Volatile.Write(ref RecentDefaultWeights[replace], new DefaultWeightsEntry(n, weights));
+        return weights;
+    }
+
     /// <summary>Python <c>_ParzenEstimator._call_weights_func</c>.</summary>
     /// <param name="weightsFunc">Callback returning one nonnegative finite weight per observation.</param>
     /// <param name="n">Number of vector entries to produce.</param>
     /// <returns>Validated nonnegative finite weights aligned with observations.</returns>
     /// <exception cref="NumSharp.ValueError">Returned weights contain negative or non-finite values, or are all zero.</exception>
     /// <exception cref="System.Exception">The configured observation-weight callback fails; its exception propagates.</exception>
+    /// <remarks>
+    ///     <b>The default weights are reused (2026-12-07 perf pass).</b> <see cref="TpeTrialSplit.DefaultWeights" />
+    ///     depends on <paramref name="n" /> alone and never trips the guards below (every value is 1 or a positive
+    ///     linspace point), so its recent results are kept and handed out again without the three validation passes: an
+    ///     independent or multi-objective study builds two estimators per parameter per trial, nearly all with the sizes of
+    ///     the previous call. The array handed out is only read: the constructor copies it into the extended, normalized
+    ///     weights. Any other weights function is called and validated every time, as Optuna does.
+    /// </remarks>
     private static double[] CallWeightsFunc(Func<int, double[]> weightsFunc, int n)
     {
+        if (weightsFunc.Target is null && weightsFunc.Method == DefaultWeightsMethod)
+            return CachedDefaultWeights(n);
+
         var wFull = weightsFunc(n);
         var w = wFull.Length > n ? wFull[..n] : wFull;
 
