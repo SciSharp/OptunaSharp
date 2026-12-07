@@ -355,6 +355,42 @@ public class InMemoryStorage : BaseStorage
     /// <param name="paramValueInternal">Parameter value in the distribution's internal numeric representation.</param>
     public override void SetTrialParam(
         int trialId, string paramName, double paramValueInternal, BaseDistribution distribution)
+        => SetTrialParamCore(trialId, paramName, paramValueInternal, distribution, boxedExternal: null);
+
+    /// <summary>
+    ///     <see cref="SetTrialParam(int, string, double, BaseDistribution)" /> for a float or integer parameter whose external
+    ///     value the caller already holds boxed: <see cref="Trial" />'s suggestion path, which keeps that very box as the
+    ///     trial's own value (2026-12-07 perf pass: the record stored a second box of the same number, one per suggestion).
+    /// </summary>
+    /// <param name="trialId">Storage identifier of the trial; distinct from its per-study trial number.</param>
+    /// <param name="paramName">Parameter name used as the storage and distribution lookup key.</param>
+    /// <param name="paramValueInternal">Parameter value in the distribution's internal numeric representation.</param>
+    /// <param name="distribution">
+    ///     A distribution of exactly the <see cref="FloatDistribution" /> or <see cref="IntDistribution" /> type, whose
+    ///     <c>ToExternalRepr</c> boxes a double or a long.
+    /// </param>
+    /// <param name="boxedExternal">
+    ///     A box holding exactly what <c>distribution.ToExternalRepr(paramValueInternal)</c> would box (the same type and
+    ///     value), so the record holds an identical value; the caller checks this.
+    /// </param>
+    /// <exception cref="OptunaSharp.UpdateFinishedTrialError">The trial is already finished; nothing is written.</exception>
+    /// <exception cref="NumSharp.KeyError">No trial with this identifier exists; nothing is written.</exception>
+    /// <exception cref="NumSharp.ValueError">The distribution is incompatible with the study's earlier one for the name; nothing is written.</exception>
+    internal void SetTrialParam(
+        int trialId, string paramName, double paramValueInternal, BaseDistribution distribution, object boxedExternal)
+        => SetTrialParamCore(trialId, paramName, paramValueInternal, distribution, boxedExternal);
+
+    /// <summary>The body of both <c>SetTrialParam</c> forms: the same checks, sharing and copy-on-write for each.</summary>
+    /// <param name="trialId">Storage identifier of the trial; distinct from its per-study trial number.</param>
+    /// <param name="paramName">Parameter name used as the storage and distribution lookup key.</param>
+    /// <param name="paramValueInternal">Parameter value in the distribution's internal numeric representation.</param>
+    /// <param name="distribution">Distribution defining the parameter representation and allowed values.</param>
+    /// <param name="boxedExternal">The caller's box of the external value, or null to box it here through the distribution.</param>
+    /// <exception cref="OptunaSharp.UpdateFinishedTrialError">The trial is already finished; nothing is written.</exception>
+    /// <exception cref="NumSharp.KeyError">No trial with this identifier exists; nothing is written.</exception>
+    /// <exception cref="NumSharp.ValueError">The distribution is incompatible with the study's earlier one for the name; nothing is written.</exception>
+    private void SetTrialParamCore(
+        int trialId, string paramName, double paramValueInternal, BaseDistribution distribution, object? boxedExternal)
     {
         lock (_lock)
         {
@@ -385,7 +421,8 @@ public class InMemoryStorage : BaseStorage
             // Set param. In place while the storage alone holds the record; otherwise an own copy first, as Optuna's
             // copy-on-write does (WritableTrialUnlocked).
             trial = WritableTrialUnlocked(trialId);
-            trial.ParamsDict[name] = distribution.ToExternalRepr(paramValueInternal);
+            // The caller's box when it has one: the same double ToExternalRepr would box (see the internal overload).
+            trial.ParamsDict[name] = boxedExternal ?? distribution.ToExternalRepr(paramValueInternal);
             trial.DistributionsDict[name] = distribution;
         }
     }

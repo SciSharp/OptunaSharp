@@ -447,14 +447,19 @@ public class Trial : BaseTrial
         // One suggestion is one step: two threads suggesting the same name on this trial must not both sample it.
         using (MonitorGate.Scope(_syncRoot))
         {
-            var trial = GetLatestTrial();
+            // Python builds `trial = self._get_latest_trial()` here, a shallow view of the cached trial. Only the sampler's
+            // independent call and the pruner's study filter below can see that view; every other branch reads its
+            // dictionaries, which are the cached trial's own (a shallow copy shares them), so those reads go to the cached
+            // trial and the view is built only where it is passed on (2026-12-07 perf pass: one FrozenTrial per suggestion
+            // was a quarter of a random-sampled study's allocation). Nothing else in between changes the cached trial.
+            var cached = _cachedFrozenTrial;
 
             object? paramValue;
-            if (trial.DistributionsDict.ContainsKey(name))
+            if (cached.DistributionsDict.ContainsKey(name))
             {
                 // No need to sample if already suggested.
-                Distribution.CheckDistributionCompatibility(trial.DistributionsDict[name], distribution);
-                paramValue = trial.ParamsDict[name];
+                Distribution.CheckDistributionCompatibility(cached.DistributionsDict[name], distribution);
+                paramValue = cached.ParamsDict[name];
             }
             else
             {
@@ -474,11 +479,27 @@ public class Trial : BaseTrial
                 }
                 else
                 {
-                    var study = PrunerHelpers.FilterStudy(Study, trial);
                     // Concurrent trials share this sampler and its random generator (see BaseSampler.SyncRoot),
                     // unless each worker has its own (SamplerConcurrency.PerWorker). The arguments travel as a value tuple
                     // to a static lambda: no closure or delegate per suggestion.
                     var sampler = CurrentSampler;
+                    Study study;
+                    FrozenTrial trial;
+                    if (sampler.GetType() == typeof(RandomSampler) && !Study.Pruner.FiltersStudy)
+                    {
+                        // RandomSampler's own SampleIndependent reads neither its study nor its trial (it draws from the
+                        // distribution alone; RandomSamplerDoesNotReadItsTrialTests pins it), and a pruner that does not
+                        // filter makes FilterStudy return Study itself without reading the trial. So the view would be
+                        // built and never read: the cached trial is passed in its place. The exact type is required, since
+                        // a subclass may override SampleIndependent and read the trial.
+                        study = Study;
+                        trial = cached;
+                    }
+                    else
+                    {
+                        trial = GetLatestTrial();
+                        study = PrunerHelpers.FilterStudy(Study, trial);
+                    }
                     paramValue = sampler.Locked(
                         (sampler, study, trial, name, distribution),
                         static s => s.sampler.SampleIndependent(s.study, s.trial, s.name, s.distribution));
@@ -486,7 +507,28 @@ public class Trial : BaseTrial
 
                 // `paramValue` is validated here (invalid value like NaN raises ValueError).
                 double paramValueInInternalRepr = distribution.ToInternalRepr(paramValue);
-                storage.SetTrialParam(trialId, name, paramValueInInternalRepr, distribution);
+                if (storage.GetType() == typeof(InMemoryStorage)
+                    && ((paramValue is double && distribution.GetType() == typeof(FloatDistribution))
+                        || (paramValue is long l && distribution.GetType() == typeof(IntDistribution)
+                            && (long)paramValueInInternalRepr == l)))
+                {
+                    // The storage would box the external value again, and this box already holds exactly it
+                    // (2026-12-07 perf pass: one box per suggestion was a tenth of a random-sampled study's allocation),
+                    // so the storage keeps this box, which the trial keeps too:
+                    // - a boxed double under exactly FloatDistribution: its internal value is that double (PyFloat's
+                    //   identity case) and the base ToExternalRepr, which the exact type does not override, boxes it back;
+                    // - a boxed long under exactly IntDistribution whose internal double converts back to the same long:
+                    //   IntDistribution.ToExternalRepr is that very conversion. A long the double cannot hold exactly
+                    //   (beyond 2^53) converts to another value and takes the general path, as before.
+                    // The exact storage type is required, since a subclass may override SetTrialParam and must see the
+                    // call it overrides.
+                    ((InMemoryStorage)storage).SetTrialParam(
+                        trialId, name, paramValueInInternalRepr, distribution, paramValue);
+                }
+                else
+                {
+                    storage.SetTrialParam(trialId, name, paramValueInInternalRepr, distribution);
+                }
 
                 object? externalValue = paramValue is CategoricalChoice choice ? choice.Value : paramValue;
                 _cachedFrozenTrial.DistributionsDict[name] = distribution;
