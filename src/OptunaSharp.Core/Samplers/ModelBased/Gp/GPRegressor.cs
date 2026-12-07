@@ -243,36 +243,110 @@ internal sealed class GPRegressor
     /// <param name="x">Normalized input coordinates in search-space order; rectangular matrices contain one point per row.</param>
     /// <returns>The posterior mean and marginal variance at each query row.</returns>
     /// <exception cref="System.InvalidOperationException">The training covariance has not been prepared by CacheMatrix.</exception>
+    /// <remarks>
+    ///     <para>
+    ///         Computed <see cref="PosteriorRowBlock" /> query rows at a time (2026-12-07 perf pass): the acquisition
+    ///         optimizer asks for 2,048 candidates at once, and the whole cross-kernel matrix and its solve were two
+    ///         B × N_all large-object-heap matrices per trial (1.6 MB each at 100 points), most of a GP study's allocation
+    ///         and of its full collections. A row's mean, solve and variance read only that row, with the same operations
+    ///         in the same order as before (<see cref="LinAlg.CholeskySolveRightBlock" />), so every value keeps its bits.
+    ///     </para>
+    /// </remarks>
     internal (double[] Mean, double[] Var) Posterior(double[,] x)
     {
         if (_covYYChol is null)
             throw new InvalidOperationException("Call CacheMatrix before Posterior.");
 
         int b = x.GetLength(0);
-        double[,] covFxFX = Kernel(x, _xAll);   // (B, N_all)
-
         var mean = new double[b];
-        for (int i = 0; i < b; i++)
-        {
-            double s = 0.0;
-            for (int j = 0; j < _nAll; j++)
-                s += covFxFX[i, j] * _covYYInvY[j];
-            mean[i] = s;
-        }
-
-        // V = cov_fx_fX @ C⁻¹ = solve( X (L Lᵀ) = cov_fx_fX ) via two right-side triangular solves (X Lᵀ = cov_fx_fX,
-        // then X L = that), fused on one block (plan 15).
-        double[,] v = LinAlg.CholeskySolve(_covYYChol, covFxFX, left: false);
-
         var variance = new double[b];
-        for (int i = 0; i < b; i++)
+        if (b == 0)
+            return (mean, variance);
+
+        int nAll = _nAll;
+        int blockRows = Math.Min(b, PosteriorRowBlock);
+        double[] w = InverseSquaredLengthscales;
+        double scale = KernelScale;
+        // Pooled, and sized for one slice of rows: cov_fx_fX's rows, row-major, and the solve's transposed block.
+        double[] kernelBuffer = System.Buffers.ArrayPool<double>.Shared.Rent(Math.Max(blockRows * nAll, 1));
+        double[] solveBuffer = System.Buffers.ArrayPool<double>.Shared.Rent(Math.Max(blockRows * nAll, 1));
+        try
         {
-            double s = 0.0;
-            for (int j = 0; j < _nAll; j++)
-                s += covFxFX[i, j] * v[i, j];
-            variance[i] = Math.Max(0.0, KernelScale - s);
+            for (int start = 0; start < b; start += blockRows)
+            {
+                int rows = Math.Min(blockRows, b - start);
+                Span<double> k = kernelBuffer.AsSpan(0, rows * nAll);
+                KernelRows(x, start, rows, _xAll, nAll, w, scale, k);   // cov_fx_fX[start .. start + rows)
+
+                for (int r = 0; r < rows; r++)
+                {
+                    double s = 0.0;
+                    for (int j = 0; j < nAll; j++)
+                        s += k[r * nAll + j] * _covYYInvY[j];
+                    mean[start + r] = s;
+                }
+
+                // V = cov_fx_fX @ C⁻¹ = solve( X (L Lᵀ) = cov_fx_fX ) via two right-side triangular solves (X Lᵀ =
+                // cov_fx_fX, then X L = that), fused on one block (plan 15); the block holds V transposed.
+                Span<double> v = solveBuffer.AsSpan(0, nAll * rows);
+                LinAlg.CholeskySolveRightBlock(_covYYChol, k, rows, nAll, v);
+
+                for (int r = 0; r < rows; r++)
+                {
+                    double s = 0.0;
+                    for (int j = 0; j < nAll; j++)
+                        s += k[r * nAll + j] * v[j * rows + r];
+                    variance[start + r] = Math.Max(0.0, KernelScale - s);
+                }
+            }
+        }
+        finally
+        {
+            System.Buffers.ArrayPool<double>.Shared.Return(kernelBuffer);
+            System.Buffers.ArrayPool<double>.Shared.Return(solveBuffer);
         }
         return (mean, variance);
+    }
+
+    /// <summary>
+    ///     How many query rows <see cref="Posterior" /> computes at a time: large enough for the triangular sweeps' vector
+    ///     path to run whole vectors, small enough that a slice's two buffers stay out of the large object heap for a few
+    ///     hundred training points.
+    /// </summary>
+    private const int PosteriorRowBlock = 64;
+
+    /// <summary>
+    ///     Rows <paramref name="start" /> .. <paramref name="start" /> + <paramref name="rows" /> of
+    ///     <see cref="Kernel(double[,], double[,])" />'s <c>K[b, j]</c>, written row-major into <paramref name="k" />: the same
+    ///     sums in the same order, the same scale and Matérn 5/2 value.
+    /// </summary>
+    /// <param name="x1">The query rows (B × dim).</param>
+    /// <param name="start">The first query row.</param>
+    /// <param name="rows">How many query rows.</param>
+    /// <param name="x2">The training rows (N × dim).</param>
+    /// <param name="nn">How many training rows to read (N).</param>
+    /// <param name="w">The inverse squared length scales, read once by the caller.</param>
+    /// <param name="scale">The kernel scale, read once by the caller.</param>
+    /// <param name="k">At least rows × nn values; receives the kernel values.</param>
+    private void KernelRows(double[,] x1, int start, int rows, double[,] x2, int nn, double[] w, double scale, Span<double> k)
+    {
+        for (int r = 0; r < rows; r++)
+        {
+            int i = start + r;
+            for (int j = 0; j < nn; j++)
+            {
+                double acc = 0.0;
+                for (int d = 0; d < _nParams; d++)
+                {
+                    double diff = x1[i, d] - x2[j, d];
+                    double sq = diff * diff;
+                    if (_isCategorical[d])
+                        sq = sq > 0.0 ? 1.0 : 0.0;
+                    acc += sq * w[d];
+                }
+                k[r * nn + j] = scale * Matern52(acc).Value;
+            }
+        }
     }
 
     /// <summary>
@@ -463,7 +537,8 @@ internal sealed class GPRegressor
                 c[i, j] = s * value + (i == j ? nv : 0.0);
             }
 
-        double[,] l = LinAlg.Cholesky(c);
+        // The factor and C⁻¹ below land in the scratch too (2026-12-07 perf pass): both are read only within this call.
+        double[,] l = LinAlg.Cholesky(c, _fitScratch.L);
         double logdetPart = 0.0;
         for (int i = 0; i < _n; i++)
             logdetPart -= Math.Log(l[i, i]);
@@ -479,7 +554,7 @@ internal sealed class GPRegressor
         // The identity is built once per regressor; the solve only reads it. C⁻¹ = L⁻ᵀL⁻¹ is the solve with L, then Lᵀ,
         // of the identity, the two triangular solves this used to spell out, fused on one block (plan 15).
         double[,] identity = _fitScratch.Identity;
-        double[,] cInv = LinAlg.CholeskySolve(l, identity, left: true);        // L⁻ᵀL⁻¹ = C⁻¹
+        double[,] cInv = LinAlg.CholeskySolve(l, identity, left: true, _fitScratch.CInv);   // L⁻ᵀL⁻¹ = C⁻¹
         double[] alpha = LinAlg.Dot(cInv, _yTrain);
 
         // ∂MLL/∂ν = ½(α·α - tr(C⁻¹))
@@ -581,6 +656,12 @@ internal sealed class GPRegressor
         /// <summary>P ⊙ D[:, :, d] for one dimension d at a time, flattened row-major for the pairwise sum.</summary>
         internal readonly double[] Pd;
 
+        /// <summary>The Cholesky factor L of C (2026-12-07 perf pass); every element is overwritten by each factorization.</summary>
+        internal readonly double[,] L;
+
+        /// <summary>C⁻¹ = L⁻ᵀL⁻¹ (2026-12-07 perf pass); every element is overwritten by each solve.</summary>
+        internal readonly double[,] CInv;
+
         /// <summary>Allocates the buffers for <paramref name="n" /> training points.</summary>
         /// <param name="n">The number of training points.</param>
         internal FitScratch(int n)
@@ -596,6 +677,8 @@ internal sealed class GPRegressor
             GK0 = new double[n * n];
             P = new double[n, n];
             Pd = new double[n * n];
+            L = new double[n, n];
+            CInv = new double[n, n];
         }
     }
 

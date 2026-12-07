@@ -176,6 +176,27 @@ internal static class LinAlg
     }
 
     /// <summary>
+    ///     <see cref="Cholesky(double[,])" /> into a caller's n × n buffer: the same LAPACK factorization, its factor copied
+    ///     into <paramref name="destination" /> instead of a new matrix (2026-12-07 perf pass: the GP fit factors an n × n
+    ///     covariance on every loss evaluation, and a 100-point fit allocated one 80 KB factor per evaluation).
+    /// </summary>
+    /// <param name="a">The square symmetric positive-definite matrix to factor; not written.</param>
+    /// <param name="destination">An n × n buffer, distinct from <paramref name="a" />, that receives L; every element is overwritten.</param>
+    /// <returns><paramref name="destination" />, holding the lower-triangular factor L with A = L * transpose(L).</returns>
+    /// <exception cref="NumSharp.LinAlgError">The matrix is not numerically positive definite; <paramref name="destination" /> is not written.</exception>
+    /// <exception cref="ArgumentException"><paramref name="destination" /> is not n × n.</exception>
+    internal static double[,] Cholesky(double[,] a, double[,] destination)
+    {
+        int n = a.GetLength(0);
+        if (destination.GetLength(0) != n || destination.GetLength(1) != n)
+            throw new ArgumentException("The destination must be n x n.", nameof(destination));
+        using NDArray na = np.array(a, copy: false);
+        using NDArray factor = np.linalg.cholesky(na);
+        To2DInto(factor, destination, n, n);
+        return destination;
+    }
+
+    /// <summary>
     ///     Eigenvalues (ascending) and orthonormal eigenvectors (as columns) of a real symmetric
     ///     <paramref name="a" /> — <c>np.linalg.eigh</c> (LAPACK <c>syevd</c>, <c>UPLO='L'</c>), so
     ///     <c>a = V · diag(w) · Vᵀ</c>. Byte-identical to NumPy, signs included.
@@ -361,11 +382,32 @@ internal static class LinAlg
     ///     </para>
     /// </remarks>
     internal static double[,] CholeskySolve(double[,] l, double[,] b, bool left)
+        => CholeskySolve(l, b, left, new double[b.GetLength(0), b.GetLength(1)]);
+
+    /// <summary>
+    ///     <see cref="CholeskySolve(double[,], double[,], bool)" /> into a caller's buffer of <paramref name="b" />'s shape
+    ///     (2026-12-07 perf pass: the GP fit solves for C⁻¹ on every loss evaluation). The same sweeps on the same block,
+    ///     so the same values; only where they land differs.
+    /// </summary>
+    /// <param name="l">The lower-triangular Cholesky factor L; its upper triangle is not read.</param>
+    /// <param name="b">The right-hand sides: n × k on the left, k × n on the right; not written.</param>
+    /// <param name="left">True for <c>C⁻¹ B</c>, false for <c>B C⁻¹</c>.</param>
+    /// <param name="result">
+    ///     A matrix of <paramref name="b" />'s shape, distinct from <paramref name="b" />, that receives the solution. Rows
+    ///     (left) or columns (right) past n, which the solve does not write, are cleared, as a new matrix holds 0 there.
+    /// </param>
+    /// <returns><paramref name="result" />.</returns>
+    /// <exception cref="IndexOutOfRangeException"><paramref name="b" />'s solved dimension is smaller than <paramref name="l" />'s.</exception>
+    /// <exception cref="ArgumentException"><paramref name="result" /> does not have <paramref name="b" />'s shape.</exception>
+    internal static double[,] CholeskySolve(double[,] l, double[,] b, bool left, double[,] result)
     {
         int rows = b.GetLength(0);
         int cols = b.GetLength(1);
         int n = l.GetLength(0);
-        var result = new double[rows, cols];
+        if (result.GetLength(0) != rows || result.GetLength(1) != cols)
+            throw new ArgumentException("The result must have the right-hand sides' shape.", nameof(result));
+        if ((left ? rows : cols) > n)
+            Array.Clear(result);   // the elements past n are never written below; a new matrix has 0 there
         // The block holds one right-hand side per column: b's columns on the left, b's rows (b transposed) on the right.
         int width = left ? cols : rows;
         double[] blockBuffer = System.Buffers.ArrayPool<double>.Shared.Rent(Math.Max(n * width, 1));
@@ -406,6 +448,34 @@ internal static class LinAlg
             System.Buffers.ArrayPool<double>.Shared.Return(blockBuffer);
         }
         return result;
+    }
+
+    /// <summary>
+    ///     The right-side solve <c>V = B C⁻¹</c> of <see cref="CholeskySolve(double[,], double[,], bool)" /> for
+    ///     <paramref name="rows" /> right-hand sides held row-major in a span, left in the transposed block: on return
+    ///     <c>block[j * rows + r]</c> is <c>V[r, j]</c>. For a caller that solves a long list of rows a slice at a time
+    ///     (the GP posterior over 2,048 candidates) without materializing B or V.
+    /// </summary>
+    /// <param name="l">The lower-triangular Cholesky factor L of C (n × n); its upper triangle is not read.</param>
+    /// <param name="bRows">The right-hand sides, <paramref name="rows" /> rows of <paramref name="n" /> values, row-major; not written.</param>
+    /// <param name="rows">The number of right-hand sides.</param>
+    /// <param name="n">The number of unknowns, l's order.</param>
+    /// <param name="block">At least n × rows values; receives the solution transposed.</param>
+    /// <exception cref="IndexOutOfRangeException">A span is shorter than its stated size, or l is smaller than n × n.</exception>
+    /// <remarks>
+    ///     The same two sweeps the whole-matrix solve runs on its transposed block. Every right-hand side is one column of
+    ///     the block, and a sweep updates a column from that column alone with the same operations whatever the block's
+    ///     width (<see cref="SweepTriangular" />), so solving rows in slices gives each row the bits the whole-matrix solve
+    ///     gives it.
+    /// </remarks>
+    internal static void CholeskySolveRightBlock(double[,] l, ReadOnlySpan<double> bRows, int rows, int n, Span<double> block)
+    {
+        for (int r = 0; r < rows; r++)
+            for (int j = 0; j < n; j++)
+                block[j * rows + r] = bRows[r * n + j];
+        Span<double> y = block.Slice(0, n * rows);
+        SweepTriangular(l, upper: false, transpose: false, y, n, rows);   // L, forward
+        SweepTriangular(l, upper: false, transpose: true, y, n, rows);    // Lᵀ, backward
     }
 
     /// <summary>
@@ -571,9 +641,23 @@ internal static class LinAlg
     private static double[,] To2D(NDArray nd, int rows, int cols)
     {
         var result = new double[rows, cols];
+        To2DInto(nd, result, rows, cols);
+        return result;
+    }
+
+    /// <summary>
+    ///     <see cref="To2D" />'s copy into an existing <c>double[rows, cols]</c> (the caller's scratch matrix): the same two
+    ///     paths, so the same values.
+    /// </summary>
+    /// <param name="nd">The NumSharp array whose row-major values are copied.</param>
+    /// <param name="result">The rows × cols matrix that receives them; every element is overwritten.</param>
+    /// <param name="rows">The number of matrix rows.</param>
+    /// <param name="cols">The number of matrix columns.</param>
+    private static void To2DInto(NDArray nd, double[,] result, int rows, int cols)
+    {
         int count = rows * cols;
         if (count == 0)
-            return result;
+            return;
         if (nd.typecode == NPTypeCode.Double && nd.Shape.IsContiguous && nd.Shape.Offset == 0 && nd.size == count)
         {
             // The matrix's elements are one row-major block of doubles; the NDArray's buffer holds the same order.
@@ -582,13 +666,12 @@ internal static class LinAlg
                     ref System.Runtime.InteropServices.MemoryMarshal.GetArrayDataReference(result)),
                 count);
             nd.Unsafe.Storage.AsSpan<double>().Slice(0, count).CopyTo(destination);
-            return result;
+            return;
         }
 
         double[] flat = nd.ToArray<double>();
         for (int i = 0; i < rows; i++)
             for (int j = 0; j < cols; j++)
                 result[i, j] = flat[i * cols + j];
-        return result;
     }
 }
