@@ -414,7 +414,11 @@ public class InMemoryStorage : BaseStorage
     {
         var trial = GetTrialUnlocked(trialId);
         if (trial.StorageExclusive)
+        {
+            // Written in place: counted, so a trial that read this object before can tell it changed (StorageWriteVersion).
+            trial.StorageWriteVersion++;
             return trial;
+        }
 
         var own = trial.ShallowCopy();
         // Each copy keeps the record's reserved room (CreateRunningTrial), so a trial copied after its first suggestion
@@ -437,6 +441,31 @@ public class InMemoryStorage : BaseStorage
     {
         StudyInfo study = _studies[studyId];
         return study.Schemas ??= new ParamSchemaCache();
+    }
+
+    /// <summary>
+    ///     The record of a trial whose <see cref="Trial" /> object is being created, with a private copy of it made by
+    ///     <paramref name="copy" />, both under the lock and without handing the record out (2026-12-07 perf pass).
+    /// </summary>
+    /// <param name="trialId">The trial's storage identifier.</param>
+    /// <param name="copy">Makes the trial's private copy; runs under the lock, so no write can change the record meanwhile.</param>
+    /// <returns>The stored record itself, the private copy, and the record's <see cref="FrozenTrial.StorageWriteVersion" /> as read.</returns>
+    /// <exception cref="NumSharp.KeyError">The identifier does not exist.</exception>
+    /// <remarks>
+    ///     <see cref="GetTrial" /> hands the record out, so the trial's first suggestion copied the whole record (the "one
+    ///     copy per trial" of the S4 tests): a quarter of a random-sampled trial's allocation. The trial needs the record
+    ///     only to copy it (done here, under the lock) and as an identity for its thread-cache mirror, which reads
+    ///     <see cref="FrozenTrial.StorageWriteVersion" /> to see whether the object has been written in place since. So the
+    ///     record stays exclusive, and writes nobody reads between keep going in place.
+    /// </remarks>
+    internal (FrozenTrial Stored, FrozenTrial Copy, int WriteVersion) ReadForNewTrialObject(
+        int trialId, Func<FrozenTrial, FrozenTrial> copy)
+    {
+        lock (_lock)
+        {
+            FrozenTrial stored = GetTrialUnlocked(trialId);
+            return (stored, copy(stored), stored.StorageWriteVersion);
+        }
     }
 
     /// <summary>
@@ -758,16 +787,36 @@ public class InMemoryStorage : BaseStorage
         lock (_lock)
         {
             CheckStudyId(studyId);
-            List<FrozenTrial> trials = _studies[studyId].Trials;
-            // An unfinished record may be written in place while the storage alone holds it (WritableTrialUnlocked),
-            // so the view reads one under the lock and hands it out; finished records stay lock-free.
-            return new TrialsPrefixView(trials, trials.Count, index =>
+            StudyInfo study = _studies[studyId];
+            List<FrozenTrial> trials = study.Trials;
+            // One view per study and trial count, reused until a trial is added (2026-12-07 perf pass): samplers ask for
+            // the view several times per trial, and each call built a view, a closure and a delegate. A view is immutable
+            // and reads its list live, so a reused one reads exactly what a new one with the same count would.
+            TrialsPrefixView? view = study.PrefixView;
+            if (view is null || view.Count != trials.Count)
             {
-                lock (_lock)
-                    return HandOut(trials[index]);
-            });
+                // An unfinished record may be written in place while the storage alone holds it (WritableTrialUnlocked),
+                // so the view reads one under the lock and hands it out; finished records stay lock-free. The reader is
+                // made once per study: the list it reads is the study's own, for the study's whole life.
+                study.UnfinishedReader ??= UnfinishedReader(trials);
+                view = new TrialsPrefixView(trials, trials.Count, study.UnfinishedReader);
+                study.PrefixView = view;
+            }
+            return view;
         }
     }
+
+    /// <summary>
+    ///     The reader <see cref="GetTrialsPrefixView" />'s views use for unfinished trials: the record at a position, read
+    ///     under the storage's lock and handed out (marked as held, so the next write copies it first).
+    /// </summary>
+    /// <param name="trials">The study's own trial list.</param>
+    /// <returns>A delegate over that list; built in its own method, so the caller's scope captures nothing per call.</returns>
+    private Func<int, FrozenTrial> UnfinishedReader(List<FrozenTrial> trials) => index =>
+    {
+        lock (_lock)
+            return HandOut(trials[index]);
+    };
 
     /// <inheritdoc />
     /// <remarks>
@@ -887,5 +936,14 @@ public class InMemoryStorage : BaseStorage
         ///     that finishes in a storage built with <c>compactFinishedTrials: true</c>, so other storages never hold one.
         /// </summary>
         internal ParamSchemaCache? Schemas { get; set; }
+
+        /// <summary>
+        ///     The latest view <c>GetTrialsPrefixView</c> handed out, reused while the study holds as many trials as it
+        ///     covers (2026-12-07 perf pass). Read and written under the storage's lock.
+        /// </summary>
+        internal TrialsPrefixView? PrefixView { get; set; }
+
+        /// <summary>The study's reader of unfinished records for its views, made on the first view. Under the storage's lock.</summary>
+        internal Func<int, FrozenTrial>? UnfinishedReader { get; set; }
     }
 }

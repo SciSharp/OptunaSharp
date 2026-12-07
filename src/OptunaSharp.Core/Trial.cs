@@ -92,6 +92,12 @@ public class Trial : BaseTrial
     // to mutate in place); false while it is still the shared storage object, which must never be mutated.
     private bool _cacheAliasIsOwnCopy;
 
+    // _cacheAlias's FrozenTrial.StorageWriteVersion when this trial read it (2026-12-07 perf pass). The in-memory storage
+    // no longer hands the record out to this trial, so it may write that very object in place; an object whose count has
+    // moved since is, in Python's copy-on-write terms, a newer record than the one this trial was created from, and a cache
+    // that holds it must not be mirrored into (Python's cache could never hold this trial's object then).
+    private int _cacheAliasWriteVersion;
+
     // GetLatestTrial's lazy system-attribute loader, created on first use and shared by every view of this trial.
     private Func<OrderedDict<string, object?>>? _systemAttrsLoader;
 
@@ -113,8 +119,22 @@ public class Trial : BaseTrial
 
         Storage = study.Storage;
 
-        FrozenTrial stored = Storage.GetTrial(TrialId);
-        _cachedFrozenTrial = DetachedCopy(stored);
+        FrozenTrial stored;
+        if (Storage.GetType() == typeof(InMemoryStorage))
+        {
+            // Read and copied under the storage's lock, without handing the record out: the storage keeps writing it in
+            // place, so this trial's first suggestion no longer copies the whole record (2026-12-07 perf pass). The write
+            // count read with it lets MirrorIntoThreadCache tell this object from the same object written in place since.
+            // Only the exact type: a subclass may override GetTrial.
+            (stored, _cachedFrozenTrial, _cacheAliasWriteVersion) =
+                ((InMemoryStorage)Storage).ReadForNewTrialObject(TrialId, DetachedCopy);
+        }
+        else
+        {
+            stored = Storage.GetTrial(TrialId);
+            _cachedFrozenTrial = DetachedCopy(stored);
+            _cacheAliasWriteVersion = stored.StorageWriteVersion;
+        }
         _cacheAlias = stored;
         _workerSampler = study.ThreadLocal.SamplerOverride;
         var filteredStudy = PrunerHelpers.FilterStudy(Study, _cachedFrozenTrial);
@@ -122,7 +142,10 @@ public class Trial : BaseTrial
         // Sampler monitors are entered through the sampler's EnterMonitor, so a Python-bridged sampler can release the
         // GIL while it waits: an objective that holds Py.GIL() must never block on the monitor (P3-1).
         var sampler = CurrentSampler;
-        sampler.Locked(() => sampler.BeforeTrial(filteredStudy, _cachedFrozenTrial));
+        // The arguments travel as a value tuple to a static lambda (2026-12-07 perf pass): the capturing lambda allocated a
+        // closure and a delegate for every trial. Same monitor, same call.
+        sampler.Locked((sampler, filteredStudy, trial: _cachedFrozenTrial),
+            static s => s.sampler.BeforeTrial(s.filteredStudy, s.trial));
 
         // NOTE(not522): Evaluate it lazily to get as latest search as possible.
         _relativeSearchSpace = null;
@@ -148,10 +171,14 @@ public class Trial : BaseTrial
                     // Inference and sampling form one sampler call, as in Python: a concurrent trial must not
                     // change the sampler's state between the two.
                     var sampler = CurrentSampler;
-                    sampler.Locked(() =>
+                    // A static lambda over a value tuple that carries the trial itself, so both fields are still written in
+                    // this order inside the monitor (a SampleRelative that throws leaves the search space set, as before),
+                    // without a closure and a delegate per trial (2026-12-07 perf pass).
+                    sampler.Locked((self: this, sampler, study), static s =>
                     {
-                        _relativeSearchSpace = sampler.InferRelativeSearchSpace(study, _cachedFrozenTrial);
-                        _relativeParams = sampler.SampleRelative(study, _cachedFrozenTrial, _relativeSearchSpace);
+                        s.self._relativeSearchSpace = s.sampler.InferRelativeSearchSpace(s.study, s.self._cachedFrozenTrial);
+                        s.self._relativeParams = s.sampler.SampleRelative(
+                            s.study, s.self._cachedFrozenTrial, s.self._relativeSearchSpace);
                     });
                 }
                 return _relativeParams;
@@ -698,6 +725,11 @@ public class Trial : BaseTrial
         var cache = Study.ThreadLocal.CachedAllTrials;
         int number = _cachedFrozenTrial.Number;
         if (cache is null || number < 0 || number >= cache.Count || !ReferenceEquals(cache[number], _cacheAlias))
+            return;
+        // The storage's own object, written in place since this trial read it: a newer record (see _cacheAliasWriteVersion).
+        // A cache that took it before any such write (the object was handed out to it, so it was copied before the write
+        // instead) still matches, as before. The trial's own private copy is never compared.
+        if (!_cacheAliasIsOwnCopy && _cacheAlias.StorageWriteVersion != _cacheAliasWriteVersion)
             return;
 
         if (_cacheAliasIsOwnCopy)

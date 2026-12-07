@@ -306,8 +306,10 @@ public class InMemoryStorageInPlaceWritesTests
     }
 
     /// <summary>
-    ///     A study driven through ask/suggest/tell costs about one copy per trial instead of one per write: the trial's
-    ///     own read when it starts is the only hand-out between its suggestions.
+    ///     A study driven through ask/suggest/tell costs at most one copy per trial instead of one per write. The trial's
+    ///     own read when it starts was the only hand-out between its suggestions; since 2026-12-07 that read copies the
+    ///     record under the storage's lock without handing it out (<c>InMemoryStorage.ReadForNewTrialObject</c>), so a
+    ///     sampler that reads nothing leaves every write in place.
     /// </summary>
     [TestMethod]
     public void AnAskTellLoop_CopiesAboutOncePerTrial_NotOncePerWrite()
@@ -325,8 +327,10 @@ public class InMemoryStorageInPlaceWritesTests
             study.Tell(trial, sum * sum);
         }
 
-        // Optuna copies per write: 25 x 13. One copy per trial is the trial's own read at Ask.
+        // Optuna copies per write: 25 x 13. The trial's own read at Ask copied once per trial until 2026-12-07; it now
+        // hands nothing out, and the random sampler reads no record, so no write has to copy.
         storage.WriteCopyCount.Should().BeLessThanOrEqualTo(trials);
+        storage.WriteCopyCount.Should().Be(0, "nothing hands a running record out between its writes");
         study.Trials.Should().HaveCount(trials);
         study.Trials.Should().OnlyContain(t => t.Params.Count == parameters && t.UserAttrs.ContainsKey("sum"));
     }
