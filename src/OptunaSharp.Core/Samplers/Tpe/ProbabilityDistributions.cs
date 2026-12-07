@@ -483,9 +483,8 @@ internal sealed class MixtureOfProductDistribution
     ///         another order changes no element.
     ///     </para>
     ///     <para>
-    ///         <see cref="AddContinuousSums" /> then stores every per-dimension term as NumPy's
-    ///         <c>(n_samples, n_kernels, n_cont)</c> array and sums it over the dimensions with NumSharp's
-    ///         <c>np.sum(axis=-1)</c>, NumPy's pairwise order (QA-84, see there).
+    ///         <see cref="AddContinuousSums" /> then sums every candidate's per-dimension terms under every kernel in
+    ///         NumPy's pairwise <c>np.sum(axis=-1)</c> order, in registers (QA-84, see there).
     ///     </para>
     /// </remarks>
     private void AddContinuousLogPdf(
@@ -552,9 +551,9 @@ internal sealed class MixtureOfProductDistribution
 
     /// <summary>
     ///     Adds each candidate's continuous log density under each kernel to <paramref name="weightedLogPdf" />, as Optuna's
-    ///     <c>weighted_log_pdf += _truncnorm.logpdf(x_cont[:, None, :], a, b, loc=mu, scale=sigma).sum(axis=-1)</c>: every
-    ///     per-dimension term (<see cref="ContinuousLogPdfTerms" />) is stored as NumPy's C-contiguous
-    ///     <c>(n_samples, n_kernels, n_cont)</c> array, and NumSharp's <c>np.sum(axis=-1)</c> sums each row of terms.
+    ///     <c>weighted_log_pdf += _truncnorm.logpdf(x_cont[:, None, :], a, b, loc=mu, scale=sigma).sum(axis=-1)</c>: each
+    ///     (candidate, kernel) row of per-dimension terms (the terms <see cref="ContinuousLogPdfTerms" /> lays out as NumPy's
+    ///     array) is summed in NumPy's own order, in registers, without materializing the term array.
     /// </summary>
     /// <param name="xCont">
     ///     The candidates' continuous coordinates, log-transformed already for the log kinds, one row of
@@ -579,28 +578,29 @@ internal sealed class MixtureOfProductDistribution
     ///     A grid, <paramref name="xCont" /> or <paramref name="weightedLogPdf" /> is shorter than the sizes imply; nothing
     ///     is read or written then.
     /// </exception>
-    /// <exception cref="OverflowException">
-    ///     n_samples × n_kernels × n_cont exceeds the largest array (NumPy would fail to allocate its term array too).
-    /// </exception>
+    /// <exception cref="OverflowException">n_samples × n_kernels exceeds <see cref="int.MaxValue" />.</exception>
     /// <remarks>
     ///     <para>
-    ///         <b>Why NumSharp's sum (QA-84, owner's choice 2026-11-12).</b> NumPy sums a C-contiguous last axis pairwise:
-    ///         below eight terms left to right, from eight on eight accumulators combined
-    ///         <c>((r0 + r1) + (r2 + r3)) + ((r4 + r5) + (r6 + r7))</c> and then the rest, blocks over 128 split in two. The
-    ///         port used to add the terms left to right, which made its log densities differ from Optuna's in the last bit
-    ///         for 31–54% of (candidate, kernel) entries from eight continuous parameters on. NumSharp's
-    ///         <c>np.sum(axis=-1)</c> equals live NumPy 2.4.2 bit for bit at every width from 1 to 300 (measured 2026-11-12),
-    ///         so the sum is NumPy's by construction. Below eight continuous parameters the sum is the same as before.
+    ///         <b>NumPy's order, in registers (QA-84; the owner's choice of 2026-12-07, "In-register, bit-identical").</b>
+    ///         NumPy reduces a C-contiguous last axis with one call of its pairwise kernel per output element, the output
+    ///         first set to the add identity <c>0.0</c>: below eight terms a left-to-right sum from <c>+0.0</c>; from eight,
+    ///         eight accumulators seeded with the first eight terms and stepped by eight, combined
+    ///         <c>((r0 + r1) + (r2 + r3)) + ((r4 + r5) + (r6 + r7))</c>, then the remainder left to right; over 128 terms the
+    ///         row is split at half its length rounded down to a multiple of eight and the halves' sums are added
+    ///         (<see cref="PairwiseTermSum" />, the same recursion as <see cref="MathUtil.PairwiseSum(double[], int, int)" />).
+    ///         Each term is computed where the recursion reads it. A vector lane is one kernel, so every lane performs
+    ///         exactly the scalar additions of its own row, in the same order; the row's total enters as
+    ///         <c>0.0 + sum</c> and is then added to <paramref name="weightedLogPdf" />, as NumPy's reduction into its
+    ///         identity-initialized output and the following <c>+=</c> do. Live NumPy 2.4.2 matches this model in every
+    ///         (candidate, kernel) entry of every shape measured on 2026-12-07 (rows of 7 to 300 terms, one to a thousand
+    ///         kernels), and the tests pin it to NumSharp's <c>np.sum(axis=-1)</c> as the oracle.
     ///     </para>
     ///     <para>
-    ///         <b>Cost.</b> The terms are stored where they used to stay in registers: n_samples × n_kernels × n_cont
-    ///         doubles, 1.9 MB at 24 candidates, 1,000 kernels and 10 dimensions. Both buffers are rented, the term array and
-    ///         the <c>out=</c> target wrap them without a copy, and NumSharp's sum allocates about 2 KB per call. NumSharp's
-    ///         own costs on this shape (its sum runs at 0.56–0.99 of NumPy's speed, and the fresh-result form allocates
-    ///         managed memory in proportion to its output) are pinned as OpenBugs in NumSharp
-    ///         (<c>OpenBugs.Consumers.OptunaSharp</c>: <c>SumOverShortRows_CostsAFewLongRowSums</c>,
-    ///         <c>SumIntoOut_CostsAboutAFreshSum</c>), still open in NumSharp 0.81.0; QA-84's 27–66% TPE cost stays until
-    ///         they are fixed.
+    ///         From 2026-11-12 to 2026-12-07 the terms were stored as NumPy's <c>(n_samples, n_kernels, n_cont)</c> array
+    ///         and summed by NumSharp's <c>np.sum(axis=-1, out=)</c>: the same bits, at 27–66 % of a TPE run (1.9 MB of
+    ///         terms per call at 24 candidates, 1,000 kernels and 10 dimensions, NumSharp's N-d iterator, and the copy its
+    ///         <c>out=</c> made). Below eight continuous dimensions the order is the left-to-right sum the port used before
+    ///         QA-84.
     ///     </para>
     /// </remarks>
     internal static void AddContinuousSums(
@@ -609,7 +609,8 @@ internal sealed class MixtureOfProductDistribution
         ReadOnlySpan<double> aGrid, ReadOnlySpan<double> bGrid, ReadOnlySpan<double> logGaussMass, ReadOnlySpan<double> logSigma,
         Span<double> weightedLogPdf, int nKernels)
     {
-        // Checked here as well as in ContinuousLogPdfTerms: nothing may be rented, computed or added for impossible sizes.
+        // The unchecked reads in ContinuousTermSource rely on these sizes: nothing may be computed or added for impossible
+        // sizes, so they are checked before anything is touched.
         long gridSize = (long)nCont * nKernels;
         if (nSamples < 0 || nCont < 0 || nKernels < 0
             || xCont.Length < (long)nSamples * nCont || weightedLogPdf.Length < (long)nSamples * nKernels
@@ -621,30 +622,165 @@ internal sealed class MixtureOfProductDistribution
         if (nRows == 0)
             return;   // no (candidate, kernel) entry to add to
 
-        int termCount = checked(nRows * nCont);
-        double[] terms = System.Buffers.ArrayPool<double>.Shared.Rent(Math.Max(termCount, 1));
-        double[] sums = System.Buffers.ArrayPool<double>.Shared.Rent(nRows);
-        try
+        var source = new ContinuousTermSource(xCont, nCont, muGrid, sigmaGrid, aGrid, bGrid, logGaussMass, logSigma, nKernels);
+        if (System.Numerics.Vector.IsHardwareAccelerated && nKernels >= System.Numerics.Vector<double>.Count)
         {
-            ContinuousLogPdfTerms(
-                xCont, nSamples, nCont, muGrid, sigmaGrid, aGrid, bGrid, logGaussMass, logSigma, terms, nKernels);
-
-            // _truncnorm.logpdf(...).sum(axis=-1). Both arrays wrap the rented buffers' first elements without a copy (NumPy's
-            // ndarray(shape, buffer=...) reads a prefix of a larger buffer), and the sums land straight in the second. Disposed
-            // at once: an undisposed NDArray is left to the finalizer and promoted past gen 0 (plan 14).
-            using (var termArray = new NDArray(terms, new Shape(nSamples, nKernels, nCont)))
-            using (var sumArray = new NDArray(sums, new Shape(nSamples, nKernels)))
-                np.sum(termArray, axis: -1, @out: sumArray);
-
-            // weighted_log_pdf += ...: one IEEE addition per entry, as NumPy's elementwise add.
-            for (int i = 0; i < nRows; i++)
-                weightedLogPdf[i] += sums[i];
+            // Vector path: whole vector-wide kernel blocks, one lane per kernel, then the kernels after the last whole block
+            // on the scalar path. The block is the outer loop so a block's grid columns stay in cache across the candidates.
+            int width = System.Numerics.Vector<double>.Count;
+            ref double w0 = ref System.Runtime.InteropServices.MemoryMarshal.GetReference(weightedLogPdf);
+            int k = 0;
+            for (; k <= nKernels - width; k += width)
+            {
+                for (int s = 0; s < nSamples; s++)
+                {
+                    System.Numerics.Vector<double> rowSums = PairwiseTermSum(in source, s, k, 0, nCont);
+                    nuint at = (nuint)s * (nuint)nKernels + (nuint)k;
+                    // weighted_log_pdf += (0.0 + pairwise_sum(row)): NumPy's reduction output starts at the add identity.
+                    var updated = System.Numerics.Vector.LoadUnsafe(ref w0, at) + (System.Numerics.Vector<double>.Zero + rowSums);
+                    System.Numerics.Vector.StoreUnsafe(updated, ref w0, at);
+                }
+            }
+            AddContinuousSumsScalar(in source, nSamples, nCont, weightedLogPdf, nKernels, k);
         }
-        finally
+        else
         {
-            System.Buffers.ArrayPool<double>.Shared.Return(sums);
-            System.Buffers.ArrayPool<double>.Shared.Return(terms);
+            // Scalar path: no vector hardware, or fewer kernels than one vector holds.
+            AddContinuousSumsScalar(in source, nSamples, nCont, weightedLogPdf, nKernels, 0);
         }
+    }
+
+    /// <summary>
+    ///     The scalar path of <see cref="AddContinuousSums" /> for the kernels from <paramref name="firstKernel" /> on: every
+    ///     kernel when there is no vector path, and the kernels after the vector path's last whole block otherwise.
+    /// </summary>
+    /// <param name="source">The terms' operands, already checked against the sizes.</param>
+    /// <param name="nSamples">The number of candidates.</param>
+    /// <param name="nCont">The number of continuous dimensions.</param>
+    /// <param name="weightedLogPdf">(n_samples, n_kernels) row-major; each row's sum is added in place.</param>
+    /// <param name="nKernels">The number of kernels.</param>
+    /// <param name="firstKernel">The first kernel this path handles; the kernels before it are left alone.</param>
+    /// <exception cref="IndexOutOfRangeException"><paramref name="weightedLogPdf" /> is shorter than the sizes imply (the caller checks this first).</exception>
+    /// <remarks>The reference arithmetic the vector path reproduces lane by lane.</remarks>
+    private static void AddContinuousSumsScalar(
+        in ContinuousTermSource source, int nSamples, int nCont, Span<double> weightedLogPdf, int nKernels, int firstKernel)
+    {
+        for (int k = firstKernel; k < nKernels; k++)
+        {
+            for (int s = 0; s < nSamples; s++)
+                weightedLogPdf[s * nKernels + k] += 0.0 + PairwiseTermSumScalar(in source, s, k, 0, nCont);
+        }
+    }
+
+    /// <summary>
+    ///     NumPy's pairwise sum (<c>DOUBLE_pairwise_sum</c>) of the terms of dimensions <c>[c0, c0 + n)</c> of candidate
+    ///     <paramref name="s" /> under the vector-wide kernel block starting at <paramref name="k" />, one lane per kernel.
+    /// </summary>
+    /// <param name="source">The terms' operands.</param>
+    /// <param name="s">The candidate.</param>
+    /// <param name="k">The block's first kernel; the block holds <see cref="System.Numerics.Vector{T}.Count" /> kernels.</param>
+    /// <param name="c0">The first dimension summed.</param>
+    /// <param name="n">How many dimensions are summed.</param>
+    /// <returns>Each lane's sum, in NumPy's order (see <see cref="AddContinuousSums" />).</returns>
+    /// <remarks>
+    ///     Every step is a lane-wise IEEE addition, so each lane's bits equal <see cref="PairwiseTermSumScalar" /> on its
+    ///     kernel. The accumulators of the eight-way block are independent, so their update order inside a step does not
+    ///     matter; the order between steps, the final combination and the remainder are NumPy's.
+    /// </remarks>
+    private static System.Numerics.Vector<double> PairwiseTermSum(in ContinuousTermSource source, int s, int k, int c0, int n)
+    {
+        if (n < 8)
+        {
+            var res = System.Numerics.Vector<double>.Zero;
+            for (int i = 0; i < n; i++)
+                res += source.TermVector(s, k, c0 + i);
+            return res;
+        }
+
+        if (n <= 128)
+        {
+            var r0 = source.TermVector(s, k, c0);
+            var r1 = source.TermVector(s, k, c0 + 1);
+            var r2 = source.TermVector(s, k, c0 + 2);
+            var r3 = source.TermVector(s, k, c0 + 3);
+            var r4 = source.TermVector(s, k, c0 + 4);
+            var r5 = source.TermVector(s, k, c0 + 5);
+            var r6 = source.TermVector(s, k, c0 + 6);
+            var r7 = source.TermVector(s, k, c0 + 7);
+            int i;
+            for (i = 8; i < n - n % 8; i += 8)
+            {
+                r0 += source.TermVector(s, k, c0 + i);
+                r1 += source.TermVector(s, k, c0 + i + 1);
+                r2 += source.TermVector(s, k, c0 + i + 2);
+                r3 += source.TermVector(s, k, c0 + i + 3);
+                r4 += source.TermVector(s, k, c0 + i + 4);
+                r5 += source.TermVector(s, k, c0 + i + 5);
+                r6 += source.TermVector(s, k, c0 + i + 6);
+                r7 += source.TermVector(s, k, c0 + i + 7);
+            }
+
+            var res = (r0 + r1 + (r2 + r3)) + (r4 + r5 + (r6 + r7));
+            for (; i < n; i++)
+                res += source.TermVector(s, k, c0 + i);
+            return res;
+        }
+
+        // Divide by two but avoid non-multiples of the unroll factor, as NumPy does.
+        int n2 = n / 2;
+        n2 -= n2 % 8;
+        return PairwiseTermSum(in source, s, k, c0, n2) + PairwiseTermSum(in source, s, k, c0 + n2, n - n2);
+    }
+
+    /// <summary>
+    ///     The scalar form of <see cref="PairwiseTermSum" />: NumPy's pairwise sum of the terms of dimensions
+    ///     <c>[c0, c0 + n)</c> of candidate <paramref name="s" /> under kernel <paramref name="k" />.
+    /// </summary>
+    /// <param name="source">The terms' operands.</param>
+    /// <param name="s">The candidate.</param>
+    /// <param name="k">The kernel.</param>
+    /// <param name="c0">The first dimension summed.</param>
+    /// <param name="n">How many dimensions are summed.</param>
+    /// <returns>The sum in NumPy's order, as <see cref="MathUtil.PairwiseSum(double[], int, int)" /> sums an array.</returns>
+    private static double PairwiseTermSumScalar(in ContinuousTermSource source, int s, int k, int c0, int n)
+    {
+        if (n < 8)
+        {
+            double res = 0.0;
+            for (int i = 0; i < n; i++)
+                res += source.TermScalar(s, k, c0 + i);
+            return res;
+        }
+
+        if (n <= 128)
+        {
+            double r0 = source.TermScalar(s, k, c0), r1 = source.TermScalar(s, k, c0 + 1);
+            double r2 = source.TermScalar(s, k, c0 + 2), r3 = source.TermScalar(s, k, c0 + 3);
+            double r4 = source.TermScalar(s, k, c0 + 4), r5 = source.TermScalar(s, k, c0 + 5);
+            double r6 = source.TermScalar(s, k, c0 + 6), r7 = source.TermScalar(s, k, c0 + 7);
+            int i;
+            for (i = 8; i < n - n % 8; i += 8)
+            {
+                r0 += source.TermScalar(s, k, c0 + i);
+                r1 += source.TermScalar(s, k, c0 + i + 1);
+                r2 += source.TermScalar(s, k, c0 + i + 2);
+                r3 += source.TermScalar(s, k, c0 + i + 3);
+                r4 += source.TermScalar(s, k, c0 + i + 4);
+                r5 += source.TermScalar(s, k, c0 + i + 5);
+                r6 += source.TermScalar(s, k, c0 + i + 6);
+                r7 += source.TermScalar(s, k, c0 + i + 7);
+            }
+
+            double res = (r0 + r1 + (r2 + r3)) + (r4 + r5 + (r6 + r7));
+            for (; i < n; i++)
+                res += source.TermScalar(s, k, c0 + i);
+            return res;
+        }
+
+        // Divide by two but avoid non-multiples of the unroll factor, as NumPy does.
+        int n2 = n / 2;
+        n2 -= n2 % 8;
+        return PairwiseTermSumScalar(in source, s, k, c0, n2) + PairwiseTermSumScalar(in source, s, k, c0 + n2, n - n2);
     }
 
     /// <summary>
@@ -668,19 +804,19 @@ internal sealed class MixtureOfProductDistribution
     /// <exception cref="ArgumentException">A buffer is shorter than the sizes imply; nothing is written then.</exception>
     /// <remarks>
     ///     <para>
+    ///         Not on the sampling path since 2026-12-07: <see cref="AddContinuousSums" /> computes the same terms in
+    ///         registers (<see cref="ContinuousTermSource" />) and never stores them. This method writes NumPy's term array
+    ///         from the same two term functions, so the tests that pin it to the term formula pin the fused path's terms too,
+    ///         and the sum tests compare the fused sums with NumSharp's <c>np.sum(axis=-1)</c> over this array.
+    ///     </para>
+    ///     <para>
     ///         Every term gets exactly the scalar path's operations in the same order: the same division by sigma (never a
     ///         multiplication by its reciprocal), the same subtraction order, the NaN and <c>-inf</c> overrides applied last.
     ///         The vector path's only freedom is the sign of zero in <c>-(z * z)</c>, which the subtraction of the normal's
     ///         log constant right after removes; .NET never contracts a multiply and an add into a fused multiply-add on its
     ///         own. A lane holds one kernel, so lanes never mix; the kernels after the last whole vector take the scalar path.
-    ///     </para>
-    ///     <para>
-    ///         The loads go through <see cref="System.Numerics.Vector.LoadUnsafe{T}(ref readonly T, nuint)" /> at one offset
-    ///         per (kernel block, dimension), which is why mu and sigma come as grid rows (plan 15: with span slices the bounds
-    ///         checks were most of the loop); every length is checked once, up front, so no access leaves its buffer. A
-    ///         kernel's terms are contiguous over the dimensions, so a vector's lanes are stored at a stride of n_cont. The
-    ///         halving in <c>-(z * z) / 2</c> is a multiplication by 0.5, the correctly rounded value of the same real number,
-    ///         so the bits are equal.
+    ///         The halving in <c>-(z * z) / 2</c> is a multiplication by 0.5 on the vector path, the correctly rounded value of
+    ///         the same real number, so the bits are equal.
     ///     </para>
     /// </remarks>
     internal static void ContinuousLogPdfTerms(
@@ -697,106 +833,149 @@ internal sealed class MixtureOfProductDistribution
             || bGrid.Length < gridSize || logGaussMass.Length < gridSize || logSigma.Length < gridSize)
             throw new ArgumentException("A continuous log-density buffer is shorter than its sizes imply.");
 
+        var source = new ContinuousTermSource(xCont, nCont, muGrid, sigmaGrid, aGrid, bGrid, logGaussMass, logSigma, nKernels);
+        int firstScalarKernel = 0;
         if (System.Numerics.Vector.IsHardwareAccelerated && nKernels >= System.Numerics.Vector<double>.Count)
         {
             // Vector path: whole vector-wide kernel blocks here, then the kernels after the last whole block on the scalar
-            // path.
-            int k = 0;
+            // path. A kernel's terms are contiguous over the dimensions, so a vector's lanes are stored at a stride of n_cont.
             int width = System.Numerics.Vector<double>.Count;
-            var half = new System.Numerics.Vector<double>(0.5);
-            var logC = new System.Numerics.Vector<double>(TruncNorm.NormPdfLogC);
-            var nan = new System.Numerics.Vector<double>(double.NaN);
-            var negativeInfinity = new System.Numerics.Vector<double>(double.NegativeInfinity);
-            ref double x0 = ref System.Runtime.InteropServices.MemoryMarshal.GetReference(xCont);
-            ref double mu0 = ref System.Runtime.InteropServices.MemoryMarshal.GetReference(muGrid);
-            ref double sigma0 = ref System.Runtime.InteropServices.MemoryMarshal.GetReference(sigmaGrid);
-            ref double a0 = ref System.Runtime.InteropServices.MemoryMarshal.GetReference(aGrid);
-            ref double b0 = ref System.Runtime.InteropServices.MemoryMarshal.GetReference(bGrid);
-            ref double logGaussMass0 = ref System.Runtime.InteropServices.MemoryMarshal.GetReference(logGaussMass);
-            ref double logSigma0 = ref System.Runtime.InteropServices.MemoryMarshal.GetReference(logSigma);
             ref double t0 = ref System.Runtime.InteropServices.MemoryMarshal.GetReference(terms);
+            int k = 0;
             for (; k <= nKernels - width; k += width)
             {
                 for (int s = 0; s < nSamples; s++)
                 {
-                    nuint xRow = (nuint)s * (nuint)nCont;
                     // Candidate s's first term under this block's first kernel; lane j's kernel starts j * n_cont later.
                     nuint tBase = ((nuint)s * (nuint)nKernels + (nuint)k) * (nuint)nCont;
-                    // g walks this kernel block's column down the dimension rows: c * n_kernels + k.
-                    nuint g = (nuint)k;
-                    for (int c = 0; c < nCont; c++, g += (nuint)nKernels)
+                    for (int c = 0; c < nCont; c++)
                     {
-                        var aV = System.Numerics.Vector.LoadUnsafe(ref a0, g);
-                        var bV = System.Numerics.Vector.LoadUnsafe(ref b0, g);
-                        var xv = new System.Numerics.Vector<double>(System.Runtime.CompilerServices.Unsafe.Add(ref x0, xRow + (nuint)c));
-                        var xstd = (xv - System.Numerics.Vector.LoadUnsafe(ref mu0, g)) / System.Numerics.Vector.LoadUnsafe(ref sigma0, g);
-                        var normLogPdf = -(xstd * xstd) * half - logC;
-                        var val = (normLogPdf - System.Numerics.Vector.LoadUnsafe(ref logGaussMass0, g))
-                                  - System.Numerics.Vector.LoadUnsafe(ref logSigma0, g);
-                        val = System.Numerics.Vector.ConditionalSelect(
-                            System.Numerics.Vector.LessThan(xstd, aV) | System.Numerics.Vector.GreaterThan(xstd, bV),
-                            negativeInfinity, val);
-                        val = System.Numerics.Vector.ConditionalSelect(System.Numerics.Vector.Equals(aV, bV), nan, val);
+                        var val = source.TermVector(s, k, c);
                         for (int lane = 0; lane < width; lane++)
                             System.Runtime.CompilerServices.Unsafe.Add(ref t0, tBase + (nuint)lane * (nuint)nCont + (nuint)c) = val[lane];
                     }
                 }
             }
-            ContinuousLogPdfTermsScalar(
-                xCont, nSamples, nCont, muGrid, sigmaGrid, aGrid, bGrid, logGaussMass, logSigma, terms, nKernels, k);
+            firstScalarKernel = k;
         }
-        else
-        {
-            // Scalar path: no vector hardware, or fewer kernels than one vector holds.
-            ContinuousLogPdfTermsScalar(
-                xCont, nSamples, nCont, muGrid, sigmaGrid, aGrid, bGrid, logGaussMass, logSigma, terms, nKernels, 0);
-        }
-    }
 
-    /// <summary>
-    ///     The scalar path of <see cref="ContinuousLogPdfTerms" /> for the kernels from <paramref name="firstKernel" /> on:
-    ///     every kernel when there is no vector path, and the kernels after the vector path's last whole block otherwise.
-    /// </summary>
-    /// <param name="xCont">The candidates' continuous coordinates, laid out as for <see cref="AddContinuousSums" />.</param>
-    /// <param name="nSamples">The number of candidates.</param>
-    /// <param name="nCont">The number of continuous dimensions.</param>
-    /// <param name="muGrid">The kernels' centers, one row of n_kernels per dimension.</param>
-    /// <param name="sigmaGrid">The kernels' standard deviations, laid out as <paramref name="muGrid" />.</param>
-    /// <param name="aGrid">The kernels' standardized lower bounds, laid out as <paramref name="muGrid" />.</param>
-    /// <param name="bGrid">The kernels' standardized upper bounds, laid out as <paramref name="muGrid" />.</param>
-    /// <param name="logGaussMass">The log Gaussian mass between the bounds, laid out as <paramref name="muGrid" />.</param>
-    /// <param name="logSigma">The kernels' <c>log(sigma)</c>, laid out as <paramref name="muGrid" />.</param>
-    /// <param name="terms">Receives the terms, laid out as for <see cref="ContinuousLogPdfTerms" />.</param>
-    /// <param name="nKernels">The number of kernels.</param>
-    /// <param name="firstKernel">The first kernel this path handles; the kernels before it are left alone.</param>
-    /// <exception cref="IndexOutOfRangeException">A buffer is shorter than the sizes imply (the caller checks this first).</exception>
-    /// <remarks>
-    ///     The reference arithmetic the vector path reproduces lane by lane. Every access is bounds-checked; it handles at
-    ///     most a vector's width less one kernel per call on vector hardware.
-    /// </remarks>
-    private static void ContinuousLogPdfTermsScalar(
-        ReadOnlySpan<double> xCont, int nSamples, int nCont,
-        ReadOnlySpan<double> muGrid, ReadOnlySpan<double> sigmaGrid,
-        ReadOnlySpan<double> aGrid, ReadOnlySpan<double> bGrid, ReadOnlySpan<double> logGaussMass, ReadOnlySpan<double> logSigma,
-        Span<double> terms, int nKernels, int firstKernel)
-    {
-        for (int k = firstKernel; k < nKernels; k++)
+        // Scalar path: every kernel without vector hardware or with fewer kernels than one vector holds, otherwise the
+        // kernels after the vector path's last whole block.
+        for (int k = firstScalarKernel; k < nKernels; k++)
         {
             for (int s = 0; s < nSamples; s++)
             {
                 int tBase = (s * nKernels + k) * nCont;
                 for (int c = 0; c < nCont; c++)
-                {
-                    int g = c * nKernels + k;
-                    double xstd = (xCont[s * nCont + c] - muGrid[g]) / sigmaGrid[g];
-                    double val = TruncNorm.NormLogPdf(xstd) - logGaussMass[g] - logSigma[g];
-                    if (aGrid[g] == bGrid[g])
-                        val = double.NaN;
-                    else if (xstd < aGrid[g] || xstd > bGrid[g])
-                        val = double.NegativeInfinity;
-                    terms[tBase + c] = val;
-                }
+                    terms[tBase + c] = source.TermScalar(s, k, c);
             }
+        }
+    }
+
+    /// <summary>
+    ///     The operands of the continuous log-density terms (the candidates and the six per-(kernel, dimension) grids) and the
+    ///     term formula, in a scalar form and a one-lane-per-kernel vector form with the same bits.
+    /// </summary>
+    /// <remarks>
+    ///     A <see langword="ref" /> struct over the callers' spans, so it allocates nothing and cannot outlive them. Its reads
+    ///     skip bounds checks: every constructor caller checks first that each grid holds n_cont × n_kernels elements and
+    ///     the candidates n_samples × n_cont, and the term functions are only called with <c>s &lt; n_samples</c>,
+    ///     <c>c &lt; n_cont</c> and, for the vector form, <c>k + Vector&lt;double&gt;.Count &lt;= n_kernels</c>.
+    /// </remarks>
+    private readonly ref struct ContinuousTermSource
+    {
+        /// <summary>The candidates' coordinates, <c>[s * n_cont + c]</c>.</summary>
+        private readonly ReadOnlySpan<double> _xCont;
+        /// <summary>The kernels' centers, <c>[c * n_kernels + k]</c>.</summary>
+        private readonly ReadOnlySpan<double> _mu;
+        /// <summary>The kernels' standard deviations.</summary>
+        private readonly ReadOnlySpan<double> _sigma;
+        /// <summary>The standardized lower bounds.</summary>
+        private readonly ReadOnlySpan<double> _a;
+        /// <summary>The standardized upper bounds.</summary>
+        private readonly ReadOnlySpan<double> _b;
+        /// <summary>The log Gaussian masses.</summary>
+        private readonly ReadOnlySpan<double> _logGaussMass;
+        /// <summary>The kernels' <c>log(sigma)</c>.</summary>
+        private readonly ReadOnlySpan<double> _logSigma;
+        /// <summary>The number of continuous dimensions (the candidates' row length).</summary>
+        private readonly int _nCont;
+        /// <summary>The number of kernels (the grids' row length).</summary>
+        private readonly int _nKernels;
+
+        /// <summary>Wraps the operands; the caller has checked their lengths.</summary>
+        /// <param name="xCont">The candidates' coordinates.</param>
+        /// <param name="nCont">The number of continuous dimensions.</param>
+        /// <param name="mu">The kernels' centers.</param>
+        /// <param name="sigma">The kernels' standard deviations.</param>
+        /// <param name="a">The standardized lower bounds.</param>
+        /// <param name="b">The standardized upper bounds.</param>
+        /// <param name="logGaussMass">The log Gaussian masses.</param>
+        /// <param name="logSigma">The kernels' <c>log(sigma)</c>.</param>
+        /// <param name="nKernels">The number of kernels.</param>
+        internal ContinuousTermSource(
+            ReadOnlySpan<double> xCont, int nCont, ReadOnlySpan<double> mu, ReadOnlySpan<double> sigma,
+            ReadOnlySpan<double> a, ReadOnlySpan<double> b, ReadOnlySpan<double> logGaussMass, ReadOnlySpan<double> logSigma,
+            int nKernels)
+        {
+            _xCont = xCont;
+            _nCont = nCont;
+            _mu = mu;
+            _sigma = sigma;
+            _a = a;
+            _b = b;
+            _logGaussMass = logGaussMass;
+            _logSigma = logSigma;
+            _nKernels = nKernels;
+        }
+
+        /// <summary>The term of candidate <paramref name="s" />, dimension <paramref name="c" />, under kernel <paramref name="k" />.</summary>
+        /// <param name="s">The candidate.</param>
+        /// <param name="k">The kernel.</param>
+        /// <param name="c">The dimension.</param>
+        /// <returns><c>(norm_logpdf(z) - log_gauss_mass) - log(sigma)</c>, NaN for an empty interval, <c>-inf</c> outside it.</returns>
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
+        internal double TermScalar(int s, int k, int c)
+        {
+            int g = c * _nKernels + k;
+            double xstd = (_xCont[s * _nCont + c] - _mu[g]) / _sigma[g];
+            double val = TruncNorm.NormLogPdf(xstd) - _logGaussMass[g] - _logSigma[g];
+            if (_a[g] == _b[g])
+                val = double.NaN;
+            else if (xstd < _a[g] || xstd > _b[g])
+                val = double.NegativeInfinity;
+            return val;
+        }
+
+        /// <summary>
+        ///     The terms of candidate <paramref name="s" />, dimension <paramref name="c" />, under the vector-wide kernel block
+        ///     starting at <paramref name="k" />, one lane per kernel, each with <see cref="TermScalar" />'s bits.
+        /// </summary>
+        /// <param name="s">The candidate.</param>
+        /// <param name="k">The block's first kernel.</param>
+        /// <param name="c">The dimension.</param>
+        /// <returns>The block's terms.</returns>
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
+        internal System.Numerics.Vector<double> TermVector(int s, int k, int c)
+        {
+            // One offset per (kernel block, dimension) for all six grids: the grids share one layout.
+            nuint g = (nuint)c * (nuint)_nKernels + (nuint)k;
+            var aV = System.Numerics.Vector.LoadUnsafe(ref System.Runtime.InteropServices.MemoryMarshal.GetReference(_a), g);
+            var bV = System.Numerics.Vector.LoadUnsafe(ref System.Runtime.InteropServices.MemoryMarshal.GetReference(_b), g);
+            var xv = new System.Numerics.Vector<double>(
+                System.Runtime.CompilerServices.Unsafe.Add(
+                    ref System.Runtime.InteropServices.MemoryMarshal.GetReference(_xCont), (nuint)s * (nuint)_nCont + (nuint)c));
+            var xstd = (xv - System.Numerics.Vector.LoadUnsafe(ref System.Runtime.InteropServices.MemoryMarshal.GetReference(_mu), g))
+                       / System.Numerics.Vector.LoadUnsafe(ref System.Runtime.InteropServices.MemoryMarshal.GetReference(_sigma), g);
+            var normLogPdf = -(xstd * xstd) * new System.Numerics.Vector<double>(0.5)
+                             - new System.Numerics.Vector<double>(TruncNorm.NormPdfLogC);
+            var val = (normLogPdf - System.Numerics.Vector.LoadUnsafe(ref System.Runtime.InteropServices.MemoryMarshal.GetReference(_logGaussMass), g))
+                      - System.Numerics.Vector.LoadUnsafe(ref System.Runtime.InteropServices.MemoryMarshal.GetReference(_logSigma), g);
+            val = System.Numerics.Vector.ConditionalSelect(
+                System.Numerics.Vector.LessThan(xstd, aV) | System.Numerics.Vector.GreaterThan(xstd, bV),
+                new System.Numerics.Vector<double>(double.NegativeInfinity), val);
+            return System.Numerics.Vector.ConditionalSelect(
+                System.Numerics.Vector.Equals(aV, bV), new System.Numerics.Vector<double>(double.NaN), val);
         }
     }
 

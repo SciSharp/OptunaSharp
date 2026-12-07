@@ -165,11 +165,14 @@ public class TpeDiscreteKernelTests
     }
 
     /// <summary>
-    ///     QA-84 (owner's choice 2026-11-12): <see cref="MixtureOfProductDistribution.AddContinuousSums" /> adds to each row
-    ///     NumPy's sum of its terms over the last axis, <c>0.0 + pairwise_sum(row)</c>, which is also what NumSharp's
-    ///     <c>np.sum(axis=-1)</c> gives on the same terms, at widths on both sides of NumPy's eight-element switch and past
-    ///     its 128-element block. Below eight dimensions that is the left-to-right sum the port used before, so nothing
-    ///     changes there.
+    ///     QA-84 (owner's choices 2026-11-12 and 2026-12-07): <see cref="MixtureOfProductDistribution.AddContinuousSums" />
+    ///     adds to each row NumPy's sum of its terms over the last axis, <c>0.0 + pairwise_sum(row)</c>, which is also what
+    ///     NumSharp's <c>np.sum(axis=-1)</c> gives on the same terms (the oracle: it equals live NumPy), at widths on both
+    ///     sides of NumPy's eight-element switch, at and past its 128-element block (one and two recursion levels), with
+    ///     kernel counts below, at and past a vector's width so both the vector lanes and the scalar tail are pinned. Below
+    ///     eight dimensions that is the left-to-right sum the port used before, so nothing changes there. Since 2026-12-07
+    ///     the sums are computed in registers instead of by NumSharp over a stored term array, so this test is what proves
+    ///     the two the same.
     /// </summary>
     /// <param name="seed">Seeds the random grids.</param>
     [TestMethod]
@@ -179,9 +182,9 @@ public class TpeDiscreteKernelTests
     {
         var rng = new Random(seed);
         int width = System.Numerics.Vector<double>.Count;
-        foreach (int nCont in new[] { 1, 7, 8, 9, 10, 17, 40, 129 })
+        foreach (int nCont in new[] { 1, 7, 8, 9, 10, 15, 16, 17, 40, 127, 128, 129, 136, 257, 300 })
         {
-            foreach (int nKernels in new[] { 1, width, 3 * width + 3, 40 })
+            foreach (int nKernels in new[] { 1, width - 1, width, width + 1, 3 * width + 3, 40 })
             {
                 const int nSamples = 5;
                 var grids = RandomContinuousGrids(rng, nSamples, nCont, nKernels);
