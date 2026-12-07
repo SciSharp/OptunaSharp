@@ -236,6 +236,12 @@ public class CmaPickleOracleTests
     [DataRow("0g", 1)]
     [DataRow("8 0", 1)]
     [DataRow("zé", 1)]
+    // 2026-12-07 perf pass: even-length text tries the vectorized decoder first; empty, whitespace and a lone digit
+    // after a space must still read the Python way.
+    [DataRow("", -1)]
+    [DataRow("80 4", 4)]
+    [DataRow("8004 \t", -1)]
+    [DataRow("0123456789abcdefABCDEF00", -1)]
     public void FromHexString_MatchesPythonsBytesFromhex(string text, int badPosition)
     {
         Func<byte[]> read = () => CmaPickle.FromHexString(text);

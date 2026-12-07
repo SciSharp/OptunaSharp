@@ -37,7 +37,27 @@ internal static class CmaPickle
     /// <returns>The hex string Optuna's <c>_restore_optimizer</c> reads with <c>bytes.fromhex</c>.</returns>
     /// <exception cref="NotSupportedException">The optimizer is another implementation of <see cref="ICmaOptimizer" />.</exception>
     internal static string ToHex(ICmaOptimizer optimizer, bool restored)
-        => Convert.ToHexString(Dumps(optimizer, restored)).ToLowerInvariant();
+        => LowerHex(Dumps(optimizer, restored));
+
+    /// <summary>
+    ///     Python's <c>bytes.hex()</c>: two lowercase hex digits per byte, as
+    ///     <c>Convert.ToHexString(bytes).ToLowerInvariant()</c> wrote them.
+    /// </summary>
+    /// <param name="bytes">The pickle's bytes.</param>
+    /// <returns>The lowercase hex text.</returns>
+    /// <remarks>
+    ///     2026-12-07 perf pass: on .NET 9 and later the lowercase digits are written in one vectorized pass, without the
+    ///     uppercase string the lowering copied (a state is stored once per CMA-ES generation, tens of kilobytes for a
+    ///     wide search space). .NET 8 has no lowercase encoder and keeps the two passes; the text is the same either way.
+    /// </remarks>
+    internal static string LowerHex(byte[] bytes)
+    {
+#if NET9_0_OR_GREATER
+        return Convert.ToHexStringLower(bytes);
+#else
+        return Convert.ToHexString(bytes).ToLowerInvariant();
+#endif
+    }
 
     /// <summary>Pickles an optimizer as cmaes 0.13.1 would; see <see cref="ToHex(ICmaOptimizer, bool)" />.</summary>
     /// <param name="optimizer">A <see cref="Cma" />, <see cref="SepCma" /> or <see cref="CmaWm" />.</param>
@@ -79,7 +99,7 @@ internal static class CmaPickle
     /// </param>
     /// <returns><c>pickle.dumps(optimizer).hex()</c> of the equivalent cmaes optimizer.</returns>
     internal static string ToHex(CatCmaWm optimizer, bool restored)
-        => Convert.ToHexString(PythonPickle.Dumps(optimizer.ToPyInstance(new CmaPickleLayout(restored)))).ToLowerInvariant();
+        => LowerHex(PythonPickle.Dumps(optimizer.ToPyInstance(new CmaPickleLayout(restored))));
 
     /// <summary>
     ///     Restores a CatCMAwM from the hex text <see cref="ToHex(CatCmaWm, bool)" /> (or cmaes itself) wrote.
@@ -126,8 +146,27 @@ internal static class CmaPickle
     ///     when there is one (Python checks that first), else the offending character. This is what a Python worker
     ///     reports for the JSON state OptunaSharp stored before 2026-10-29.
     /// </exception>
+    /// <remarks>
+    ///     2026-12-07 perf pass: text of whole hex pairs with no whitespace, which is what every stored state is, decodes
+    ///     in one vectorized pass (<c>Convert.FromHexString</c> accepts exactly that text, digits of either case, and gives
+    ///     the same bytes). Anything else (whitespace, a stray character, an odd digit count) fails that pass and is read
+    ///     by Python's rules below, so the errors and their positions are unchanged.
+    /// </remarks>
     internal static byte[] FromHexString(string hex)
     {
+        if ((hex.Length & 1) == 0)
+        {
+            // Fast path: the decoder refuses whitespace and every non-digit (non-ASCII included) with a FormatException,
+            // and only valid text gets past it; the slow path below then reports the error the Python way.
+            try
+            {
+                return Convert.FromHexString(hex);
+            }
+            catch (FormatException)
+            {
+            }
+        }
+
         for (int i = 0; i < hex.Length; i++)
             if (hex[i] > 127)
                 throw NonHex(i);
