@@ -560,10 +560,32 @@ internal static class LinAlg
     /// <param name="rows">The number of matrix rows to allocate or copy.</param>
     /// <param name="cols">The number of columns in the resulting matrix.</param>
     /// <returns>A new rectangular matrix filled from the source's row-major values.</returns>
+    /// <remarks>
+    ///     A C-contiguous float64 array that starts at its buffer's first element (every fresh gemm, outer product and
+    ///     Cholesky factor here) is copied straight from its buffer into the matrix's elements, one copy and no flat array
+    ///     in between (2026-12-07 perf pass: at n = 200 each product allocated two 320 KB large-object-heap arrays, and
+    ///     CMA-ES and the GP took dozens of gen-2 collections per study). Any other layout (a transposed or sliced view, as
+    ///     an eigenvector matrix may be) still goes through <c>ToArray</c>, which reads it in logical row-major order. Both
+    ///     paths copy values, so the matrix is the same bit for bit.
+    /// </remarks>
     private static double[,] To2D(NDArray nd, int rows, int cols)
     {
-        double[] flat = nd.ToArray<double>();
         var result = new double[rows, cols];
+        int count = rows * cols;
+        if (count == 0)
+            return result;
+        if (nd.typecode == NPTypeCode.Double && nd.Shape.IsContiguous && nd.Shape.Offset == 0 && nd.size == count)
+        {
+            // The matrix's elements are one row-major block of doubles; the NDArray's buffer holds the same order.
+            Span<double> destination = System.Runtime.InteropServices.MemoryMarshal.CreateSpan(
+                ref System.Runtime.CompilerServices.Unsafe.As<byte, double>(
+                    ref System.Runtime.InteropServices.MemoryMarshal.GetArrayDataReference(result)),
+                count);
+            nd.Unsafe.Storage.AsSpan<double>().Slice(0, count).CopyTo(destination);
+            return result;
+        }
+
+        double[] flat = nd.ToArray<double>();
         for (int i = 0; i < rows; i++)
             for (int j = 0; j < cols; j++)
                 result[i, j] = flat[i * cols + j];
