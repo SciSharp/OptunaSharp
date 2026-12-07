@@ -67,6 +67,17 @@ public abstract class BasePruner
     /// <param name="trial">Current trial used to select any pruner-specific history partition.</param>
     /// <returns>The original study, or an override's view restricted to relevant trials.</returns>
     internal virtual Study FilterStudy(Study study, FrozenTrial trial) => study;
+
+    /// <summary>
+    ///     Whether <see cref="FilterStudy" /> may return anything but the study itself: <see langword="true" /> only for
+    ///     <see cref="HyperbandPruner" />, the one override (Python's <c>_filter_study</c> checks for it alone).
+    /// </summary>
+    /// <remarks>
+    ///     Lets <see cref="PrunerHelpers.FilterStudy" /> skip the monitor and the closure on every suggestion when the pruner
+    ///     cannot filter: the base <see cref="FilterStudy" /> touches no state, so there is nothing for the monitor to order
+    ///     (2026-12-07 perf pass). A pruner overriding <see cref="FilterStudy" /> must override this too.
+    /// </remarks>
+    internal virtual bool FiltersStudy => false;
 }
 
 /// <summary>Module-level helpers of <c>optuna/pruners/__init__.py</c>.</summary>
@@ -82,6 +93,9 @@ internal static class PrunerHelpers
         // Read the property once: Study.Pruner is settable, and the monitor must belong to the pruner that runs.
         // Entered through MonitorGate (Locked), so a thread holding the Python GIL releases it while it waits (P3-1).
         var pruner = study.Pruner;
+        // The base FilterStudy is the identity and reads no pruner state: no monitor needed (FiltersStudy's remarks).
+        if (!pruner.FiltersStudy)
+            return study;
         return pruner.Locked(() => pruner.FilterStudy(study, trial));
     }
 }

@@ -92,6 +92,9 @@ public class Trial : BaseTrial
     // to mutate in place); false while it is still the shared storage object, which must never be mutated.
     private bool _cacheAliasIsOwnCopy;
 
+    // GetLatestTrial's lazy system-attribute loader, created on first use and shared by every view of this trial.
+    private Func<OrderedDict<string, object?>>? _systemAttrsLoader;
+
     /// <param name="study">Study whose history and storage are used by the operation.</param>
     /// <param name="trialId">Storage identifier of the trial; distinct from its per-study trial number.</param>
     /// <summary>Binds to an existing trial record and invokes the sampler's BeforeTrial hook.</summary>
@@ -313,7 +316,7 @@ public class Trial : BaseTrial
             // to the objective or to a later pruning decision on this Trial instance.
             Storage.SetTrialIntermediateValue(TrialId, step, value);
             _cachedFrozenTrial.IntermediateValues[step] = value;
-            MirrorIntoThreadCache(t => t.IntermediateValues[step] = value);
+            MirrorIntoThreadCache((step, value), static (t, s) => t.IntermediateValues[s.step] = s.value);
         }
     }
 
@@ -357,7 +360,7 @@ public class Trial : BaseTrial
         {
             Storage.SetTrialUserAttr(TrialId, key, value);
             _cachedFrozenTrial.UserAttrsDict[key] = value;
-            MirrorIntoThreadCache(t => t.UserAttrsDict[key] = value);
+            MirrorIntoThreadCache((key, value), static (t, s) => t.UserAttrsDict[s.key] = s.value);
         }
     }
 
@@ -387,9 +390,9 @@ public class Trial : BaseTrial
             Storage.SetTrialUserAttrs(TrialId, attrs);
             foreach (var (key, value) in attrs)
                 _cachedFrozenTrial.UserAttrsDict[key] = value;
-            MirrorIntoThreadCache(t =>
+            MirrorIntoThreadCache(attrs, static (t, a) =>
             {
-                foreach (var (key, value) in attrs)
+                foreach (var (key, value) in a)
                     t.UserAttrsDict[key] = value;
             });
         }
@@ -441,9 +444,12 @@ public class Trial : BaseTrial
                 {
                     var study = PrunerHelpers.FilterStudy(Study, trial);
                     // Concurrent trials share this sampler and its random generator (see BaseSampler.SyncRoot),
-                    // unless each worker has its own (SamplerConcurrency.PerWorker).
+                    // unless each worker has its own (SamplerConcurrency.PerWorker). The arguments travel as a value tuple
+                    // to a static lambda: no closure or delegate per suggestion.
                     var sampler = CurrentSampler;
-                    paramValue = sampler.Locked(() => sampler.SampleIndependent(study, trial, name, distribution));
+                    paramValue = sampler.Locked(
+                        (sampler, study, trial, name, distribution),
+                        static s => s.sampler.SampleIndependent(s.study, s.trial, s.name, s.distribution));
                 }
 
                 // `paramValue` is validated here (invalid value like NaN raises ValueError).
@@ -453,10 +459,10 @@ public class Trial : BaseTrial
                 object? externalValue = paramValue is CategoricalChoice choice ? choice.Value : paramValue;
                 _cachedFrozenTrial.DistributionsDict[name] = distribution;
                 _cachedFrozenTrial.ParamsDict[name] = externalValue;
-                MirrorIntoThreadCache(t =>
+                MirrorIntoThreadCache((name, distribution, externalValue), static (t, s) =>
                 {
-                    t.DistributionsDict[name] = distribution;
-                    t.ParamsDict[name] = externalValue;
+                    t.DistributionsDict[s.name] = s.distribution;
+                    t.ParamsDict[s.name] = s.externalValue;
                 });
             }
             return paramValue is CategoricalChoice c ? c.Value : paramValue;
@@ -545,12 +551,23 @@ public class Trial : BaseTrial
         using (MonitorGate.Scope(_syncRoot))
         {
             var latestTrial = _cachedFrozenTrial.ShallowCopy();
-            latestTrial.SetLazySystemAttrs(() => Storage.GetTrialSystemAttrs(TrialId) is OrderedDict<string, object?> d
-                ? d
-                : new OrderedDict<string, object?>(Storage.GetTrialSystemAttrs(TrialId)));
+            // One loader delegate per trial instead of one per call: it reads the storage afresh on every invocation, so
+            // sharing it across the views changes nothing a view sees (2026-12-07 perf pass).
+            latestTrial.SetLazySystemAttrs(_systemAttrsLoader ??= LoadSystemAttrs);
             return latestTrial;
         }
     }
+
+    /// <summary>
+    ///     The system attributes of this trial as the storage holds them now: the storage's own dictionary when it is an
+    ///     <see cref="OrderedDict{TKey, TValue}" />, otherwise a copy in one; the lazy loader of <see cref="GetLatestTrial" />'s views.
+    /// </summary>
+    /// <returns>The trial's current system attributes.</returns>
+    /// <exception cref="NumSharp.KeyError">The trial was removed from storage.</exception>
+    private OrderedDict<string, object?> LoadSystemAttrs()
+        => Storage.GetTrialSystemAttrs(TrialId) is OrderedDict<string, object?> d
+            ? d
+            : new OrderedDict<string, object?>(Storage.GetTrialSystemAttrs(TrialId));
 
     /// <summary>Return parameters to be optimized.</summary>
     public override IReadOnlyDictionary<string, object?> Params
@@ -639,7 +656,7 @@ public class Trial : BaseTrial
 
             Storage.SetTrialSystemAttr(TrialId, constraintKey, value);
             _cachedFrozenTrial.SystemAttrsDict[constraintKey] = value;
-            MirrorIntoThreadCache(t => t.SystemAttrsDict[constraintKey] = value);
+            MirrorIntoThreadCache((constraintKey, value), static (t, s) => t.SystemAttrsDict[s.constraintKey] = s.value);
         }
     }
 
@@ -664,8 +681,14 @@ public class Trial : BaseTrial
     ///     slot of this trial's number is examined, since <c>GetAllTrials</c> lists trials in number order; a storage
     ///     that hands out copies never matches, which keeps its behavior as it was.</para>
     /// </remarks>
+    /// <typeparam name="TState">The write's arguments, usually a value tuple, so the call sites pass static lambdas.</typeparam>
+    /// <param name="state">The write's arguments, handed to <paramref name="apply" />.</param>
     /// <param name="apply">The write just applied to <see cref="_cachedFrozenTrial" />, re-applied to the private copy.</param>
-    private void MirrorIntoThreadCache(Action<FrozenTrial> apply)
+    /// <remarks>
+    ///     The state-passing form (2026-12-07 perf pass): every suggestion used to allocate a closure and a delegate here
+    ///     even though the cache almost never holds this trial; static lambdas over a value tuple allocate nothing.
+    /// </remarks>
+    private void MirrorIntoThreadCache<TState>(TState state, Action<FrozenTrial, TState> apply)
     {
         var cache = Study.ThreadLocal.CachedAllTrials;
         int number = _cachedFrozenTrial.Number;
@@ -674,7 +697,7 @@ public class Trial : BaseTrial
 
         if (_cacheAliasIsOwnCopy)
         {
-            apply(_cacheAlias);
+            apply(_cacheAlias, state);
             return;
         }
 

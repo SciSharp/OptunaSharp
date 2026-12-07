@@ -271,18 +271,8 @@ internal sealed class SearchSpaceTransform
                 }
                 case FloatDistribution floatDist:
                 {
-                    double bdLow, bdHigh;
-                    if (floatDist.Step is not null)
-                    {
-                        double halfStep = transformStep ? 0.5 * floatDist.Step.Value : 0.0;
-                        bdLow = TransformNumericalParam(floatDist.Low, floatDist, transformLog) - halfStep;
-                        bdHigh = TransformNumericalParam(floatDist.High, floatDist, transformLog) + halfStep;
-                    }
-                    else
-                    {
-                        bdLow = TransformNumericalParam(floatDist.Low, floatDist, transformLog);
-                        bdHigh = TransformNumericalParam(floatDist.High, floatDist, transformLog);
-                    }
+                    // One row, from the helper RandomSampler shares, so both compute the same bounds by construction.
+                    var (bdLow, bdHigh) = NumericalBounds(floatDist, transformLog, transformStep);
                     bounds[boundIdx, 0] = bdLow;
                     bounds[boundIdx, 1] = bdHigh;
                     encodedColumnToColumn[boundIdx] = columnToEncodedColumns.Count;
@@ -292,18 +282,7 @@ internal sealed class SearchSpaceTransform
                 }
                 case IntDistribution intDist:
                 {
-                    double halfStep = transformStep ? 0.5 * intDist.Step : 0.0;
-                    double bdLow, bdHigh;
-                    if (intDist.Log)
-                    {
-                        bdLow = TransformNumericalParam(intDist.Low - halfStep, intDist, transformLog);
-                        bdHigh = TransformNumericalParam(intDist.High + halfStep, intDist, transformLog);
-                    }
-                    else
-                    {
-                        bdLow = TransformNumericalParam(intDist.Low, intDist, transformLog) - halfStep;
-                        bdHigh = TransformNumericalParam(intDist.High, intDist, transformLog) + halfStep;
-                    }
+                    var (bdLow, bdHigh) = NumericalBounds(intDist, transformLog, transformStep);
                     bounds[boundIdx, 0] = bdLow;
                     bounds[boundIdx, 1] = bdHigh;
                     encodedColumnToColumn[boundIdx] = columnToEncodedColumns.Count;
@@ -319,6 +298,49 @@ internal sealed class SearchSpaceTransform
         System.Diagnostics.Debug.Assert(boundIdx == nBounds);
 
         return (bounds, columnToEncodedColumns, encodedColumnToColumn);
+    }
+
+    /// <summary>
+    ///     The transformed bounds row of one numerical distribution, exactly as <c>_transform_search_space</c> builds it: a
+    ///     float's (log-transformed) ends, widened by half a step when it has one; an int's ends widened by half a step,
+    ///     before the logarithm on the log kind and after it otherwise.
+    /// </summary>
+    /// <param name="distribution">A <see cref="FloatDistribution" /> or an <see cref="IntDistribution" />.</param>
+    /// <param name="transformLog">Whether logarithmic distributions are mapped through their natural logarithm.</param>
+    /// <param name="transformStep">Whether discrete bounds are expanded by half a step.</param>
+    /// <returns>The row's lower and upper bound.</returns>
+    /// <exception cref="System.InvalidOperationException">The distribution is categorical (one-hot encoded instead) or of an unsupported type.</exception>
+    /// <remarks>
+    ///     Shared by the transform's own layout and by <see cref="OptunaSharp.Samplers.RandomSampler" />'s one-parameter draw,
+    ///     which skips building a transform per suggestion: one expression, so both get the same bits by construction.
+    /// </remarks>
+    internal static (double Low, double High) NumericalBounds(BaseDistribution distribution, bool transformLog, bool transformStep)
+    {
+        switch (distribution)
+        {
+            case FloatDistribution floatDist:
+                if (floatDist.Step is not null)
+                {
+                    double halfStep = transformStep ? 0.5 * floatDist.Step.Value : 0.0;
+                    return (TransformNumericalParam(floatDist.Low, floatDist, transformLog) - halfStep,
+                        TransformNumericalParam(floatDist.High, floatDist, transformLog) + halfStep);
+                }
+                return (TransformNumericalParam(floatDist.Low, floatDist, transformLog),
+                    TransformNumericalParam(floatDist.High, floatDist, transformLog));
+            case IntDistribution intDist:
+            {
+                double halfStep = transformStep ? 0.5 * intDist.Step : 0.0;
+                if (intDist.Log)
+                    return (TransformNumericalParam(intDist.Low - halfStep, intDist, transformLog),
+                        TransformNumericalParam(intDist.High + halfStep, intDist, transformLog));
+                return (TransformNumericalParam(intDist.Low, intDist, transformLog) - halfStep,
+                    TransformNumericalParam(intDist.High, intDist, transformLog) + halfStep);
+            }
+            case CategoricalDistribution:
+                throw new InvalidOperationException("Should not reach. Should be one-hot encoded.");
+            default:
+                throw new InvalidOperationException("Should not reach. Unexpected distribution.");
+        }
     }
 
     /// <summary>Python <c>_transform_numerical_param</c>.</summary>
