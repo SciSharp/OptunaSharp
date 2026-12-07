@@ -490,94 +490,175 @@ internal static class LinAlg
     /// <param name="y">The block, <paramref name="n" /> rows (unknowns) of <paramref name="width" /> right-hand sides, row-major.</param>
     /// <param name="n">The number of unknowns per right-hand side; <paramref name="a" /> is at least n × n.</param>
     /// <param name="width">The number of right-hand sides.</param>
-    /// <exception cref="IndexOutOfRangeException"><paramref name="a" /> is smaller than n × n or <paramref name="y" /> is shorter than n × width.</exception>
+    /// <exception cref="IndexOutOfRangeException">
+    ///     <paramref name="a" /> is smaller than n × n or <paramref name="y" /> is shorter than n × width; checked before
+    ///     anything is written.
+    /// </exception>
     /// <remarks>
-    ///     Row <c>i</c> starts as <c>b[i]</c>, then for each solved row <c>j</c> in ascending order becomes
-    ///     <c>row_i - op(a)[i, j] * row_j</c>, then <c>row_i / op(a)[i, i]</c>: per element, exactly
-    ///     <see cref="TriSolveVec" />'s <c>s -= op(a)[i, j] * x[j]</c> sequence and final division. Elements of a row
-    ///     never mix, so the vector path computes each with the scalar path's operations (.NET never fuses the
-    ///     multiplication and the subtraction on its own); the elements after the last whole vector take the scalar path.
+    ///     <para>
+    ///         Row <c>i</c> starts as <c>b[i]</c>, then for each solved row <c>j</c> in ascending order becomes
+    ///         <c>row_i - op(a)[i, j] * row_j</c>, then <c>row_i / op(a)[i, i]</c>: per element, exactly
+    ///         <see cref="TriSolveVec" />'s <c>s -= op(a)[i, j] * x[j]</c> sequence and final division. Elements of a row
+    ///         never mix, so the vector path computes each with the scalar path's operations (.NET never fuses the
+    ///         multiplication and the subtraction on its own); the elements after the last whole vector take the scalar
+    ///         path.
+    ///     </para>
+    ///     <para>
+    ///         <b>Column blocks in registers (2026-12-07 perf pass).</b> The sweep used to update a whole row per solved
+    ///         row <c>j</c>, loading and storing the row being solved again for every <c>j</c>. Columns never mix, so a
+    ///         block of columns can be swept through every row on its own: each row's block (up to eight vectors) is
+    ///         loaded once, updated in registers for every <c>j</c> in the same ascending order, divided, and stored. Each
+    ///         element sees exactly the operations above in exactly that order, whatever the block layout, so the bits are
+    ///         the row-at-a-time sweep's. The GP posterior's 64-candidate slices and the fit's <c>C⁻¹</c> run through here.
+    ///     </para>
     /// </remarks>
     private static void SweepTriangular(double[,] a, bool upper, bool transpose, Span<double> y, int n, int width)
     {
+        // Every read below is unchecked, so the sizes are checked first; nothing is written when they are wrong.
+        if (n < 0 || width < 0 || (long)y.Length < (long)n * width || a.GetLength(0) < n || a.GetLength(1) < n)
+            throw new IndexOutOfRangeException("The triangular sweep's coefficient matrix or block is smaller than its sizes.");
+        if (n == 0 || width == 0)
+            return;
+
         // Transposition reverses which triangle holds the dependencies; XOR picks the substitution direction without
         // materializing the transposed coefficient matrix, as TriSolveVec does.
         bool effectiveUpper = upper ^ transpose;
-        if (!effectiveUpper)
+        int column = 0;
+        if (System.Numerics.Vector.IsHardwareAccelerated && width >= System.Numerics.Vector<double>.Count)
         {
-            for (int i = 0; i < n; i++)
-            {
-                Span<double> rowI = y.Slice(i * width, width);
-                for (int j = 0; j < i; j++)
-                    SubtractScaledRow(rowI, transpose ? a[j, i] : a[i, j], y.Slice(j * width, width));
-                DivideRow(rowI, a[i, i]);
-            }
+            // Vector path: blocks of eight vectors, then single vectors; the columns after the last whole vector take the
+            // scalar path below.
+            int vectorWidth = System.Numerics.Vector<double>.Count;
+            for (; column <= width - 8 * vectorWidth; column += 8 * vectorWidth)
+                SweepColumnsEightVectors(a, effectiveUpper, transpose, y, n, width, column);
+            for (; column <= width - vectorWidth; column += vectorWidth)
+                SweepColumnsOneVector(a, effectiveUpper, transpose, y, n, width, column);
         }
-        else
+        // Scalar path: the remaining columns (all of them without vector hardware or for a block narrower than a vector).
+        for (; column < width; column++)
+            SweepColumnScalar(a, effectiveUpper, transpose, y, n, width, column);
+    }
+
+    /// <summary>
+    ///     <c>op(a)[i, j]</c>, the coefficient of unknown <paramref name="j" /> in equation <paramref name="i" />, read from
+    ///     the stored orientation.
+    /// </summary>
+    /// <param name="a">The triangular coefficient matrix in its stored orientation.</param>
+    /// <param name="transpose">Whether the system uses <paramref name="a" />'s transpose.</param>
+    /// <param name="i">The equation (row of <c>op(a)</c>).</param>
+    /// <param name="j">The unknown (column of <c>op(a)</c>).</param>
+    /// <returns>The coefficient.</returns>
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
+    private static double SweepCoefficient(double[,] a, bool transpose, int i, int j) => transpose ? a[j, i] : a[i, j];
+
+    /// <summary>
+    ///     <see cref="SweepTriangular" /> over eight vectors of columns starting at <paramref name="column" />, each row's
+    ///     part held in eight registers while every earlier (forward) or later (backward) row is subtracted from it.
+    /// </summary>
+    /// <param name="a">The triangular coefficient matrix in its stored orientation; checked against <paramref name="n" /> by the caller.</param>
+    /// <param name="effectiveUpper">Whether the effective system is upper triangular (back substitution).</param>
+    /// <param name="transpose">Whether the system uses <paramref name="a" />'s transpose.</param>
+    /// <param name="y">The row-major block; checked against n × width by the caller.</param>
+    /// <param name="n">The number of unknowns (rows).</param>
+    /// <param name="width">The block's row length.</param>
+    /// <param name="column">The first column of the eight vectors; the block's columns up to <c>column + 8 * Vector.Count</c> exist.</param>
+    private static void SweepColumnsEightVectors(
+        double[,] a, bool effectiveUpper, bool transpose, Span<double> y, int n, int width, int column)
+    {
+        int w = System.Numerics.Vector<double>.Count;
+        ref double y0 = ref System.Runtime.InteropServices.MemoryMarshal.GetReference(y);
+        int first = effectiveUpper ? n - 1 : 0, step = effectiveUpper ? -1 : 1;
+        for (int t = 0, i = first; t < n; t++, i += step)
         {
-            for (int i = n - 1; i >= 0; i--)
+            nuint at = (nuint)i * (nuint)width + (nuint)column;
+            var x0 = System.Numerics.Vector.LoadUnsafe(ref y0, at);
+            var x1 = System.Numerics.Vector.LoadUnsafe(ref y0, at + (nuint)w);
+            var x2 = System.Numerics.Vector.LoadUnsafe(ref y0, at + (nuint)(2 * w));
+            var x3 = System.Numerics.Vector.LoadUnsafe(ref y0, at + (nuint)(3 * w));
+            var x4 = System.Numerics.Vector.LoadUnsafe(ref y0, at + (nuint)(4 * w));
+            var x5 = System.Numerics.Vector.LoadUnsafe(ref y0, at + (nuint)(5 * w));
+            var x6 = System.Numerics.Vector.LoadUnsafe(ref y0, at + (nuint)(6 * w));
+            var x7 = System.Numerics.Vector.LoadUnsafe(ref y0, at + (nuint)(7 * w));
+            // The solved rows in ascending order: before i for forward substitution, after i for back substitution.
+            int jStart = effectiveUpper ? i + 1 : 0, jEnd = effectiveUpper ? n : i;
+            for (int j = jStart; j < jEnd; j++)
             {
-                Span<double> rowI = y.Slice(i * width, width);
-                for (int j = i + 1; j < n; j++)
-                    SubtractScaledRow(rowI, transpose ? a[j, i] : a[i, j], y.Slice(j * width, width));
-                DivideRow(rowI, a[i, i]);
+                var c = new System.Numerics.Vector<double>(SweepCoefficient(a, transpose, i, j));
+                nuint from = (nuint)j * (nuint)width + (nuint)column;
+                x0 -= c * System.Numerics.Vector.LoadUnsafe(ref y0, from);
+                x1 -= c * System.Numerics.Vector.LoadUnsafe(ref y0, from + (nuint)w);
+                x2 -= c * System.Numerics.Vector.LoadUnsafe(ref y0, from + (nuint)(2 * w));
+                x3 -= c * System.Numerics.Vector.LoadUnsafe(ref y0, from + (nuint)(3 * w));
+                x4 -= c * System.Numerics.Vector.LoadUnsafe(ref y0, from + (nuint)(4 * w));
+                x5 -= c * System.Numerics.Vector.LoadUnsafe(ref y0, from + (nuint)(5 * w));
+                x6 -= c * System.Numerics.Vector.LoadUnsafe(ref y0, from + (nuint)(6 * w));
+                x7 -= c * System.Numerics.Vector.LoadUnsafe(ref y0, from + (nuint)(7 * w));
             }
+            // A division, never a multiplication by the reciprocal, which would round differently.
+            var d = new System.Numerics.Vector<double>(a[i, i]);
+            System.Numerics.Vector.StoreUnsafe(x0 / d, ref y0, at);
+            System.Numerics.Vector.StoreUnsafe(x1 / d, ref y0, at + (nuint)w);
+            System.Numerics.Vector.StoreUnsafe(x2 / d, ref y0, at + (nuint)(2 * w));
+            System.Numerics.Vector.StoreUnsafe(x3 / d, ref y0, at + (nuint)(3 * w));
+            System.Numerics.Vector.StoreUnsafe(x4 / d, ref y0, at + (nuint)(4 * w));
+            System.Numerics.Vector.StoreUnsafe(x5 / d, ref y0, at + (nuint)(5 * w));
+            System.Numerics.Vector.StoreUnsafe(x6 / d, ref y0, at + (nuint)(6 * w));
+            System.Numerics.Vector.StoreUnsafe(x7 / d, ref y0, at + (nuint)(7 * w));
         }
     }
 
-    /// <summary><c>row[k] = row[k] - coefficient * other[k]</c> for every element, the substitution update of one unknown.</summary>
-    /// <param name="row">The row being solved; updated in place.</param>
-    /// <param name="coefficient">The coefficient of the already-solved unknown <paramref name="other" /> holds.</param>
-    /// <param name="other">An already-solved row, as long as <paramref name="row" />.</param>
-    /// <exception cref="IndexOutOfRangeException"><paramref name="other" /> is shorter than <paramref name="row" />.</exception>
-    private static void SubtractScaledRow(Span<double> row, double coefficient, ReadOnlySpan<double> other)
+    /// <summary>
+    ///     <see cref="SweepTriangular" /> over one vector of columns starting at <paramref name="column" />, held in a
+    ///     register through each row's updates.
+    /// </summary>
+    /// <param name="a">The triangular coefficient matrix in its stored orientation; checked against <paramref name="n" /> by the caller.</param>
+    /// <param name="effectiveUpper">Whether the effective system is upper triangular (back substitution).</param>
+    /// <param name="transpose">Whether the system uses <paramref name="a" />'s transpose.</param>
+    /// <param name="y">The row-major block; checked against n × width by the caller.</param>
+    /// <param name="n">The number of unknowns (rows).</param>
+    /// <param name="width">The block's row length.</param>
+    /// <param name="column">The first column of the vector; the block's columns up to <c>column + Vector.Count</c> exist.</param>
+    private static void SweepColumnsOneVector(
+        double[,] a, bool effectiveUpper, bool transpose, Span<double> y, int n, int width, int column)
     {
-        int width = row.Length;
-        if (System.Numerics.Vector.IsHardwareAccelerated && width >= System.Numerics.Vector<double>.Count)
+        ref double y0 = ref System.Runtime.InteropServices.MemoryMarshal.GetReference(y);
+        int first = effectiveUpper ? n - 1 : 0, step = effectiveUpper ? -1 : 1;
+        for (int t = 0, i = first; t < n; t++, i += step)
         {
-            // Vector path: whole vectors here, the elements after the last one on the scalar path below.
-            int vectorWidth = System.Numerics.Vector<double>.Count;
-            var coefficients = new System.Numerics.Vector<double>(coefficient);
-            int k = 0;
-            for (; k <= width - vectorWidth; k += vectorWidth)
+            nuint at = (nuint)i * (nuint)width + (nuint)column;
+            var x = System.Numerics.Vector.LoadUnsafe(ref y0, at);
+            int jStart = effectiveUpper ? i + 1 : 0, jEnd = effectiveUpper ? n : i;
+            for (int j = jStart; j < jEnd; j++)
             {
-                var updated = new System.Numerics.Vector<double>(row[k..]) - coefficients * new System.Numerics.Vector<double>(other[k..]);
-                updated.CopyTo(row[k..]);
+                var c = new System.Numerics.Vector<double>(SweepCoefficient(a, transpose, i, j));
+                x -= c * System.Numerics.Vector.LoadUnsafe(ref y0, (nuint)j * (nuint)width + (nuint)column);
             }
-            for (; k < width; k++)
-                row[k] -= coefficient * other[k];
-        }
-        else
-        {
-            // Scalar path: no vector hardware, or a row narrower than one vector.
-            for (int k = 0; k < width; k++)
-                row[k] -= coefficient * other[k];
+            System.Numerics.Vector.StoreUnsafe(x / new System.Numerics.Vector<double>(a[i, i]), ref y0, at);
         }
     }
 
-    /// <summary><c>row[k] = row[k] / divisor</c> for every element: the final division by the unknown's diagonal coefficient.</summary>
-    /// <param name="row">The row being solved; updated in place.</param>
-    /// <param name="divisor">The diagonal coefficient.</param>
-    /// <remarks>A division, never a multiplication by the reciprocal, which would round differently.</remarks>
-    private static void DivideRow(Span<double> row, double divisor)
+    /// <summary>
+    ///     <see cref="SweepTriangular" /> for one column, the reference arithmetic the vector blocks reproduce lane by lane:
+    ///     every column without vector hardware, or the columns after the last whole vector.
+    /// </summary>
+    /// <param name="a">The triangular coefficient matrix in its stored orientation; checked against <paramref name="n" /> by the caller.</param>
+    /// <param name="effectiveUpper">Whether the effective system is upper triangular (back substitution).</param>
+    /// <param name="transpose">Whether the system uses <paramref name="a" />'s transpose.</param>
+    /// <param name="y">The row-major block; checked against n × width by the caller.</param>
+    /// <param name="n">The number of unknowns (rows).</param>
+    /// <param name="width">The block's row length.</param>
+    /// <param name="column">The column swept.</param>
+    private static void SweepColumnScalar(
+        double[,] a, bool effectiveUpper, bool transpose, Span<double> y, int n, int width, int column)
     {
-        int width = row.Length;
-        if (System.Numerics.Vector.IsHardwareAccelerated && width >= System.Numerics.Vector<double>.Count)
+        int first = effectiveUpper ? n - 1 : 0, step = effectiveUpper ? -1 : 1;
+        for (int t = 0, i = first; t < n; t++, i += step)
         {
-            // Vector path: whole vectors here, the elements after the last one on the scalar path below.
-            int vectorWidth = System.Numerics.Vector<double>.Count;
-            var divisors = new System.Numerics.Vector<double>(divisor);
-            int k = 0;
-            for (; k <= width - vectorWidth; k += vectorWidth)
-                (new System.Numerics.Vector<double>(row[k..]) / divisors).CopyTo(row[k..]);
-            for (; k < width; k++)
-                row[k] /= divisor;
-        }
-        else
-        {
-            // Scalar path: no vector hardware, or a row narrower than one vector.
-            for (int k = 0; k < width; k++)
-                row[k] /= divisor;
+            double x = y[i * width + column];
+            int jStart = effectiveUpper ? i + 1 : 0, jEnd = effectiveUpper ? n : i;
+            for (int j = jStart; j < jEnd; j++)
+                x -= SweepCoefficient(a, transpose, i, j) * y[j * width + column];
+            y[i * width + column] = x / a[i, i];
         }
     }
 

@@ -86,6 +86,120 @@ public class LinAlgTests
             }
     }
 
+    /// <summary>
+    ///     The column-block sweep (2026-12-07 perf pass: eight vectors of columns, then single vectors, then scalar columns,
+    ///     each block held in registers through every row) gives every right-hand side exactly the scalar substitution
+    ///     sequence, bit for bit: <c>s = b[i]</c>, <c>s -= op(a)[i, j] * x[j]</c> for the solved unknowns in ascending
+    ///     order, <c>x[i] = s / op(a)[i, i]</c>. Every block width from 1 to 70 right-hand sides (whole eight-vector
+    ///     blocks, single vectors and scalar tails on any vector width), both triangles, left and right solves (the right
+    ///     solve sweeps the transposed system), and several orders.
+    /// </summary>
+    [TestMethod]
+    public void SolveTriangular_EveryBlockWidth_MatchesTheScalarSequence_BitForBit()
+    {
+        var rng = new Random(20261207);
+        foreach (int n in new[] { 1, 2, 5, 17, 40 })
+        {
+            foreach (bool upper in new[] { false, true })
+            {
+                var a = new double[n, n];
+                for (int i = 0; i < n; i++)
+                {
+                    for (int j = 0; j < n; j++)
+                    {
+                        bool inTriangle = upper ? j >= i : j <= i;
+                        // Off-triangle garbage must never be read; the diagonal stays away from zero.
+                        a[i, j] = inTriangle ? rng.NextDouble() * 2 - 1 : double.NaN;
+                    }
+                    a[i, i] = 1.5 + rng.NextDouble();
+                }
+
+                for (int width = 1; width <= 70; width++)
+                {
+                    // Left: a X = b, one right-hand side per column of b (n × width).
+                    var bLeft = RandomMatrix(rng, n, width);
+                    var xLeft = LinAlg.SolveTriangular(a, bLeft, upper, left: true);
+                    for (int c = 0; c < width; c++)
+                    {
+                        var column = new double[n];
+                        for (int i = 0; i < n; i++)
+                            column[i] = bLeft[i, c];
+                        var expected = ScalarSubstitution(a, column, upper, transpose: false);
+                        for (int i = 0; i < n; i++)
+                            BitConverter.DoubleToInt64Bits(xLeft[i, c]).Should().Be(
+                                BitConverter.DoubleToInt64Bits(expected[i]), $"left n={n} upper={upper} width={width} ({i},{c})");
+                    }
+
+                    // Right: X a = b, one right-hand side per row of b (width × n): aᵀ x = b[r, :].
+                    var bRight = RandomMatrix(rng, width, n);
+                    var xRight = LinAlg.SolveTriangular(a, bRight, upper, left: false);
+                    for (int r = 0; r < width; r++)
+                    {
+                        var row = new double[n];
+                        for (int j = 0; j < n; j++)
+                            row[j] = bRight[r, j];
+                        var expected = ScalarSubstitution(a, row, upper, transpose: true);
+                        for (int j = 0; j < n; j++)
+                            BitConverter.DoubleToInt64Bits(xRight[r, j]).Should().Be(
+                                BitConverter.DoubleToInt64Bits(expected[j]), $"right n={n} upper={upper} width={width} ({r},{j})");
+                    }
+                }
+            }
+        }
+    }
+
+    /// <summary>A rows × cols matrix of uniform values in [-1, 1).</summary>
+    /// <param name="rng">The generator.</param>
+    /// <param name="rows">The row count.</param>
+    /// <param name="cols">The column count.</param>
+    /// <returns>The matrix.</returns>
+    private static double[,] RandomMatrix(Random rng, int rows, int cols)
+    {
+        var m = new double[rows, cols];
+        for (int i = 0; i < rows; i++)
+            for (int j = 0; j < cols; j++)
+                m[i, j] = rng.NextDouble() * 2 - 1;
+        return m;
+    }
+
+    /// <summary>
+    ///     The reference substitution for one right-hand side, written out: forward when <c>op(a)</c> is lower
+    ///     triangular, back substitution otherwise, with the solved unknowns subtracted in ascending order.
+    /// </summary>
+    /// <param name="a">The triangular matrix in its stored orientation.</param>
+    /// <param name="b">The right-hand side.</param>
+    /// <param name="upper">Whether <paramref name="a" /> is upper triangular as stored.</param>
+    /// <param name="transpose">Whether to solve with <paramref name="a" />'s transpose.</param>
+    /// <returns>The solution.</returns>
+    private static double[] ScalarSubstitution(double[,] a, double[] b, bool upper, bool transpose)
+    {
+        int n = b.Length;
+        var x = new double[n];
+        bool effectiveUpper = upper ^ transpose;
+        double Op(int i, int j) => transpose ? a[j, i] : a[i, j];
+        if (!effectiveUpper)
+        {
+            for (int i = 0; i < n; i++)
+            {
+                double s = b[i];
+                for (int j = 0; j < i; j++)
+                    s -= Op(i, j) * x[j];
+                x[i] = s / Op(i, i);
+            }
+        }
+        else
+        {
+            for (int i = n - 1; i >= 0; i--)
+            {
+                double s = b[i];
+                for (int j = i + 1; j < n; j++)
+                    s -= Op(i, j) * x[j];
+                x[i] = s / Op(i, i);
+            }
+        }
+        return x;
+    }
+
     // ---- Eigh ---------------------------------------------------------------------------------
 
     [TestMethod]
