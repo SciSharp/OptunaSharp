@@ -165,14 +165,19 @@ public class Trial : BaseTrial
     /// </summary>
     /// <param name="stored">The record returned by the storage, possibly the storage's live object.</param>
     /// <returns>A record whose dictionaries no other object references.</returns>
+    /// <remarks>
+    ///     Each copy reserves the stored dictionary's capacity, which the in-memory storage sizes like the study's latest
+    ///     trial: the parameters this trial suggests then go in without reallocating (2026-12-07 perf pass). Capacity is
+    ///     not observable; the entries and their order are the stored record's.
+    /// </remarks>
     private static FrozenTrial DetachedCopy(FrozenTrial stored)
     {
         var copy = stored.ShallowCopy();
-        copy.ParamsDict = stored.ParamsDict.ShallowClone();
-        copy.DistributionsDict = stored.DistributionsDict.ShallowClone();
-        copy.UserAttrsDict = stored.UserAttrsDict.ShallowClone();
-        copy.SystemAttrsDict = stored.SystemAttrsDict.ShallowClone();
-        copy.IntermediateValues = stored.IntermediateValues.ShallowClone();
+        copy.ParamsDict = stored.ParamsDict.ShallowClone(stored.ParamsDict.Capacity);
+        copy.DistributionsDict = stored.DistributionsDict.ShallowClone(stored.DistributionsDict.Capacity);
+        copy.UserAttrsDict = stored.UserAttrsDict.ShallowClone(stored.UserAttrsDict.Capacity);
+        copy.SystemAttrsDict = stored.SystemAttrsDict.ShallowClone(stored.SystemAttrsDict.Capacity);
+        copy.IntermediateValues = stored.IntermediateValues.ShallowClone(stored.IntermediateValues.Capacity);
         return copy;
     }
 

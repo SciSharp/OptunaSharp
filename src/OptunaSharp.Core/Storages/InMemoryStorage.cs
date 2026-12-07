@@ -297,7 +297,12 @@ public class InMemoryStorage : BaseStorage
         {
             CheckStudyId(studyId);
 
-            FrozenTrial trial = templateTrial is null ? CreateRunningTrial() : templateTrial.DeepCopy();
+            // A new running record is sized like the study's latest record (see CreateRunningTrial): its trial will most
+            // likely suggest as many parameters and stamp as many attributes, and then never reallocates while it does.
+            List<FrozenTrial> studyTrials = _studies[studyId].Trials;
+            FrozenTrial trial = templateTrial is null
+                ? CreateRunningTrial(studyTrials.Count > 0 ? studyTrials[^1] : null)
+                : templateTrial.DeepCopy();
 
             int trialId = _maxTrialId + 1;
             _maxTrialId += 1;
@@ -318,17 +323,28 @@ public class InMemoryStorage : BaseStorage
     }
 
     /// <summary>Creates an empty running record before storage assigns its identifiers.</summary>
+    /// <param name="sizeLike">
+    ///     The study's latest record, whose dictionary sizes the new record's are reserved for, or <see langword="null" />
+    ///     for the study's first trial (empty dictionaries, as before).
+    /// </param>
     /// <returns>A running trial with current start time and placeholder identifiers.</returns>
-    private static FrozenTrial CreateRunningTrial() => new(
+    /// <remarks>
+    ///     Only capacity is reserved (2026-12-07 perf pass): the dictionaries start empty either way, so nothing a reader
+    ///     can observe changes, but a 40-parameter trial no longer reallocates its parameter and distribution dictionaries
+    ///     five times each while it is suggested (with <see cref="Trial" />'s private copy, which reserves the same room).
+    ///     The sizes are read through the read-only accessors, so a compact finished record stays compact. The caller holds
+    ///     the lock, so a running latest record is not being written while its counts are read.
+    /// </remarks>
+    private static FrozenTrial CreateRunningTrial(FrozenTrial? sizeLike) => new(
         trialId: -1,  // dummy value.
         number: -1,  // dummy value.
         state: TrialState.Running,
-        @params: new OrderedDict<string, object?>(),
-        distributions: new OrderedDict<string, BaseDistribution>(),
-        userAttrs: new OrderedDict<string, object?>(),
-        systemAttrs: new OrderedDict<string, object?>(),
+        @params: new OrderedDict<string, object?>(sizeLike?.Params.Count ?? 0),
+        distributions: new OrderedDict<string, BaseDistribution>(sizeLike?.Distributions.Count ?? 0),
+        userAttrs: new OrderedDict<string, object?>(sizeLike?.UserAttrs.Count ?? 0),
+        systemAttrs: new OrderedDict<string, object?>(sizeLike?.SystemAttrs.Count ?? 0),
         value: null,
-        intermediateValues: new OrderedDict<long, double>(),
+        intermediateValues: new OrderedDict<long, double>(sizeLike?.IntermediateValuesForRead.Count ?? 0),
         datetimeStart: DateTime.Now,
         datetimeComplete: null);
 
@@ -401,11 +417,13 @@ public class InMemoryStorage : BaseStorage
             return trial;
 
         var own = trial.ShallowCopy();
-        own.ParamsDict = trial.ParamsDict.ShallowClone();
-        own.DistributionsDict = trial.DistributionsDict.ShallowClone();
-        own.UserAttrsDict = trial.UserAttrsDict.ShallowClone();
-        own.SystemAttrsDict = trial.SystemAttrsDict.ShallowClone();
-        own.IntermediateValues = trial.IntermediateValues.ShallowClone();
+        // Each copy keeps the record's reserved room (CreateRunningTrial), so a trial copied after its first suggestion
+        // still grows without reallocating.
+        own.ParamsDict = trial.ParamsDict.ShallowClone(trial.ParamsDict.Capacity);
+        own.DistributionsDict = trial.DistributionsDict.ShallowClone(trial.DistributionsDict.Capacity);
+        own.UserAttrsDict = trial.UserAttrsDict.ShallowClone(trial.UserAttrsDict.Capacity);
+        own.SystemAttrsDict = trial.SystemAttrsDict.ShallowClone(trial.SystemAttrsDict.Capacity);
+        own.IntermediateValues = trial.IntermediateValues.ShallowClone(trial.IntermediateValues.Capacity);
         own.StorageExclusive = true;
         SetTrial(trialId, own);
         WriteCopyCount++;
