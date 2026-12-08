@@ -17,11 +17,12 @@ namespace OptunaSharp;
 ///     </para>
 ///     <para>
 ///         <b>Measured</b> (2026-12-08, worker2's Xeon 8269CY, paired against the default on the same build): a
-///         1,000-trial, 40-parameter, two-objective MOTPE study 26 % faster, a 300-trial, 6-parameter MOTPE study 18 %, a
-///         500-trial, 6-parameter TPE study 8 %, a 500-trial mixed-space TPE study 5 %. A 1,000-trial, 40-parameter and a
-///         150-trial, 100-parameter single-objective TPE study are unchanged: most of each candidate's kernels lie so far
-///         away that the default path already skips their exponentials (an all-underflow vector costs one comparison on
-///         both paths). In those studies the faster exponentials changed no sampled value. The Gaussian-process sampler was
+///         1,000-trial, 40-parameter, two-objective MOTPE study (independent TPE, the multi-objective default) 26 % faster,
+///         a 300-trial, 6-parameter MOTPE study 18 %, a 500-trial, 6-parameter single-objective TPE study (multivariate, the
+///         single-objective default) 8 %, a 500-trial mixed-space one 5 %. A 1,000-trial, 40-parameter and a 150-trial,
+///         100-parameter single-objective (multivariate) TPE study are unchanged: with that many dimensions most of each
+///         candidate's product kernels lie so far away that the default path already skips their exponentials (an
+///         all-underflow vector costs one comparison on both paths). In those studies the faster exponentials changed no sampled value. The Gaussian-process sampler was
 ///         measured with a vectorized Matérn exponential too and left out: its exponentials are a small share of its time,
 ///         and the changed last bits altered its optimizer's path enough to make single studies slower, not faster.
 ///     </para>
