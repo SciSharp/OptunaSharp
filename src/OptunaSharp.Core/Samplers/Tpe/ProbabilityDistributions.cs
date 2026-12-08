@@ -383,6 +383,10 @@ internal sealed class MixtureOfProductDistribution
     {
         int nSamples = x.GetLength(0);
         int dim = x.GetLength(1);
+        // The opt-in fast math (OptunaSharp.FastMath, 2026-12-08 perf pass), read once so one call uses one implementation
+        // for all of its samples: the log-sum-exp takes its exponentials a vector at a time from VectorMath; deterministic on
+        // every machine, not bit-identical to Math.Exp.
+        bool fastMath = OptunaSharp.FastMath.Enabled;
         int nKernels = Weights.Length;
         // weighted_log_pdf, (n_samples, n_kernels) row-major in a rented buffer (plan 13, item S6): at TPE's 24 candidates
         // and a thousand kernels it is 192 KB, a large-object-heap allocation per call, which kept background GCs busy
@@ -490,41 +494,51 @@ internal sealed class MixtureOfProductDistribution
                     double max = MathUtil.MaxFromNegativeInfinity(new ReadOnlySpan<double>(weightedLogPdf, s * nKernels, nKernels));
                     if (double.IsNegativeInfinity(max))
                         max = 0.0;
-                    // exp(z) is exactly +0.0 for every z below the underflow point (about -745.13: the result is under half the
-                    // smallest subnormal), so the call is skipped well below it (plan 14): kernels far from a candidate are most of a
-                    // long history and each exp was a few nanoseconds of the hottest loop. The zero still goes into the buffer, so the
-                    // pairwise sum sees the same elements; NaN fails the test and still reaches Math.Exp, as everything at or above
-                    // the bound does. Since the 2026-12-08 perf pass the z values are taken a vector at a time (z = w - max, one IEEE
-                    // subtraction per lane, the scalar's), a vector wholly below the bound stores zeros at once, and any other vector
-                    // goes lane by lane through the scalar test and Math.Exp, so every entry keeps its bits.
-                    int k = 0;
-                    if (System.Numerics.Vector.IsHardwareAccelerated && nKernels >= System.Numerics.Vector<double>.Count)
+                    if (fastMath)
                     {
-                        int width = System.Numerics.Vector<double>.Count;
-                        ref double row = ref weightedLogPdf[s * nKernels];
-                        ref double target = ref System.Runtime.InteropServices.MemoryMarshal.GetReference(expBuf);
-                        var maxVector = new System.Numerics.Vector<double>(max);
-                        var bound = new System.Numerics.Vector<double>(ExpIsZeroBelow);
-                        for (; k <= nKernels - width; k += width)
+                        // e^(w - max) for every kernel in one pass, a vector at a time; a vector of kernels all below the
+                        // underflow threshold stores zeros without evaluating anything, as the exact path skips Math.Exp.
+                        VectorMath.ExpShifted(
+                            new ReadOnlySpan<double>(weightedLogPdf, s * nKernels, nKernels), max, expBuf);
+                    }
+                    else
+                    {
+                        // exp(z) is exactly +0.0 for every z below the underflow point (about -745.13: the result is under half the
+                        // smallest subnormal), so the call is skipped well below it (plan 14): kernels far from a candidate are most of a
+                        // long history and each exp was a few nanoseconds of the hottest loop. The zero still goes into the buffer, so the
+                        // pairwise sum sees the same elements; NaN fails the test and still reaches Math.Exp, as everything at or above
+                        // the bound does. Since the 2026-12-08 perf pass the z values are taken a vector at a time (z = w - max, one IEEE
+                        // subtraction per lane, the scalar's), a vector wholly below the bound stores zeros at once, and any other vector
+                        // goes lane by lane through the scalar test and Math.Exp, so every entry keeps its bits.
+                        int k = 0;
+                        if (System.Numerics.Vector.IsHardwareAccelerated && nKernels >= System.Numerics.Vector<double>.Count)
                         {
-                            System.Numerics.Vector<double> z = System.Numerics.Vector.LoadUnsafe(ref row, (nuint)k) - maxVector;
-                            if (System.Numerics.Vector.LessThanAll(z, bound))
+                            int width = System.Numerics.Vector<double>.Count;
+                            ref double row = ref weightedLogPdf[s * nKernels];
+                            ref double target = ref System.Runtime.InteropServices.MemoryMarshal.GetReference(expBuf);
+                            var maxVector = new System.Numerics.Vector<double>(max);
+                            var bound = new System.Numerics.Vector<double>(ExpIsZeroBelow);
+                            for (; k <= nKernels - width; k += width)
                             {
-                                System.Numerics.Vector.StoreUnsafe(System.Numerics.Vector<double>.Zero, ref target, (nuint)k);
-                                continue;
-                            }
-                            for (int lane = 0; lane < width; lane++)
-                            {
-                                double zl = z[lane];
-                                expBuf[k + lane] = zl < ExpIsZeroBelow ? 0.0 : Math.Exp(zl);
+                                System.Numerics.Vector<double> z = System.Numerics.Vector.LoadUnsafe(ref row, (nuint)k) - maxVector;
+                                if (System.Numerics.Vector.LessThanAll(z, bound))
+                                {
+                                    System.Numerics.Vector.StoreUnsafe(System.Numerics.Vector<double>.Zero, ref target, (nuint)k);
+                                    continue;
+                                }
+                                for (int lane = 0; lane < width; lane++)
+                                {
+                                    double zl = z[lane];
+                                    expBuf[k + lane] = zl < ExpIsZeroBelow ? 0.0 : Math.Exp(zl);
+                                }
                             }
                         }
-                    }
-                    // Scalar path: the kernels after the last whole vector, or every kernel.
-                    for (; k < nKernels; k++)
-                    {
-                        double z = weightedLogPdf[s * nKernels + k] - max;
-                        expBuf[k] = z < ExpIsZeroBelow ? 0.0 : Math.Exp(z);
+                        // Scalar path: the kernels after the last whole vector, or every kernel.
+                        for (; k < nKernels; k++)
+                        {
+                            double z = weightedLogPdf[s * nKernels + k] - max;
+                            expBuf[k] = z < ExpIsZeroBelow ? 0.0 : Math.Exp(z);
+                        }
                     }
                     result[s] = Math.Log(MathUtil.PairwiseSum(kernelRows, nKernels, nKernels)) + max;
                 }
