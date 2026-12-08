@@ -149,6 +149,43 @@ public class LinAlgTests
     }
 
     /// <summary>
+    ///     The single-right-hand-side solve (2026-12-07 perf pass: forward substitution runs two rows side by side) gives
+    ///     exactly the scalar substitution sequence, bit for bit, for even and odd orders, both triangles, with and without
+    ///     the transpose, NaN outside the triangle (never read) and special values in the right-hand side.
+    /// </summary>
+    [TestMethod]
+    public void SolveTriangularVector_MatchesTheScalarSequence_BitForBit()
+    {
+        var rng = new Random(20261208);
+        double[] specials = { 0.0, -0.0, 1e300, -1e-300, double.PositiveInfinity, double.NaN };
+        for (int n = 0; n <= 41; n++)
+        {
+            foreach (bool upper in new[] { false, true })
+            {
+                foreach (bool transpose in new[] { false, true })
+                {
+                    var a = new double[n, n];
+                    for (int i = 0; i < n; i++)
+                    {
+                        for (int j = 0; j < n; j++)
+                            a[i, j] = (upper ? j >= i : j <= i) ? rng.NextDouble() * 2 - 1 : double.NaN;
+                        a[i, i] = (rng.Next(2) == 0 ? -1 : 1) * (0.5 + rng.NextDouble());
+                    }
+                    var b = new double[n];
+                    for (int i = 0; i < n; i++)
+                        b[i] = rng.Next(10) == 0 ? specials[rng.Next(specials.Length)] : rng.NextDouble() * 2 - 1;
+
+                    double[] actual = LinAlg.SolveTriangular(a, b, upper, transposeA: transpose);
+                    double[] expected = ScalarSubstitution(a, b, upper, transpose);
+                    for (int i = 0; i < n; i++)
+                        BitConverter.DoubleToInt64Bits(actual[i]).Should().Be(
+                            BitConverter.DoubleToInt64Bits(expected[i]), $"n={n} upper={upper} transpose={transpose} x[{i}]");
+                }
+            }
+        }
+    }
+
+    /// <summary>
     ///     <see cref="LinAlg.CholeskyInverse" /> (2026-12-07 perf pass: the forward sweep skips <c>L⁻¹</c>'s structural
     ///     zeros) gives exactly <see cref="LinAlg.CholeskySolve(double[,], double[,], bool)" /> of the identity, bit for bit,
     ///     for orders around every block boundary (eight-vector blocks, single vectors, scalar tails on any vector width),

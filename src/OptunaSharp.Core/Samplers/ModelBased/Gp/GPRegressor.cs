@@ -383,7 +383,28 @@ internal sealed class GPRegressor
                 KernelRows(x, start, rows, _xAll, nAll, w, scale, k,                // cov_fx_fX[start .. start + rows)
                     byDimension is null ? ReadOnlySpan<double>.Empty : byDimension.AsSpan(0, _nParams * nAll));
 
-                for (int r = 0; r < rows; r++)
+                // mean = cov_fx_fX @ C⁻¹y, one sequential sum per row. Four rows run side by side (2026-12-07 perf
+                // pass): each sum is still its own chain in j order, but four independent chains hide the addition's
+                // latency that one chain waits on; the rows after the last group of four take the single-row loop.
+                int r = 0;
+                for (; r + 3 < rows; r += 4)
+                {
+                    double s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0;
+                    int o0 = r * nAll, o1 = o0 + nAll, o2 = o1 + nAll, o3 = o2 + nAll;
+                    for (int j = 0; j < nAll; j++)
+                    {
+                        double c = _covYYInvY[j];
+                        s0 += k[o0 + j] * c;
+                        s1 += k[o1 + j] * c;
+                        s2 += k[o2 + j] * c;
+                        s3 += k[o3 + j] * c;
+                    }
+                    mean[start + r] = s0;
+                    mean[start + r + 1] = s1;
+                    mean[start + r + 2] = s2;
+                    mean[start + r + 3] = s3;
+                }
+                for (; r < rows; r++)
                 {
                     double s = 0.0;
                     for (int j = 0; j < nAll; j++)
@@ -396,7 +417,26 @@ internal sealed class GPRegressor
                 Span<double> v = solveBuffer.AsSpan(0, nAll * rows);
                 LinAlg.CholeskySolveRightBlock(_covYYChol, k, rows, nAll, v);
 
-                for (int r = 0; r < rows; r++)
+                // var = scale - Σ_j cov_fx_fX[r, j] · V[r, j], four rows side by side as for the mean.
+                r = 0;
+                for (; r + 3 < rows; r += 4)
+                {
+                    double s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0;
+                    int o0 = r * nAll, o1 = o0 + nAll, o2 = o1 + nAll, o3 = o2 + nAll;
+                    for (int j = 0; j < nAll; j++)
+                    {
+                        int vj = j * rows + r;
+                        s0 += k[o0 + j] * v[vj];
+                        s1 += k[o1 + j] * v[vj + 1];
+                        s2 += k[o2 + j] * v[vj + 2];
+                        s3 += k[o3 + j] * v[vj + 3];
+                    }
+                    variance[start + r] = Math.Max(0.0, KernelScale - s0);
+                    variance[start + r + 1] = Math.Max(0.0, KernelScale - s1);
+                    variance[start + r + 2] = Math.Max(0.0, KernelScale - s2);
+                    variance[start + r + 3] = Math.Max(0.0, KernelScale - s3);
+                }
+                for (; r < rows; r++)
                 {
                     double s = 0.0;
                     for (int j = 0; j < nAll; j++)
@@ -586,39 +626,100 @@ internal sealed class GPRegressor
             mp[j] = deriv;
         }
 
-        double mean = 0.0;
-        for (int j = 0; j < _nAll; j++)
-            mean += k[j] * _covYYInvY[j];
-
         // V = C⁻¹ kᵀ via inv(Lᵀ)·inv(L)·k. The Lᵀ solve reads L transposed in place, the same operations as solving with
         // a materialized Lᵀ, without an n × n allocation per point (plan 15).
         double[] invLk = LinAlg.SolveTriangular(_covYYChol, k, upper: false);
         double[] v = LinAlg.SolveTriangular(_covYYChol, invLk, upper: false, transposeA: true);
 
+        // mean = k·C⁻¹y and the variance's k·V, each a sequential sum in j order, run side by side (2026-12-07 perf pass):
+        // the mean reads only k, so computing it after the solves changes nothing, and two independent chains hide the
+        // latency one chain waits on.
+        double mean = 0.0;
         double rawVar = scale;
         for (int j = 0; j < _nAll; j++)
-            rawVar -= k[j] * v[j];
+        {
+            double kj = k[j];
+            mean += kj * _covYYInvY[j];
+            rawVar -= kj * v[j];
+        }
         bool clamped = rawVar < 0.0;
         double variance = clamped ? 0.0 : rawVar;
 
         var dMean = new double[_nParams];
         var dVar = new double[_nParams];
-        for (int d = 0; d < _nParams; d++)
+        // The continuous dimensions two at a time: four independent chains (each dimension's ∂mean and ∂var sums, in j
+        // order as before). The categorical (Hamming) dimensions keep their zero derivative.
+        int d0 = NextContinuousDimension(-1);
+        while (d0 >= 0)
         {
-            if (_isCategorical[d])
-                continue;  // Hamming distance is piecewise constant → zero derivative.
-            double dm = 0.0;
-            double dv = 0.0;
+            int d1 = NextContinuousDimension(d0);
+            if (d1 < 0)
+            {
+                (dMean[d0], dVar[d0]) = PosteriorGradientDimension(x, d0, scale, w, mp, v, clamped);
+                break;
+            }
+
+            double dm0 = 0.0, dv0 = 0.0, dm1 = 0.0, dv1 = 0.0;
+            double w0 = w[d0], w1 = w[d1], x0 = x[d0], x1 = x[d1];
             for (int j = 0; j < _nAll; j++)
             {
-                double dkj = scale * mp[j] * w[d] * 2.0 * (x[d] - _xAll[j, d]);
-                dm += dkj * _covYYInvY[j];
-                dv += dkj * v[j];
+                // scale * mp[j] is the first product of both dimensions' dkj = scale * mp[j] * w[d] * 2.0 * (x[d] - X[j, d]),
+                // evaluated left to right; computing it once gives both the same value.
+                double scaledDeriv = scale * mp[j];
+                double dk0 = scaledDeriv * w0 * 2.0 * (x0 - _xAll[j, d0]);
+                double dk1 = scaledDeriv * w1 * 2.0 * (x1 - _xAll[j, d1]);
+                double c = _covYYInvY[j];
+                double vj = v[j];
+                dm0 += dk0 * c;
+                dv0 += dk0 * vj;
+                dm1 += dk1 * c;
+                dv1 += dk1 * vj;
             }
-            dMean[d] = dm;
-            dVar[d] = clamped ? 0.0 : -2.0 * dv;
+            dMean[d0] = dm0;
+            dVar[d0] = clamped ? 0.0 : -2.0 * dv0;
+            dMean[d1] = dm1;
+            dVar[d1] = clamped ? 0.0 : -2.0 * dv1;
+            d0 = NextContinuousDimension(d1);
         }
         return (mean, variance, dMean, dVar, clamped);
+    }
+
+    /// <summary>The first continuous (non-categorical) dimension after <paramref name="after" />, or -1.</summary>
+    /// <param name="after">The dimension to search after; -1 to search from the start.</param>
+    /// <returns>The dimension's index, or -1 when every later dimension is categorical.</returns>
+    private int NextContinuousDimension(int after)
+    {
+        for (int d = after + 1; d < _nParams; d++)
+            if (!_isCategorical[d])
+                return d;
+        return -1;
+    }
+
+    /// <summary>
+    ///     One continuous dimension's posterior mean and variance derivatives, as <see cref="PosteriorWithGrad" />
+    ///     computes them for a dimension left without a partner: <c>∂mean/∂x_d = Σ_j ∂k_j/∂x_d·C⁻¹y_j</c> and
+    ///     <c>∂var/∂x_d = −2·Σ_j ∂k_j/∂x_d·V_j</c> (0 where the variance is clamped), both sums in j order.
+    /// </summary>
+    /// <param name="x">The query point.</param>
+    /// <param name="d">The continuous dimension.</param>
+    /// <param name="scale">The kernel scale.</param>
+    /// <param name="w">The inverse squared length scales.</param>
+    /// <param name="mp">The Matérn derivatives M'(S_j) at the query point.</param>
+    /// <param name="v">V = C⁻¹kᵀ.</param>
+    /// <param name="clamped">Whether the variance was clamped at 0.</param>
+    /// <returns>The two derivatives.</returns>
+    private (double DMean, double DVar) PosteriorGradientDimension(
+        double[] x, int d, double scale, double[] w, double[] mp, double[] v, bool clamped)
+    {
+        double dm = 0.0;
+        double dv = 0.0;
+        for (int j = 0; j < _nAll; j++)
+        {
+            double dkj = scale * mp[j] * w[d] * 2.0 * (x[d] - _xAll[j, d]);
+            dm += dkj * _covYYInvY[j];
+            dv += dkj * v[j];
+        }
+        return (dm, clamped ? 0.0 : -2.0 * dv);
     }
 
     /// <summary>

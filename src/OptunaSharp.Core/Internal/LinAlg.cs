@@ -798,7 +798,27 @@ internal static class LinAlg
 
         if (!effectiveUpper)
         {
-            for (int i = 0; i < n; i++)
+            // Forward substitution, two rows side by side (2026-12-07 perf pass): row i and row i + 1 subtract the
+            // unknowns before i in the same ascending order each would alone, as two independent chains that hide each
+            // other's latency; row i + 1 then subtracts x[i] once row i has produced it, its last term in that order. Each
+            // row's operations and their order are the single-row loop's, so are the bits. A last odd row runs alone.
+            int i = 0;
+            for (; i + 1 < n; i += 2)
+            {
+                double s0 = b[i];
+                double s1 = b[i + 1];
+                for (int j = 0; j < i; j++)
+                {
+                    double xj = x[j];
+                    s0 -= Get(i, j) * xj;
+                    s1 -= Get(i + 1, j) * xj;
+                }
+                double xi = s0 / Get(i, i);
+                x[i] = xi;
+                s1 -= Get(i + 1, i) * xi;
+                x[i + 1] = s1 / Get(i + 1, i + 1);
+            }
+            for (; i < n; i++)
             {
                 double s = b[i];
                 for (int j = 0; j < i; j++)
@@ -808,6 +828,8 @@ internal static class LinAlg
         }
         else
         {
+            // Back substitution keeps one row at a time: a row's first term in ascending order is the unknown the row
+            // below just produced, so consecutive rows cannot overlap without reordering a sum.
             for (int i = n - 1; i >= 0; i--)
             {
                 double s = b[i];
