@@ -386,9 +386,13 @@ public partial class CmaEsSampler : BaseSampler
     /// <exception cref="ArgumentException">The intersection space holds a distribution that is neither a float, an integer nor a categorical one.</exception>
     public override OrderedDict<string, BaseDistribution> InferRelativeSearchSpace(Study study, FrozenTrial trial)
     {
-        var searchSpace = new OrderedDict<string, BaseDistribution>();
+        var calculated = _searchSpace.Calculate(study);
+        // Sized for the whole calculated space (2026-12-08 perf pass): this runs on every trial, and growing the result
+        // from empty reallocated its entries several times for a few dozen parameters. The loop stays (its filter warns
+        // about categoricals and feeds CatCMA), so the calculated space is never handed out as it is.
+        var searchSpace = new OrderedDict<string, BaseDistribution>(calculated.Count);
         bool hasCategorical = false;
-        foreach (var (name, distribution) in _searchSpace.Calculate(study))
+        foreach (var (name, distribution) in calculated)
         {
             if (distribution.Single())
                 // `cma` cannot handle distributions that contain just a single value, so we skip
