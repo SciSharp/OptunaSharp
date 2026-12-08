@@ -4,9 +4,9 @@ namespace OptunaSharp;
 
 /// <summary>
 ///     The opt-in fast-math switch (a beyond-Optuna setting, off by default). When <see cref="Enabled" /> is on, the TPE
-///     sampler's hottest transcendental functions come from vectorized implementations instead of <see cref="Math.Exp" />,
-///     <see cref="Math.Log" /> and the C library's <c>erfc</c>: faster and deterministic, but not bit-identical to Optuna or
-///     to OptunaSharp's default results.
+///     sampler's two hottest transcendental computations take vectorized, deterministic forms instead of
+///     <see cref="Math.Exp" /> and Optuna's Newton solve: faster, but not bit-identical to Optuna or to OptunaSharp's
+///     default results.
 /// </summary>
 /// <remarks>
 ///     <para>
@@ -15,10 +15,10 @@ namespace OptunaSharp;
 ///         <list type="bullet">
 ///             <item>the mixture log density's log-sum-exp over the Parzen kernels (one exponential per candidate and kernel,
 ///             the hottest loop of a long TPE or MOTPE study), two vectors interleaved;</item>
-///             <item>the candidates' sampling: the Newton iterations that invert the truncated normal's log CDF
-///             (<c>_ndtri_exp</c>, about five steps over every candidate coordinate per ask), with a vectorized
-///             <c>log Φ</c> built from fdlibm's <c>erfc</c> and <c>erf</c> approximations, the fast exponential and a
-///             vectorized fdlibm logarithm (2026-12-08).</item>
+///             <item>the candidates' sampling: the truncated normal's quantiles, which Optuna's <c>_ndtri_exp</c> finds by
+///             Newton's method (about five global steps over every candidate coordinate per ask, each a <c>log Φ</c> and an
+///             exponential per coordinate), come instead from Wichura's AS241 rational approximations of the normal
+///             quantile, one square root and one rational function per coordinate (2026-12-08).</item>
 ///         </list>
 ///         Everything else, the samplers' random draws and every other function included, is unchanged.
 ///     </para>
@@ -35,18 +35,21 @@ namespace OptunaSharp;
 ///         make single studies slower, not faster.
 ///     </para>
 ///     <para>
-///         The vectorized quantile solve, measured the same way against fast math with the log-sum-exp alone (worker2,
-///         3 rounds): the 500-trial TPE study 6 % faster, a 150-trial, 100-parameter one 9 %, the 1,000-trial, 40-parameter
-///         one 5 %, the 300-trial MOTPE study 4 %, the mixed-space TPE study 3 %.
+///         With the AS241 quantiles as well (2026-12-08, worker2, the same build with and without the switch, 3 rounds),
+///         fast math against the default: the 500-trial, 6-parameter TPE study 20 % faster (multivariate by default; the
+///         same with <c>multivariate: true</c>), the 150-trial, 100-parameter one 25 %, the 300-trial MOTPE study 28 %, the
+///         1,000-trial, 40-parameter MOTPE study 27 %, the mixed-space TPE study 16 %, the 1,000-trial, 40-parameter TPE
+///         study 8 %. Against the log-sum-exp alone, above, the quantiles add most to the single-objective studies.
 ///     </para>
 ///     <para>
 ///         <b>Accuracy.</b> The exponential and the logarithm are FreeBSD's fdlibm algorithms (error under one ulp), the
-///         same quality class as the platform's <see cref="Math.Exp" /> and <see cref="Math.Log" />; the normal CDF's
-///         <c>erfc</c> and <c>log Φ</c> are within a few ulps of the default ones. Their last bits can differ from the
-///         platform's for some inputs. Those differences change acquisition values and sampled coordinates in their last
-///         bits, which can change which candidate a sampler picks, so a seeded study's trials differ from the default's
-///         (and from Python Optuna's) once a tie or near-tie is broken differently. Its optimization quality is
-///         statistically the same.
+///         same quality class as the platform's <see cref="Math.Exp" /> and <see cref="Math.Log" />; AS241's quantiles are
+///         accurate to about 1e-16 relative, what the Newton solve reaches (tested within 1e-12 of it), and below its
+///         fitted range (probabilities under about 1e-300) the quantile is solved by Newton's method with a fast
+///         <c>log Φ</c> within a few ulps of the default one. Their last bits can differ from the default's. Those
+///         differences change acquisition values and sampled coordinates in their last bits, which can change which
+///         candidate a sampler picks, so a seeded study's trials differ from the default's (and from Python Optuna's) once a
+///         tie or near-tie is broken differently. Its optimization quality is statistically the same.
 ///     </para>
 ///     <para>
 ///         <b>Determinism.</b> The fast functions give the same bits on every vector width (SSE2, AVX2, AVX-512, NEON) and
@@ -55,12 +58,15 @@ namespace OptunaSharp;
 ///         has a scalar twin that performs a lane's operations in its order (checked 2026-12-08: the same study hashes with
 ///         AVX2, with SSE only and with hardware intrinsics off). The rest of a study, fast math on or off, calls
 ///         <see cref="Math" />, that is the platform's C runtime, as Python Optuna does, so across operating systems a
-///         fast-math study reproduces exactly as far as a default one does.
+///         fast-math study reproduces exactly as far as a default one does. (Observed on 2026-12-08: the seeded 500-trial
+///         TPE and 300-trial MOTPE studies hashed the same with fast math on Windows with the workstation's i9 and on
+///         Linux with worker2's Xeon, while their default runs differ between the two; in those studies the platforms'
+///         C runtimes disagreed only inside the functions fast math replaces.)
 ///     </para>
 ///     <para>
-///         <b>When to use it.</b> Large TPE histories (thousands of trials, and MOTPE above all, where the log-sum-exp is
-///         most of a sample), when matching Optuna's exact trajectory does not matter. Leave it off for parity with Python
-///         Optuna and for results that match OptunaSharp's own earlier runs bit for bit.
+///         <b>When to use it.</b> Any TPE study where matching Optuna's exact trajectory does not matter, long ones and
+///         MOTPE above all (there the log-sum-exp is most of a sample). Leave it off for parity with Python Optuna and for
+///         results that match OptunaSharp's own earlier runs bit for bit.
 ///     </para>
 ///     <para>
 ///         <b>Scope and threading.</b> The switch is process-wide and read once at the start of each sampler computation, so

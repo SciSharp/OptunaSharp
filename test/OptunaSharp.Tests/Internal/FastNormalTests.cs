@@ -8,11 +8,12 @@ namespace OptunaSharp.Tests.Internal;
 
 /// <summary>
 ///     The fast-math functions behind TPE's truncated-normal quantiles (2026-12-08 perf pass, opt-in through
-///     <see cref="OptunaSharp.FastMath" />): <see cref="VectorMath.Log(Vector{double})" />,
-///     <see cref="Erf.FastErfcNonNegative(Vector{double})" />, <see cref="Erf.FastErfSmall(Vector{double})" /> and
-///     <see cref="TruncNorm.FastLogNdtr(Vector{double})" />. Each must be accurate against the default function it stands
-///     in for, and deterministic: every vector lane equal, bit for bit, to its scalar twin, so a fast-math study does not
-///     depend on the vector width. The vector checks run where the hardware has vectors; the twins are checked everywhere.
+///     <see cref="OptunaSharp.FastMath" />): AS241's quantiles in <see cref="TruncNorm.NdtriExp(ReadOnlySpan{double}, Span{double})" />,
+///     <see cref="VectorMath.Log(Vector{double})" /> (their upper tail), and <see cref="Erf.FastErfcNonNegative(Vector{double})" />,
+///     <see cref="Erf.FastErfSmall(Vector{double})" /> and <see cref="TruncNorm.FastLogNdtr(Vector{double})" /> (the Newton
+///     solve below AS241's fitted range). Each must be accurate against the default function it stands in for, and
+///     deterministic: every vector lane equal, bit for bit, to its scalar twin, so a fast-math study does not depend on the
+///     vector width. The vector checks run where the hardware has vectors; the twins are checked everywhere.
 /// </summary>
 [TestClass]
 public class FastNormalTests
@@ -183,9 +184,10 @@ public class FastNormalTests
     }
 
     /// <summary>
-    ///     With fast math on, TPE's quantile solve (<see cref="TruncNorm.NdtriExp(ReadOnlySpan{double}, Span{double})" />)
-    ///     lands within 1e-12 relative of the default solve, and an element in a vector and the same element in the scalar
-    ///     tail of the same call (so the same number of global steps) get the same bits.
+    ///     With fast math on, TPE's quantile solve (<see cref="TruncNorm.NdtriExp(ReadOnlySpan{double}, Span{double})" />,
+    ///     then AS241's closed forms, and Newton's method below their fitted range) lands within 1e-12 relative of the
+    ///     default Newton solve, over every branch, the branch points and the deep tail; and an element in a vector and the
+    ///     same element in the scalar tail of the same call get the same bits.
     /// </summary>
     [TestMethod]
     [DoNotParallelize]
@@ -208,6 +210,15 @@ public class FastNormalTests
                         2 => -rng.NextDouble() * 1e-3,
                         _ => Math.Log(rng.NextDouble()),
                     };
+                }
+                // Every few trials, the branch points and the deep tail below AS241's fitted range (solved by Newton's method).
+                if (trial % 5 == 0)
+                {
+                    y[1] = -2.5902671654458267;
+                    y[2] = -0.0779615414697118;
+                    y[3] = -700.0 - rng.NextDouble() * 500.0;
+                    y[5] = -690.0;
+                    y[6] = Math.BitDecrement(-690.0);
                 }
                 y[16] = y[0];
                 OptunaSharp.FastMath.Enabled = false;
