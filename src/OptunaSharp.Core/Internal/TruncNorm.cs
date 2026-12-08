@@ -76,11 +76,37 @@ internal static class TruncNorm
         try
         {
             var scaled = new Span<double>(scaledBuffer, 0, n);
-            for (int i = 0; i < n; i++)
-                scaled[i] = a[i] / Sqrt2;
             var erf = new Span<double>(erfBuffer, 0, n);
+            // Both elementwise loops run a vector at a time where the hardware has vectors (2026-12-08 perf pass): a
+            // lane-wise division by the same √2 and the same 0.5 + 0.5·erf, each IEEE operation rounding as the scalar one
+            // does, so every element keeps its bits; the elements after the last whole vector take the scalar loops.
+            int width = System.Numerics.Vector<double>.Count;
+            bool vectors = System.Numerics.Vector.IsHardwareAccelerated && n >= width;
+            if (result.Length < n)
+                throw new IndexOutOfRangeException("The ndtr result buffer is shorter than its input.");
+            int i = 0;
+            if (vectors)
+            {
+                ref double a0 = ref System.Runtime.InteropServices.MemoryMarshal.GetReference(a);
+                ref double s0 = ref System.Runtime.InteropServices.MemoryMarshal.GetReference(scaled);
+                var sqrt2 = new System.Numerics.Vector<double>(Sqrt2);
+                for (; i <= n - width; i += width)
+                    System.Numerics.Vector.StoreUnsafe(System.Numerics.Vector.LoadUnsafe(ref a0, (nuint)i) / sqrt2, ref s0, (nuint)i);
+            }
+            for (; i < n; i++)
+                scaled[i] = a[i] / Sqrt2;
             Erf.ComputeArray(scaled, erf);
-            for (int i = 0; i < n; i++)
+            i = 0;
+            if (vectors)
+            {
+                ref double e0 = ref System.Runtime.InteropServices.MemoryMarshal.GetReference(erf);
+                ref double r0 = ref System.Runtime.InteropServices.MemoryMarshal.GetReference(result);
+                var half = new System.Numerics.Vector<double>(0.5);
+                for (; i <= n - width; i += width)
+                    System.Numerics.Vector.StoreUnsafe(
+                        half + half * System.Numerics.Vector.LoadUnsafe(ref e0, (nuint)i), ref r0, (nuint)i);
+            }
+            for (; i < n; i++)
                 result[i] = 0.5 + 0.5 * erf[i];
         }
         finally

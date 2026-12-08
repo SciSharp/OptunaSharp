@@ -268,6 +268,11 @@ internal static class Erf
     /// <param name="x">The numerical input values; its length selects the exact or the vectorized path.</param>
     /// <param name="result">Receives one value per element of <paramref name="x" />; at least as long, and not overlapping it.</param>
     /// <exception cref="IndexOutOfRangeException"><paramref name="result" /> is shorter than <paramref name="x" />.</exception>
+    /// <remarks>
+    ///     The vectorized (2000+ element) path runs a <see cref="System.Numerics.Vector{T}" /> of elements at a time where the
+    ///     hardware has vectors (2026-12-08 perf pass, <see cref="LowAccuracyVector" />), with every element's bits the scalar
+    ///     loop's; the elements after the last whole vector take the scalar loop.
+    /// </remarks>
     internal static void ComputeArray(ReadOnlySpan<double> x, Span<double> result)
     {
         if (x.Length < 2000)
@@ -277,7 +282,21 @@ internal static class Erf
             return;
         }
 
-        for (int i = 0; i < x.Length; i++)
+        int start = 0;
+        if (System.Numerics.Vector.IsHardwareAccelerated && x.Length >= System.Numerics.Vector<double>.Count)
+        {
+            if (result.Length < x.Length)
+                throw new IndexOutOfRangeException("The erf result buffer is shorter than its input.");
+            // Vector path: whole vectors; the scalar loop below takes the rest.
+            int width = System.Numerics.Vector<double>.Count;
+            ref double source = ref System.Runtime.InteropServices.MemoryMarshal.GetReference(x);
+            ref double target = ref System.Runtime.InteropServices.MemoryMarshal.GetReference(result);
+            for (; start <= x.Length - width; start += width)
+                System.Numerics.Vector.StoreUnsafe(
+                    LowAccuracyVector(System.Numerics.Vector.LoadUnsafe(ref source, (nuint)start)), ref target, (nuint)start);
+        }
+
+        for (int i = start; i < x.Length; i++)
         {
             double v = x[i];
             if (double.IsNaN(v))
@@ -327,6 +346,131 @@ internal static class Erf
             }
             result[i] = Math.Sign(v) * outVal;
         }
+    }
+
+    /// <summary>The bound below which the low-accuracy path returns <c>(1 + efx)·a</c>: <c>Math.Pow(2, -28)</c>, exactly 2^-28.</summary>
+    private const double TinyBound = 3.7252902984619140625E-09;
+
+    /// <summary>
+    ///     <see cref="ComputeArray(ReadOnlySpan{double}, Span{double})" />'s 2000+ element loop for one vector of elements:
+    ///     each lane gets the bits the scalar loop gives that element.
+    /// </summary>
+    /// <param name="v">The arguments, one per lane.</param>
+    /// <returns>The low-accuracy <c>erf</c> of every lane.</returns>
+    /// <remarks>
+    ///     <para>
+    ///         <b>Why the bits are the scalar loop's (2026-12-08 perf pass).</b> The branch a lane takes is decided by the same
+    ///         comparisons on <c>|v|</c> in the same priority (NaN, <c>&gt;= 6</c>, <c>&lt; 2^-28</c>, <c>&lt; 0.84375</c>,
+    ///         <c>&lt; 1.25</c>, <c>&lt; 1/0.35</c>, the rest), and each branch's value is its scalar expression evaluated
+    ///         lane-wise with the same folded constants, Horner order and operation order (IEEE operations round once each
+    ///         and the JIT fuses nothing), then selected into the lanes that took that branch. A branch no lane takes is not
+    ///         evaluated. The two tail branches share <c>z = a²</c> and <c>s = 1/z</c>; each lane's <c>r</c> and <c>sd</c>
+    ///         come from its own branch's coefficients, and the exponential is <see cref="Math.Exp" /> per lane, only for the
+    ///         lanes in those branches, as the scalar loop calls it. The sign multiplies as <c>(double)Math.Sign(v)</c> does
+    ///         (+1, -1, or 0 for both zeros), and a NaN lane gets <see cref="double.NaN" />, the constant the loop stores.
+    ///     </para>
+    ///     <para>
+    ///         The scalar loop's branches are data-dependent, so a mix of arguments (TPE's standardized kernel bounds) cost a
+    ///         branch misprediction per element; the vector form has none outside the exponential's lane loop.
+    ///     </para>
+    /// </remarks>
+    private static System.Numerics.Vector<double> LowAccuracyVector(System.Numerics.Vector<double> v)
+    {
+        System.Numerics.Vector<double> a = System.Numerics.Vector.Abs(v);
+        System.Numerics.Vector<long> big = System.Numerics.Vector.GreaterThanOrEqual(a, new System.Numerics.Vector<double>(6.0));
+        System.Numerics.Vector<long> belowTiny = System.Numerics.Vector.LessThan(a, new System.Numerics.Vector<double>(TinyBound));
+        System.Numerics.Vector<long> below084 = System.Numerics.Vector.LessThan(a, new System.Numerics.Vector<double>(0.84375));
+        System.Numerics.Vector<long> below125 = System.Numerics.Vector.LessThan(a, new System.Numerics.Vector<double>(1.25));
+        System.Numerics.Vector<long> below35 = System.Numerics.Vector.LessThan(a, new System.Numerics.Vector<double>(1 / 0.35));
+        System.Numerics.Vector<long> notBig = System.Numerics.Vector.OnesComplement(big);
+
+        // Each lane's branch, in the scalar loop's priority (a NaN lane fails every comparison and is overwritten last).
+        System.Numerics.Vector<long> tinyLanes = notBig & belowTiny;
+        System.Numerics.Vector<long> b1Lanes = notBig & System.Numerics.Vector.AndNot(below084, belowTiny);
+        System.Numerics.Vector<long> b2Lanes = notBig & System.Numerics.Vector.AndNot(below125, below084);
+        System.Numerics.Vector<long> b3Lanes = notBig & System.Numerics.Vector.AndNot(below35, below125);
+        System.Numerics.Vector<long> b4Lanes = notBig & System.Numerics.Vector.OnesComplement(below35);
+
+        // a >= 6: 1.0.
+        System.Numerics.Vector<double> outVal = System.Numerics.Vector<double>.One;
+        if (tinyLanes != System.Numerics.Vector<long>.Zero)
+            outVal = System.Numerics.Vector.ConditionalSelect(tinyLanes, new System.Numerics.Vector<double>(1 + Efx) * a, outVal);
+        if (b1Lanes != System.Numerics.Vector<long>.Zero)
+        {
+            System.Numerics.Vector<double> z = a * a;
+            System.Numerics.Vector<double> p = new System.Numerics.Vector<double>(PP0) + z * (new System.Numerics.Vector<double>(PP1)
+                + z * (new System.Numerics.Vector<double>(PP2) + z * (new System.Numerics.Vector<double>(PP3)
+                + z * new System.Numerics.Vector<double>(PP4))));
+            System.Numerics.Vector<double> q = new System.Numerics.Vector<double>(1.0) + z * (new System.Numerics.Vector<double>(QQ1)
+                + z * (new System.Numerics.Vector<double>(QQ2) + z * (new System.Numerics.Vector<double>(QQ3)
+                + z * (new System.Numerics.Vector<double>(QQ4) + z * new System.Numerics.Vector<double>(QQ5)))));
+            outVal = System.Numerics.Vector.ConditionalSelect(b1Lanes, a * (System.Numerics.Vector<double>.One + p / q), outVal);
+        }
+        if (b2Lanes != System.Numerics.Vector<long>.Zero)
+        {
+            System.Numerics.Vector<double> s = a - System.Numerics.Vector<double>.One;
+            System.Numerics.Vector<double> p = new System.Numerics.Vector<double>(PA0) + s * (new System.Numerics.Vector<double>(PA1)
+                + s * (new System.Numerics.Vector<double>(PA2) + s * (new System.Numerics.Vector<double>(PA3)
+                + s * (new System.Numerics.Vector<double>(PA4) + s * (new System.Numerics.Vector<double>(PA5)
+                + s * new System.Numerics.Vector<double>(PA6))))));
+            System.Numerics.Vector<double> q = new System.Numerics.Vector<double>(1.0) + s * (new System.Numerics.Vector<double>(QA1)
+                + s * (new System.Numerics.Vector<double>(QA2) + s * (new System.Numerics.Vector<double>(QA3)
+                + s * (new System.Numerics.Vector<double>(QA4) + s * (new System.Numerics.Vector<double>(QA5)
+                + s * new System.Numerics.Vector<double>(QA6))))));
+            outVal = System.Numerics.Vector.ConditionalSelect(b2Lanes, new System.Numerics.Vector<double>(Erx) + p / q, outVal);
+        }
+        System.Numerics.Vector<long> tailLanes = b3Lanes | b4Lanes;
+        if (tailLanes != System.Numerics.Vector<long>.Zero)
+        {
+            System.Numerics.Vector<double> z = a * a;
+            System.Numerics.Vector<double> s = System.Numerics.Vector<double>.One / z;
+            System.Numerics.Vector<double> r = System.Numerics.Vector<double>.Zero;
+            System.Numerics.Vector<double> sd = System.Numerics.Vector<double>.One;
+            if (b3Lanes != System.Numerics.Vector<long>.Zero)
+            {
+                System.Numerics.Vector<double> r3 = new System.Numerics.Vector<double>(RA0) + s * (new System.Numerics.Vector<double>(RA1)
+                    + s * (new System.Numerics.Vector<double>(RA2) + s * (new System.Numerics.Vector<double>(RA3)
+                    + s * (new System.Numerics.Vector<double>(RA4) + s * (new System.Numerics.Vector<double>(RA5)
+                    + s * (new System.Numerics.Vector<double>(RA6) + s * new System.Numerics.Vector<double>(RA7)))))));
+                System.Numerics.Vector<double> sd3 = new System.Numerics.Vector<double>(1.0) + s * (new System.Numerics.Vector<double>(SA1)
+                    + s * (new System.Numerics.Vector<double>(SA2) + s * (new System.Numerics.Vector<double>(SA3)
+                    + s * (new System.Numerics.Vector<double>(SA4) + s * (new System.Numerics.Vector<double>(SA5)
+                    + s * (new System.Numerics.Vector<double>(SA6) + s * (new System.Numerics.Vector<double>(SA7)
+                    + s * new System.Numerics.Vector<double>(SA8))))))));
+                r = System.Numerics.Vector.ConditionalSelect(b3Lanes, r3, r);
+                sd = System.Numerics.Vector.ConditionalSelect(b3Lanes, sd3, sd);
+            }
+            if (b4Lanes != System.Numerics.Vector<long>.Zero)
+            {
+                System.Numerics.Vector<double> r4 = new System.Numerics.Vector<double>(RB0) + s * (new System.Numerics.Vector<double>(RB1)
+                    + s * (new System.Numerics.Vector<double>(RB2) + s * (new System.Numerics.Vector<double>(RB3)
+                    + s * (new System.Numerics.Vector<double>(RB4) + s * (new System.Numerics.Vector<double>(RB5)
+                    + s * new System.Numerics.Vector<double>(RB6))))));
+                System.Numerics.Vector<double> sd4 = new System.Numerics.Vector<double>(1.0) + s * (new System.Numerics.Vector<double>(SB1)
+                    + s * (new System.Numerics.Vector<double>(SB2) + s * (new System.Numerics.Vector<double>(SB3)
+                    + s * (new System.Numerics.Vector<double>(SB4) + s * (new System.Numerics.Vector<double>(SB5)
+                    + s * (new System.Numerics.Vector<double>(SB6) + s * new System.Numerics.Vector<double>(SB7)))))));
+                r = System.Numerics.Vector.ConditionalSelect(b4Lanes, r4, r);
+                sd = System.Numerics.Vector.ConditionalSelect(b4Lanes, sd4, sd);
+            }
+            // -z - 0.5625 + r / sd, evaluated as ((-z) - 0.5625) + (r / sd); z > 0 in these lanes, so 0 - z is -z exactly.
+            System.Numerics.Vector<double> arg = ((System.Numerics.Vector<double>.Zero - z) - new System.Numerics.Vector<double>(0.5625))
+                                                 + r / sd;
+            System.Runtime.CompilerServices.Unsafe.SkipInit(out System.Numerics.Vector<double> e);
+            ref double e0 = ref System.Runtime.CompilerServices.Unsafe.As<System.Numerics.Vector<double>, double>(ref e);
+            for (int lane = 0; lane < System.Numerics.Vector<double>.Count; lane++)
+                System.Runtime.CompilerServices.Unsafe.Add(ref e0, lane) = tailLanes[lane] != 0 ? Math.Exp(arg[lane]) : 0.0;
+            outVal = System.Numerics.Vector.ConditionalSelect(tailLanes, System.Numerics.Vector<double>.One - e / a, outVal);
+        }
+
+        // (double)Math.Sign(v) * outVal: +1, -1, or 0 for both zeros (NaN lanes are replaced below).
+        System.Numerics.Vector<double> sign = System.Numerics.Vector.ConditionalSelect(
+            System.Numerics.Vector.GreaterThan(v, System.Numerics.Vector<double>.Zero), System.Numerics.Vector<double>.One,
+            System.Numerics.Vector.ConditionalSelect(System.Numerics.Vector.LessThan(v, System.Numerics.Vector<double>.Zero),
+                new System.Numerics.Vector<double>(-1.0), System.Numerics.Vector<double>.Zero));
+        System.Numerics.Vector<double> result = sign * outVal;
+        return System.Numerics.Vector.ConditionalSelect(
+            System.Numerics.Vector.Equals(v, v), result, new System.Numerics.Vector<double>(double.NaN));
     }
 
     /// <summary>
