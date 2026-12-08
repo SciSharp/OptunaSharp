@@ -446,12 +446,22 @@ internal static class TpeTrialSplit
         System.Diagnostics.Debug.Assert(0 < nBelow && nBelow < trials.Count);
 
         var directions = study.Directions;
-        // lvals = np.array([trial.values]) * [(-1 if MAXIMIZE else 1) per objective].
-        var lvals = trials
-            .Select(trial => trial.Values!
-                .Select((v, i) => (directions[i] == StudyDirection.Maximize ? -1.0 : 1.0) * v)
-                .ToArray())
-            .ToArray();
+        // lvals = np.array([trial.values]) * [(-1 if MAXIMIZE else 1) per objective]: the same product per value as the
+        // LINQ projection this replaces (2026-12-08 perf pass: its iterators and enumerators were allocated per trial on
+        // every MOTPE sample), with the signs read once.
+        int nObjectives = directions.Count;
+        var signs = new double[nObjectives];
+        for (int i = 0; i < nObjectives; i++)
+            signs[i] = directions[i] == StudyDirection.Maximize ? -1.0 : 1.0;
+        var lvals = new double[trials.Count][];
+        for (int t = 0; t < lvals.Length; t++)
+        {
+            var values = trials[t].Values!;
+            var row = new double[values.Count];
+            for (int i = 0; i < row.Length; i++)
+                row[i] = signs[i] * values[i];
+            lvals[t] = row;
+        }
 
         var nondominationRanks = MultiObjective.FastNonDominationRank(lvals, nBelow: nBelow);
 
