@@ -202,13 +202,86 @@ internal sealed class GPRegressor
     /// </summary>
     /// <param name="t">The nonnegative squared kernel distance between two input points.</param>
     /// <returns>The Matern-5/2 kernel value and derivative for the supplied distance argument.</returns>
-    private static (double Value, double Deriv) Matern52(double t)
+    internal static (double Value, double Deriv) Matern52(double t)
     {
         double u = Math.Sqrt(5.0 * t);
         double expPart = Math.Exp(-u);
         double value = expPart * ((5.0 / 3.0) * t + u + 1.0);
         double deriv = (-5.0 / 6.0) * (u + 1.0) * expPart;
         return (value, deriv);
+    }
+
+    /// <summary>
+    ///     <see cref="Matern52(double)" /> for every lane of <paramref name="t" />: each lane's value and derivative have
+    ///     the bits the scalar function gives that lane's distance.
+    /// </summary>
+    /// <param name="t">Nonnegative squared kernel distances, one per lane.</param>
+    /// <returns>The Matern-5/2 kernel value and derivative of every lane.</returns>
+    /// <remarks>
+    ///     <para>
+    ///         <b>Bit-identical vector form (2026-12-08 perf pass).</b> <c>5t</c>, <c>u = √(5t)</c>, the polynomial
+    ///         <c>((5/3·t) + u) + 1</c>, its product with the exponential and the derivative's <c>((-5/6)·(u + 1))·e^{-u}</c>
+    ///         are lane-wise IEEE operations in the scalar function's order and with its folded constants, each rounded once
+    ///         and none fused into a multiply-add (the JIT contracts nothing it is not asked to), so every lane rounds as the
+    ///         scalar expression does. <see cref="System.Numerics.Vector.SquareRoot{T}" /> is the correctly rounded square
+    ///         root on every tier (<c>sqrtpd</c>, or <see cref="Math.Sqrt" /> per element in the software fallback), the
+    ///         same double <see cref="Math.Sqrt" /> returns.
+    ///     </para>
+    ///     <para>
+    ///         Only <c>e^{-u}</c> stays per lane (<see cref="ExpOfNegatedLanes" />), from the same <see cref="Math.Exp" />
+    ///         the scalar function calls: a vector exponential rounds differently, so it would change the bits.
+    ///     </para>
+    ///     <para>
+    ///         Callers use it only when <see cref="System.Numerics.Vector.IsHardwareAccelerated" /> holds; the scalar
+    ///         <see cref="Matern52(double)" /> stays every other path and the columns after a row's last whole vector.
+    ///     </para>
+    /// </remarks>
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
+    internal static (System.Numerics.Vector<double> Value, System.Numerics.Vector<double> Deriv) Matern52(
+        System.Numerics.Vector<double> t)
+    {
+        System.Numerics.Vector<double> u = System.Numerics.Vector.SquareRoot(new System.Numerics.Vector<double>(5.0) * t);
+        System.Numerics.Vector<double> expPart = ExpOfNegatedLanes(u);
+        System.Numerics.Vector<double> value =
+            expPart * (new System.Numerics.Vector<double>(5.0 / 3.0) * t + u + System.Numerics.Vector<double>.One);
+        System.Numerics.Vector<double> deriv =
+            new System.Numerics.Vector<double>(-5.0 / 6.0) * (u + System.Numerics.Vector<double>.One) * expPart;
+        return (value, deriv);
+    }
+
+    /// <summary><c>Math.Exp(-u)</c> for every lane of <paramref name="u" />, written into one vector.</summary>
+    /// <param name="u">The lanes whose negation is exponentiated.</param>
+    /// <returns>A vector holding <c>e^{-u}</c> lane by lane.</returns>
+    /// <remarks>
+    ///     Each lane is negated and exponentiated by the scalar operations <see cref="Matern52(double)" /> uses
+    ///     (<c>-u</c> flips the sign bit, then <see cref="Math.Exp" />), so a lane gets exactly the scalar
+    ///     <c>expPart</c>, signed zeros and NaN payloads included; a vector negation could be lowered as <c>0 - u</c>,
+    ///     which turns <c>+0.0</c> into <c>+0.0</c> instead of <c>-0.0</c>.
+    /// </remarks>
+    private static System.Numerics.Vector<double> ExpOfNegatedLanes(System.Numerics.Vector<double> u)
+    {
+        System.Runtime.CompilerServices.Unsafe.SkipInit(out System.Numerics.Vector<double> result);
+        ref double lane0 = ref System.Runtime.CompilerServices.Unsafe.As<System.Numerics.Vector<double>, double>(ref result);
+        for (int lane = 0; lane < System.Numerics.Vector<double>.Count; lane++)
+            System.Runtime.CompilerServices.Unsafe.Add(ref lane0, lane) = Math.Exp(-u[lane]);
+        return result;
+    }
+
+    /// <summary>A vector whose first lane is <paramref name="first" /> and whose other lanes are <c>+0.0</c>.</summary>
+    /// <param name="first">The first lane's value.</param>
+    /// <returns>The vector <c>(first, 0.0, …, 0.0)</c>.</returns>
+    /// <remarks>
+    ///     <see cref="LossAndGrad" />'s diagonal term: adding it to a row's first vector (which starts on the diagonal)
+    ///     adds <c>ν</c> to the diagonal lane and <c>0.0</c> to the others, exactly the scalar
+    ///     <c>(i == j ? ν : 0.0)</c>. The lanes are cleared explicitly, so the result does not depend on whether stack
+    ///     memory is zeroed.
+    /// </remarks>
+    private static System.Numerics.Vector<double> FirstLaneOnly(double first)
+    {
+        Span<double> lanes = stackalloc double[System.Numerics.Vector<double>.Count];
+        lanes.Clear();
+        lanes[0] = first;
+        return new System.Numerics.Vector<double>(lanes);
     }
 
     /// <summary>The squared distance <c>S[i,j] = Σ_d squared_X_diff[i,j,d] · w[d]</c>.</summary>
@@ -280,14 +353,45 @@ internal sealed class GPRegressor
     ///     matching <c>GPRegressor.kernel()</c> with no arguments.
     /// </summary>
     /// <returns>The Matern-5/2 covariance matrix before adding observation noise.</returns>
+    /// <remarks>
+    ///     <b>Half the pairs, a vector at a time (2026-12-08 perf pass).</b> <c>S</c> is symmetric to the bit
+    ///     (<see cref="SquaredDistance(double[,])" /> writes one sum to both entries), so <c>K</c> is: each pair's value is
+    ///     taken once, on <c>j &gt;= i</c>, and written to both entries. Each row's pairs run a vector at a time where the
+    ///     hardware has vectors, through the bit-identical <see cref="Matern52(System.Numerics.Vector{double})" /> and a
+    ///     lane-wise product with the scale; the pairs after a row's last whole vector, and every pair without vector
+    ///     hardware, take the scalar <see cref="Matern52(double)" />.
+    /// </remarks>
     internal double[,] Kernel()
     {
         double[,] s = SquaredDistance();
         double scale = KernelScale;
         var k = new double[_n, _n];
+        int lanes = System.Numerics.Vector<double>.Count;
+        bool vectorPairs = System.Numerics.Vector.IsHardwareAccelerated;
+        var scaleVector = new System.Numerics.Vector<double>(scale);
         for (int i = 0; i < _n; i++)
-            for (int j = 0; j < _n; j++)
-                k[i, j] = scale * Matern52(s[i, j]).Value;
+        {
+            int j = i;
+            if (vectorPairs)
+            {
+                // Vector path: whole vectors of j from the diagonal on; each lane is also its mirrored entry.
+                for (; j <= _n - lanes; j += lanes)
+                {
+                    System.Numerics.Vector<double> kij =
+                        scaleVector * Matern52(System.Numerics.Vector.LoadUnsafe(ref s[i, j])).Value;
+                    System.Numerics.Vector.StoreUnsafe(kij, ref k[i, j]);
+                    for (int lane = 0; lane < lanes; lane++)
+                        k[j + lane, i] = kij[lane];
+                }
+            }
+            // Scalar path: the pairs after the last whole vector, or the whole upper row.
+            for (; j < _n; j++)
+            {
+                double kij = scale * Matern52(s[i, j]).Value;
+                k[i, j] = kij;
+                k[j, i] = kij;
+            }
+        }
         return k;
     }
 
@@ -490,9 +594,11 @@ internal sealed class GPRegressor
     ///     <b>Vector path (2026-12-07 perf pass).</b> One lane per training point: each lane's distance is accumulated as the
     ///     scalar loop accumulates it (<c>acc = 0.0</c>, then <c>acc += sq * w[d]</c> in dimension order, the categorical
     ///     indicator selected exactly as <c>sq &gt; 0.0 ? 1.0 : 0.0</c>, NaN included), with lane-wise IEEE operations and
-    ///     no fused multiply-add, so every distance has the scalar bits; the Matérn value (its <c>Math.Sqrt</c> and
-    ///     <c>Math.Exp</c>) is then taken per lane by the same scalar function. The training points after the last whole
-    ///     vector, and every point without vector hardware or a laid-out copy, take the scalar path.
+    ///     no fused multiply-add, so every distance has the scalar bits. Since the 2026-12-08 perf pass the Matérn value and
+    ///     the scale's product are vector operations too (<see cref="Matern52(System.Numerics.Vector{double})" />: the
+    ///     square root and the polynomial lane-wise, only <c>Math.Exp</c> per lane), with the same bits as the scalar
+    ///     function's. The training points after the last whole vector, and every point without vector hardware or a
+    ///     laid-out copy, take the scalar path.
     /// </remarks>
     private void KernelRows(
         double[,] x1, int start, int rows, double[,] x2, int nn, double[] w, double scale, Span<double> k,
@@ -501,6 +607,8 @@ internal sealed class GPRegressor
         int lanes = System.Numerics.Vector<double>.Count;
         bool vector = System.Numerics.Vector.IsHardwareAccelerated && nn >= lanes && !x2ByDimension.IsEmpty;
         ref double t0 = ref System.Runtime.InteropServices.MemoryMarshal.GetReference(x2ByDimension);
+        ref double k0 = ref System.Runtime.InteropServices.MemoryMarshal.GetReference(k);
+        var scaleVector = new System.Numerics.Vector<double>(scale);
         for (int r = 0; r < rows; r++)
         {
             int i = start + r;
@@ -522,8 +630,8 @@ internal sealed class GPRegressor
                                 System.Numerics.Vector<double>.One, System.Numerics.Vector<double>.Zero);
                         acc += sq * new System.Numerics.Vector<double>(w[d]);
                     }
-                    for (int lane = 0; lane < lanes; lane++)
-                        k[r * nn + j + lane] = scale * Matern52(acc[lane]).Value;
+                    // scale · M(t) for the whole vector: every lane has the scalar bits (see the remarks).
+                    System.Numerics.Vector.StoreUnsafe(scaleVector * Matern52(acc).Value, ref k0, (nuint)(r * nn + j));
                 }
             }
             // Scalar path: the training points after the last whole vector, or every point.
@@ -786,8 +894,40 @@ internal sealed class GPRegressor
         // S is symmetric to the bit (SquaredDistance), so M(S), M'(S) and C are: each pair's Matérn value is taken once,
         // on j >= i, and written to both entries (2026-12-07 perf pass: half the exp and sqrt calls of every evaluation).
         // Off the diagonal both entries hold s * value + 0.0, the same expression the full loop evaluated twice.
+        // Since the 2026-12-08 perf pass a row's pairs run a vector at a time where the hardware has vectors: the vector
+        // Matern52 gives every lane the scalar value and derivative bits, C's lanes are s * value plus ν on the diagonal
+        // lane (the first lane of the row's first vector) and 0.0 elsewhere, the scalar expression lane-wise, and each lane
+        // is written to its mirrored entry too. The pairs after a row's last whole vector take the scalar loop.
+        int lanes = System.Numerics.Vector<double>.Count;
+        bool vectorPairs = System.Numerics.Vector.IsHardwareAccelerated;
+        var scaleVector = new System.Numerics.Vector<double>(s);
+        System.Numerics.Vector<double> diagonalAddend = FirstLaneOnly(nv);
         for (int i = 0; i < _n; i++)
-            for (int j = i; j < _n; j++)
+        {
+            int j = i;
+            if (vectorPairs)
+            {
+                for (; j <= _n - lanes; j += lanes)
+                {
+                    (System.Numerics.Vector<double> value, System.Numerics.Vector<double> deriv) =
+                        Matern52(System.Numerics.Vector.LoadUnsafe(ref sq[i, j]));
+                    System.Numerics.Vector<double> cij =
+                        scaleVector * value + (j == i ? diagonalAddend : System.Numerics.Vector<double>.Zero);
+                    System.Numerics.Vector.StoreUnsafe(value, ref k0[i, j]);
+                    System.Numerics.Vector.StoreUnsafe(deriv, ref mp[i, j]);
+                    System.Numerics.Vector.StoreUnsafe(cij, ref c[i, j]);
+                    for (int lane = 0; lane < lanes; lane++)
+                    {
+                        int jl = j + lane;
+                        if (jl == i)
+                            continue;   // the diagonal entry is its own mirror
+                        k0[jl, i] = value[lane];
+                        mp[jl, i] = deriv[lane];
+                        c[jl, i] = cij[lane];
+                    }
+                }
+            }
+            for (; j < _n; j++)
             {
                 (double value, double deriv) = Matern52(sq[i, j]);
                 double cij = s * value + (i == j ? nv : 0.0);
@@ -801,6 +941,7 @@ internal sealed class GPRegressor
                     c[j, i] = cij;
                 }
             }
+        }
 
         // The factor and C⁻¹ below land in the scratch too (2026-12-07 perf pass): both are read only within this call.
         double[,] l = LinAlg.Cholesky(c, _fitScratch.L);
