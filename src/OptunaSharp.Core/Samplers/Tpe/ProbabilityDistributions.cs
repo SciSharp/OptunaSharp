@@ -459,7 +459,23 @@ internal sealed class MixtureOfProductDistribution
                     logWeights[k] = Math.Log(Weights[k]);
                 for (int s = 0; s < nSamples; s++)
                 {
-                    for (int k = 0; k < nKernels; k++)
+                    int k = 0;
+                    if (System.Numerics.Vector.IsHardwareAccelerated && nKernels >= System.Numerics.Vector<double>.Count)
+                    {
+                        // Vector path (2026-12-08 perf pass): each lane adds the same log weight to the same entry, one
+                        // IEEE addition as in the scalar loop, so every entry keeps its bits.
+                        ref double row = ref weightedLogPdf[s * nKernels];
+                        ref double lw = ref System.Runtime.InteropServices.MemoryMarshal.GetReference(logWeights);
+                        for (; k <= nKernels - System.Numerics.Vector<double>.Count; k += System.Numerics.Vector<double>.Count)
+                        {
+                            System.Numerics.Vector.StoreUnsafe(
+                                System.Numerics.Vector.LoadUnsafe(ref row, (nuint)k)
+                                + System.Numerics.Vector.LoadUnsafe(ref lw, (nuint)k),
+                                ref row, (nuint)k);
+                        }
+                    }
+                    // Scalar path: the kernels after the last whole vector, or every kernel.
+                    for (; k < nKernels; k++)
                         weightedLogPdf[s * nKernels + k] += logWeights[k];
                 }
 
@@ -468,18 +484,45 @@ internal sealed class MixtureOfProductDistribution
                 var expBuf = new Span<double>(kernelRows, nKernels, nKernels);
                 for (int s = 0; s < nSamples; s++)
                 {
-                    double max = double.NegativeInfinity;
-                    for (int k = 0; k < nKernels; k++)
-                        max = Math.Max(max, weightedLogPdf[s * nKernels + k]);
+                    // max_ = weighted_log_pdf.max(axis=1): the Math.Max chain from -inf over the candidate's kernels, its
+                    // exact result taken a vector at a time where possible (MathUtil.MaxFromNegativeInfinity, 2026-12-08
+                    // perf pass: the chain was a fifth of a large MOTPE study).
+                    double max = MathUtil.MaxFromNegativeInfinity(new ReadOnlySpan<double>(weightedLogPdf, s * nKernels, nKernels));
                     if (double.IsNegativeInfinity(max))
                         max = 0.0;
-                    for (int k = 0; k < nKernels; k++)
+                    // exp(z) is exactly +0.0 for every z below the underflow point (about -745.13: the result is under half the
+                    // smallest subnormal), so the call is skipped well below it (plan 14): kernels far from a candidate are most of a
+                    // long history and each exp was a few nanoseconds of the hottest loop. The zero still goes into the buffer, so the
+                    // pairwise sum sees the same elements; NaN fails the test and still reaches Math.Exp, as everything at or above
+                    // the bound does. Since the 2026-12-08 perf pass the z values are taken a vector at a time (z = w - max, one IEEE
+                    // subtraction per lane, the scalar's), a vector wholly below the bound stores zeros at once, and any other vector
+                    // goes lane by lane through the scalar test and Math.Exp, so every entry keeps its bits.
+                    int k = 0;
+                    if (System.Numerics.Vector.IsHardwareAccelerated && nKernels >= System.Numerics.Vector<double>.Count)
                     {
-                        // exp(z) is exactly +0.0 for every z below the underflow point (about -745.13: the result is under
-                        // half the smallest subnormal), so the call is skipped well below it (plan 14): kernels far from a
-                        // candidate are most of a long history and each exp was a few nanoseconds of the hottest loop. The
-                        // zero still goes into the buffer, so the pairwise sum sees the same elements; NaN fails the test
-                        // and still reaches Math.Exp, as everything at or above the bound does.
+                        int width = System.Numerics.Vector<double>.Count;
+                        ref double row = ref weightedLogPdf[s * nKernels];
+                        ref double target = ref System.Runtime.InteropServices.MemoryMarshal.GetReference(expBuf);
+                        var maxVector = new System.Numerics.Vector<double>(max);
+                        var bound = new System.Numerics.Vector<double>(ExpIsZeroBelow);
+                        for (; k <= nKernels - width; k += width)
+                        {
+                            System.Numerics.Vector<double> z = System.Numerics.Vector.LoadUnsafe(ref row, (nuint)k) - maxVector;
+                            if (System.Numerics.Vector.LessThanAll(z, bound))
+                            {
+                                System.Numerics.Vector.StoreUnsafe(System.Numerics.Vector<double>.Zero, ref target, (nuint)k);
+                                continue;
+                            }
+                            for (int lane = 0; lane < width; lane++)
+                            {
+                                double zl = z[lane];
+                                expBuf[k + lane] = zl < ExpIsZeroBelow ? 0.0 : Math.Exp(zl);
+                            }
+                        }
+                    }
+                    // Scalar path: the kernels after the last whole vector, or every kernel.
+                    for (; k < nKernels; k++)
+                    {
                         double z = weightedLogPdf[s * nKernels + k] - max;
                         expBuf[k] = z < ExpIsZeroBelow ? 0.0 : Math.Exp(z);
                     }
@@ -572,11 +615,45 @@ internal sealed class MixtureOfProductDistribution
                 double adaptedLow = nd.AdaptedLow, adaptedHigh = nd.AdaptedHigh;
                 double[] mu = nd.Mu, sigma = nd.Sigma;
                 int row = c * nKernels;
+                // log(sigma) through a two-entry cache keyed by the exact bits (2026-12-08 perf pass): with the magic clip
+                // most kernels' widths are the same clipped minsigma, so most of the logarithms repeat one value, and
+                // Math.Log of the same bits returns the same bits. A width seen as one of the last two distinct widths reuses
+                // its logarithm; any other is computed. The cache starts empty, so no sentinel bit pattern can be mistaken
+                // for a width (NaN widths included).
+                bool hasRecent = false, hasPrevious = false;
+                long recentBits = 0, previousBits = 0;
+                double recentLog = 0.0, previousLog = 0.0;
                 for (int k = 0; k < nKernels; k++)
                 {
-                    aGrid[row + k] = (adaptedLow - mu[k]) / sigma[k];
-                    bGrid[row + k] = (adaptedHigh - mu[k]) / sigma[k];
-                    logSigma[row + k] = Math.Log(sigma[k]);
+                    double sg = sigma[k];
+                    aGrid[row + k] = (adaptedLow - mu[k]) / sg;
+                    bGrid[row + k] = (adaptedHigh - mu[k]) / sg;
+                    long bits = BitConverter.DoubleToInt64Bits(sg);
+                    double logOfSigma;
+                    if (hasRecent && bits == recentBits)
+                    {
+                        logOfSigma = recentLog;
+                    }
+                    else if (hasPrevious && bits == previousBits)
+                    {
+                        // Swap, so the width seen last is the first one tested next.
+                        logOfSigma = previousLog;
+                        previousBits = recentBits;
+                        previousLog = recentLog;
+                        recentBits = bits;
+                        recentLog = logOfSigma;
+                    }
+                    else
+                    {
+                        logOfSigma = Math.Log(sg);
+                        previousBits = recentBits;
+                        previousLog = recentLog;
+                        hasPrevious = hasRecent;
+                        recentBits = bits;
+                        recentLog = logOfSigma;
+                        hasRecent = true;
+                    }
+                    logSigma[row + k] = logOfSigma;
                 }
                 mu.AsSpan(0, nKernels).CopyTo(muGrid.Slice(row, nKernels));
                 sigma.AsSpan(0, nKernels).CopyTo(sigmaGrid.Slice(row, nKernels));

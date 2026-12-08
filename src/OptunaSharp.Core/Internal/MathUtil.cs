@@ -221,6 +221,79 @@ internal static class MathUtil
     internal static double LogAddExp(double a, double b) => NDLogAddExpMath.LogAddExp(a, b);
 
     /// <summary>
+    ///     <c>max = -∞; foreach (v) max = Math.Max(max, v);</c> with its exact result, a vector at a time where the hardware
+    ///     has vectors.
+    /// </summary>
+    /// <param name="values">The values whose maximum is taken; empty gives <c>-∞</c>.</param>
+    /// <returns>The bits the sequential <see cref="Math.Max(double, double)" /> chain from <c>-∞</c> returns.</returns>
+    /// <remarks>
+    ///     <para>
+    ///         <b>Why it is exact (2026-12-08 perf pass).</b> The chain is one dependency per value (Math.Max is several
+    ///         instructions), latency-bound: the TPE mixture takes it over every kernel for every candidate, a fifth of a large
+    ///         MOTPE study's time. Without NaN, the largest value of a set is unique up to the sign of zero (no other two
+    ///         distinct bit patterns compare equal), so any order of comparisons finds the same double; this keeps the
+    ///         largest value seen per lane (<c>v &gt; m ? v : m</c>, two vector accumulators), then across lanes and the tail.
+    ///         The two cases where the chain's answer depends on more than the largest value fall back to the chain itself:
+    ///         a NaN anywhere (Math.Max keeps the first NaN it meets, payload included) and a maximum of zero (Math.Max
+    ///         ranks +0.0 above -0.0, a comparison does not).
+    ///     </para>
+    ///     <para>
+    ///         Without vector hardware, or with fewer than two vectors of values, the chain runs as written.
+    ///     </para>
+    /// </remarks>
+    internal static double MaxFromNegativeInfinity(ReadOnlySpan<double> values)
+    {
+        int n = values.Length;
+        int width = System.Numerics.Vector<double>.Count;
+        if (System.Numerics.Vector.IsHardwareAccelerated && n >= 2 * width)
+        {
+            // Vector path: per-lane maxima in two accumulators, and a lane mask of every NaN seen.
+            ref double v0 = ref System.Runtime.InteropServices.MemoryMarshal.GetReference(values);
+            var m0 = new System.Numerics.Vector<double>(double.NegativeInfinity);
+            var m1 = m0;
+            System.Numerics.Vector<long> unordered = System.Numerics.Vector<long>.Zero;
+            int i = 0;
+            for (; i <= n - 2 * width; i += 2 * width)
+            {
+                var a = System.Numerics.Vector.LoadUnsafe(ref v0, (nuint)i);
+                var b = System.Numerics.Vector.LoadUnsafe(ref v0, (nuint)(i + width));
+                m0 = System.Numerics.Vector.ConditionalSelect(System.Numerics.Vector.GreaterThan(a, m0), a, m0);
+                m1 = System.Numerics.Vector.ConditionalSelect(System.Numerics.Vector.GreaterThan(b, m1), b, m1);
+                // Equals(x, x) is false exactly on NaN lanes; OnesComplement turns that into a mask of them.
+                unordered |= System.Numerics.Vector.OnesComplement(System.Numerics.Vector.Equals(a, a))
+                             | System.Numerics.Vector.OnesComplement(System.Numerics.Vector.Equals(b, b));
+            }
+            m0 = System.Numerics.Vector.ConditionalSelect(System.Numerics.Vector.GreaterThan(m1, m0), m1, m0);
+            double max = double.NegativeInfinity;
+            bool nan = unordered != System.Numerics.Vector<long>.Zero;
+            for (int lane = 0; lane < width; lane++)
+            {
+                double candidate = m0[lane];
+                if (candidate > max)
+                    max = candidate;
+            }
+            // Scalar tail: the values after the last pair of vectors, compared the same way.
+            for (; i < n; i++)
+            {
+                double v = values[i];
+                if (double.IsNaN(v))
+                    nan = true;
+                else if (v > max)
+                    max = v;
+            }
+            if (!nan && max != 0.0)
+                return max;
+            // NaN or a zero maximum: the chain's own answer (see the remarks).
+        }
+
+        // Scalar path: the chain as written.
+        double chain = double.NegativeInfinity;
+        for (int k = 0; k < n; k++)
+            chain = Math.Max(chain, values[k]);
+        return chain;
+    }
+
+    /// <summary>
     ///     NumPy's <c>np.add.reduce</c> pairwise summation for a contiguous float64 array — the
     ///     exact accumulation order of <c>ndarray.sum()</c>, so reductions stay bit-identical.
     /// </summary>
