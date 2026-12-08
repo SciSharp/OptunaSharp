@@ -121,7 +121,9 @@ internal static class TruncNorm
     /// <summary>Python <c>_log_ndtr_single(a)</c>.</summary>
     /// <param name="a">The first numerical operand; its dimensions must agree with the operation described in the summary.</param>
     /// <returns>The log standard-normal cumulative probability, evaluated stably in the tails.</returns>
-    private static double LogNdtrSingle(double a)
+    /// <remarks>Internal (was private) since the 2026-12-08 perf pass: the fast-math tests measure
+    ///     <see cref="FastLogNdtr(double)" />'s error against it.</remarks>
+    internal static double LogNdtrSingle(double a)
     {
         if (a > 6.0)
             return -NdtrSingle(-a);
@@ -148,6 +150,167 @@ internal static class TruncNorm
         }
 
         return logLhs + Math.Log(rightHandSide);
+    }
+
+    /// <summary>
+    ///     <c>0.5·log(2π)</c> as a literal (0.918938533204672741780...), so the fast path's series does not depend on the
+    ///     platform's <see cref="Math.Log" />.
+    /// </summary>
+    private const double HalfLogTwoPi = 0.918938533204672741780329736406;
+
+    /// <summary>
+    ///     <c>log Φ(a)</c> for every lane: the fast-math form of <see cref="LogNdtrSingle" /> behind the opt-in
+    ///     <see cref="OptunaSharp.FastMath" />, the same branches with <see cref="Erf.FastErfcNonNegative(System.Numerics.Vector{double})" />,
+    ///     <see cref="Erf.FastErfSmall(System.Numerics.Vector{double})" /> and <see cref="VectorMath.Log(System.Numerics.Vector{double})" />.
+    /// </summary>
+    /// <param name="a">The arguments, one per lane.</param>
+    /// <returns>Each lane's log normal CDF, bit for bit <see cref="FastLogNdtr(double)" />.</returns>
+    /// <remarks>
+    ///     <para>
+    ///         <see cref="LogNdtrSingle" />'s branches: above 6, <c>-Φ(-a)</c>; above -20, <c>log Φ(a)</c> with
+    ///         <c>Φ(a)</c> from <c>erfc</c> in the tails (<c>|a/√2| ≥ 1/√2</c>) and from <c>erf</c> between, as
+    ///         <see cref="NdtrSingle" /> takes them; at or below -20 the asymptotic series. Every lane above -20 computes the
+    ///         <c>erfc</c> of <c>|a|/√2</c> and the logarithm, and the lanes take what their branch selects; a vector
+    ///         holding a lane at or below -20 (or NaN) goes lane by lane through the scalar twin, whose series loops a
+    ///         different number of times per element. A few ulps at most from <see cref="LogNdtrSingle" />.
+    ///     </para>
+    ///     <para>Call it only where <see cref="System.Numerics.Vector.IsHardwareAccelerated" /> holds.</para>
+    /// </remarks>
+    internal static System.Numerics.Vector<double> FastLogNdtr(System.Numerics.Vector<double> a)
+    {
+        if (!System.Numerics.Vector.GreaterThanAll(a, new System.Numerics.Vector<double>(-20.0)))
+        {
+            Span<double> lanes = stackalloc double[System.Numerics.Vector<double>.Count];
+            for (int lane = 0; lane < System.Numerics.Vector<double>.Count; lane++)
+                lanes[lane] = FastLogNdtr(a[lane]);
+            return new System.Numerics.Vector<double>(lanes);
+        }
+
+        System.Numerics.Vector<double> x = a / new System.Numerics.Vector<double>(Sqrt2);
+        // erfc(|x|) serves both tails: Φ(a) = 0.5·erfc(-x) on the left, 1 - 0.5·erfc(x) on the right, -0.5·erfc(x) above 6.
+        System.Numerics.Vector<double> erfc = Erf.FastErfcNonNegative(System.Numerics.Vector.Abs(x));
+        System.Numerics.Vector<double> half = new System.Numerics.Vector<double>(0.5);
+        System.Numerics.Vector<double> bound = new System.Numerics.Vector<double>(1.0 / Sqrt2);
+        System.Numerics.Vector<long> left = System.Numerics.Vector.LessThan(x, -bound);
+        System.Numerics.Vector<double> ndtr = System.Numerics.Vector.ConditionalSelect(
+            System.Numerics.Vector.AsVectorDouble(left), half * erfc, System.Numerics.Vector<double>.One - half * erfc);
+        System.Numerics.Vector<long> middle = ~left & System.Numerics.Vector.LessThan(x, bound);
+        if (!System.Numerics.Vector.EqualsAll(middle, System.Numerics.Vector<long>.Zero))
+        {
+            // |x| < 1/√2: 0.5 + 0.5·erf(x).
+            ndtr = System.Numerics.Vector.ConditionalSelect(
+                System.Numerics.Vector.AsVectorDouble(middle), half + half * Erf.FastErfSmall(x), ndtr);
+        }
+        // Above -20 every Φ(a) is a normal positive double (Φ(-20) is about 2.8e-89), so the logarithm's fast path applies.
+        System.Numerics.Vector<double> logNdtr = VectorMath.Log(ndtr);
+        return System.Numerics.Vector.ConditionalSelect(
+            System.Numerics.Vector.GreaterThan(a, new System.Numerics.Vector<double>(6.0)), -(half * erfc), logNdtr);
+    }
+
+    /// <summary>
+    ///     The scalar twin of <see cref="FastLogNdtr(System.Numerics.Vector{double})" />: the same branch and the same
+    ///     operations in the same order for one value, so its result has the bits a vector lane gets.
+    /// </summary>
+    /// <param name="a">The argument.</param>
+    /// <returns><c>log Φ(a)</c>, a few ulps at most from <see cref="LogNdtrSingle" />; NaN for NaN.</returns>
+    internal static double FastLogNdtr(double a)
+    {
+        if (!(a > -20.0))
+            return FastLogNdtrSeries(a);
+        double x = a / Sqrt2;
+        if (a > 6.0)
+            return -(0.5 * Erf.FastErfcNonNegative(Math.Abs(x)));
+        double ndtr;
+        if (x < -(1.0 / Sqrt2))
+            ndtr = 0.5 * Erf.FastErfcNonNegative(Math.Abs(x));
+        else if (x < 1.0 / Sqrt2)
+            ndtr = 0.5 + 0.5 * Erf.FastErfSmall(x);
+        else
+            ndtr = 1.0 - 0.5 * Erf.FastErfcNonNegative(Math.Abs(x));
+        return VectorMath.Log(ndtr);
+    }
+
+    /// <summary>
+    ///     <see cref="LogNdtrSingle" />'s asymptotic series for <c>a ≤ -20</c> (and NaN), with
+    ///     <see cref="VectorMath.Log(double)" /> for <see cref="Math.Log" /> and <see cref="HalfLogTwoPi" /> for
+    ///     <c>0.5·log(2π)</c>: the fast path's form, independent of the platform's C runtime.
+    /// </summary>
+    /// <param name="a">The argument, at most -20 or NaN.</param>
+    /// <returns><c>log Φ(a)</c> from the series; NaN for NaN, <c>-∞</c> for <c>-∞</c>.</returns>
+    private static double FastLogNdtrSeries(double a)
+    {
+        double logLhs = -0.5 * a * a - VectorMath.Log(-a) - HalfLogTwoPi;
+        double lastTotal = 0.0;
+        double rightHandSide = 1.0;
+        double numerator = 1.0;
+        double denomFactor = 1.0;
+        double denomCons = 1.0 / (a * a);
+        int sign = 1;
+        int i = 0;
+        while (Math.Abs(lastTotal - rightHandSide) > MachineEpsilon)
+        {
+            i += 1;
+            lastTotal = rightHandSide;
+            sign = -sign;
+            denomFactor *= denomCons;
+            numerator *= 2 * i - 1;
+            rightHandSide += sign * numerator * denomFactor;
+        }
+        return logLhs + VectorMath.Log(rightHandSide);
+    }
+
+    /// <summary>
+    ///     One Newton step of <see cref="NdtriExp(ReadOnlySpan{double}, Span{double})" /> over every element, fast math:
+    ///     <c>dx = (log Φ(x) - z)·e^(log Φ(x) - log φ(x))</c>, <c>x -= dx</c>, as the default step, with
+    ///     <see cref="FastLogNdtr(System.Numerics.Vector{double})" /> and <see cref="VectorMath.Exp(System.Numerics.Vector{double})" />
+    ///     a vector of elements at a time and their scalar twins for the elements after the last whole vector.
+    /// </summary>
+    /// <param name="z">The target log probabilities, one per element.</param>
+    /// <param name="x">The iterates, updated in place; exactly as long as <paramref name="z" /> is used.</param>
+    /// <returns>Whether every element's update satisfied <c>|dx| &lt; 1e-8·|x|</c> (NaN never does).</returns>
+    /// <exception cref="ArgumentException"><paramref name="z" /> is shorter than <paramref name="x" />.</exception>
+    private static bool FastNewtonStep(ReadOnlySpan<double> z, Span<double> x)
+    {
+        int n = x.Length;
+        if (z.Length < n)
+            throw new ArgumentException("The targets are shorter than the iterates.", nameof(z));
+        bool allConverged = true;
+        int i = 0;
+        if (System.Numerics.Vector.IsHardwareAccelerated && n >= System.Numerics.Vector<double>.Count)
+        {
+            // Vector path: each lane performs the scalar step's operations in its order, so its iterate has the bits the
+            // scalar twin gives it; the convergence test is the same comparison on every lane.
+            int width = System.Numerics.Vector<double>.Count;
+            ref double iterates = ref System.Runtime.InteropServices.MemoryMarshal.GetReference(x);
+            ref double targets = ref System.Runtime.InteropServices.MemoryMarshal.GetReference(z);
+            var minusHalf = new System.Numerics.Vector<double>(-0.5);
+            var logC = new System.Numerics.Vector<double>(NormPdfLogC);
+            var tolerance = new System.Numerics.Vector<double>(1e-8);
+            for (; i <= n - width; i += width)
+            {
+                System.Numerics.Vector<double> xv = System.Numerics.Vector.LoadUnsafe(ref iterates, (nuint)i);
+                System.Numerics.Vector<double> logNdtrX = FastLogNdtr(xv);
+                System.Numerics.Vector<double> logNormPdfX = minusHalf * (xv * xv) - logC;
+                System.Numerics.Vector<double> dx = (logNdtrX - System.Numerics.Vector.LoadUnsafe(ref targets, (nuint)i))
+                                                    * VectorMath.Exp(logNdtrX - logNormPdfX);
+                xv -= dx;
+                System.Numerics.Vector.StoreUnsafe(xv, ref iterates, (nuint)i);
+                if (!System.Numerics.Vector.LessThanAll(System.Numerics.Vector.Abs(dx), tolerance * System.Numerics.Vector.Abs(xv)))
+                    allConverged = false;
+            }
+        }
+        // Scalar path: the elements after the last whole vector, or every element without vector hardware.
+        for (; i < n; i++)
+        {
+            double logNdtrX = FastLogNdtr(x[i]);
+            double x2 = x[i] * x[i];
+            double logNormPdfX = -0.5 * x2 - NormPdfLogC;
+            double dx = (logNdtrX - z[i]) * VectorMath.Exp(logNdtrX - logNormPdfX);
+            x[i] -= dx;
+            if (!(Math.Abs(dx) < 1e-8 * Math.Abs(x[i])))
+                allConverged = false;
+        }
+        return allConverged;
     }
 
     /// <summary>Python <c>_log_diff(log_p, log_q) = log_p + log1p(-exp(log_q - log_p))</c>.</summary>
@@ -361,15 +524,29 @@ internal static class TruncNorm
     /// <param name="x">Receives one quantile per element of <paramref name="y" />; at least as long, not overlapping it.</param>
     /// <exception cref="IndexOutOfRangeException"><paramref name="x" /> is shorter than <paramref name="y" />.</exception>
     /// <remarks>
-    ///     Each Newton step used to evaluate <c>log_ndtr</c> of the whole array into a new array before the update loop,
-    ///     one allocation per step (TPE's candidate sampling takes about five steps over 144 elements per ask). The update
-    ///     of element <c>i</c> reads only <c>x[i]</c>, <c>z[i]</c> and its own <c>log_ndtr(x[i])</c>, and when the loop
-    ///     reaches element <c>i</c> no update of this step has touched <c>x[i]</c> yet, so evaluating
-    ///     <see cref="LogNdtrSingle" /> there gives the very value the array held. The convergence test is still the
-    ///     conjunction over every element of the step, so every element takes the same number of steps as before.
+    ///     <para>
+    ///         Each Newton step used to evaluate <c>log_ndtr</c> of the whole array into a new array before the update loop,
+    ///         one allocation per step (TPE's candidate sampling takes about five steps over 144 elements per ask). The
+    ///         update of element <c>i</c> reads only <c>x[i]</c>, <c>z[i]</c> and its own <c>log_ndtr(x[i])</c>, and when
+    ///         the loop reaches element <c>i</c> no update of this step has touched <c>x[i]</c> yet, so evaluating
+    ///         <see cref="LogNdtrSingle" /> there gives the very value the array held. The convergence test is still the
+    ///         conjunction over every element of the step, so every element takes the same number of steps as before.
+    ///     </para>
+    ///     <para>
+    ///         <b>Fast math (opt-in, <see cref="OptunaSharp.FastMath" />; 2026-12-08 perf pass).</b> With the switch on (read
+    ///         once per call), each Newton step runs through <see cref="FastNewtonStep" />: the same update a vector of
+    ///         elements at a time, with <see cref="FastLogNdtr(System.Numerics.Vector{double})" /> and
+    ///         <see cref="VectorMath.Exp(System.Numerics.Vector{double})" /> in place of <see cref="LogNdtrSingle" /> and
+    ///         <see cref="Math.Exp" />. The iteration is still global (every element steps until every element's update
+    ///         passes the test), so an element's result does not depend on which other elements share its vector, and the
+    ///         fast functions' scalar twins give the vector lanes' bits: a fast-math result is the same on every vector
+    ///         width. The initial guesses and the final sign flip are the default path's.
+    ///     </para>
     /// </remarks>
     internal static void NdtriExp(ReadOnlySpan<double> y, Span<double> x)
     {
+        // The fast-math switch, read once so the whole iteration uses one implementation.
+        bool fastMath = OptunaSharp.FastMath.Enabled;
         int n = y.Length;
         double[] zBuffer = System.Buffers.ArrayPool<double>.Shared.Rent(Math.Max(n, 1));
         bool[] flippedBuffer = System.Buffers.ArrayPool<bool>.Shared.Rent(Math.Max(n, 1));
@@ -401,17 +578,25 @@ internal static class TruncNorm
             for (int iter = 0; iter < 100; iter++)
             {
                 bool allConverged = true;
-                for (int i = 0; i < n; i++)
+                if (fastMath)
                 {
-                    // log_ndtr(x) of this step, from x[i] before its update (see the remarks).
-                    double logNdtrX = LogNdtrSingle(x[i]);
-                    double x2 = x[i] * x[i];
-                    double logNormPdfX = -0.5 * x2 - NormPdfLogC;
-                    // exp(log_ndtr_x - log_norm_pdf_x) instead of ndtr/norm_pdf for numerical stability.
-                    double dx = (logNdtrX - z[i]) * Math.Exp(logNdtrX - logNormPdfX);
-                    x[i] -= dx;
-                    if (!(Math.Abs(dx) < 1e-8 * Math.Abs(x[i])))
-                        allConverged = false;
+                    // Opt-in fast math: the same step a vector at a time with the fast functions (see the remarks).
+                    allConverged = FastNewtonStep(z, x.Slice(0, n));
+                }
+                else
+                {
+                    for (int i = 0; i < n; i++)
+                    {
+                        // log_ndtr(x) of this step, from x[i] before its update (see the remarks).
+                        double logNdtrX = LogNdtrSingle(x[i]);
+                        double x2 = x[i] * x[i];
+                        double logNormPdfX = -0.5 * x2 - NormPdfLogC;
+                        // exp(log_ndtr_x - log_norm_pdf_x) instead of ndtr/norm_pdf for numerical stability.
+                        double dx = (logNdtrX - z[i]) * Math.Exp(logNdtrX - logNormPdfX);
+                        x[i] -= dx;
+                        if (!(Math.Abs(dx) < 1e-8 * Math.Abs(x[i])))
+                            allConverged = false;
+                    }
                 }
                 if (allConverged)
                     break;

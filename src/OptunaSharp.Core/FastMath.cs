@@ -3,17 +3,24 @@ using System;
 namespace OptunaSharp;
 
 /// <summary>
-///     The opt-in fast-math switch (a beyond-Optuna setting, off by default). When <see cref="Enabled" /> is on, the hot
-///     exponentials of the TPE sampler come from a vectorized implementation instead of <see cref="Math.Exp" />: faster,
-///     deterministic across machines, but not bit-identical to Optuna or to OptunaSharp's default results.
+///     The opt-in fast-math switch (a beyond-Optuna setting, off by default). When <see cref="Enabled" /> is on, the TPE
+///     sampler's hottest transcendental functions come from vectorized implementations instead of <see cref="Math.Exp" />,
+///     <see cref="Math.Log" /> and the C library's <c>erfc</c>: faster and deterministic, but not bit-identical to Optuna or
+///     to OptunaSharp's default results.
 /// </summary>
 /// <remarks>
 ///     <para>
-///         <b>What it changes.</b> With the switch on, <see cref="Samplers.TPESampler" />'s mixture log density (its
-///         log-sum-exp over the Parzen kernels, one exponential per candidate and kernel, the hottest loop of a long TPE or
-///         MOTPE study) evaluates the exponential a whole vector at a time (four doubles with AVX2, two with SSE2 or NEON),
-///         two vectors interleaved. Everything else, the samplers' random draws and every other function included, is
-///         unchanged.
+///         <b>What it changes.</b> Two computations of <see cref="Samplers.TPESampler" />, each a whole vector at a time
+///         (four doubles with AVX2, two with SSE2 or NEON):
+///         <list type="bullet">
+///             <item>the mixture log density's log-sum-exp over the Parzen kernels (one exponential per candidate and kernel,
+///             the hottest loop of a long TPE or MOTPE study), two vectors interleaved;</item>
+///             <item>the candidates' sampling: the Newton iterations that invert the truncated normal's log CDF
+///             (<c>_ndtri_exp</c>, about five steps over every candidate coordinate per ask), with a vectorized
+///             <c>log Φ</c> built from fdlibm's <c>erfc</c> and <c>erf</c> approximations, the fast exponential and a
+///             vectorized fdlibm logarithm (2026-12-08).</item>
+///         </list>
+///         Everything else, the samplers' random draws and every other function included, is unchanged.
 ///     </para>
 ///     <para>
 ///         <b>Measured</b> (2026-12-08, worker2's Xeon 8269CY, paired against the default on the same build): a
@@ -28,17 +35,27 @@ namespace OptunaSharp;
 ///         make single studies slower, not faster.
 ///     </para>
 ///     <para>
-///         <b>Accuracy.</b> The exponential is FreeBSD's fdlibm algorithm (error under one ulp), the same quality class as
-///         the platform's <see cref="Math.Exp" />, but its last bit can differ from the platform's for some inputs. Those
-///         last-bit differences change acquisition values in their last bits, which can change which candidate a sampler
-///         picks, so a seeded study's trials differ from the default's (and from Python Optuna's) once a tie or near-tie is
-///         broken differently. Its optimization quality is statistically the same.
+///         The vectorized quantile solve, measured the same way against fast math with the log-sum-exp alone (worker2,
+///         3 rounds): the 500-trial TPE study 6 % faster, a 150-trial, 100-parameter one 9 %, the 1,000-trial, 40-parameter
+///         one 5 %, the 300-trial MOTPE study 4 %, the mixed-space TPE study 3 %.
 ///     </para>
 ///     <para>
-///         <b>Determinism.</b> Results are bit-identical across vector widths (SSE2, AVX2, AVX-512, NEON), machines without
-///         vector hardware, operating systems and C runtimes: the implementation uses only IEEE-754 additions,
-///         multiplications, one division, comparisons and integer operations on the bit patterns, never a fused
-///         multiply-add or a library call. A seeded fast-math study therefore reproduces everywhere.
+///         <b>Accuracy.</b> The exponential and the logarithm are FreeBSD's fdlibm algorithms (error under one ulp), the
+///         same quality class as the platform's <see cref="Math.Exp" /> and <see cref="Math.Log" />; the normal CDF's
+///         <c>erfc</c> and <c>log Φ</c> are within a few ulps of the default ones. Their last bits can differ from the
+///         platform's for some inputs. Those differences change acquisition values and sampled coordinates in their last
+///         bits, which can change which candidate a sampler picks, so a seeded study's trials differ from the default's
+///         (and from Python Optuna's) once a tie or near-tie is broken differently. Its optimization quality is
+///         statistically the same.
+///     </para>
+///     <para>
+///         <b>Determinism.</b> The fast functions give the same bits on every vector width (SSE2, AVX2, AVX-512, NEON) and
+///         on machines without vector hardware: they use only IEEE-754 additions, subtractions, multiplications, divisions,
+///         comparisons and integer operations on the bit patterns, never a fused multiply-add or a library call, and each
+///         has a scalar twin that performs a lane's operations in its order (checked 2026-12-08: the same study hashes with
+///         AVX2, with SSE only and with hardware intrinsics off). The rest of a study, fast math on or off, calls
+///         <see cref="Math" />, that is the platform's C runtime, as Python Optuna does, so across operating systems a
+///         fast-math study reproduces exactly as far as a default one does.
 ///     </para>
 ///     <para>
 ///         <b>When to use it.</b> Large TPE histories (thousands of trials, and MOTPE above all, where the log-sum-exp is
@@ -71,8 +88,8 @@ public static class FastMath
     private static volatile bool _enabled = ReadEnvironment();
 
     /// <summary>
-    ///     Whether the TPE sampler uses the vectorized fast exponential (see the class remarks for what changes and what does
-    ///     not). Off by default, or on from the start when <see cref="EnvironmentVariable" /> says so.
+    ///     Whether the TPE sampler uses the vectorized fast-math functions (see the class remarks for what changes and what
+    ///     does not). Off by default, or on from the start when <see cref="EnvironmentVariable" /> says so.
     /// </summary>
     /// <value><see langword="true" /> to trade bit-for-bit Optuna parity for speed; <see langword="false" /> (the default)
     ///     for Optuna's exact results.</value>

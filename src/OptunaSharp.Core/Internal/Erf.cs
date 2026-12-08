@@ -247,6 +247,191 @@ internal static class Erf
     }
 
     /// <summary>
+    ///     <c>erfc(t)</c> for every lane, each <c>t ≥ 0</c> and not NaN: the fast-math form of <see cref="Erfc" /> behind the
+    ///     opt-in <see cref="OptunaSharp.FastMath" />. It takes <see cref="Erfc" />'s branches and rational approximations
+    ///     (FreeBSD <c>s_erf.c</c>, restricted to non-negative arguments) with
+    ///     <see cref="VectorMath.Exp(System.Numerics.Vector{double})" /> in place of <see cref="Math.Exp" />.
+    /// </summary>
+    /// <param name="t">The arguments, one per lane, each zero or positive (including <c>+∞</c>), none NaN.</param>
+    /// <returns>The complementary error function of each lane, bit for bit <see cref="FastErfcNonNegative(double)" />.</returns>
+    /// <remarks>
+    ///     <para>
+    ///         Each lane's branch is decided by the same comparisons of its high word as in <see cref="Erfc" />
+    ///         (<c>t &lt; 0.25</c>, <c>&lt; 0.84375</c>, <c>&lt; 1.25</c>, <c>&lt; 1/0.35</c>, <c>&lt; 28</c>, else <c>0</c>);
+    ///         each branch's value is its expression evaluated lane-wise (IEEE operations, none fused) and selected into the
+    ///         lanes that took it, and a branch no lane takes is not evaluated. The two exponentials of the tail run side by
+    ///         side (<see cref="VectorMath.ExpPair" />). Error a few ulps at most: fdlibm's approximations with an
+    ///         exponential that is itself within one ulp.
+    ///     </para>
+    ///     <para>Call it only where <see cref="System.Numerics.Vector.IsHardwareAccelerated" /> holds.</para>
+    /// </remarks>
+    internal static System.Numerics.Vector<double> FastErfcNonNegative(System.Numerics.Vector<double> t)
+    {
+        System.Numerics.Vector<long> hi = System.Numerics.Vector.ShiftRightLogical(System.Numerics.Vector.AsVectorInt64(t), 32);
+        System.Numerics.Vector<long> below025 = System.Numerics.Vector.LessThan(hi, new System.Numerics.Vector<long>(0x3fd00000));
+        System.Numerics.Vector<long> below084 = System.Numerics.Vector.LessThan(hi, new System.Numerics.Vector<long>(0x3feb0000));
+        System.Numerics.Vector<long> below125 = System.Numerics.Vector.LessThan(hi, new System.Numerics.Vector<long>(0x3ff40000));
+        System.Numerics.Vector<long> belowRb = System.Numerics.Vector.LessThan(hi, new System.Numerics.Vector<long>(0x4006DB6D));
+        System.Numerics.Vector<long> below28 = System.Numerics.Vector.LessThan(hi, new System.Numerics.Vector<long>(0x403c0000));
+        // t >= 28 (and +inf): erfc underflows to zero, as Erfc's tiny * tiny does.
+        System.Numerics.Vector<double> result = System.Numerics.Vector<double>.Zero;
+
+        if (!System.Numerics.Vector.EqualsAll(below084, System.Numerics.Vector<long>.Zero))
+        {
+            // t < 0.84375: erf's rational approximation y; 1 - (t + t·y) below 0.25, 0.5 - (t·y + (t - 0.5)) above.
+            System.Numerics.Vector<double> z = t * t;
+            System.Numerics.Vector<double> r = new System.Numerics.Vector<double>(PP0) + z * (new System.Numerics.Vector<double>(PP1)
+                + z * (new System.Numerics.Vector<double>(PP2) + z * (new System.Numerics.Vector<double>(PP3) + z * new System.Numerics.Vector<double>(PP4))));
+            System.Numerics.Vector<double> s = System.Numerics.Vector<double>.One + z * (new System.Numerics.Vector<double>(QQ1)
+                + z * (new System.Numerics.Vector<double>(QQ2) + z * (new System.Numerics.Vector<double>(QQ3)
+                    + z * (new System.Numerics.Vector<double>(QQ4) + z * new System.Numerics.Vector<double>(QQ5)))));
+            System.Numerics.Vector<double> y = r / s;
+            System.Numerics.Vector<double> half = new System.Numerics.Vector<double>(0.5);
+            System.Numerics.Vector<double> small = System.Numerics.Vector<double>.One - (t + t * y);
+            System.Numerics.Vector<double> quarterUp = half - (t * y + (t - half));
+            result = System.Numerics.Vector.ConditionalSelect(System.Numerics.Vector.AsVectorDouble(below084),
+                System.Numerics.Vector.ConditionalSelect(System.Numerics.Vector.AsVectorDouble(below025), small, quarterUp), result);
+        }
+
+        System.Numerics.Vector<long> middle = below125 & ~below084;
+        if (!System.Numerics.Vector.EqualsAll(middle, System.Numerics.Vector<long>.Zero))
+        {
+            // 0.84375 <= t < 1.25: (1 - erx) - P/Q in s = t - 1.
+            System.Numerics.Vector<double> s1 = t - System.Numerics.Vector<double>.One;
+            System.Numerics.Vector<double> p = new System.Numerics.Vector<double>(PA0) + s1 * (new System.Numerics.Vector<double>(PA1)
+                + s1 * (new System.Numerics.Vector<double>(PA2) + s1 * (new System.Numerics.Vector<double>(PA3)
+                    + s1 * (new System.Numerics.Vector<double>(PA4) + s1 * (new System.Numerics.Vector<double>(PA5) + s1 * new System.Numerics.Vector<double>(PA6))))));
+            System.Numerics.Vector<double> q = System.Numerics.Vector<double>.One + s1 * (new System.Numerics.Vector<double>(QA1)
+                + s1 * (new System.Numerics.Vector<double>(QA2) + s1 * (new System.Numerics.Vector<double>(QA3)
+                    + s1 * (new System.Numerics.Vector<double>(QA4) + s1 * (new System.Numerics.Vector<double>(QA5) + s1 * new System.Numerics.Vector<double>(QA6))))));
+            System.Numerics.Vector<double> value = new System.Numerics.Vector<double>(1.0 - Erx) - p / q;
+            result = System.Numerics.Vector.ConditionalSelect(System.Numerics.Vector.AsVectorDouble(middle), value, result);
+        }
+
+        System.Numerics.Vector<long> tail = below28 & ~below125;
+        if (!System.Numerics.Vector.EqualsAll(tail, System.Numerics.Vector<long>.Zero))
+        {
+            // 1.25 <= t < 28: exp(-zr² - 0.5625)·exp((zr - t)(zr + t) + R/S) / t, zr = t with its low word cleared, R/S from
+            // the [1.25, 1/0.35) coefficients or the [1/0.35, 28) ones; a coefficient set no tail lane uses is not evaluated.
+            System.Numerics.Vector<double> z = t * t;
+            System.Numerics.Vector<double> s = System.Numerics.Vector<double>.One / z;
+            System.Numerics.Vector<long> lowTail = tail & belowRb;
+            System.Numerics.Vector<long> highTail = tail & ~belowRb;
+            System.Numerics.Vector<double> rr = System.Numerics.Vector<double>.Zero, ss = System.Numerics.Vector<double>.One;
+            if (!System.Numerics.Vector.EqualsAll(lowTail, System.Numerics.Vector<long>.Zero))
+            {
+                System.Numerics.Vector<double> ra = new System.Numerics.Vector<double>(RA0) + s * (new System.Numerics.Vector<double>(RA1)
+                    + s * (new System.Numerics.Vector<double>(RA2) + s * (new System.Numerics.Vector<double>(RA3)
+                        + s * (new System.Numerics.Vector<double>(RA4) + s * (new System.Numerics.Vector<double>(RA5)
+                            + s * (new System.Numerics.Vector<double>(RA6) + s * new System.Numerics.Vector<double>(RA7)))))));
+                System.Numerics.Vector<double> sa = System.Numerics.Vector<double>.One + s * (new System.Numerics.Vector<double>(SA1)
+                    + s * (new System.Numerics.Vector<double>(SA2) + s * (new System.Numerics.Vector<double>(SA3)
+                        + s * (new System.Numerics.Vector<double>(SA4) + s * (new System.Numerics.Vector<double>(SA5)
+                            + s * (new System.Numerics.Vector<double>(SA6) + s * (new System.Numerics.Vector<double>(SA7) + s * new System.Numerics.Vector<double>(SA8))))))));
+                rr = System.Numerics.Vector.ConditionalSelect(System.Numerics.Vector.AsVectorDouble(lowTail), ra, rr);
+                ss = System.Numerics.Vector.ConditionalSelect(System.Numerics.Vector.AsVectorDouble(lowTail), sa, ss);
+            }
+            if (!System.Numerics.Vector.EqualsAll(highTail, System.Numerics.Vector<long>.Zero))
+            {
+                System.Numerics.Vector<double> rb = new System.Numerics.Vector<double>(RB0) + s * (new System.Numerics.Vector<double>(RB1)
+                    + s * (new System.Numerics.Vector<double>(RB2) + s * (new System.Numerics.Vector<double>(RB3)
+                        + s * (new System.Numerics.Vector<double>(RB4) + s * (new System.Numerics.Vector<double>(RB5) + s * new System.Numerics.Vector<double>(RB6))))));
+                System.Numerics.Vector<double> sb = System.Numerics.Vector<double>.One + s * (new System.Numerics.Vector<double>(SB1)
+                    + s * (new System.Numerics.Vector<double>(SB2) + s * (new System.Numerics.Vector<double>(SB3)
+                        + s * (new System.Numerics.Vector<double>(SB4) + s * (new System.Numerics.Vector<double>(SB5)
+                            + s * (new System.Numerics.Vector<double>(SB6) + s * new System.Numerics.Vector<double>(SB7)))))));
+                rr = System.Numerics.Vector.ConditionalSelect(System.Numerics.Vector.AsVectorDouble(highTail), rb, rr);
+                ss = System.Numerics.Vector.ConditionalSelect(System.Numerics.Vector.AsVectorDouble(highTail), sb, ss);
+            }
+            System.Numerics.Vector<double> zr = System.Numerics.Vector.AsVectorDouble(
+                System.Numerics.Vector.AsVectorInt64(t) & new System.Numerics.Vector<long>(unchecked((long)0xFFFFFFFF00000000)));
+            VectorMath.ExpPair(-zr * zr - new System.Numerics.Vector<double>(0.5625), (zr - t) * (zr + t) + rr / ss,
+                out System.Numerics.Vector<double> first, out System.Numerics.Vector<double> second);
+            result = System.Numerics.Vector.ConditionalSelect(System.Numerics.Vector.AsVectorDouble(tail), (first * second) / t, result);
+        }
+        return result;
+    }
+
+    /// <summary>
+    ///     The scalar twin of <see cref="FastErfcNonNegative(System.Numerics.Vector{double})" />: the same branch and the
+    ///     same operations in the same order for one value, so its result has the bits a vector lane gets.
+    /// </summary>
+    /// <param name="t">The argument, zero or positive (including <c>+∞</c>), not NaN.</param>
+    /// <returns><c>erfc(t)</c>, a few ulps at most from the true value.</returns>
+    internal static double FastErfcNonNegative(double t)
+    {
+        long hi = BitConverter.DoubleToInt64Bits(t) >> 32;
+        if (hi < 0x3feb0000)
+        {
+            double z = t * t;
+            double r = PP0 + z * (PP1 + z * (PP2 + z * (PP3 + z * PP4)));
+            double s = 1.0 + z * (QQ1 + z * (QQ2 + z * (QQ3 + z * (QQ4 + z * QQ5))));
+            double y = r / s;
+            return hi < 0x3fd00000 ? 1.0 - (t + t * y) : 0.5 - (t * y + (t - 0.5));
+        }
+        if (hi < 0x3ff40000)
+        {
+            double s1 = t - 1.0;
+            double p = PA0 + s1 * (PA1 + s1 * (PA2 + s1 * (PA3 + s1 * (PA4 + s1 * (PA5 + s1 * PA6)))));
+            double q = 1.0 + s1 * (QA1 + s1 * (QA2 + s1 * (QA3 + s1 * (QA4 + s1 * (QA5 + s1 * QA6)))));
+            return (1.0 - Erx) - p / q;
+        }
+        if (hi < 0x403c0000)
+        {
+            double z = t * t;
+            double s = 1.0 / z;
+            double rr, ss;
+            if (hi < 0x4006DB6D)
+            {
+                rr = RA0 + s * (RA1 + s * (RA2 + s * (RA3 + s * (RA4 + s * (RA5 + s * (RA6 + s * RA7))))));
+                ss = 1.0 + s * (SA1 + s * (SA2 + s * (SA3 + s * (SA4 + s * (SA5 + s * (SA6 + s * (SA7 + s * SA8)))))));
+            }
+            else
+            {
+                rr = RB0 + s * (RB1 + s * (RB2 + s * (RB3 + s * (RB4 + s * (RB5 + s * RB6)))));
+                ss = 1.0 + s * (SB1 + s * (SB2 + s * (SB3 + s * (SB4 + s * (SB5 + s * (SB6 + s * SB7))))));
+            }
+            double zr = ClearLowWord(t);
+            return (VectorMath.Exp(-zr * zr - 0.5625) * VectorMath.Exp((zr - t) * (zr + t) + rr / ss)) / t;
+        }
+        return 0.0;
+    }
+
+    /// <summary>
+    ///     <c>erf(x)</c> for every lane, each <c>|x| &lt; 0.84375</c>: the fast-math form of <see cref="Compute" />'s first
+    ///     branch, <c>x + x·y</c> with fdlibm's rational approximation <c>y</c>, used by
+    ///     <see cref="OptunaSharp.FastMath" /> for the normal CDF near zero.
+    /// </summary>
+    /// <param name="x">The arguments, one per lane, each with <c>|x| &lt; 0.84375</c> (other lanes get a meaningless value).</param>
+    /// <returns>The error function of each lane, bit for bit <see cref="FastErfSmall(double)" />.</returns>
+    /// <remarks>
+    ///     <see cref="Compute" /> takes <c>x + efx·x</c> below <c>2^-28</c> (and a scaled form for subnormals); this form uses
+    ///     <c>x + x·y</c> throughout, as accurate there (<c>y</c> is then <c>efx</c> to the last bits) and one instruction
+    ///     stream for every lane. Call it only where <see cref="System.Numerics.Vector.IsHardwareAccelerated" /> holds.
+    /// </remarks>
+    internal static System.Numerics.Vector<double> FastErfSmall(System.Numerics.Vector<double> x)
+    {
+        System.Numerics.Vector<double> z = x * x;
+        System.Numerics.Vector<double> r = new System.Numerics.Vector<double>(PP0) + z * (new System.Numerics.Vector<double>(PP1)
+            + z * (new System.Numerics.Vector<double>(PP2) + z * (new System.Numerics.Vector<double>(PP3) + z * new System.Numerics.Vector<double>(PP4))));
+        System.Numerics.Vector<double> s = System.Numerics.Vector<double>.One + z * (new System.Numerics.Vector<double>(QQ1)
+            + z * (new System.Numerics.Vector<double>(QQ2) + z * (new System.Numerics.Vector<double>(QQ3)
+                + z * (new System.Numerics.Vector<double>(QQ4) + z * new System.Numerics.Vector<double>(QQ5)))));
+        return x + x * (r / s);
+    }
+
+    /// <summary>The scalar twin of <see cref="FastErfSmall(System.Numerics.Vector{double})" />.</summary>
+    /// <param name="x">The argument, with <c>|x| &lt; 0.84375</c>.</param>
+    /// <returns><c>erf(x)</c>, bit for bit a vector lane's result.</returns>
+    internal static double FastErfSmall(double x)
+    {
+        double z = x * x;
+        double r = PP0 + z * (PP1 + z * (PP2 + z * (PP3 + z * PP4)));
+        double s = 1.0 + z * (QQ1 + z * (QQ2 + z * (QQ3 + z * (QQ4 + z * QQ5))));
+        return x + x * (r / s);
+    }
+
+    /// <summary>
     ///     Optuna's vectorized low-accuracy path (<c>_erf.py: erf</c>) used for arrays of 2000+
     ///     elements — reproduced so large-study TPE stays bit-comparable with Python. Smaller
     ///     inputs go through <see cref="Compute" /> exactly like Python calls <c>math.erf</c>.

@@ -6,10 +6,11 @@ using System.Runtime.InteropServices;
 namespace OptunaSharp.Internal;
 
 /// <summary>
-///     The fast-math exponential behind <see cref="OptunaSharp.FastMath" />: FreeBSD's <c>e_exp.c</c> algorithm (fdlibm,
-///     error under one ulp) evaluated a <see cref="Vector{T}" /> at a time, with a scalar twin that performs the same
-///     operations in the same order, so every input gives the same bits on every vector width and on hardware without
-///     vectors.
+///     The fast-math exponential and logarithm behind <see cref="OptunaSharp.FastMath" />: FreeBSD's <c>e_exp.c</c> and
+///     <c>e_log.c</c> algorithms (fdlibm, error under one ulp) evaluated a <see cref="Vector{T}" /> at a time, each with a
+///     scalar twin that performs the same operations in the same order, so every input gives the same bits on every
+///     vector width and on hardware without vectors. The class remarks describe the exponential;
+///     <see cref="Log(Vector{double})" /> describes the logarithm.
 /// </summary>
 /// <remarks>
 ///     <para>
@@ -26,8 +27,9 @@ namespace OptunaSharp.Internal;
 ///         none fused into a multiply-add (the JIT contracts nothing it is not asked to), and the integer part of the
 ///         reduction is taken with the <c>1.5·2^52</c> shifter instead of a conversion instruction. Every lane therefore
 ///         computes exactly what <see cref="Exp(double)" /> computes for it, whatever the vector width (128, 256 or 512
-///         bits), the instruction set, the platform's C library or the number of elements in a span; seeded fast-math
-///         studies reproduce across machines.
+///         bits), the instruction set, the platform's C library or the number of elements in a span. (A whole study also
+///         calls <see cref="Math" /> elsewhere, so across operating systems it reproduces as far as a default study does;
+///         see <see cref="OptunaSharp.FastMath" />.)
 ///     </para>
 ///     <para>
 ///         <b>Algorithm (fdlibm <c>__ieee754_exp</c>).</b> <c>k = round(x / ln 2)</c>, <c>r = (x - k·ln2_hi) - k·ln2_lo</c>
@@ -142,7 +144,7 @@ internal static class VectorMath
     ///     its own operands, so the results do not change.
     /// </remarks>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static void ExpPair(Vector<double> xa, Vector<double> xb, out Vector<double> ra, out Vector<double> rb)
+    internal static void ExpPair(Vector<double> xa, Vector<double> xb, out Vector<double> ra, out Vector<double> rb)
     {
         Vector<double> clampHigh = new Vector<double>(ClampHigh);
         Vector<double> clampLow = new Vector<double>(ClampLow);
@@ -346,5 +348,159 @@ internal static class VectorMath
             double z = x[i] - shift;
             result[i] = z < UnderflowThreshold ? 0.0 : Exp(z);
         }
+    }
+
+    /// <summary>fdlibm's <c>Lg1</c> (the remez polynomial of <c>log(1 + f)</c> in <c>s = f / (2 + f)</c>).</summary>
+    private const double Lg1 = 6.666666666666735130e-01;
+    /// <summary>fdlibm's <c>Lg2</c>.</summary>
+    private const double Lg2 = 3.999999999940941908e-01;
+    /// <summary>fdlibm's <c>Lg3</c>.</summary>
+    private const double Lg3 = 2.857142874366239149e-01;
+    /// <summary>fdlibm's <c>Lg4</c>.</summary>
+    private const double Lg4 = 2.222219843214978396e-01;
+    /// <summary>fdlibm's <c>Lg5</c>.</summary>
+    private const double Lg5 = 1.818357216161805012e-01;
+    /// <summary>fdlibm's <c>Lg6</c>.</summary>
+    private const double Lg6 = 1.531383769920937332e-01;
+    /// <summary>fdlibm's <c>Lg7</c>.</summary>
+    private const double Lg7 = 1.479819860511658591e-01;
+
+    /// <summary><c>2^54</c> (fdlibm's <c>two54</c>): scales a subnormal argument of the logarithm into the normal range.</summary>
+    private const double Two54 = 1.80143985094819840000e+16;
+
+    /// <summary>
+    ///     The bit pattern of <see cref="Shifter" />: the pattern plus a small integer <c>k</c> is the pattern of
+    ///     <c>Shifter + k</c>, which minus <see cref="Shifter" /> is <c>k</c> as a double, exactly and without a conversion
+    ///     instruction (AVX2 has none for 64-bit integers).
+    /// </summary>
+    private const long ShifterBits = 0x4338000000000000L;
+
+    /// <summary>The smallest bit pattern of a positive normal double (<c>2^-1022</c>).</summary>
+    private const long SmallestNormalBits = 0x0010000000000000L;
+
+    /// <summary>The bit pattern of <c>+∞</c>: every positive finite double's pattern is below it.</summary>
+    private const long PositiveInfinityBits = 0x7FF0000000000000L;
+
+    /// <summary>
+    ///     The natural logarithm of every lane of <paramref name="x" />: FreeBSD's <c>e_log.c</c> algorithm (fdlibm, error
+    ///     under one ulp), deterministic in the same way as <see cref="Exp(Vector{double})" />.
+    /// </summary>
+    /// <param name="x">The arguments, one per lane.</param>
+    /// <returns>The logarithms, each lane bit for bit <see cref="Log(double)" /> of that lane.</returns>
+    /// <remarks>
+    ///     <para>
+    ///         <b>Algorithm (fdlibm <c>__ieee754_log</c>).</b> <c>x = 2^k·(1 + f)</c> with <c>1 + f</c> in [√2/2, √2) (the
+    ///         exponent field read and the mantissa re-biased in the bit pattern), <c>s = f/(2 + f)</c>, <c>R</c> fdlibm's
+    ///         degree-14 polynomial in <c>s</c> taken as two polynomials in <c>s^4</c>, and
+    ///         <c>log x = k·ln2_hi - ((hfsq - (s·(hfsq + R) + k·ln2_lo)) - f)</c> with <c>hfsq = f²/2</c> where fdlibm takes
+    ///         that form, <c>k·ln2_hi - ((s·(f - R) - k·ln2_lo) - f)</c> elsewhere. fdlibm's shortcut for
+    ///         <c>|f| &lt; 2^-20</c> is left out: the general form is as accurate there, and one form fewer keeps every lane
+    ///         on the same instructions. Only IEEE additions, subtractions, multiplications, one division and integer
+    ///         operations on the bit patterns are used, none fused.
+    ///     </para>
+    ///     <para>
+    ///         <b>Special arguments.</b> Zero, negative, subnormal, infinite and NaN arguments are rare in the callers; a
+    ///         vector holding any of them goes lane by lane through <see cref="Log(double)" />, which treats them as fdlibm
+    ///         does (<c>-∞</c>, NaN, scaled by <c>2^54</c>, <c>+∞</c>, the NaN itself).
+    ///     </para>
+    ///     <para>Call it only where <see cref="Vector.IsHardwareAccelerated" /> holds.</para>
+    /// </remarks>
+    internal static Vector<double> Log(Vector<double> x)
+    {
+        Vector<long> bits = Vector.AsVectorInt64(x);
+        // A positive normal finite lane has a bit pattern in [2^-1022's, +inf's); a vector with any other lane is rare and
+        // goes lane by lane through the scalar twin, whose special cases follow fdlibm.
+        if (!(Vector.GreaterThanOrEqualAll(bits, new Vector<long>(SmallestNormalBits))
+              && Vector.LessThanAll(bits, new Vector<long>(PositiveInfinityBits))))
+        {
+            Span<double> lanes = stackalloc double[Vector<double>.Count];
+            for (int lane = 0; lane < Vector<double>.Count; lane++)
+                lanes[lane] = Log(x[lane]);
+            return new Vector<double>(lanes);
+        }
+
+        // hx: the high word (positive here, so the logical shifts are the arithmetic ones); k: the unbiased exponent; the
+        // mantissa's high 20 bits re-biased so that 1 + f lies in [√2/2, √2), with k adjusted by the carry i.
+        Vector<long> hx = Vector.ShiftRightLogical(bits, 32);
+        Vector<long> k = Vector.ShiftRightLogical(hx, 20) - new Vector<long>(1023);
+        hx &= new Vector<long>(0x000FFFFF);
+        Vector<long> i = (hx + new Vector<long>(0x95F64)) & new Vector<long>(0x100000);
+        Vector<long> normalized = Vector.ShiftLeft(hx | (i ^ new Vector<long>(0x3FF00000)), 32)
+                                  | (bits & new Vector<long>(0xFFFFFFFFL));
+        k += Vector.ShiftRightLogical(i, 20);
+        Vector<double> f = Vector.AsVectorDouble(normalized) - Vector<double>.One;
+        Vector<double> s = f / (new Vector<double>(2.0) + f);
+        // k as a double, exactly, through the shifter's bit pattern.
+        Vector<double> dk = Vector.AsVectorDouble(new Vector<long>(ShifterBits) + k) - new Vector<double>(Shifter);
+        Vector<double> z = s * s;
+        Vector<double> w = z * z;
+        Vector<double> t1 = w * (new Vector<double>(Lg2) + w * (new Vector<double>(Lg4) + w * new Vector<double>(Lg6)));
+        Vector<double> t2 = z * (new Vector<double>(Lg1) + w * (new Vector<double>(Lg3)
+                                                             + w * (new Vector<double>(Lg5) + w * new Vector<double>(Lg7))));
+        Vector<double> r = t2 + t1;
+        Vector<double> hfsq = new Vector<double>(0.5) * f * f;
+        Vector<double> ln2Hi = new Vector<double>(Ln2Hi);
+        Vector<double> ln2Lo = new Vector<double>(Ln2Lo);
+        Vector<double> withHfsq = dk * ln2Hi - ((hfsq - (s * (hfsq + r) + dk * ln2Lo)) - f);
+        Vector<double> withoutHfsq = dk * ln2Hi - ((s * (f - r) - dk * ln2Lo) - f);
+        // fdlibm's choice of form, on the re-biased high word: (hx - 0x6147a) | (0x6b851 - hx) > 0.
+        Vector<long> form = (hx - new Vector<long>(0x6147A)) | (new Vector<long>(0x6B851) - hx);
+        return Vector.ConditionalSelect(
+            Vector.AsVectorDouble(Vector.GreaterThan(form, Vector<long>.Zero)), withHfsq, withoutHfsq);
+    }
+
+    /// <summary>
+    ///     The scalar twin of <see cref="Log(Vector{double})" />: the same operations in the same order on one value, so its
+    ///     result has exactly the bits a vector lane gets for the same input.
+    /// </summary>
+    /// <param name="x">The argument.</param>
+    /// <returns>
+    ///     <c>log x</c> under one ulp from the true value; <c>-∞</c> for both zeros, NaN for a negative argument,
+    ///     <c>+∞</c> for <c>+∞</c>, and <paramref name="x" /> itself when it is NaN.
+    /// </returns>
+    internal static double Log(double x)
+    {
+        long bits = BitConverter.DoubleToInt64Bits(x);
+        if (bits >= SmallestNormalBits && bits < PositiveInfinityBits)
+            return LogOfNormal(bits, 0);
+        // fdlibm's special cases.
+        if (x == 0.0)
+            return double.NegativeInfinity;
+        if (double.IsNaN(x))
+            return x;
+        if (x < 0.0)
+            return double.NaN;
+        if (double.IsPositiveInfinity(x))
+            return x;
+        // A positive subnormal: scaled by 2^54 (exact) into the normal range, the exponent corrected by -54.
+        return LogOfNormal(BitConverter.DoubleToInt64Bits(x * Two54), -54);
+    }
+
+    /// <summary>
+    ///     The body of <see cref="Log(double)" /> for a positive normal finite argument given by its bit pattern, plus a
+    ///     correction of its exponent: the operations of <see cref="Log(Vector{double})" />'s main path, in its order.
+    /// </summary>
+    /// <param name="bits">The bit pattern of a positive normal finite double.</param>
+    /// <param name="exponentOffset">Added to the exponent read from <paramref name="bits" /> (-54 for a scaled subnormal).</param>
+    /// <returns>The logarithm of the value the pattern encodes, times <c>2^exponentOffset</c>.</returns>
+    private static double LogOfNormal(long bits, long exponentOffset)
+    {
+        long hx = bits >> 32;
+        long k = exponentOffset + (hx >> 20) - 1023;
+        hx &= 0x000FFFFF;
+        long i = (hx + 0x95F64) & 0x100000;
+        double f = BitConverter.Int64BitsToDouble(((hx | (i ^ 0x3FF00000)) << 32) | (bits & 0xFFFFFFFFL)) - 1.0;
+        k += i >> 20;
+        double s = f / (2.0 + f);
+        double dk = BitConverter.Int64BitsToDouble(ShifterBits + k) - Shifter;
+        double z = s * s;
+        double w = z * z;
+        double t1 = w * (Lg2 + w * (Lg4 + w * Lg6));
+        double t2 = z * (Lg1 + w * (Lg3 + w * (Lg5 + w * Lg7)));
+        double r = t2 + t1;
+        double hfsq = 0.5 * f * f;
+        double withHfsq = dk * Ln2Hi - ((hfsq - (s * (hfsq + r) + dk * Ln2Lo)) - f);
+        double withoutHfsq = dk * Ln2Hi - ((s * (f - r) - dk * Ln2Lo) - f);
+        return ((hx - 0x6147A) | (0x6B851 - hx)) > 0 ? withHfsq : withoutHfsq;
     }
 }
