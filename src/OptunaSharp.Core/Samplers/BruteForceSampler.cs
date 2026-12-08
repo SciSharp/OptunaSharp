@@ -798,8 +798,11 @@ public class BruteForceSampler : BaseSampler
         {
             if (Children is null)
                 return false;
-            foreach (var child in Children.Values)
-                if (child.CountFreeUnexplored() > 0)
+            // The dictionary's own struct enumerator, in insertion order like Values: Values would allocate the
+            // dictionary's value-collection object on its first use, and every rebuild's nodes are new (2026-12-07 perf
+            // pass). The same holds for every walk over Children below.
+            foreach (var entry in Children)
+                if (entry.Value.CountFreeUnexplored() > 0)
                     return true;
             return false;
         }
@@ -810,8 +813,8 @@ public class BruteForceSampler : BaseSampler
             if (Children is null)
                 return IsRunning ? 0 : 1;
             int total = 0;
-            foreach (var child in Children.Values)
-                total += child.CountFreeUnexplored();
+            foreach (var entry in Children)
+                total += entry.Value.CountFreeUnexplored();
             // Each running trial whose path ends here is still choosing below and will take one of these points.
             return Math.Max(0, total - RunningEnds);
         }
@@ -824,8 +827,8 @@ public class BruteForceSampler : BaseSampler
             if (Children is null || Children.Count == 0)
                 return IsRunning ? 0 : 1;
             int total = 0;
-            foreach (var child in Children.Values)
-                total += child.CountFreeEnds();
+            foreach (var entry in Children)
+                total += entry.Value.CountFreeEnds();
             return Math.Max(0, total - RunningEnds);
         }
 
@@ -872,9 +875,9 @@ public class BruteForceSampler : BaseSampler
         {
             if (Children is null)
                 return !excludeRunning || !IsRunning;
-            foreach (var child in Children.Values)
+            foreach (var entry in Children)
             {
-                if (child.IsAnyExpandable(excludeRunning))
+                if (entry.Value.IsAnyExpandable(excludeRunning))
                     return true;
             }
 
@@ -888,8 +891,8 @@ public class BruteForceSampler : BaseSampler
             if (Children is null)
                 return excludeRunning && IsRunning ? 0 : 1;
             int total = 0;
-            foreach (var child in Children.Values)
-                total += child.CountUnexpanded(excludeRunning);
+            foreach (var entry in Children)
+                total += entry.Value.CountUnexpanded(excludeRunning);
             return total;
         }
 
@@ -905,9 +908,19 @@ public class BruteForceSampler : BaseSampler
         /// <returns>The internal parameter value identifying the selected child.</returns>
         internal double SampleChild(NumPyRandom rng, bool excludeRunning, bool netOfRunningTrials = false)
         {
-            var keys = new List<double>(Children!.Keys);
-            var children = new List<TreeNodeBase>(Children!.Values);
-            int n = children.Count;
+            // The children's keys and nodes in insertion order, from one walk of the dictionary's struct enumerator
+            // (2026-12-07 perf pass: two list copies through the key and value collections before).
+            OrderedDict<double, TreeNodeBase> childNodes = Children!;
+            int n = childNodes.Count;
+            var keys = new double[n];
+            var children = new TreeNodeBase[n];
+            int position = 0;
+            foreach (var entry in childNodes)
+            {
+                keys[position] = entry.Key;
+                children[position] = entry.Value;
+                position++;
+            }
 
             var unexpandedCounts = new double[n];
             for (int i = 0; i < n; i++)
@@ -970,7 +983,10 @@ public class BruteForceSampler : BaseSampler
             for (int i = 0; i < n; i++)
                 cdf[i] /= last;
 
-            double u = rng.random_sample(1L).ToArray<double>()[0];
+            // random_sample(): one uniform draw, the value and generator state rng.random_sample(1) gives, read straight
+            // from the bit generator instead of through a one-element NumSharp array (2026-12-07 perf pass: an array per
+            // draw, each with a finalizer).
+            double u = NumPyDraws.Rand(rng);
             return keys[BisectRight(cdf, u)];
         }
     }

@@ -37,9 +37,29 @@ internal static class CmaPickle
     /// <returns>The hex string Optuna's <c>_restore_optimizer</c> reads with <c>bytes.fromhex</c>.</returns>
     /// <exception cref="NotSupportedException">The optimizer is another implementation of <see cref="ICmaOptimizer" />.</exception>
     internal static string ToHex(ICmaOptimizer optimizer, bool restored)
-        => Convert.ToHexString(Dumps(optimizer, restored)).ToLowerInvariant();
+        => LowerHex(Dumps(optimizer, restored));
 
-    /// <summary>Pickles an optimizer as cmaes 0.13.1 would; see <see cref="ToHex" />.</summary>
+    /// <summary>
+    ///     Python's <c>bytes.hex()</c>: two lowercase hex digits per byte, as
+    ///     <c>Convert.ToHexString(bytes).ToLowerInvariant()</c> wrote them.
+    /// </summary>
+    /// <param name="bytes">The pickle's bytes.</param>
+    /// <returns>The lowercase hex text.</returns>
+    /// <remarks>
+    ///     2026-12-07 perf pass: on .NET 9 and later the lowercase digits are written in one vectorized pass, without the
+    ///     uppercase string the lowering copied (a state is stored once per CMA-ES generation, tens of kilobytes for a
+    ///     wide search space). .NET 8 has no lowercase encoder and keeps the two passes; the text is the same either way.
+    /// </remarks>
+    internal static string LowerHex(byte[] bytes)
+    {
+#if NET9_0_OR_GREATER
+        return Convert.ToHexStringLower(bytes);
+#else
+        return Convert.ToHexString(bytes).ToLowerInvariant();
+#endif
+    }
+
+    /// <summary>Pickles an optimizer as cmaes 0.13.1 would; see <see cref="ToHex(ICmaOptimizer, bool)" />.</summary>
     /// <param name="optimizer">A <see cref="Cma" />, <see cref="SepCma" /> or <see cref="CmaWm" />.</param>
     /// <param name="restored">Whether the optimizer was restored from a stored state before its last tell.</param>
     /// <returns>The pickle's bytes.</returns>
@@ -67,6 +87,36 @@ internal static class CmaPickle
     ///     a cmaes optimizer state this version reads (see <see cref="Loads" />).
     /// </exception>
     internal static ICmaOptimizer FromHex(string hex) => Loads(FromHexString(hex));
+
+    /// <summary>
+    ///     Pickles a CatCMAwM the way cmaes 0.13.1 pickles it (its whole <c>__dict__</c>, the <c>RandomState</c>
+    ///     included), lowercase hex: what <see cref="CmaEsSampler" /> stores under <c>catcmawm:optimizer:{i}</c>.
+    /// </summary>
+    /// <param name="optimizer">The optimizer.</param>
+    /// <param name="restored">
+    ///     Whether the optimizer was restored from a stored state before its last tell: the arrays a tell keeps carry
+    ///     the dtype objects unpickling created, which decides the bytes, not the values (see <see cref="CmaPickleLayout" />).
+    /// </param>
+    /// <returns><c>pickle.dumps(optimizer).hex()</c> of the equivalent cmaes optimizer.</returns>
+    internal static string ToHex(CatCmaWm optimizer, bool restored)
+        => LowerHex(PythonPickle.Dumps(optimizer.ToPyInstance(new CmaPickleLayout(restored))));
+
+    /// <summary>
+    ///     Restores a CatCMAwM from the hex text <see cref="ToHex(CatCmaWm, bool)" /> (or cmaes itself) wrote.
+    /// </summary>
+    /// <param name="hex">The concatenated <c>catcmawm:optimizer:{i}</c> chunks.</param>
+    /// <returns>The optimizer, its random generator in the pickled state.</returns>
+    /// <exception cref="ValueError">
+    ///     The text is not hexadecimal, the pickle is malformed or references anything but numpy and cmaes' CatCMAwM,
+    ///     or the state is not cmaes 0.13.1's (a missing, mistyped or misshapen attribute).
+    /// </exception>
+    internal static CatCmaWm CatCmaWmFromHex(string hex)
+        => PythonPickle.Loads(FromHexString(hex)) switch
+        {
+            PyInstance { Module: "cmaes._catcmawm", QualName: "CatCMAwM" } s => CatCmaWm.FromPyInstance(s),
+            var other => throw new ValueError(
+                $"The stored CatCMAwM optimizer state is not a cmaes CatCMAwM but {Describe(other)}."),
+        };
 
     /// <summary>Unpickles a cmaes optimizer state and restores the matching OptunaSharp optimizer.</summary>
     /// <param name="pickle">The pickle's bytes.</param>
@@ -96,8 +146,27 @@ internal static class CmaPickle
     ///     when there is one (Python checks that first), else the offending character. This is what a Python worker
     ///     reports for the JSON state OptunaSharp stored before 2026-10-29.
     /// </exception>
+    /// <remarks>
+    ///     2026-12-07 perf pass: text of whole hex pairs with no whitespace, which is what every stored state is, decodes
+    ///     in one vectorized pass (<c>Convert.FromHexString</c> accepts exactly that text, digits of either case, and gives
+    ///     the same bytes). Anything else (whitespace, a stray character, an odd digit count) fails that pass and is read
+    ///     by Python's rules below, so the errors and their positions are unchanged.
+    /// </remarks>
     internal static byte[] FromHexString(string hex)
     {
+        if ((hex.Length & 1) == 0)
+        {
+            // Fast path: the decoder refuses whitespace and every non-digit (non-ASCII included) with a FormatException,
+            // and only valid text gets past it; the slow path below then reports the error the Python way.
+            try
+            {
+                return Convert.FromHexString(hex);
+            }
+            catch (FormatException)
+            {
+            }
+        }
+
         for (int i = 0; i < hex.Length; i++)
             if (hex[i] > 127)
                 throw NonHex(i);
@@ -279,7 +348,7 @@ internal static class CmaPickle
     /// <param name="key">The attribute name.</param>
     /// <param name="expected">What cmaes 0.13.1 stores there.</param>
     /// <returns>The exception to throw.</returns>
-    private static ValueError Mistyped(PyInstance s, string key, string expected)
+    internal static ValueError Mistyped(PyInstance s, string key, string expected)
         => new($"The pickled {s.Module}.{s.QualName} attribute '{key}' is not {expected}.");
 
     // ---- value helpers shared by the optimizers' state mappings --------------------------------
@@ -416,4 +485,40 @@ internal sealed class CmaPickleLayout
     /// <param name="v">The elements; copied.</param>
     /// <returns>The array, on the shared int64 dtype.</returns>
     internal NpArray Int64Vector(long[] v) => new(Int64, new[] { v.Length }, (long[])v.Clone());
+
+    // ---- CatCMAwM: it pickles int64 and bool values beside its int64 arrays, and its RandomState ----------------
+
+    /// <summary>
+    ///     The int64 dtype object unpickling created, kept by CatCMAwM's int64 arrays (indices, category counts) in a
+    ///     restored optimizer. Its int64 scalars (<c>_Kmax</c>, <c>_param_sum</c>) stay on the builtin
+    ///     <see cref="Int64" />, so a restored CatCMAwM state holds two int64 dtype objects; a fresh one holds one.
+    /// </summary>
+    internal NpDtype CarriedInt64 { get; } = new("i8");
+
+    /// <summary>numpy's builtin bool dtype: CatCMAwM's <c>_int_succ</c>, which every tell rebuilds.</summary>
+    internal NpDtype Bool { get; } = new("b1");
+
+    /// <summary>numpy's builtin uint32 dtype: the two MT19937 key arrays a pickled <c>RandomState</c> builds.</summary>
+    internal NpDtype UInt32 { get; } = new("u4");
+
+    /// <summary>A one-dimensional int64 array no tell rebuilds (CatCMAwM's indices and category counts).</summary>
+    /// <param name="v">The elements.</param>
+    /// <returns>The array: on <see cref="CarriedInt64" /> in a restored optimizer, else on <see cref="Int64" />.</returns>
+    internal NpArray KeptInt64Vector(int[] v)
+    {
+        var data = new long[v.Length];
+        for (int i = 0; i < v.Length; i++)
+            data[i] = v[i];
+        return new NpArray(Restored ? CarriedInt64 : Int64, new[] { v.Length }, data);
+    }
+
+    /// <summary>A <c>numpy.int64</c> scalar (always the builtin dtype).</summary>
+    /// <param name="v">The value.</param>
+    /// <returns>A new scalar.</returns>
+    internal NpInt64 IntScalar(long v) => new(v, Int64);
+
+    /// <summary>A one-dimensional bool array (on the builtin bool dtype).</summary>
+    /// <param name="v">The elements; copied.</param>
+    /// <returns>The array.</returns>
+    internal NpArray BoolVector(bool[] v) => new(Bool, new[] { v.Length }, (bool[])v.Clone());
 }

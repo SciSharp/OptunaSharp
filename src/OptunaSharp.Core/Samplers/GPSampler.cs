@@ -129,8 +129,16 @@ public class GPSampler : BaseSampler
     /// <inheritdoc />
     public override OrderedDict<string, BaseDistribution> InferRelativeSearchSpace(Study study, FrozenTrial trial)
     {
-        var searchSpace = new OrderedDict<string, BaseDistribution>();
-        foreach (var (name, distribution) in _intersectionSearchSpace.Calculate(study))
+        var calculated = _intersectionSearchSpace.Calculate(study);
+        // Calculate returns a sorted dictionary of its own on every call. When none of its distributions is a single value
+        // (the usual case) it already is the result, entry for entry, and is handed out instead of copied, as NSGA-II does
+        // (2026-12-08 perf pass; nothing else holds it, see RelativeSearchSpaceFilter). Otherwise the copy is sized for the
+        // whole calculated space instead of growing from empty on every trial.
+        if (RelativeSearchSpaceFilter.HasNoSingleValue(calculated))
+            return calculated;
+
+        var searchSpace = new OrderedDict<string, BaseDistribution>(calculated.Count);
+        foreach (var (name, distribution) in calculated)
         {
             if (distribution.Single())
                 continue;

@@ -486,16 +486,20 @@ internal static class OptimizeLoop
             // Under the trial's tell monitor, as Study.Tell: an application thread telling this trial at the same
             // time (a reaper failing slow trials, say) acts wholly before or after this tell, so exactly one of the
             // two passes the "still running" check and reaches the sampler's AfterTrial (see BaseStorage.TellLockFor).
-            (updatedState, values, warningMessage) = study.Storage.TellLocked(trial.TrialId, () =>
-            {
-                var frozen = TellHelpers.GetFrozenTrial(study, trial);
-                return TellHelpers.TellWithWarning(
-                    study: study,
-                    frozenTrial: frozen,
-                    valueOrValues: valueOrValues,
-                    state: state,
-                    suppressWarning: true);
-            });
+            // The body's arguments travel as a value tuple to a static lambda (2026-12-07 perf pass): the lambda captured
+            // this method's parameter, so the compiler allocated its closure at the method's entry for every trial, and
+            // its delegate at the call. The values are the ones the closure read: nothing changes them before the call.
+            (updatedState, values, warningMessage) = study.Storage.TellLocked(
+                trial.TrialId, (study, trial, valueOrValues, state), static s =>
+                {
+                    var frozen = TellHelpers.GetFrozenTrial(s.study, s.trial);
+                    return TellHelpers.TellWithWarning(
+                        study: s.study,
+                        frozenTrial: frozen,
+                        valueOrValues: s.valueOrValues,
+                        state: s.state,
+                        suppressWarning: true);
+                });
         }
         catch (Exception)
         {

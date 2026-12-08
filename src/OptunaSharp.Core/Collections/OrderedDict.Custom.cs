@@ -18,5 +18,25 @@ public sealed partial class OrderedDict<TKey, TValue>
 
     /// <summary>Shallow copy preserving insertion order (Python <c>copy.copy(dict)</c>).</summary>
     /// <returns>A new dictionary preserving insertion order and sharing the original key and value objects.</returns>
-    public OrderedDict<TKey, TValue> ShallowClone() => new(this);
+    /// <remarks>
+    ///     The copy is sized for the source's entries up front and filled through the struct enumerator (2026-12-07 perf
+    ///     pass): the former <c>new(this)</c> went through the <see cref="IEnumerable{T}" /> constructor, which boxed the
+    ///     enumerator and grew the copy from empty, about five reallocations for a 40-entry record. Same entries in the same
+    ///     order; the source's keys are distinct, so every indexer write appends.
+    /// </remarks>
+    public OrderedDict<TKey, TValue> ShallowClone() => ShallowClone(Count);
+
+    /// <summary>
+    ///     <see cref="ShallowClone()" /> with room reserved for at least <paramref name="capacity" /> entries, for a copy
+    ///     that is about to grow (a running trial's parameters, say) and should not reallocate while it does.
+    /// </summary>
+    /// <param name="capacity">Entries to reserve; the source's count is used when it is larger.</param>
+    /// <returns>A new dictionary preserving insertion order and sharing the original key and value objects.</returns>
+    public OrderedDict<TKey, TValue> ShallowClone(int capacity)
+    {
+        var clone = new OrderedDict<TKey, TValue>(capacity > Count ? capacity : Count);
+        foreach (var kv in this)
+            clone[kv.Key] = kv.Value;
+        return clone;
+    }
 }

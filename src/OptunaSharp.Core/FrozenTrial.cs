@@ -68,6 +68,16 @@ public class FrozenTrial : BaseTrial
     /// </remarks>
     internal bool StorageExclusive;
 
+    /// <summary>
+    ///     How many times <see cref="Storages.InMemoryStorage" /> has written this very object in place, counted under its
+    ///     lock (2026-12-07 perf pass). Python's storage copies a record on every write, so a record written in place is,
+    ///     in Python's terms, a newer object than the one read before the write; a <see cref="Trial" /> that reads its new
+    ///     record without handing it out (so the storage keeps writing it in place) compares this count with the one it
+    ///     read to tell the two apart (<c>Trial.MirrorIntoThreadCache</c>).
+    /// </summary>
+    /// <remarks>Copies start at 0; only the object's identity together with its count means anything.</remarks>
+    internal int StorageWriteVersion;
+
     // Lazy system-attrs loading used by Trial._get_latest_trial (Python: _LazyTrialSystemAttrs).
     private Func<OrderedDict<string, object?>>? _systemAttrsLoader;
 

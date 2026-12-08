@@ -221,6 +221,79 @@ internal static class MathUtil
     internal static double LogAddExp(double a, double b) => NDLogAddExpMath.LogAddExp(a, b);
 
     /// <summary>
+    ///     <c>max = -∞; foreach (v) max = Math.Max(max, v);</c> with its exact result, a vector at a time where the hardware
+    ///     has vectors.
+    /// </summary>
+    /// <param name="values">The values whose maximum is taken; empty gives <c>-∞</c>.</param>
+    /// <returns>The bits the sequential <see cref="Math.Max(double, double)" /> chain from <c>-∞</c> returns.</returns>
+    /// <remarks>
+    ///     <para>
+    ///         <b>Why it is exact (2026-12-08 perf pass).</b> The chain is one dependency per value (Math.Max is several
+    ///         instructions), latency-bound: the TPE mixture takes it over every kernel for every candidate, a fifth of a large
+    ///         MOTPE study's time. Without NaN, the largest value of a set is unique up to the sign of zero (no other two
+    ///         distinct bit patterns compare equal), so any order of comparisons finds the same double; this keeps the
+    ///         largest value seen per lane (<c>v &gt; m ? v : m</c>, two vector accumulators), then across lanes and the tail.
+    ///         The two cases where the chain's answer depends on more than the largest value fall back to the chain itself:
+    ///         a NaN anywhere (Math.Max keeps the first NaN it meets, payload included) and a maximum of zero (Math.Max
+    ///         ranks +0.0 above -0.0, a comparison does not).
+    ///     </para>
+    ///     <para>
+    ///         Without vector hardware, or with fewer than two vectors of values, the chain runs as written.
+    ///     </para>
+    /// </remarks>
+    internal static double MaxFromNegativeInfinity(ReadOnlySpan<double> values)
+    {
+        int n = values.Length;
+        int width = System.Numerics.Vector<double>.Count;
+        if (System.Numerics.Vector.IsHardwareAccelerated && n >= 2 * width)
+        {
+            // Vector path: per-lane maxima in two accumulators, and a lane mask of every NaN seen.
+            ref double v0 = ref System.Runtime.InteropServices.MemoryMarshal.GetReference(values);
+            var m0 = new System.Numerics.Vector<double>(double.NegativeInfinity);
+            var m1 = m0;
+            System.Numerics.Vector<long> unordered = System.Numerics.Vector<long>.Zero;
+            int i = 0;
+            for (; i <= n - 2 * width; i += 2 * width)
+            {
+                var a = System.Numerics.Vector.LoadUnsafe(ref v0, (nuint)i);
+                var b = System.Numerics.Vector.LoadUnsafe(ref v0, (nuint)(i + width));
+                m0 = System.Numerics.Vector.ConditionalSelect(System.Numerics.Vector.GreaterThan(a, m0), a, m0);
+                m1 = System.Numerics.Vector.ConditionalSelect(System.Numerics.Vector.GreaterThan(b, m1), b, m1);
+                // Equals(x, x) is false exactly on NaN lanes; OnesComplement turns that into a mask of them.
+                unordered |= System.Numerics.Vector.OnesComplement(System.Numerics.Vector.Equals(a, a))
+                             | System.Numerics.Vector.OnesComplement(System.Numerics.Vector.Equals(b, b));
+            }
+            m0 = System.Numerics.Vector.ConditionalSelect(System.Numerics.Vector.GreaterThan(m1, m0), m1, m0);
+            double max = double.NegativeInfinity;
+            bool nan = unordered != System.Numerics.Vector<long>.Zero;
+            for (int lane = 0; lane < width; lane++)
+            {
+                double candidate = m0[lane];
+                if (candidate > max)
+                    max = candidate;
+            }
+            // Scalar tail: the values after the last pair of vectors, compared the same way.
+            for (; i < n; i++)
+            {
+                double v = values[i];
+                if (double.IsNaN(v))
+                    nan = true;
+                else if (v > max)
+                    max = v;
+            }
+            if (!nan && max != 0.0)
+                return max;
+            // NaN or a zero maximum: the chain's own answer (see the remarks).
+        }
+
+        // Scalar path: the chain as written.
+        double chain = double.NegativeInfinity;
+        for (int k = 0; k < n; k++)
+            chain = Math.Max(chain, values[k]);
+        return chain;
+    }
+
+    /// <summary>
     ///     NumPy's <c>np.add.reduce</c> pairwise summation for a contiguous float64 array — the
     ///     exact accumulation order of <c>ndarray.sum()</c>, so reductions stay bit-identical.
     /// </summary>
@@ -233,6 +306,11 @@ internal static class MathUtil
     /// <param name="offset">The zero-based inclusive start of the slice.</param>
     /// <param name="n">The number of values to sum from the offset; the slice must fit in the array.</param>
     /// <returns>The slice sum using NumPy's pairwise accumulation order.</returns>
+    /// <exception cref="IndexOutOfRangeException">The slice does not fit in <paramref name="a" />.</exception>
+    /// <remarks>
+    ///     Each block of at most 128 values is summed with NumPy's eight accumulators, which run as two four-lane vectors
+    ///     when the hardware has them (2026-12-07 perf pass): lane-wise additions in the scalar order, so the same bits.
+    /// </remarks>
     internal static double PairwiseSum(double[] a, int offset, int n)
     {
         if (n < 8)
@@ -245,25 +323,55 @@ internal static class MathUtil
 
         if (n <= 128)
         {
-            double r0 = a[offset], r1 = a[offset + 1], r2 = a[offset + 2], r3 = a[offset + 3];
-            double r4 = a[offset + 4], r5 = a[offset + 5], r6 = a[offset + 6], r7 = a[offset + 7];
-            int i;
-            for (i = 8; i < n - n % 8; i += 8)
+            if (System.Runtime.Intrinsics.Vector256.IsHardwareAccelerated)
             {
-                r0 += a[offset + i];
-                r1 += a[offset + i + 1];
-                r2 += a[offset + i + 2];
-                r3 += a[offset + i + 3];
-                r4 += a[offset + i + 4];
-                r5 += a[offset + i + 5];
-                r6 += a[offset + i + 6];
-                r7 += a[offset + i + 7];
-            }
+                // Vector path (2026-12-07 perf pass): NumPy's eight accumulators are two four-lane vectors, r0..r3 in the
+                // first and r4..r7 in the second. Each lane adds exactly its accumulator's elements, a[k], a[k + 8], ...,
+                // in the same order, with an IEEE lane-wise addition, so every accumulator has the scalar loop's bits; the
+                // combination and the remainder below are the scalar statements. Every read is unchecked, so the slice is
+                // checked first, with the exception the scalar indexing throws.
+                if (offset < 0 || n > a.Length - offset)
+                    throw new IndexOutOfRangeException("The pairwise-sum slice lies outside the array.");
+                ref double first = ref a[offset];
+                var low = System.Runtime.Intrinsics.Vector256.LoadUnsafe(ref first);
+                var high = System.Runtime.Intrinsics.Vector256.LoadUnsafe(ref first, 4);
+                int i;
+                for (i = 8; i < n - n % 8; i += 8)
+                {
+                    low += System.Runtime.Intrinsics.Vector256.LoadUnsafe(ref first, (nuint)i);
+                    high += System.Runtime.Intrinsics.Vector256.LoadUnsafe(ref first, (nuint)(i + 4));
+                }
 
-            double res = (r0 + r1 + (r2 + r3)) + (r4 + r5 + (r6 + r7));
-            for (; i < n; i++)
-                res += a[offset + i];
-            return res;
+                double r0 = low[0], r1 = low[1], r2 = low[2], r3 = low[3];
+                double r4 = high[0], r5 = high[1], r6 = high[2], r7 = high[3];
+                double res = (r0 + r1 + (r2 + r3)) + (r4 + r5 + (r6 + r7));
+                for (; i < n; i++)
+                    res += a[offset + i];
+                return res;
+            }
+            else
+            {
+                // Scalar path: the reference statements the vector path reproduces lane by lane.
+                double r0 = a[offset], r1 = a[offset + 1], r2 = a[offset + 2], r3 = a[offset + 3];
+                double r4 = a[offset + 4], r5 = a[offset + 5], r6 = a[offset + 6], r7 = a[offset + 7];
+                int i;
+                for (i = 8; i < n - n % 8; i += 8)
+                {
+                    r0 += a[offset + i];
+                    r1 += a[offset + i + 1];
+                    r2 += a[offset + i + 2];
+                    r3 += a[offset + i + 3];
+                    r4 += a[offset + i + 4];
+                    r5 += a[offset + i + 5];
+                    r6 += a[offset + i + 6];
+                    r7 += a[offset + i + 7];
+                }
+
+                double res = (r0 + r1 + (r2 + r3)) + (r4 + r5 + (r6 + r7));
+                for (; i < n; i++)
+                    res += a[offset + i];
+                return res;
+            }
         }
 
         // Divide by two but avoid non-multiples of the unroll factor.

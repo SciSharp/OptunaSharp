@@ -23,7 +23,7 @@ ones — the same defaults as Optuna.
 | `RandomSampler` | Baselines, cheap high-dimensional search | `(int? seed = null)` |
 | `GridSampler` | Small, fully-enumerable grids | `(IReadOnlyDictionary<string, IReadOnlyList<CategoricalChoice>> searchSpace, int? seed = null)` |
 | `TPESampler` | The general-purpose default; mixed spaces | `(nStartupTrials: 10, nEiCandidates: 24, multivariate: false, group: false, constantLiar: true, seed: null, …)` |
-| `CmaEsSampler` | Continuous, moderately high-dimensional | `(nStartupTrials: 1, useSeparableCma: false, withMargin: false, lrAdapt: false, restartStrategy: null, seed: null, …)` |
+| `CmaEsSampler` | Continuous, moderately high-dimensional; mixed spaces with categoricals | `(nStartupTrials: 1, useSeparableCma: false, withMargin: false, lrAdapt: false, restartStrategy: null, seed: null, …, learnCategoricals: true)` |
 | `GPSampler` | Expensive objectives, small trial budgets | `(nStartupTrials: 10, deterministicObjective: false, seed: null, …)` |
 | `QMCSampler` | Low-discrepancy space filling | `(qmcType: "sobol", scramble: false, seed: null, …)` |
 | `NSGAIISampler` | Multi-objective (2–3 objectives) | `(populationSize: 50, crossover: null, mutation: null, seed: null, …)` |
@@ -53,7 +53,7 @@ has no interface.
 | `RandomSampler` | ✓ | ✓ | ✓ | ✓ | ▲ |
 | `TPESampler` | ✓ | ✓ | ✓ | ✓ | ✓ |
 | `GPSampler` | ✓ | ✓ | ✓ | ▲ | ✓ |
-| `CmaEsSampler` | ✓ | ✓ | ▲ | ▲ | ✓ |
+| `CmaEsSampler` | ✓ | ✓ | ✓ § | ▲ | ✓ |
 | `NSGAIISampler` | ▲ | ▲ | ✓ | ▲ | ▲ |
 | `NSGAIIISampler` | ▲ | ▲ | ✓ | ▲ | ▲ |
 | `GridSampler` | ✓ † | ✓ | ✓ | ▲ | ▲ |
@@ -61,6 +61,9 @@ has no interface.
 | `BruteForceSampler` | ✓ † | ✓ | ✓ | ✓ | ▲ |
 
 † `✗` for an infinite (unbounded) float domain.
+
+§ Learned with CatCMA with margin by default (an OptunaSharp extension); `▲` with
+`learnCategoricals: false`, Optuna's behavior, where the independent sampler draws them.
 
 ### Optimization modes
 
@@ -137,6 +140,34 @@ Covariance Matrix Adaptation Evolution Strategy, for continuous spaces. One clas
 backends: full-covariance CMA (default), separable CMA (`useSeparableCma: true`), CMA-with-margin for
 discrete/mixed spaces (`withMargin: true`), and warm-starting from prior trials
 (`sourceTrials:`). Restart strategies and learning-rate adaptation (`lrAdapt: true`) are supported.
+
+**Categorical parameters are learned.** Optuna's CMA-ES leaves every categorical parameter to the
+independent sampler, so it never learns which choices pay, and a categorical's random draw blurs how it
+ranks its samples. OptunaSharp samples a search space with a categorical parameter with **CatCMA with
+margin** (cmaes 0.13.1's `CatCMAwM`, [Hamano et al. 2025](https://arxiv.org/abs/2504.07884)): one joint
+distribution over the continuous, integer and categorical parameters, updated from the same ranking. It is
+driven exactly as OptunaHub's `catcmawm` sampler drives it (trial for trial equal, every stored state
+byte-identical to the one that sampler stores), and its state is cmaes' own pickle, so Python can read it.
+The margin keeps every choice's probability above a floor, so a learned choice is never drawn every time
+(with one categorical of three choices and nothing else, at most about 73 % of the time). A space with no
+categorical parameter runs Optuna's CMA-ES unchanged.
+
+```csharp
+// The default: categorical parameters learned together with the numerical ones.
+var learning = new CmaEsSampler(seed: 42);
+
+// Optuna's behavior, bit for bit: categorical parameters drawn by the independent sampler.
+var asOptuna = new CmaEsSampler(seed: 42, learnCategoricals: false);
+```
+
+`x0`, `useSeparableCma`, `lrAdapt` and `sourceTrials` keep Optuna's behavior (with a warning), and so
+does a space whose integer ranges are too wide for CatCMA's stored state (it stores every grid value in
+each generation's state: more than 65,536 cells, counted as parameters × the widest range).
+
+`catCmaEverySpace: true` hands numeric-only spaces of two or more parameters to CatCMA too, so its integers
+get CatCMA's margin, `1 - 0.73^(1/N)`, which does not shrink as the population grows. It is off by default:
+numeric-only spaces then run Optuna's CMA-ES, trial for trial. TraderLab's hybrid runs CatCMA this way, as
+the candidate for its CMA-ES child.
 
 ### GPSampler
 
@@ -218,9 +249,14 @@ These are the documented, tested differences from Optuna:
 - **TPESampler** rides the error-function path, so its float outputs match Python only to a few ULP
   (bit-exact off that path); certain argsort ties and repeated discrete observations in the
   multivariate estimator are order-sensitive.
-- **CmaEsSampler**'s with-margin variant is tolerance-bounded rather than bit-exact. Its optimizer state
-  is Optuna's own pickle, so C# and Python workers can share one CMA-ES study in any order; see
+- **CmaEsSampler** is bit-exact in every variant, with-margin included (since 2026-11-25: its margin
+  correction's SciPy `norm.cdf` / `chi2.ppf` are line-for-line ports of SciPy's cephes code, which call the
+  platform's exp/log/pow as .NET does). Its optimizer state is Optuna's own pickle, so C# and Python
+  workers can share one CMA-ES study in any order; see
   [mixed fleets](storage.md#concurrency-workers-studies-and-languages-on-one-journal).
+- **CmaEsSampler learns categorical parameters** by default (CatCMA with margin, above), where Optuna
+  draws them independently: on a space with a categorical parameter its trials differ from Optuna's by
+  design. `learnCategoricals: false` is Optuna's behavior, trial for trial.
 - **GridSampler** may order not-yet-visited grid points differently under concurrency (cosmetic).
 - **NSGAIIISampler** can differ on near-tie reference-point selection; **UNDXCrossover** uses a managed
   QR and diverges for 1-D search spaces.

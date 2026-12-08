@@ -309,6 +309,26 @@ internal sealed class HandedOutParams
     internal OrderedDict<string, object?>? Claim(
         Study study, FrozenTrial trial, OrderedDict<string, object?> candidate,
         Func<OrderedDict<string, object?>> redraw)
+        => Claim(study, trial, candidate, redraw, static r => r());
+
+    /// <summary>
+    ///     <see cref="Claim(Study, FrozenTrial, OrderedDict{string, object}, Func{OrderedDict{string, object}})" /> with the
+    ///     redraw's arguments passed in <paramref name="state" />, so the redraw can be a <see langword="static" /> lambda:
+    ///     the GA samplers call this on every trial, and a capturing lambda there allocated a closure (at their method's
+    ///     entry) and a delegate per trial, although a sequential run never redraws (2026-12-07 perf pass).
+    /// </summary>
+    /// <typeparam name="TState">The redraw's arguments, usually a value tuple, passed by value.</typeparam>
+    /// <param name="study">The trial's study, whose running trials are read from the storage.</param>
+    /// <param name="trial">The trial being sampled.</param>
+    /// <param name="candidate">The first draw; see the other overload.</param>
+    /// <param name="state">The redraw's arguments.</param>
+    /// <param name="redraw">Draws another candidate from <paramref name="state" />; called only while the previous draw is held.</param>
+    /// <returns>The parameters handed to the trial, or <c>null</c> when every draw was held.</returns>
+    /// <exception cref="NumSharp.KeyError">The study no longer exists in storage.</exception>
+    /// <exception cref="System.Exception">Whatever <paramref name="redraw" /> throws, unchanged.</exception>
+    internal OrderedDict<string, object?>? Claim<TState>(
+        Study study, FrozenTrial trial, OrderedDict<string, object?> candidate,
+        TState state, Func<TState, OrderedDict<string, object?>> redraw)
     {
         if (candidate.Count == 0)
             return candidate;
@@ -319,7 +339,7 @@ internal sealed class HandedOutParams
         {
             if (redraws == HandedOutPoints.MaxRedraws)
                 return null;
-            candidate = redraw();
+            candidate = redraw(state);
         }
 
         // A redraw can come back empty (the strategy found no parents); then there is nothing to hold either.

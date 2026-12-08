@@ -64,17 +64,107 @@ internal static class NumPyDraws
         return draws;
     }
 
+    /// <summary>
+    ///     NumPy <c>rng.random_sample(n)</c> into a caller's buffer, <c>n</c> being <paramref name="destination" />'s
+    ///     length: the same draws in the same order as <see cref="RandomSample(NumPyRandom, long)" /> (2026-12-07 perf
+    ///     pass: TPE's candidate sampling draws into rented buffers).
+    /// </summary>
+    /// <param name="rng">The generator to draw from; its state advances exactly as <c>rng.random_sample(n)</c> advances it.</param>
+    /// <param name="destination">Receives the draws, one per element, in draw order; an empty span draws nothing.</param>
+    internal static void RandomSample(NumPyRandom rng, Span<double> destination)
+    {
+        BitGenerator bitGenerator = rng.get_bit_generator();
+        // One lock for the whole fill, as the array version holds it: the values are consecutive in the stream.
+        lock (bitGenerator.@lock)
+        {
+            for (int i = 0; i < destination.Length; i++)
+                destination[i] = bitGenerator.NextDouble();
+        }
+    }
+
     /// <summary>NumPy <c>rng.randint(low, high)</c>: one integer draw in [<paramref name="low" />, <paramref name="high" />).</summary>
     /// <param name="rng">The generator to draw from; its state advances exactly as <c>rng.randint(low, high)</c> advances it.</param>
     /// <param name="low">The smallest value that can be drawn.</param>
     /// <param name="high">One past the largest value that can be drawn.</param>
     /// <returns>The drawn value, as the 64-bit integer NumPy's default <c>randint</c> dtype holds.</returns>
-    /// <remarks>Calls NumSharp's <c>randint</c>, whose masked rejection sampling consumes a data-dependent number of words, and disposes the 0-d array it returns.</remarks>
+    /// <remarks>
+    ///     <para>
+    ///         NumPy's legacy <c>_rand_int64</c> scalar path, the masked rejection NumSharp's <c>randint</c> runs, drawn here in
+    ///         registers (2026-12-07 perf pass: NumSharp returns a 0-d array, five objects and an unmanaged block per draw,
+    ///         and NSGA-II's parent tournament alone draws four per trial). The closed range is <c>high - 1 - low</c> and the
+    ///         offset <c>low</c>, both as unsigned 64-bit patterns; a range that fits 32 bits draws 32-bit words, a wider one
+    ///         64-bit words, each masked to the range's bit length and redrawn while above it; a zero range draws nothing.
+    ///     </para>
+    ///     <para>
+    ///         An empty interval is still handed to NumSharp, which raises NumPy's error before drawing: the exception and the
+    ///         untouched stream are NumSharp's own. <c>NumPyDrawsTests</c> pins the draws and the stream position against
+    ///         <c>randint</c> for 32-bit, 64-bit, full-width and single-value ranges.
+    ///     </para>
+    /// </remarks>
     /// <exception cref="ValueError"><paramref name="high" /> is not greater than <paramref name="low" /> (NumPy's <c>low &gt;= high</c> error).</exception>
     internal static long RandInt(NumPyRandom rng, long low, long high)
     {
-        using NDArray draw = rng.randint(low, high);
-        return (long)draw;
+        if (high <= low)
+        {
+            // NumSharp raises here, before any draw; the return is never reached.
+            using NDArray invalid = rng.randint(low, high);
+            return (long)invalid;
+        }
+
+        // high > low, so the true range lies in [0, 2^64 - 2] and the unsigned arithmetic below is exact.
+        ulong range = unchecked((ulong)high - 1UL - (ulong)low);
+        ulong offset = unchecked((ulong)low);
+        BitGenerator bitGenerator = rng.get_bit_generator();
+        ulong drawn;
+        // One lock for the whole rejection loop, as NumSharp's fill holds it.
+        lock (bitGenerator.@lock)
+            drawn = BoundedMasked(bitGenerator, range);
+        return unchecked((long)(offset + drawn));
+    }
+
+    /// <summary>
+    ///     NumPy's <c>random_bounded_uint64_fill</c> for one value with <c>use_masked</c>: a uniform integer in
+    ///     <c>[0, <paramref name="range" />]</c> by masked rejection, the way NumSharp's <c>BoundedIntegers</c> draws it.
+    /// </summary>
+    /// <param name="bitGenerator">The generator's bit generator; the caller holds its lock.</param>
+    /// <param name="range">The closed range.</param>
+    /// <returns>The draw, before the offset is added.</returns>
+    private static ulong BoundedMasked(BitGenerator bitGenerator, ulong range)
+    {
+        if (range == 0)
+            return 0;  // one possible value: NumPy draws nothing
+        if (range <= uint.MaxValue)
+        {
+            // A range that fits 32 bits draws 32-bit words, even when the bounds need 64.
+            if (range == uint.MaxValue)
+                return bitGenerator.NextUInt32();
+            uint mask32 = (uint)GenMask(range);
+            uint value32;
+            while ((value32 = bitGenerator.NextUInt32() & mask32) > range) { }
+            return value32;
+        }
+
+        if (range == ulong.MaxValue)
+            return bitGenerator.NextUInt64();  // NumPy's full-range case; a long interval never reaches it
+        ulong mask = GenMask(range);
+        ulong value;
+        while ((value = bitGenerator.NextUInt64() & mask) > range) { }
+        return value;
+    }
+
+    /// <summary>NumPy's <c>gen_mask</c>: the smallest all-ones bit mask covering <paramref name="max" />.</summary>
+    /// <param name="max">The value to cover.</param>
+    /// <returns>The mask.</returns>
+    private static ulong GenMask(ulong max)
+    {
+        ulong mask = max;
+        mask |= mask >> 1;
+        mask |= mask >> 2;
+        mask |= mask >> 4;
+        mask |= mask >> 8;
+        mask |= mask >> 16;
+        mask |= mask >> 32;
+        return mask;
     }
 
     /// <summary>NumPy <c>rng.uniform(low, high)</c> with scalar bounds: <c>low + (high - low) * U</c> for one uniform <c>U</c>.</summary>

@@ -200,7 +200,11 @@ internal static class TellHelpers
             // own thread, so its own instance, the one that sampled the trial, gets AfterTrial.
             var filteredStudy = PrunerHelpers.FilterStudy(study, frozenTrial);
             var sampler = study.SamplerForCurrentThread;
-            sampler.Locked(() => sampler.AfterTrial(filteredStudy, frozenTrial, state!.Value, finalValues));
+            // A static lambda over the arguments (2026-12-07 perf pass): a lambda capturing this method's parameters made
+            // the compiler allocate a closure at the method's entry on every tell. `state!.Value` is still read inside the
+            // monitor, as before.
+            sampler.Locked((sampler, filteredStudy, frozenTrial, state, finalValues),
+                static s => s.sampler.AfterTrial(s.filteredStudy, s.frozenTrial, s.state!.Value, s.finalValues));
         }
         finally
         {

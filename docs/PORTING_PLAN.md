@@ -360,21 +360,53 @@ BLAS/LAPACK drift from scipy's by ULPs — the documented GP boundary). The plot
   (`AskEncoded()` → encoded + raw); the sampler branches `optimizer is CmaWm` to store the raw x as the
   `x_for_tell` trial system attr and tell with it, exactly like Optuna's `isinstance(…, cmaes.CMAwM)`
   path; `InitOptimizer` builds the per-dim `steps` and constructs the CMAwM (attr prefix `cmawm:`).
-  **The one non-bit-exact CMA-ES backend** — the margin correction rides scipy's `norm.cdf` →
-  `Erf.NormCdf` and `chi2.ppf(q, df=1) = Φ⁻¹((1+q)/2)²` → `TruncNorm.NdtriExp` (the closed-form df=1
-  identity; verified to agree with scipy's `chi2.ppf` end-to-end at machine epsilon — the identity's
-  huge relative error near `q→1` cancels because those χ values only ever sit in denominators/ratios).
-  **But the divergence stays invisible in practice:** the correction leaves `mean[continuous]`/`C`/`sigma`
-  untouched, so the continuous dims never touch erf (bit-exact), and the discrete dims snap to an exact
-  grid — so the erf drift lives only inside `mean[discrete]`/`_A` and never flips an encoding decision.
-  Verified over a **40-config / 1040-trial offline differential** (4 mixed-space templates — int,
-  discretized-float, log-float, all-discrete, dims 2–5 × 10 seeds vs live Optuna): every discrete param
-  and `cmawm:generation` **byte-exact** (0 mismatches), continuous params to **1.7e-13**, values to
-  **1.3e-12**. `np.arange` grid + `searchsorted(side='left')` reproduced bit-exact; own-JSON state wraps
-  the inner `CmaState` + steps/margin/`_A` (`[Misaligned]`, pickle non-goal). IPOP/BIPOP restarts are
-  deprecated→None in cmaes 0.13.0 and drop out. 6 unit tests (seed=42 mixed trajectory, reproducibility,
-  minimization, `cmawm:`-prefix + `x_for_tell` attribution, `CmaWmState` round-trip idempotency) + 3 live
-  tolerance-trajectory parity seeds.
+  **Bit-exact since 2026-11-25, the margin correction included.** The correction rides scipy's
+  `norm.cdf` and `chi2.ppf(q, df=1)`, now `Internal/ScipyCephes.cs`: line-for-line ports of SciPy
+  1.18.1's vendored xsf (commit `f7b85f50`) — cephes `ndtr` (erf/erfc rational approximations) and
+  `2 * gammaincinv(0.5, q)` (cephes `igami`/`igamci`: DiDonato–Morris first guess, three Halley steps over
+  `igam`/`igamc`, `lgam`, `Gamma`, `lgam1p` with its Hurwitz-zeta Taylor series, the Lanczos `igam_fac`)
+  — over the C runtime's exp/log/pow, which .NET's `Math` also calls. Replayed bit for bit against a
+  committed SciPy corpus (`oracle/scipy_cephes.json`, a win-amd64 pin) and, live, full-state
+  (`WithMargin_FullState_IsBitIdentical`, `WithMargin_LongRun_FullState_IsBitIdentical`: every stored
+  CMAwM pickle byte-identical over up to 420 trials). Ported for `0 < a < 1` only (df = 1 is a = 0.5);
+  other shapes throw. **History:** until then it was the one non-bit-exact CMA-ES backend —
+  `norm.cdf` → `Erf.NormCdf` (FreeBSD `s_erf`) and `chi2.ppf(q, 1) = Φ⁻¹((1+q)/2)²` →
+  `TruncNorm.NdtriExp`, ~1-3 ULP off. The drift reached the continuous dims through the covariance update
+  (TraderLab's hybrid-optimization parity harness measured continuous params up to ~1e-11 relative off
+  after a study's second tell, with no discrete decision flipped in 54,000 trials); the earlier
+  40-config / 1040-trial differential had measured continuous params to 1.7e-13. `np.arange` grid +
+  `searchsorted(side='left')` reproduced bit-exact; own-JSON state wraps the inner `CmaState` +
+  steps/margin/`_A`. IPOP/BIPOP restarts are deprecated→None in cmaes 0.13.0 and drop out. 6 unit tests
+  (seed=42 mixed trajectory, reproducibility, minimization, `cmawm:`-prefix + `x_for_tell` attribution,
+  `CmaWmState` round-trip idempotency), the SciPy oracle replay, and 5 live full-state parity runs.
+- ✅ **2.16 part 3 — categorical parameters learned (`learnCategoricals`, an OptunaSharp extension,
+  2026-12-01; `[Misaligned]` by design).** Optuna's `CmaEsSampler` hands every categorical parameter to the
+  independent sampler, so CMA-ES never learns them (TraderLab's hybrid audit measured the random draw
+  explaining 67-82 % of how CMA-ES ranks its samples). Ported cmaes 0.13.1's `CatCMAwM` (CatCMA with
+  margin, Hamano et al. 2025, arXiv:2504.07884; `Samplers/CmaEs/CatCmaWm.cs`, bit-exact over the same
+  numeric idioms and `ScipyCephes`) with its pickle (`CatCmaWm.Pickle.cs`: byte-identical to Python's,
+  `RandomState` included, through `PythonPickle`'s new int64/bool/uint32 arrays, int64 scalars, lists and
+  MT19937 `RandomState` support), and drove it from `CmaEsSampler` (`CmaEsSampler.CatCma.cs`) exactly as
+  OptunaHub's `samplers/catcmawm` does at registry commit `403c2a27` (vendored as
+  `test/OptunaSharp.Tests/oracle/optunahub_catcmawm_403c2a27.py`; the registry pinned at
+  `refs/optunahub-registry` predates its key-mapping fix). On by default for spaces with a categorical
+  parameter; numeric-only spaces run Optuna's CMA-ES unchanged; `learnCategoricals: false` is Optuna 5.0
+  exactly. State under `catcmawm:optimizer:{i}` / `catcmawm:generation`, the tell's raw samples under
+  `catcmawm:v_raw` / `catcmawm:c`. `x0` / `use_separable_cma` / `lr_adapt` / `source_trials` keep Optuna's
+  behavior with a warning; a space whose padded integer grids exceed 65,536 cells (CatCMAwM pickles every
+  grid point each generation) falls back to Optuna's path. Oracle `oracle/catcmawm_oracle.json`
+  (`gen_catcmawm_oracle.py`, SciPy 1.18.1): 6 optimizer runs (every ask, every tell's state, every stored
+  pickle's bytes, restores from C# and from Python pickles), 8 reference-sampler runs (every trial and the
+  SHA-256 of every stored state equal, maximize included) and 2 Optuna `CmaEsSampler` runs (the opt-out,
+  trial for trial). **Fix (2026-12-01): three of its sums were in order where numpy's are pairwise.** numpy
+  picks the order from the summed array's memory layout, so these three sum pairwise:
+  - the integer centering's bias, a fancy-indexed copy that numpy lays out in F order;
+  - y_w at N_mi = 1;
+  - rank_mu at N_mi = 1.
+
+  The two orders agree below 8 terms, so the six optimizer cases (mu < 8) passed. TraderLab's assembly port
+  found the trap. Three oracle cases now hold those shapes (`one_float_popsize_32`, `one_integer_popsize_24`,
+  `integers_around_zero_popsize_40`). Before the fix they failed at tells 1, 1 and 6; after it they pass.
 - **2.10 remainder — `box_decomposition.py`** ✅ **DONE** (Phase 3.2 part 3e-1): `get_non_dominated_box_bounds`
   ported into `Internal/Hypervolume.cs`, bit-exact vs Optuna, consumed by the GP `LogEHVI`/`LogCEHVI` acqfs.
 - **2.12 remainder — QMC scrambling** ✅ **DONE for BOTH engines** (see the 2.12 done-item): `QMCSampler`
@@ -1042,9 +1074,10 @@ moment OptunaSharp.Core loads. Keep it.
   Outer/Norm/Det`, the strided-sequential vs contiguous-pairwise sum rule, scalar `**2`→`Math.Pow`,
   `a/scalar`→elementwise divide) and each serializes its evolving state to self-describing own JSON
   (tag prefix `cma`/`sepcma`/`cmawm`). `CmaEsSampler.InitOptimizer` dispatches to the right backend;
-  **all four are ported — none throw `NotSupportedException` any more.** `CmaWm` is the one erf-tolerance
-  backend (its `AskEncoded()` returns two vectors; the sampler branches `optimizer is CmaWm` for the
-  `x_for_tell` round-trip) — see its `[Misaligned]` note.
+  **all four are ported — none throw `NotSupportedException` any more.** All four are bit-exact; `CmaWm`
+  (its `AskEncoded()` returns two vectors; the sampler branches `optimizer is CmaWm` for the
+  `x_for_tell` round-trip) since 2026-11-25, when its margin correction moved onto
+  `Internal/ScipyCephes.cs`.
 - `trials_dataframe` ships as a dependency-free `TrialsTable`; the `Microsoft.Data.Analysis` adapter
   remains Tier X (5.4).
 
@@ -1090,12 +1123,10 @@ moment OptunaSharp.Core loads. Keep it.
   `Samplers/Nsgaii/../Nsgaiii/NsgaiiiLinAlg.cs` (a reciprocal-multiplier LU ~1 ULP from numpy's LAPACK
   `dgesv` on a few percent of the small extreme-point systems — a theoretical niche-selection tie-break
   risk that flipped nothing across the 400-config differential, incl. 4×4 fits; NSGA-III is effectively
-  bit-exact); and the 2.16 **CMAwM margin correction** on `Samplers/CmaEs/CmaWm.cs` (scipy's
-  `norm.cdf`→`Erf.NormCdf` and `chi2.ppf(q,df=1)=Φ⁻¹((1+q)/2)²`→`TruncNorm.NdtriExp`, both the erf
-  class ~1-3 ULP; the drift is confined to `mean[discrete]`/`_A`, so the continuous dims stay bit-exact
-  and the discrete dims snap to an exact grid — an *encoding-boundary* tie is the only way it could
-  surface, and it flipped nothing across the 40-config/1040-trial differential: every discrete param +
-  `cmawm:generation` byte-exact, floats to 1.7e-13). The TPE divergences are on
+  bit-exact); and, until 2026-11-25, the 2.16 **CMAwM margin correction** on `Samplers/CmaEs/CmaWm.cs`
+  (scipy's `norm.cdf` and `chi2.ppf(q,df=1)` approximated in the erf class, ~1-3 ULP) — **resolved**:
+  `Internal/ScipyCephes.cs` ports SciPy's cephes `ndtr` and `igami` line for line and the with-margin
+  sampler is now full-state bit-identical to live Optuna. The TPE divergences are on
   `Samplers/Tpe/ParzenEstimator.cs`/`TruncNorm.cs`.
 
 ### Build / test notes for the next agent
@@ -1258,7 +1289,7 @@ Status column: ✅ done · 🟩 partially landed · ⬜ not started (see §0 led
 | 2.16 p1 | ✅ | **base CMA-ES** — `cmaes.CMA` (CMA + lr-adapt) + `CmaEsSampler` (default/lr_adapt/x0/sigma0/popsize/consider_pruned/startup) | `samplers/_cmaes.py` + `cmaes/_cma.py` (v0.13.0) | ~900 | 2,300 | ✅ | **byte-exact** vs cmaes 0.13.0 as predicted (`eigh`→`LinAlg.Eigh`). Optimizer state → own JSON (`[Misaligned]`). Fixes: upper-triangle covariance symmetry across round-trip; `y_w` sequential (F-contiguous axis sum) |
 | 2.16 p2a | ✅ | **SepCMA** (`use_separable_cma`) — diagonal-covariance separable CMA-ES behind `ICmaOptimizer` | `cmaes/_sepcma.py` | ~350 | 550 | ✅ | **byte-exact** vs cmaes 0.13.0 (11-config differential). 1-D falls back to CMA + `UserWarning` |
 | 2.16 p2b | ✅ | **Warm-Starting** (`source_trials` → `get_warm_start_mgd`) | `cmaes/_warm_start.py` | ~120 | 300 | ✅ | **byte-exact** vs cmaes 0.13.0 (4-config differential). Added `LinAlg.Det` (byte-exact) |
-| 2.16 p2c | ✅ | **CMAwM** (`with_margin`) — CMA-ES with margin for discrete dists | `cmaes/_cmawm.py` | ~320 | 500 | 🟠 | `Samplers/CmaEs/CmaWm.cs` (wraps `Cma`; two-vector `AskEncoded()`; margin correction). Rides scipy `chi2.ppf(df=1)=Φ⁻¹((1+q)/2)²`/`norm.cdf` → erf `[Misaligned]`, but the drift stays inside `mean[disc]`/`_A` (continuous dims bit-exact, discrete snap to exact grid). **40-config/1040-trial differential: discrete+generation byte-exact, floats 1.7e-13.** `ask()`→2 vectors, sampler stores `x_for_tell` |
+| 2.16 p2c | ✅ | **CMAwM** (`with_margin`) — CMA-ES with margin for discrete dists | `cmaes/_cmawm.py` | ~320 | 500 | 🟠 | `Samplers/CmaEs/CmaWm.cs` (wraps `Cma`; two-vector `AskEncoded()`; margin correction). Rides scipy `chi2.ppf(df=1)`/`norm.cdf`: bit-exact since 2026-11-25 through `Internal/ScipyCephes.cs` (cephes `ndtr` + `igami` ported line for line; before, the erf-class approximations drifted ~1-3 ULP). **40-config/1040-trial differential: discrete+generation byte-exact, floats 1.7e-13.** `ask()`→2 vectors, sampler stores `x_for_tell` |
 
 **Phase 2 ≈ 7.7k py → ~20.1k C#. Estimate: 14–17 weeks.**
 Milestone after 2.11 — **✅ REACHED (M3): "Optuna default experience" complete** — TPE (univariate/

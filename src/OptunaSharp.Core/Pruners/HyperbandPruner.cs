@@ -104,6 +104,10 @@ public class HyperbandPruner : BasePruner
     internal override Study FilterStudy(Study study, FrozenTrial trial)
         => CreateBracketStudy(study, GetBracketId(study, trial));
 
+    /// <inheritdoc />
+    /// <remarks>Hyperband hands the sampler its bracket's study, so the pruner's monitor must order the call.</remarks>
+    internal override bool FiltersStudy => true;
+
     /// <summary>Initializes Hyperband brackets once the maximum resource can be determined.</summary>
     /// <param name="study">Study supplying trial history, objective directions, and storage.</param>
     /// <exception cref="NumSharp.ValueError">A successive-halving bracket rejects the configured resource, reduction, or bootstrap settings.</exception>

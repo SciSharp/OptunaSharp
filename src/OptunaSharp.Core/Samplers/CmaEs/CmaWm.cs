@@ -16,17 +16,17 @@ namespace OptunaSharp.Samplers.CmaEs;
 ///     <c>ask()</c> returns two vectors: an <em>encoded</em> x (discrete dims snapped to the grid) used
 ///     for evaluation, and the <em>raw</em> x used to update the distribution.
 ///
-///     <para><b>[Misaligned] tolerance-bounded (erf/chi²), not bit-exact.</b> Unlike <see cref="Cma" />
+///     <para><b>Bit-exact, the margin correction included.</b> Unlike <see cref="Cma" />
 ///     /<see cref="SepCma" />, the margin correction rides SciPy's <c>norm.cdf</c> and
-///     <c>chi2.ppf(df=1)</c>. OptunaSharp reproduces them managed: <c>norm.cdf</c> →
-///     <see cref="Erf.NormCdf" /> (FreeBSD <c>s_erf</c>, ~1-3 ULP from SciPy/ucrt — the documented
-///     erf class), and <c>chi2.ppf(q, df=1) = Φ⁻¹((1+q)/2)²</c> via <see cref="TruncNorm.NdtriExp" />
-///     (the closed-form df=1 identity; verified to agree with SciPy's <c>chi2.ppf</c> end-to-end at
-///     machine epsilon — the large relative error of the identity near <c>q→1</c> cancels because
-///     those <c>χ</c> values only ever appear inside denominators/ratios). So a seeded CMAwM study
-///     stays in exact RNG lock-step with Python (the raw draws come from the bit-exact <see cref="Cma" />)
-///     but its post-correction mean and encoded values agree only to a few ULP. Everything before the
-///     first correction (generation 0) is bit-exact.</para>
+///     <c>chi2.ppf(df=1)</c>. They are <see cref="ScipyCephes.NormCdf" /> (cephes <c>ndtr</c>) and
+///     <see cref="ScipyCephes.Chi2PpfDf1" /> (<c>2 * gammaincinv(0.5, q)</c>, cephes <c>igami</c>):
+///     line-for-line ports of SciPy 1.18.1's <c>xsf</c> over the C runtime's exp/log/pow, equal to SciPy
+///     bit for bit. Until 2026-11-25 they were managed approximations (FreeBSD <c>s_erf</c>, and the
+///     identity <c>chi2.ppf(q, 1) = Φ⁻¹((1+q)/2)²</c> through <see cref="TruncNorm.NdtriExp" />) a few ULP
+///     off. A post-correction mean that is a few ULP off reaches the continuous dimensions through the
+///     covariance update, so a hybrid study parted from Optuna's at its second tell. Measured since then
+///     against Optuna 5.0.0 + cmaes 0.13.1 + SciPy 1.18.1 (TraderLab's <c>research/hybrid_parity</c>):
+///     every parameter and value of 6,000-trial studies with IPOP restarts, bit for bit.</para>
 /// </summary>
 internal sealed class CmaWm : ICmaOptimizer
 {
@@ -401,7 +401,7 @@ internal sealed class CmaWm : ICmaOptimizer
             _mZLimUp[k] = _zLim[k, Clip(mPos, 0, limCols - 1)];
         }
 
-        // z_scale = sigma * A[disc] * sqrt(diag(C)[disc]);  low/up/mid CDFs (norm.cdf → Erf.NormCdf).
+        // z_scale = sigma * A[disc] * sqrt(diag(C)[disc]);  low/up/mid CDFs (norm.cdf → ScipyCephes.NormCdf).
         var lowCdf = new double[_nZdim];
         var upCdf = new double[_nZdim];
         var midCdf = new double[_nZdim];
@@ -465,7 +465,7 @@ internal sealed class CmaWm : ICmaOptimizer
             qLow[k] = 1.0 - 2.0 * modLow;
             qUp[k] = 1.0 - 2.0 * modUp;
         }
-        // Batched chi2.ppf (the whole-array Newton iteration, matching numpy's vectorized frompyfunc).
+        // chi2.ppf over the arrays: SciPy's gammaincinv is an element-wise ufunc, so element by element.
         double[] chiLowSq = Chi2Ppf1(qLow);
         double[] chiUpSq = Chi2Ppf1(qUp);
         for (int k = 0; k < _nZdim; k++)
@@ -630,36 +630,30 @@ internal sealed class CmaWm : ICmaOptimizer
         return wm;
     }
 
-    // ---- scipy-shaped scalar/array helpers (the erf/chi² tolerance surface) ---------------------
+    // ---- scipy-shaped scalar/array helpers (bit-exact: Internal/ScipyCephes.cs) ---------------
 
-    /// <summary>SciPy <c>norm.cdf(x, loc, scale) = Φ((x-loc)/scale)</c> via <see cref="Erf.NormCdf" />.</summary>
+    /// <summary>SciPy <c>norm.cdf(x, loc, scale) = ndtr((x-loc)/scale)</c> via <see cref="ScipyCephes.NormCdf" />,
+    /// bit for bit.</summary>
     /// <param name="x">Scalar operand used in the comparison or numerical transformation.</param>
     /// <param name="loc">Mean of the normal distribution.</param>
     /// <param name="scale">Standard deviation of the normal distribution.</param>
     /// <returns>The Gaussian cumulative probability at the supplied coordinate.</returns>
-    private static double NormCdf(double x, double loc, double scale) => Erf.NormCdf((x - loc) / scale);
+    private static double NormCdf(double x, double loc, double scale) => ScipyCephes.NormCdf(x, loc, scale);
 
-    /// <summary>SciPy <c>chi2.ppf(q, df=1) = Φ⁻¹((1+q)/2)²</c> (scalar).</summary>
-    /// <param name="q">Cumulative probability or probabilities in [0, 1].</param>
-    /// <returns>The one-degree-of-freedom chi-square quantile or quantile vector.</returns>
-    private static double Chi2Ppf1(double q)
-    {
-        double p = (1.0 + q) / 2.0;
-        double ndtri = TruncNorm.NdtriExp(new[] { Math.Log(p) })[0];
-        return ndtri * ndtri;
-    }
+    /// <summary>SciPy <c>chi2.ppf(q, df=1) = 2 * gammaincinv(0.5, q)</c> (scalar) via
+    /// <see cref="ScipyCephes.Chi2PpfDf1" />, bit for bit.</summary>
+    /// <param name="q">Cumulative probability in [0, 1].</param>
+    /// <returns>The one-degree-of-freedom chi-square quantile.</returns>
+    private static double Chi2Ppf1(double q) => ScipyCephes.Chi2PpfDf1(q);
 
-    /// <summary>SciPy <c>chi2.ppf(q, df=1)</c> element-wise — batched through the one whole-array
-    /// <see cref="TruncNorm.NdtriExp" /> Newton iteration (matches numpy's vectorized evaluation).</summary>
-    /// <param name="q">Cumulative probability or probabilities in [0, 1].</param>
-    /// <returns>The one-degree-of-freedom chi-square quantile or quantile vector.</returns>
+    /// <summary>SciPy <c>chi2.ppf(q, df=1)</c> element-wise (SciPy's <c>gammaincinv</c> is an element-wise
+    /// ufunc, so each element is the scalar's bits).</summary>
+    /// <param name="q">Cumulative probabilities in [0, 1].</param>
+    /// <returns>The one-degree-of-freedom chi-square quantiles.</returns>
     private static double[] Chi2Ppf1(double[] q)
     {
-        var logs = new double[q.Length];
-        for (int i = 0; i < q.Length; i++) logs[i] = Math.Log((1.0 + q[i]) / 2.0);
-        double[] ndtri = TruncNorm.NdtriExp(logs);
         var r = new double[q.Length];
-        for (int i = 0; i < q.Length; i++) r[i] = ndtri[i] * ndtri[i];
+        for (int i = 0; i < q.Length; i++) r[i] = ScipyCephes.Chi2PpfDf1(q[i]);
         return r;
     }
 

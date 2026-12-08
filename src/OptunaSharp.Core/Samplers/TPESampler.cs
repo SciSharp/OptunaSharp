@@ -72,6 +72,16 @@ public class TPESampler : BaseSampler
     /// </summary>
     private readonly TpeObservationCache _observationCache = new();
 
+    /// <summary>
+    ///     The constant-liar history of the current suggestion (<see cref="ReadOtherTrials" />), one list reused by every
+    ///     suggestion of this instance (2026-12-08 perf pass): constant liar is the default and re-reads the history for
+    ///     every parameter of an independent-TPE trial, and a new list per read was a seventh of a large MOTPE study's
+    ///     allocation. Guarded by the same monitor as <see cref="_splitCache" /> (sampling runs inside
+    ///     <see cref="BaseSampler.Locked{TState}(TState, Action{TState})" />), and each instance, a per-worker copy included,
+    ///     owns its own; nothing keeps the list past the suggestion that filled it (the split copies what it keeps).
+    /// </summary>
+    private readonly List<FrozenTrial> _otherTrials = new();
+
     /// <summary>The observation cache, for the tests that check what it holds.</summary>
     internal TpeObservationCache ObservationCache => _observationCache;
 
@@ -608,7 +618,7 @@ public class TPESampler : BaseSampler
             // its next write (InMemoryStorage, item S4); reading the current trial's record only to drop it made every
             // suggestion of an independent-TPE trial copy that trial. The zero-copy view yields the same records in the
             // same (trial number) order as GetAllTrials(deepcopy: false, states), minus the current trial.
-            trials = ReadOtherTrials(study, trial.Number, states);
+            trials = ReadOtherTrials(study, trial.Number, states, _otherTrials);
         }
         else
         {
@@ -656,17 +666,24 @@ public class TPESampler : BaseSampler
     /// <param name="study">The study being sampled; its storage has a zero-copy view.</param>
     /// <param name="currentNumber">The number of the trial being sampled, which constant liar leaves out.</param>
     /// <param name="states">The states to keep.</param>
-    /// <returns>The records <c>GetAllTrials(deepcopy: false, states)</c> returns, without the current trial's.</returns>
+    /// <param name="result">The list to fill (cleared first): the instance's reused <see cref="_otherTrials" />.</param>
+    /// <returns><paramref name="result" />, holding the records <c>GetAllTrials(deepcopy: false, states)</c> returns,
+    ///     without the current trial's.</returns>
     /// <remarks>
     ///     In-memory trial numbers are positions in the study's trial list, which is the view's index, so skipping a
     ///     position skips the trial without reading it. Each other position is read once, as the view reads it: a finished
     ///     record without the lock, a running one under it. Another worker's running trial is read, and so copied before
     ///     that worker's next write, as before: constant liar uses those records.
     /// </remarks>
-    private static List<FrozenTrial> ReadOtherTrials(Study study, int currentNumber, TrialState[] states)
+    private static List<FrozenTrial> ReadOtherTrials(
+        Study study, int currentNumber, TrialState[] states, List<FrozenTrial> result)
     {
         IReadOnlyList<FrozenTrial> view = study.Storage.GetTrialsPrefixView(study.StudyId);
-        var result = new List<FrozenTrial>(view.Count);
+        // The previous suggestion's records go; the list keeps its capacity, and grows by doubling, so a history that grows
+        // by one trial at a time reallocates it only now and then.
+        result.Clear();
+        if (result.Capacity < view.Count)
+            result.Capacity = Math.Max(view.Count, 2 * result.Capacity);
         for (int i = 0; i < view.Count; i++)
         {
             if (i == currentNumber)

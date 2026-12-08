@@ -54,6 +54,15 @@ public class GridSampler : BaseSampler
     private readonly OrderedDict<string, object?> _searchSpaceAttr;
 
     private readonly List<CategoricalChoice[]> _allGrids;
+
+    // SameSearchSpace's verdict on this sampler's own _searchSpaceAttr object: 0 not computed yet, 1 the same space, 2 not.
+    // In an in-memory study every trial this sampler stamped stores that very object, and GetUnvisitedGridIds checks every
+    // trial's on each BeforeTrial and AfterTrial: the full comparison (a key set and every value boxed and compared) was
+    // almost all of a 1,000-point grid study's 565 MB (2026-12-07 perf pass). The object is built here and never written
+    // afterwards, so its verdict cannot change; an int under Volatile, because IsExhausted may run on any thread, and a race
+    // only computes the same verdict twice.
+    private int _ownAttrVerdict;
+
     private readonly string[] _paramNames;
     private readonly int _nMinTrials;
     private readonly LazyRandomState _rng;
@@ -302,7 +311,30 @@ public class GridSampler : BaseSampler
     /// <summary>Checks whether stored grid metadata describes the same ordered candidate lists.</summary>
     /// <param name="searchSpace">Deserialized search-space system attribute, expected to map parameter names to candidate lists.</param>
     /// <returns>True if parameter names and candidate values match the configured grid.</returns>
+    /// <remarks>
+    ///     The sampler's own attribute object (what an in-memory storage hands back for every trial it stamped) is compared
+    ///     once and its verdict reused (see <see cref="_ownAttrVerdict" />); any other object, such as the copy a journal or
+    ///     database storage deserializes, takes the full comparison as before.
+    /// </remarks>
     private bool SameSearchSpace(object? searchSpace)
+    {
+        if (ReferenceEquals(searchSpace, _searchSpaceAttr))
+        {
+            int verdict = System.Threading.Volatile.Read(ref _ownAttrVerdict);
+            if (verdict == 0)
+            {
+                verdict = SameSearchSpaceCompared(searchSpace) ? 1 : 2;
+                System.Threading.Volatile.Write(ref _ownAttrVerdict, verdict);
+            }
+            return verdict == 1;
+        }
+        return SameSearchSpaceCompared(searchSpace);
+    }
+
+    /// <summary>The full comparison behind <see cref="SameSearchSpace" />: names as a set, then every candidate in order.</summary>
+    /// <param name="searchSpace">Deserialized search-space system attribute, expected to map parameter names to candidate lists.</param>
+    /// <returns>True if parameter names and candidate values match the configured grid.</returns>
+    private bool SameSearchSpaceCompared(object? searchSpace)
     {
         if (searchSpace is not IReadOnlyDictionary<string, object?> stored)
             return false;

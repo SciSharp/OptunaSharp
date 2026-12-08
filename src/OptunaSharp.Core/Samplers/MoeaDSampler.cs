@@ -237,8 +237,24 @@ public class MoeaDSampler : BaseSampler
     /// <inheritdoc />
     public override OrderedDict<string, BaseDistribution> InferRelativeSearchSpace(Study study, FrozenTrial trial)
     {
-        var searchSpace = new OrderedDict<string, BaseDistribution>();
-        foreach (var (name, distribution) in _searchSpace.Calculate(study))
+        var calculated = _searchSpace.Calculate(study);
+        // Calculate returns a sorted dictionary of its own on every call: when no distribution is a single value it
+        // already is the result and is handed out instead of copied; otherwise the copy is sized for it (2026-12-07 perf
+        // pass: the copy grew from empty on every trial).
+        bool anySingle = false;
+        foreach (var (_, distribution) in calculated)
+        {
+            if (distribution.Single())
+            {
+                anySingle = true;
+                break;
+            }
+        }
+        if (!anySingle)
+            return calculated;
+
+        var searchSpace = new OrderedDict<string, BaseDistribution>(calculated.Count);
+        foreach (var (name, distribution) in calculated)
         {
             // Single-value distributions are sampled in Trial; the GA works on the multi-value space.
             if (distribution.Single())
@@ -285,7 +301,9 @@ public class MoeaDSampler : BaseSampler
             StudyDecomposition decomposition = _studies.Resolve(
                 study,
                 static () => new StudyDecomposition(),
-                state => state.Anchor is not { } anchor || anchor.IsIn(completed));
+                completed,
+                // The history travels as the argument of a static test (2026-12-07 perf pass): no closure per ask.
+                static (state, trials) => state.Anchor is not { } anchor || anchor.IsIn(trials));
             EnsureWeights(decomposition, m);
             n = decomposition.N;
             if (completed.Count < n)
@@ -305,7 +323,7 @@ public class MoeaDSampler : BaseSampler
         // Mating pool: the subproblem's neighborhood with probability δ, else the whole population.
         IReadOnlyList<FrozenTrial> matingPool =
             NumPyDraws.Rand(_rng.Rng) < _neighborSelectionProb
-                ? neighbors.Select(j => population[j]).ToList()
+                ? NeighborhoodOf(population, neighbors)
                 : population;
 
         var child = MoeadOffspring.Generate(
@@ -315,8 +333,13 @@ public class MoeaDSampler : BaseSampler
         // generate again from the same mating pool while a running trial holds it. Never redraws sequentially, so
         // seeded runs are unchanged. When every redraw is held, the trial is sampled independently: without the
         // subproblem stamp it is no offspring, so it is never folded into the population.
-        var claimed = _handedOutChildren.Claim(study, trial, child, () => MoeadOffspring.Generate(
-            study, searchSpace, matingPool, _crossover, _mutation, _mutationProb, _swappingProb, _rng.Rng));
+        // The redraw's arguments travel as a value tuple to a static lambda (2026-12-07 perf pass): the lambda captured this
+        // method's parameters, so a closure was allocated at its entry on every trial, though a sequential run never redraws.
+        var claimed = _handedOutChildren.Claim(study, trial, child,
+            (self: this, study, searchSpace, matingPool),
+            static s => MoeadOffspring.Generate(
+                s.study, s.searchSpace, s.matingPool, s.self._crossover, s.self._mutation, s.self._mutationProb,
+                s.self._swappingProb, s.self._rng.Rng));
         if (claimed is null)
             return new OrderedDict<string, object?>();
         child = claimed;
@@ -399,6 +422,22 @@ public class MoeaDSampler : BaseSampler
     }
 
     // ---- steady-state population reconstruction --------------------------------------------------
+
+    /// <summary>
+    ///     The mating pool of a subproblem's neighborhood: <c>neighbors.Select(j =&gt; population[j]).ToList()</c> as a loop
+    ///     (2026-12-07 perf pass: the lambda captured the population, which made SampleRelative allocate a closure on
+    ///     every ask). The same members in the same order.
+    /// </summary>
+    /// <param name="population">The current population, indexed by subproblem.</param>
+    /// <param name="neighbors">The subproblem's neighbor indices, in order.</param>
+    /// <returns>A new list holding the neighbors' members.</returns>
+    private static List<FrozenTrial> NeighborhoodOf(List<FrozenTrial> population, int[] neighbors)
+    {
+        var pool = new List<FrozenTrial>(neighbors.Length);
+        foreach (int j in neighbors)
+            pool.Add(population[j]);
+        return pool;
+    }
 
     /// <summary>
     ///     Advance the in-memory per-subproblem population to cover every completed offspring, then return

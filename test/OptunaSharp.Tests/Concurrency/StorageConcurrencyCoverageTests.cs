@@ -186,8 +186,12 @@ public class StorageConcurrencyCoverageTests
         report.AssertClean();
         reads.Should().BeGreaterThan(0);
         changedUnderReader.Should().Be(0, $"a record read through {readPath} is never changed under its reader");
-        storage.WriteCopyCount.Should().BeGreaterThan(rounds * (Threads - 1),
-            "beyond each trial's own read at Ask, the reader's hand-outs made the writers copy records it held");
+        // Since 2026-12-07 a trial's own read at Ask no longer hands its record out (InMemoryStorage.ReadForNewTrialObject),
+        // so every copy counted here comes from the reader's hand-outs: at least one means the writers did copy a record the
+        // reader held, which is the race the hand-out guards against. (The bound was rounds * (Threads - 1) while each Ask
+        // copied once; under a loaded machine the reader may hand out few records, so only "some" is guaranteed.)
+        storage.WriteCopyCount.Should().BeGreaterThan(0,
+            "the reader's hand-outs made the writers copy records it held");
     }
 
     /// <summary>

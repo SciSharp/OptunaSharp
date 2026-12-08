@@ -137,7 +137,10 @@ public abstract class BaseGASampler : BaseSampler
         => _trackers.Resolve(
             study,
             static () => new GenerationTracker(),
-            tracker => tracker.Cursor <= view.Count && (tracker.Anchor is not { } anchor || anchor.IsIn(view)));
+            view,
+            // The trial list travels as the argument of a static test (2026-12-07 perf pass): no closure per call.
+            static (tracker, trials) => tracker.Cursor <= trials.Count
+                                        && (tracker.Anchor is not { } anchor || anchor.IsIn(trials)));
 
     /// <summary>
     ///     Folds every not-yet-inspected trial into the tracker: completed trials are recorded once (their

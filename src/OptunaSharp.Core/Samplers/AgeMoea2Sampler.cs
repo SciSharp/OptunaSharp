@@ -95,8 +95,16 @@ public class AgeMoea2Sampler : BaseGASampler
     /// <inheritdoc />
     public override OrderedDict<string, BaseDistribution> InferRelativeSearchSpace(Study study, FrozenTrial trial)
     {
-        var searchSpace = new OrderedDict<string, BaseDistribution>();
-        foreach (var (name, distribution) in _searchSpace.Calculate(study))
+        var calculated = _searchSpace.Calculate(study);
+        // Calculate returns a sorted dictionary of its own on every call. When none of its distributions is a single value
+        // (the usual case) it already is the result, entry for entry, and is handed out instead of copied, as NSGA-II does
+        // (2026-12-08 perf pass; nothing else holds it, see RelativeSearchSpaceFilter). Otherwise the copy is sized for the
+        // whole calculated space instead of growing from empty on every trial.
+        if (RelativeSearchSpaceFilter.HasNoSingleValue(calculated))
+            return calculated;
+
+        var searchSpace = new OrderedDict<string, BaseDistribution>(calculated.Count);
+        foreach (var (name, distribution) in calculated)
         {
             if (distribution.Single())
                 continue;
@@ -125,8 +133,11 @@ public class AgeMoea2Sampler : BaseGASampler
         // Two trials asked at once that draw the same parents and crossover mask, with no mutation, build one child;
         // generate again while a running trial holds it. Never redraws sequentially, so seeded runs (and the pymoo
         // parity) are unchanged. When every redraw is held, the trial is sampled independently instead.
+        // The redraw's arguments travel as a value tuple to a static lambda (2026-12-07 perf pass): a lambda capturing this
+        // method's parameters allocated a closure at the method's entry on every trial, though a sequential run never redraws.
         return HandedOutChildren.Claim(study, trial, child,
-                   () => _childGenerationStrategy(study, searchSpace, parentPopulation))
+                   (strategy: _childGenerationStrategy, study, searchSpace, parentPopulation),
+                   static s => s.strategy(s.study, s.searchSpace, s.parentPopulation))
                ?? new OrderedDict<string, object?>();
     }
 

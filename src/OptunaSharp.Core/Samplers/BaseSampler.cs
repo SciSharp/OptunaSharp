@@ -85,6 +85,63 @@ public abstract class BaseSampler
         }
     }
 
+    /// <summary>
+    ///     Runs <paramref name="body" /> on <paramref name="state" /> under <see cref="SyncRoot" />, entered through
+    ///     <see cref="MonitorGate" />, and returns its result: <see cref="Locked{T}(Func{T})" /> without a closure.
+    /// </summary>
+    /// <typeparam name="TState">The arguments the call needs, usually a value tuple, passed by value.</typeparam>
+    /// <typeparam name="TResult">The call's result type.</typeparam>
+    /// <param name="state">The call's arguments.</param>
+    /// <param name="body">The study-driven sampler call; a <see langword="static" /> lambda, so no delegate is allocated per call.</param>
+    /// <returns>What <paramref name="body" /> returned.</returns>
+    /// <exception cref="Exception">Whatever <paramref name="body" /> throws; the monitor is released first.</exception>
+    /// <remarks>
+    ///     For the per-suggestion call in <see cref="Trial" />: a capturing lambda there allocated a closure and a delegate on
+    ///     every suggestion (2026-12-07 perf pass). Same monitor, same order, same exception behavior.
+    /// </remarks>
+    internal TResult Locked<TState, TResult>(TState state, Func<TState, TResult> body)
+    {
+        bool taken = false;
+        try
+        {
+            MonitorGate.Enter(SyncRoot, ref taken);
+            return body(state);
+        }
+        finally
+        {
+            if (taken)
+                Monitor.Exit(SyncRoot);
+        }
+    }
+
+    /// <summary>
+    ///     Runs <paramref name="body" /> on <paramref name="state" /> under <see cref="SyncRoot" />, entered through
+    ///     <see cref="MonitorGate" />: <see cref="Locked(Action)" /> without a closure.
+    /// </summary>
+    /// <typeparam name="TState">The arguments the call needs, usually a value tuple, passed by value.</typeparam>
+    /// <param name="state">The call's arguments.</param>
+    /// <param name="body">The study-driven sampler call; a <see langword="static" /> lambda, so no delegate is allocated per call.</param>
+    /// <exception cref="Exception">Whatever <paramref name="body" /> throws; the monitor is released first.</exception>
+    /// <remarks>
+    ///     For the once-per-trial hooks in <see cref="Trial" /> and the tell path (BeforeTrial, the relative sampling call,
+    ///     AfterTrial): each capturing lambda there allocated a closure and a delegate per trial (2026-12-07 perf pass).
+    ///     Same monitor, same order, same exception behavior.
+    /// </remarks>
+    internal void Locked<TState>(TState state, Action<TState> body)
+    {
+        bool taken = false;
+        try
+        {
+            MonitorGate.Enter(SyncRoot, ref taken);
+            body(state);
+        }
+        finally
+        {
+            if (taken)
+                Monitor.Exit(SyncRoot);
+        }
+    }
+
     /// <summary>Runs <paramref name="body" /> under <see cref="SyncRoot" />, entered through <see cref="MonitorGate" />, and returns its result.</summary>
     /// <typeparam name="T">The call's result type.</typeparam>
     /// <param name="body">The study-driven sampler call.</param>

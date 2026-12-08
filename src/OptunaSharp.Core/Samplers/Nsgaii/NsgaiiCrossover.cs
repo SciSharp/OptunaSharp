@@ -35,8 +35,15 @@ internal static class NsgaiiCrossover
         double swappingProb,
         Func<FrozenTrial, FrozenTrial, IReadOnlyList<StudyDirection>, bool> dominates)
     {
-        var numericalSearchSpace = new OrderedDict<string, BaseDistribution>();
-        var categoricalSearchSpace = new OrderedDict<string, BaseDistribution>();
+        // Each part sized for its entries (2026-12-07 perf pass: both grew from empty on every trial). Same entries, same order.
+        int numericalCount = 0;
+        foreach (var (_, value) in searchSpace)
+        {
+            if (value is FloatDistribution or IntDistribution)
+                numericalCount++;
+        }
+        var numericalSearchSpace = new OrderedDict<string, BaseDistribution>(numericalCount);
+        var categoricalSearchSpace = new OrderedDict<string, BaseDistribution>(searchSpace.Count - numericalCount);
         foreach (var (key, value) in searchSpace)
         {
             if (value is FloatDistribution or IntDistribution)
@@ -140,12 +147,32 @@ internal static class NsgaiiCrossover
             // excluded, so that list is the population itself, in its order: it is used as it is instead of being copied.
             IReadOnlyList<FrozenTrial> remaining = selectedIds.Count == 0
                 ? parentPopulation
-                : parentPopulation.Where(t => !selectedIds.Contains(t.TrialId)).ToList();
+                : WithoutSelected(parentPopulation, selectedIds);
             var parent = SelectParent(study, remaining, rng, dominates);
             parents.Add(parent);
             selectedIds.Add(parent.TrialId);
         }
         return parents;
+    }
+
+    /// <summary>
+    ///     Optuna's <c>[t for t in parent_population if t._trial_id not in parent_ids]</c>: the population's trials not yet
+    ///     selected, in population order.
+    /// </summary>
+    /// <param name="parentPopulation">Eligible parent trials from the current generation.</param>
+    /// <param name="selectedIds">Storage ids of the parents already selected.</param>
+    /// <returns>A new list of the remaining trials.</returns>
+    /// <remarks>A loop instead of <c>Where(...).ToList()</c> (2026-12-07 perf pass): no closure, delegate or iterator per trial.</remarks>
+    private static List<FrozenTrial> WithoutSelected(IReadOnlyList<FrozenTrial> parentPopulation, HashSet<int> selectedIds)
+    {
+        var remaining = new List<FrozenTrial>(parentPopulation.Count);
+        for (int j = 0; j < parentPopulation.Count; j++)
+        {
+            FrozenTrial t = parentPopulation[j];
+            if (!selectedIds.Contains(t.TrialId))
+                remaining.Add(t);
+        }
+        return remaining;
     }
 
     /// <summary>Chooses a parent using a two-trial dominance tournament.</summary>

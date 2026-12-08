@@ -168,10 +168,29 @@ internal static class ScrambledSobol
     /// <param name="bits">The number of direction-number bits used in the Sobol scramble.</param>
     /// <param name="ltm">The lower-triangular binary matrices defining the linear scramble.</param>
     /// <param name="sv">The Sobol direction-number vectors to scramble in place.</param>
+    /// <remarks>
+    ///     <para>
+    ///         <b>Same integers, fewer operations (2026-12-08 perf pass).</b> scipy rebuilds a row of the scramble matrix
+    ///         (<c>cdot_pow2</c>, <c>bits</c> steps) for every (direction number, row) pair and counts the common set bits one
+    ///         at a time (another <c>bits</c> steps): about 54,000 operations per dimension, 3 % of a GP study. A row depends
+    ///         only on its dimension and index, not on the direction number, so the rows are built once per dimension; and
+    ///         the count is <see cref="System.Numerics.BitOperations.PopCount(uint)" /> of the two words' AND (the CPU's
+    ///         <c>popcnt</c> where it has one), because both words hold bits below <c>bits</c> only: a row by
+    ///         construction, a direction number because the loop examined no higher bit either (the AND is taken under the
+    ///         same mask to keep that exact for any input). Integer arithmetic has no rounding, so every scrambled direction
+    ///         number is the same.
+    ///     </para>
+    /// </remarks>
     private static void Cscramble(int dim, int bits, long[] ltm, uint[][] sv)
     {
+        // The low `bits` bits: the only bits scipy's loop over k < bits examines.
+        uint lowBits = bits >= 32 ? uint.MaxValue : (1u << bits) - 1u;
+        Span<uint> rows = bits <= 64 ? stackalloc uint[bits] : new uint[bits];
         for (int dd = 0; dd < dim; dd++)
         {
+            // The dimension's scramble rows, one per p, built once instead of once per direction number.
+            for (int p = 0; p < bits; p++)
+                rows[p] = CdotPow2(ltm, dim, bits, dd, p);
             for (int j = 0; j < bits; j++)
             {
                 uint vdj = sv[dd][j];
@@ -179,10 +198,8 @@ internal static class ScrambledSobol
                 uint t2 = 0;
                 for (int p = bits - 1; p >= 0; p--)
                 {
-                    uint lsmdp = CdotPow2(ltm, dim, bits, dd, p);
-                    uint t1 = 0;
-                    for (int k = 0; k < bits; k++)
-                        t1 += ((lsmdp >> k) & 1u) * ((vdj >> k) & 1u);
+                    // The parity of the common set bits: scipy's per-bit sum, mod 2.
+                    uint t1 = (uint)System.Numerics.BitOperations.PopCount(rows[p] & vdj & lowBits);
                     t1 %= 2;
                     t2 += t1 * l;
                     l *= 2;

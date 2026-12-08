@@ -117,40 +117,71 @@ internal static class MultiObjective
     /// <returns>A mask identifying nondominated input rows.</returns>
     private static bool[] IsParetoFrontNd(double[][] uniqueLexsortedLossValues)
     {
+        var onFront = new bool[uniqueLexsortedLossValues.Length];
+        IsParetoFrontNd(uniqueLexsortedLossValues, onFront);
+        return onFront;
+    }
+
+    /// <summary>
+    ///     <see cref="IsParetoFrontNd(double[][])" /> over the first rows of a buffer, into a caller's flags: the same
+    ///     front, with the indices still in play compacted in place instead of copied into a new list per front.
+    /// </summary>
+    /// <param name="uniqueLexsortedLossValues">Unique rows in lexicographic order; every row has the same length.</param>
+    /// <param name="onFront">Receives one flag per row (cleared first); at least as long as the rows.</param>
+    /// <exception cref="IndexOutOfRangeException"><paramref name="onFront" /> is shorter than the rows.</exception>
+    /// <remarks>
+    ///     <b>In place (2026-12-08 perf pass).</b> Python keeps <c>remaining_indices[np.any(...)]</c>: the surviving
+    ///     indices in their order. Writing each survivor to the next free slot of the same buffer (the write position
+    ///     never passes the read position) keeps that order, so every round tests the same rows against the same
+    ///     nondominated row as the list version did; MOTPE peels dozens of fronts per trial, and each round allocated a
+    ///     list.
+    /// </remarks>
+    private static void IsParetoFrontNd(ReadOnlySpan<double[]> uniqueLexsortedLossValues, Span<bool> onFront)
+    {
         // As column 0 is sorted, we do not need it to judge dominance.
         int nTrials = uniqueLexsortedLossValues.Length;
         int nObjectives = nTrials == 0 ? 0 : uniqueLexsortedLossValues[0].Length;
-        var onFront = new bool[nTrials];
-        var remainingIndices = Enumerable.Range(0, nTrials).ToList();
-
-        while (remainingIndices.Count > 0)
+        onFront.Slice(0, nTrials).Clear();
+        int[] remainingIndices = System.Buffers.ArrayPool<int>.Shared.Rent(Math.Max(nTrials, 1));
+        try
         {
-            // NOTE: trials[j] cannot dominate trials[i] for i < j because of lexsort.
-            // Therefore, remaining_indices[0] is always non-dominated.
-            int newNondominatedIndex = remainingIndices[0];
-            onFront[newNondominatedIndex] = true;
-            var nondominated = uniqueLexsortedLossValues[newNondominatedIndex];
+            for (int i = 0; i < nTrials; i++)
+                remainingIndices[i] = i;
+            int remainingCount = nTrials;
 
-            var next = new List<int>();
-            foreach (int idx in remainingIndices)
+            while (remainingCount > 0)
             {
-                // np.any(loss_values[idx, 1:] < nondominated[1:]).
-                bool anyLess = false;
-                for (int k = 1; k < nObjectives; k++)
-                {
-                    if (uniqueLexsortedLossValues[idx][k] < nondominated[k])
-                    {
-                        anyLess = true;
-                        break;
-                    }
-                }
-                if (anyLess)
-                    next.Add(idx);
-            }
-            remainingIndices = next;
-        }
+                // NOTE: trials[j] cannot dominate trials[i] for i < j because of lexsort.
+                // Therefore, remaining_indices[0] is always non-dominated.
+                int newNondominatedIndex = remainingIndices[0];
+                onFront[newNondominatedIndex] = true;
+                var nondominated = uniqueLexsortedLossValues[newNondominatedIndex];
 
-        return onFront;
+                int kept = 0;
+                for (int r = 0; r < remainingCount; r++)
+                {
+                    int idx = remainingIndices[r];
+                    // np.any(loss_values[idx, 1:] < nondominated[1:]).
+                    bool anyLess = false;
+                    double[] row = uniqueLexsortedLossValues[idx];
+                    for (int k = 1; k < nObjectives; k++)
+                    {
+                        if (row[k] < nondominated[k])
+                        {
+                            anyLess = true;
+                            break;
+                        }
+                    }
+                    if (anyLess)
+                        remainingIndices[kept++] = idx;
+                }
+                remainingCount = kept;
+            }
+        }
+        finally
+        {
+            System.Buffers.ArrayPool<int>.Shared.Return(remainingIndices);
+        }
     }
 
     /// <summary>Python <c>_is_pareto_front_2d</c>.</summary>
@@ -158,10 +189,23 @@ internal static class MultiObjective
     /// <returns>A mask identifying nondominated two-objective rows.</returns>
     private static bool[] IsParetoFront2d(double[][] uniqueLexsortedLossValues)
     {
+        var onFront = new bool[uniqueLexsortedLossValues.Length];
+        IsParetoFront2d(uniqueLexsortedLossValues, onFront);
+        return onFront;
+    }
+
+    /// <summary>
+    ///     <see cref="IsParetoFront2d(double[][])" /> over the first rows of a buffer, into a caller's flags (2026-12-08
+    ///     perf pass: the front peeling reuses one flag buffer instead of a new array per front); the same scan.
+    /// </summary>
+    /// <param name="uniqueLexsortedLossValues">Unique two-objective rows in lexicographic order.</param>
+    /// <param name="onFront">Receives one flag per row; at least as long as the rows.</param>
+    /// <exception cref="IndexOutOfRangeException"><paramref name="onFront" /> is shorter than the rows.</exception>
+    private static void IsParetoFront2d(ReadOnlySpan<double[]> uniqueLexsortedLossValues, Span<bool> onFront)
+    {
         int nTrials = uniqueLexsortedLossValues.Length;
-        var onFront = new bool[nTrials];
         if (nTrials == 0)
-            return onFront;
+            return;
         onFront[0] = true;
         double cummin = uniqueLexsortedLossValues[0][1];
         for (int i = 1; i < nTrials; i++)
@@ -170,7 +214,6 @@ internal static class MultiObjective
             onFront[i] = value1 < cummin;  // True if cummin value1 is new minimum.
             cummin = Math.Min(cummin, value1);
         }
-        return onFront;
     }
 
     /// <summary>Python <c>_is_pareto_front_for_unique_sorted</c>.</summary>
@@ -189,6 +232,31 @@ internal static class MultiObjective
         if (nObjectives == 2)
             return IsParetoFront2d(uniqueLexsortedLossValues);
         return IsParetoFrontNd(uniqueLexsortedLossValues);
+    }
+
+    /// <summary>
+    ///     <see cref="IsParetoFrontForUniqueSorted(double[][])" /> over the first rows of a buffer, into a caller's flags:
+    ///     the same dispatch on the objective count and the same fronts, without a flag array per call.
+    /// </summary>
+    /// <param name="uniqueLexsortedLossValues">Unique rows in lexicographic order; every row has the same length.</param>
+    /// <param name="onFront">Receives one flag per row; at least as long as the rows.</param>
+    /// <exception cref="IndexOutOfRangeException"><paramref name="onFront" /> is shorter than the rows.</exception>
+    private static void IsParetoFrontForUniqueSorted(ReadOnlySpan<double[]> uniqueLexsortedLossValues, Span<bool> onFront)
+    {
+        int nObjectives = uniqueLexsortedLossValues.Length == 0 ? 0 : uniqueLexsortedLossValues[0].Length;
+        if (nObjectives == 1)
+        {
+            onFront.Slice(0, uniqueLexsortedLossValues.Length).Clear();
+            if (uniqueLexsortedLossValues.Length > 0)
+                onFront[0] = true;  // Only the first element is Pareto optimal.
+            return;
+        }
+        if (nObjectives == 2)
+        {
+            IsParetoFront2d(uniqueLexsortedLossValues, onFront);
+            return;
+        }
+        IsParetoFrontNd(uniqueLexsortedLossValues, onFront);
     }
 
     /// <summary>Python <c>_is_pareto_front(loss_values, assume_unique_lexsorted)</c>.</summary>
@@ -234,31 +302,47 @@ internal static class MultiObjective
         int below = Math.Min(nBelow ?? nUnique, nUnique);
         var ranks = new int[nUnique];
         int rank = 0;
-        var indices = Enumerable.Range(0, nUnique).ToArray();
-        var remaining = uniqueRows;
-        while (nUnique - indices.Length < below)
+        // The rows not yet ranked, in their lexsorted order, with their indices into the unique rows. Python takes
+        // indices[~on_front] and loss_values[~on_front] after every front; since the 2026-12-08 perf pass the survivors
+        // are compacted in place instead (each written to the next free slot, so their order is kept and every front
+        // tests the same rows in the same order), and one flag buffer serves every front: MOTPE ranks its trials on every
+        // sample, and the arrays and lists per front were a tenth of a large MOTPE study's allocation. uniqueRows is this
+        // call's own array (UniqueRows builds it), so overwriting its slots changes nothing anyone else holds.
+        var indices = new int[nUnique];
+        for (int i = 0; i < nUnique; i++)
+            indices[i] = i;
+        double[][] remaining = uniqueRows;
+        int remainingCount = nUnique;
+        bool[] onFront = System.Buffers.ArrayPool<bool>.Shared.Rent(Math.Max(nUnique, 1));
+        try
         {
-            var onFront = IsParetoFront(remaining, assumeUniqueLexsorted: true);
-            var nextIndices = new List<int>();
-            var nextRemaining = new List<double[]>();
-            for (int i = 0; i < indices.Length; i++)
+            while (nUnique - remainingCount < below)
             {
-                if (onFront[i])
-                    ranks[indices[i]] = rank;
-                else
+                IsParetoFrontForUniqueSorted(remaining.AsSpan(0, remainingCount), onFront);
+                int kept = 0;
+                for (int i = 0; i < remainingCount; i++)
                 {
-                    nextIndices.Add(indices[i]);
-                    nextRemaining.Add(remaining[i]);
+                    if (onFront[i])
+                        ranks[indices[i]] = rank;
+                    else
+                    {
+                        indices[kept] = indices[i];
+                        remaining[kept] = remaining[i];
+                        kept++;
+                    }
                 }
+                remainingCount = kept;
+                rank += 1;
             }
-            indices = nextIndices.ToArray();
-            remaining = nextRemaining.ToArray();
-            rank += 1;
+        }
+        finally
+        {
+            System.Buffers.ArrayPool<bool>.Shared.Return(onFront);
         }
 
         // Rank worse than the top n_below is defined as the worst rank.
-        foreach (int idx in indices)
-            ranks[idx] = rank;
+        for (int i = 0; i < remainingCount; i++)
+            ranks[indices[i]] = rank;
 
         var result = new int[lossValues.Length];
         for (int i = 0; i < lossValues.Length; i++)
@@ -292,13 +376,29 @@ internal static class MultiObjective
         if (values0.Count != directions.Count)
             throw new ValueError("The number of the values and the number of the objectives are mismatched.");
 
-        var normalized0 = values0.Select((v, i) => NormalizeValue(v, directions[i])).ToArray();
-        var normalized1 = values1.Select((v, i) => NormalizeValue(v, directions[i])).ToArray();
-
-        if (normalized0.SequenceEqual(normalized1))
+        // Python builds the two normalized lists, compares them, then takes all(v0 <= v1). The same tests run element by
+        // element on the normalized values, with no list, iterator or closure (2026-12-07 perf pass: NSGA-II's parent
+        // tournament calls this twice per trial). Equality is double.Equals, what SequenceEqual's default comparer used
+        // (NaN equals NaN, 0.0 equals -0.0), so the answer is the one the arrays gave.
+        int count = values0.Count;
+        bool equal = true;
+        for (int i = 0; i < count; i++)
+        {
+            if (!NormalizeValue(values0[i], directions[i]).Equals(NormalizeValue(values1[i], directions[i])))
+            {
+                equal = false;
+                break;
+            }
+        }
+        if (equal)
             return false;
 
-        return normalized0.Zip(normalized1, (v0, v1) => v0 <= v1).All(x => x);
+        for (int i = 0; i < count; i++)
+        {
+            if (!(NormalizeValue(values0[i], directions[i]) <= NormalizeValue(values1[i], directions[i])))
+                return false;
+        }
+        return true;
     }
 
     /// <summary>Python <c>_normalize_value</c>.</summary>

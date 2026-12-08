@@ -30,8 +30,12 @@ to build and in what order**.
   reproducibly from a clean checkout (`git submodule update --init refs/optuna`). Use it as the
   authoritative reference for API behavior, edge cases, defaults, and error messages. **Run actual
   Python/Optuna first, observe, then replicate in C#.**
-- **rustuna (accelerator reference):** `K:/source/rustuna` — a Rust Optuna port, useful for the
-  SQLite schema and Sobol direction numbers (see the plan).
+- **rustuna (accelerator reference):** the Optuna team's Rust port, **vendored as a pinned git submodule
+  at `refs/rustuna`** (`github.com/optuna/rustuna` @ `7ef757d`, tag `python-v0.3.1`: the Rustuna the README's
+  Performance tables measure; `git submodule update --init refs/rustuna`). Useful for the SQLite schema, the
+  Sobol direction numbers (see the plan) and its performance designs (plans 13-15). Plans 13 and 14 cite the
+  older loose clone `K:/source/rustuna` @ `8acb2dd`, an ancestor of the tag. Re-pin it with the README's
+  benchmark, so the source matches the version measured.
 - **NumSharp (the numerical foundation + the infra template):** consumed from **NuGet** (`NumSharp` +
   `NumSharp.Interop.OpenBLAS`, version single-sourced as `$(NumSharpVersion)` in
   `Directory.Build.props`), and **vendored reference-only as a pinned git submodule at `refs/NumSharp`**
@@ -92,7 +96,7 @@ OptunaSharp/
 │   │   ├── Version.cs               #   OptunaSharp.OptunaSharpVersion (the version constant)
 │   │   └── README.md                #   packed into the .nupkg
 │   └── OptunaSharp.*/               # optional satellite packages — Storage.{Sqlite,EFCore,Grpc,Redis,…}, Visualization.Plotly, Integration.{LightGbm,ML.NET}, Interop.{pythonnet,BoTorch,PyCma}, Artifacts.{S3,Gcs,AzureBlob,R2}, Cli
-├── refs/                            # reference-only pinned submodules (NOT built) — optuna @ v5.0.0 (01ddd17, the porting reference), NumSharp @ v0.81.0, optunahub @ v0.5.0, optuna-integration @ v5.0.0, shap, scikit-learn
+├── refs/                            # reference-only pinned submodules (NOT built) — optuna @ v5.0.0 (01ddd17, the porting reference), NumSharp @ v0.81.0, optunahub @ v0.5.0, optuna-integration @ v5.0.0, shap, scikit-learn, rustuna @ python-v0.3.1 (7ef757d)
 ├── test/
 │   ├── OptunaSharp.Tests/           # unit tests — MSTest v3 + AwesomeAssertions
 │   ├── OptunaSharp.Tests.Interop/   # LIVE-Optuna parity harness (pythonnet)

@@ -50,6 +50,15 @@ internal class Cma : ICmaOptimizer
     private double[]? _d;
     private double[,]? _b;
 
+    // B @ np.diag(D) for the eigendecomposition held in the two fields below (2026-12-07 perf pass): SampleSolution used
+    // to rebuild it on every ask, an n x n diagonal matrix and a full BLAS gemm per candidate (n^3 multiply-adds and two
+    // large-object-heap matrices at n = 200). It is the same gemm on the same operands, so caching it keeps the bits; the
+    // key is the identity of the B and D arrays it was computed from, because every eigendecomposition and every restore
+    // creates new arrays and nothing writes into them afterwards. Not part of the pickled state.
+    private double[,]? _bDiagD;
+    private double[,]? _bDiagDOfB;
+    private double[]? _bDiagDOfD;
+
     private double[,]? _bounds;
     private readonly int _nMaxResampling;
     private int _g;
@@ -575,11 +584,33 @@ internal class Cma : ICmaOptimizer
     {
         var (b, d) = EigenDecomposition();
         double[] z = NumPyDraws.Randn(_rng, _nDim);  // ~ N(0, I)
-        double[] y = LinAlg.Dot(LinAlg.Dot(b, Diag(d)), z);  // ~ N(0, C)
+        double[] y = LinAlg.Dot(BDiagD(b, d), z);  // ~ N(0, C): B.dot(np.diag(D)).dot(z)
         var x = new double[_nDim];
         for (int i = 0; i < _nDim; i++)
             x[i] = _mean[i] + _sigma * y[i];  // ~ N(m, σ² C)
         return x;
+    }
+
+    /// <summary>
+    ///     <c>B.dot(np.diag(D))</c> for the current eigendecomposition: computed by the same BLAS gemm as before, once per
+    ///     decomposition instead of once per sample (see <see cref="_bDiagD" />).
+    /// </summary>
+    /// <param name="b">The eigenvector matrix <see cref="EigenDecomposition" /> returned.</param>
+    /// <param name="d">The square roots of the eigenvalues it returned.</param>
+    /// <returns>The cached product, or a new one when <paramref name="b" /> or <paramref name="d" /> is not the pair it was computed from.</returns>
+    /// <remarks>
+    ///     Bit-identical by construction: a gemm is deterministic for the same operands and the same BLAS thread count, and
+    ///     the operands are the same arrays (reference identity), which nothing modifies after the decomposition writes them.
+    /// </remarks>
+    private double[,] BDiagD(double[,] b, double[] d)
+    {
+        if (_bDiagD is null || !ReferenceEquals(_bDiagDOfB, b) || !ReferenceEquals(_bDiagDOfD, d))
+        {
+            _bDiagD = LinAlg.Dot(b, Diag(d));
+            _bDiagDOfB = b;
+            _bDiagDOfD = d;
+        }
+        return _bDiagD;
     }
 
     /// <summary>Checks whether every proposal coordinate lies within its configured box.</summary>

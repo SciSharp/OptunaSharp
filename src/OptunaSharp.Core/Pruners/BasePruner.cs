@@ -45,6 +45,32 @@ public abstract class BasePruner
     }
 
     /// <summary>
+    ///     Runs <paramref name="body" /> on <paramref name="state" /> under <see cref="SyncRoot" />, entered through
+    ///     <c>MonitorGate</c>, and returns its result: <see cref="Locked{T}(Func{T})" /> without a closure.
+    /// </summary>
+    /// <typeparam name="TState">The arguments the call needs, usually a value tuple, passed by value.</typeparam>
+    /// <typeparam name="TResult">The call's result type.</typeparam>
+    /// <param name="state">The call's arguments.</param>
+    /// <param name="body">The study-driven pruner call; a <see langword="static" /> lambda, so no delegate is allocated per call.</param>
+    /// <returns>What <paramref name="body" /> returned.</returns>
+    /// <exception cref="Exception">Whatever <paramref name="body" /> throws; the monitor is released first.</exception>
+    /// <remarks>For <see cref="PrunerHelpers.FilterStudy" />, which runs on every suggestion (2026-12-07 perf pass).</remarks>
+    internal TResult Locked<TState, TResult>(TState state, Func<TState, TResult> body)
+    {
+        bool taken = false;
+        try
+        {
+            OptunaSharp.Internal.MonitorGate.Enter(SyncRoot, ref taken);
+            return body(state);
+        }
+        finally
+        {
+            if (taken)
+                Monitor.Exit(SyncRoot);
+        }
+    }
+
+    /// <summary>
     ///     Judge whether the trial should be pruned based on the reported values.
     ///
     ///     Note that this method is not supposed to be called by library users. Instead,
@@ -67,6 +93,17 @@ public abstract class BasePruner
     /// <param name="trial">Current trial used to select any pruner-specific history partition.</param>
     /// <returns>The original study, or an override's view restricted to relevant trials.</returns>
     internal virtual Study FilterStudy(Study study, FrozenTrial trial) => study;
+
+    /// <summary>
+    ///     Whether <see cref="FilterStudy" /> may return anything but the study itself: <see langword="true" /> only for
+    ///     <see cref="HyperbandPruner" />, the one override (Python's <c>_filter_study</c> checks for it alone).
+    /// </summary>
+    /// <remarks>
+    ///     Lets <see cref="PrunerHelpers.FilterStudy" /> skip the monitor and the closure on every suggestion when the pruner
+    ///     cannot filter: the base <see cref="FilterStudy" /> touches no state, so there is nothing for the monitor to order
+    ///     (2026-12-07 perf pass). A pruner overriding <see cref="FilterStudy" /> must override this too.
+    /// </remarks>
+    internal virtual bool FiltersStudy => false;
 }
 
 /// <summary>Module-level helpers of <c>optuna/pruners/__init__.py</c>.</summary>
@@ -82,6 +119,11 @@ internal static class PrunerHelpers
         // Read the property once: Study.Pruner is settable, and the monitor must belong to the pruner that runs.
         // Entered through MonitorGate (Locked), so a thread holding the Python GIL releases it while it waits (P3-1).
         var pruner = study.Pruner;
-        return pruner.Locked(() => pruner.FilterStudy(study, trial));
+        // The base FilterStudy is the identity and reads no pruner state: no monitor needed (FiltersStudy's remarks).
+        if (!pruner.FiltersStudy)
+            return study;
+        // A static lambda over the arguments (2026-12-07 perf pass): a lambda capturing this method's parameters made the
+        // compiler allocate its closure at the method's entry, so the identity path above paid for it on every call too.
+        return pruner.Locked((pruner, study, trial), static s => s.pruner.FilterStudy(s.study, s.trial));
     }
 }

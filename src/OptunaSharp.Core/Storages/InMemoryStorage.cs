@@ -297,7 +297,12 @@ public class InMemoryStorage : BaseStorage
         {
             CheckStudyId(studyId);
 
-            FrozenTrial trial = templateTrial is null ? CreateRunningTrial() : templateTrial.DeepCopy();
+            // A new running record is sized like the study's latest record (see CreateRunningTrial): its trial will most
+            // likely suggest as many parameters and stamp as many attributes, and then never reallocates while it does.
+            List<FrozenTrial> studyTrials = _studies[studyId].Trials;
+            FrozenTrial trial = templateTrial is null
+                ? CreateRunningTrial(studyTrials.Count > 0 ? studyTrials[^1] : null)
+                : templateTrial.DeepCopy();
 
             int trialId = _maxTrialId + 1;
             _maxTrialId += 1;
@@ -318,17 +323,28 @@ public class InMemoryStorage : BaseStorage
     }
 
     /// <summary>Creates an empty running record before storage assigns its identifiers.</summary>
+    /// <param name="sizeLike">
+    ///     The study's latest record, whose dictionary sizes the new record's are reserved for, or <see langword="null" />
+    ///     for the study's first trial (empty dictionaries, as before).
+    /// </param>
     /// <returns>A running trial with current start time and placeholder identifiers.</returns>
-    private static FrozenTrial CreateRunningTrial() => new(
+    /// <remarks>
+    ///     Only capacity is reserved (2026-12-07 perf pass): the dictionaries start empty either way, so nothing a reader
+    ///     can observe changes, but a 40-parameter trial no longer reallocates its parameter and distribution dictionaries
+    ///     five times each while it is suggested (with <see cref="Trial" />'s private copy, which reserves the same room).
+    ///     The sizes are read through the read-only accessors, so a compact finished record stays compact. The caller holds
+    ///     the lock, so a running latest record is not being written while its counts are read.
+    /// </remarks>
+    private static FrozenTrial CreateRunningTrial(FrozenTrial? sizeLike) => new(
         trialId: -1,  // dummy value.
         number: -1,  // dummy value.
         state: TrialState.Running,
-        @params: new OrderedDict<string, object?>(),
-        distributions: new OrderedDict<string, BaseDistribution>(),
-        userAttrs: new OrderedDict<string, object?>(),
-        systemAttrs: new OrderedDict<string, object?>(),
+        @params: new OrderedDict<string, object?>(sizeLike?.Params.Count ?? 0),
+        distributions: new OrderedDict<string, BaseDistribution>(sizeLike?.Distributions.Count ?? 0),
+        userAttrs: new OrderedDict<string, object?>(sizeLike?.UserAttrs.Count ?? 0),
+        systemAttrs: new OrderedDict<string, object?>(sizeLike?.SystemAttrs.Count ?? 0),
         value: null,
-        intermediateValues: new OrderedDict<long, double>(),
+        intermediateValues: new OrderedDict<long, double>(sizeLike?.IntermediateValuesForRead.Count ?? 0),
         datetimeStart: DateTime.Now,
         datetimeComplete: null);
 
@@ -339,6 +355,42 @@ public class InMemoryStorage : BaseStorage
     /// <param name="paramValueInternal">Parameter value in the distribution's internal numeric representation.</param>
     public override void SetTrialParam(
         int trialId, string paramName, double paramValueInternal, BaseDistribution distribution)
+        => SetTrialParamCore(trialId, paramName, paramValueInternal, distribution, boxedExternal: null);
+
+    /// <summary>
+    ///     <see cref="SetTrialParam(int, string, double, BaseDistribution)" /> for a float or integer parameter whose external
+    ///     value the caller already holds boxed: <see cref="Trial" />'s suggestion path, which keeps that very box as the
+    ///     trial's own value (2026-12-07 perf pass: the record stored a second box of the same number, one per suggestion).
+    /// </summary>
+    /// <param name="trialId">Storage identifier of the trial; distinct from its per-study trial number.</param>
+    /// <param name="paramName">Parameter name used as the storage and distribution lookup key.</param>
+    /// <param name="paramValueInternal">Parameter value in the distribution's internal numeric representation.</param>
+    /// <param name="distribution">
+    ///     A distribution of exactly the <see cref="FloatDistribution" /> or <see cref="IntDistribution" /> type, whose
+    ///     <c>ToExternalRepr</c> boxes a double or a long.
+    /// </param>
+    /// <param name="boxedExternal">
+    ///     A box holding exactly what <c>distribution.ToExternalRepr(paramValueInternal)</c> would box (the same type and
+    ///     value), so the record holds an identical value; the caller checks this.
+    /// </param>
+    /// <exception cref="OptunaSharp.UpdateFinishedTrialError">The trial is already finished; nothing is written.</exception>
+    /// <exception cref="NumSharp.KeyError">No trial with this identifier exists; nothing is written.</exception>
+    /// <exception cref="NumSharp.ValueError">The distribution is incompatible with the study's earlier one for the name; nothing is written.</exception>
+    internal void SetTrialParam(
+        int trialId, string paramName, double paramValueInternal, BaseDistribution distribution, object boxedExternal)
+        => SetTrialParamCore(trialId, paramName, paramValueInternal, distribution, boxedExternal);
+
+    /// <summary>The body of both <c>SetTrialParam</c> forms: the same checks, sharing and copy-on-write for each.</summary>
+    /// <param name="trialId">Storage identifier of the trial; distinct from its per-study trial number.</param>
+    /// <param name="paramName">Parameter name used as the storage and distribution lookup key.</param>
+    /// <param name="paramValueInternal">Parameter value in the distribution's internal numeric representation.</param>
+    /// <param name="distribution">Distribution defining the parameter representation and allowed values.</param>
+    /// <param name="boxedExternal">The caller's box of the external value, or null to box it here through the distribution.</param>
+    /// <exception cref="OptunaSharp.UpdateFinishedTrialError">The trial is already finished; nothing is written.</exception>
+    /// <exception cref="NumSharp.KeyError">No trial with this identifier exists; nothing is written.</exception>
+    /// <exception cref="NumSharp.ValueError">The distribution is incompatible with the study's earlier one for the name; nothing is written.</exception>
+    private void SetTrialParamCore(
+        int trialId, string paramName, double paramValueInternal, BaseDistribution distribution, object? boxedExternal)
     {
         lock (_lock)
         {
@@ -369,7 +421,8 @@ public class InMemoryStorage : BaseStorage
             // Set param. In place while the storage alone holds the record; otherwise an own copy first, as Optuna's
             // copy-on-write does (WritableTrialUnlocked).
             trial = WritableTrialUnlocked(trialId);
-            trial.ParamsDict[name] = distribution.ToExternalRepr(paramValueInternal);
+            // The caller's box when it has one: the same double ToExternalRepr would box (see the internal overload).
+            trial.ParamsDict[name] = boxedExternal ?? distribution.ToExternalRepr(paramValueInternal);
             trial.DistributionsDict[name] = distribution;
         }
     }
@@ -398,14 +451,20 @@ public class InMemoryStorage : BaseStorage
     {
         var trial = GetTrialUnlocked(trialId);
         if (trial.StorageExclusive)
+        {
+            // Written in place: counted, so a trial that read this object before can tell it changed (StorageWriteVersion).
+            trial.StorageWriteVersion++;
             return trial;
+        }
 
         var own = trial.ShallowCopy();
-        own.ParamsDict = trial.ParamsDict.ShallowClone();
-        own.DistributionsDict = trial.DistributionsDict.ShallowClone();
-        own.UserAttrsDict = trial.UserAttrsDict.ShallowClone();
-        own.SystemAttrsDict = trial.SystemAttrsDict.ShallowClone();
-        own.IntermediateValues = trial.IntermediateValues.ShallowClone();
+        // Each copy keeps the record's reserved room (CreateRunningTrial), so a trial copied after its first suggestion
+        // still grows without reallocating.
+        own.ParamsDict = trial.ParamsDict.ShallowClone(trial.ParamsDict.Capacity);
+        own.DistributionsDict = trial.DistributionsDict.ShallowClone(trial.DistributionsDict.Capacity);
+        own.UserAttrsDict = trial.UserAttrsDict.ShallowClone(trial.UserAttrsDict.Capacity);
+        own.SystemAttrsDict = trial.SystemAttrsDict.ShallowClone(trial.SystemAttrsDict.Capacity);
+        own.IntermediateValues = trial.IntermediateValues.ShallowClone(trial.IntermediateValues.Capacity);
         own.StorageExclusive = true;
         SetTrial(trialId, own);
         WriteCopyCount++;
@@ -419,6 +478,31 @@ public class InMemoryStorage : BaseStorage
     {
         StudyInfo study = _studies[studyId];
         return study.Schemas ??= new ParamSchemaCache();
+    }
+
+    /// <summary>
+    ///     The record of a trial whose <see cref="Trial" /> object is being created, with a private copy of it made by
+    ///     <paramref name="copy" />, both under the lock and without handing the record out (2026-12-07 perf pass).
+    /// </summary>
+    /// <param name="trialId">The trial's storage identifier.</param>
+    /// <param name="copy">Makes the trial's private copy; runs under the lock, so no write can change the record meanwhile.</param>
+    /// <returns>The stored record itself, the private copy, and the record's <see cref="FrozenTrial.StorageWriteVersion" /> as read.</returns>
+    /// <exception cref="NumSharp.KeyError">The identifier does not exist.</exception>
+    /// <remarks>
+    ///     <see cref="GetTrial" /> hands the record out, so the trial's first suggestion copied the whole record (the "one
+    ///     copy per trial" of the S4 tests): a quarter of a random-sampled trial's allocation. The trial needs the record
+    ///     only to copy it (done here, under the lock) and as an identity for its thread-cache mirror, which reads
+    ///     <see cref="FrozenTrial.StorageWriteVersion" /> to see whether the object has been written in place since. So the
+    ///     record stays exclusive, and writes nobody reads between keep going in place.
+    /// </remarks>
+    internal (FrozenTrial Stored, FrozenTrial Copy, int WriteVersion) ReadForNewTrialObject(
+        int trialId, Func<FrozenTrial, FrozenTrial> copy)
+    {
+        lock (_lock)
+        {
+            FrozenTrial stored = GetTrialUnlocked(trialId);
+            return (stored, copy(stored), stored.StorageWriteVersion);
+        }
     }
 
     /// <summary>
@@ -740,16 +824,36 @@ public class InMemoryStorage : BaseStorage
         lock (_lock)
         {
             CheckStudyId(studyId);
-            List<FrozenTrial> trials = _studies[studyId].Trials;
-            // An unfinished record may be written in place while the storage alone holds it (WritableTrialUnlocked),
-            // so the view reads one under the lock and hands it out; finished records stay lock-free.
-            return new TrialsPrefixView(trials, trials.Count, index =>
+            StudyInfo study = _studies[studyId];
+            List<FrozenTrial> trials = study.Trials;
+            // One view per study and trial count, reused until a trial is added (2026-12-07 perf pass): samplers ask for
+            // the view several times per trial, and each call built a view, a closure and a delegate. A view is immutable
+            // and reads its list live, so a reused one reads exactly what a new one with the same count would.
+            TrialsPrefixView? view = study.PrefixView;
+            if (view is null || view.Count != trials.Count)
             {
-                lock (_lock)
-                    return HandOut(trials[index]);
-            });
+                // An unfinished record may be written in place while the storage alone holds it (WritableTrialUnlocked),
+                // so the view reads one under the lock and hands it out; finished records stay lock-free. The reader is
+                // made once per study: the list it reads is the study's own, for the study's whole life.
+                study.UnfinishedReader ??= UnfinishedReader(trials);
+                view = new TrialsPrefixView(trials, trials.Count, study.UnfinishedReader);
+                study.PrefixView = view;
+            }
+            return view;
         }
     }
+
+    /// <summary>
+    ///     The reader <see cref="GetTrialsPrefixView" />'s views use for unfinished trials: the record at a position, read
+    ///     under the storage's lock and handed out (marked as held, so the next write copies it first).
+    /// </summary>
+    /// <param name="trials">The study's own trial list.</param>
+    /// <returns>A delegate over that list; built in its own method, so the caller's scope captures nothing per call.</returns>
+    private Func<int, FrozenTrial> UnfinishedReader(List<FrozenTrial> trials) => index =>
+    {
+        lock (_lock)
+            return HandOut(trials[index]);
+    };
 
     /// <inheritdoc />
     /// <remarks>
@@ -869,5 +973,14 @@ public class InMemoryStorage : BaseStorage
         ///     that finishes in a storage built with <c>compactFinishedTrials: true</c>, so other storages never hold one.
         /// </summary>
         internal ParamSchemaCache? Schemas { get; set; }
+
+        /// <summary>
+        ///     The latest view <c>GetTrialsPrefixView</c> handed out, reused while the study holds as many trials as it
+        ///     covers (2026-12-07 perf pass). Read and written under the storage's lock.
+        /// </summary>
+        internal TrialsPrefixView? PrefixView { get; set; }
+
+        /// <summary>The study's reader of unfinished records for its views, made on the first view. Under the storage's lock.</summary>
+        internal Func<int, FrozenTrial>? UnfinishedReader { get; set; }
     }
 }

@@ -58,7 +58,12 @@ internal sealed class GPRegressor
     private readonly bool[] _isCategorical;
     private readonly double[,] _xTrain;   // (N, n_params) — completed trials only (kernel()/MLL/fit)
     private readonly double[] _yTrain;     // (N,)
-    private readonly double[,,] _squaredXDiff;  // (N, N, n_params)
+    // squared_X_diff[i, j, d] as n_params planes of N × N, plane d at d * N * N, row-major (2026-12-07 perf pass): the
+    // fit's distance sum and its length-scale gradient read one dimension's plane contiguously, in vectors, instead of a
+    // (N, N, n_params) cube strided by n_params. The values are the cube's; only the layout differs. Built on first use
+    // (SquaredXDiffPlanes), rented from the shared pool, and returned once a fit no longer needs it
+    // (ReleaseSquaredXDiffPlanes); null in between. See SquaredXDiffPlanes for why.
+    private double[]? _squaredXDiffPlanes;
     private readonly int _n;               // number of training (completed) points
     private readonly int _nParams;
 
@@ -131,16 +136,62 @@ internal sealed class GPRegressor
         KernelScale = kernelScale;
         NoiseVar = noiseVar;
 
-        // squared_X_diff[i,j,d] = (X[i,d] - X[j,d])**2, or the Hamming indicator for categoricals.
-        _squaredXDiff = new double[_n, _n, _nParams];
+        // squared_X_diff is built on first use (SquaredXDiffPlanes): a regressor built only for its kernel parameters
+        // (fit_kernel_params' default warm start) never computes it.
+    }
+
+    /// <summary>
+    ///     <c>squared_X_diff[i, j, d] = (X[i,d] - X[j,d])**2</c> (the Hamming indicator for categoricals), one N × N plane
+    ///     per dimension, built from the training rows on first use with the constructor's former loop.
+    /// </summary>
+    /// <remarks>
+    ///     <para>
+    ///         2026-12-07 perf pass. <see cref="FitKernelParams" /> builds a default regressor on every call whether or not
+    ///         the fit from the warm start succeeds, and the planes (N² × n_params values: 480 KB for 100 six-dimensional
+    ///         points) were built eagerly for each, a large-object-heap allocation from about 42 such points on, collected
+    ///         only with generation 2. They are now built when a fit or <see cref="Kernel()" /> first reads them, from
+    ///         <see cref="System.Buffers.ArrayPool{T}.Shared" />, and returned by <see cref="ReleaseSquaredXDiffPlanes" />
+    ///         when the fit is done with them, so consecutive trials reuse one array.
+    ///     </para>
+    ///     <para>
+    ///         The values are the constructor's: the same loop over the training rows, which the constructor's contract
+    ///         keeps stable while the model is in use. A rented array can be longer than N² × n_params; nothing reads
+    ///         past that length.
+    ///     </para>
+    /// </remarks>
+    private double[] SquaredXDiffPlanes => _squaredXDiffPlanes ??= BuildSquaredXDiffPlanes();
+
+    /// <summary>Builds <see cref="SquaredXDiffPlanes" /> into an array rented from the shared pool.</summary>
+    /// <returns>The planes; the first N² × n_params values are written, any further ones are stale and never read.</returns>
+    private double[] BuildSquaredXDiffPlanes()
+    {
+        double[] planes = System.Buffers.ArrayPool<double>.Shared.Rent(Math.Max(_nParams * _n * _n, 1));
         for (int i = 0; i < _n; i++)
             for (int j = 0; j < _n; j++)
                 for (int d = 0; d < _nParams; d++)
                 {
                     double diff = _xTrain[i, d] - _xTrain[j, d];
                     double sq = diff * diff;
-                    _squaredXDiff[i, j, d] = _isCategorical[d] ? (sq > 0.0 ? 1.0 : 0.0) : sq;
+                    planes[(d * _n + i) * _n + j] = _isCategorical[d] ? (sq > 0.0 ? 1.0 : 0.0) : sq;
                 }
+        return planes;
+    }
+
+    /// <summary>
+    ///     Returns <see cref="SquaredXDiffPlanes" />' array to the shared pool and forgets it; a later read builds it again.
+    /// </summary>
+    /// <remarks>
+    ///     Called only by <see cref="FitInner" /> on the regressor it is fitting, which nothing else holds yet, so no
+    ///     reader can still be using the returned array. The field is cleared before the return, so the array is never
+    ///     returned twice.
+    /// </remarks>
+    private void ReleaseSquaredXDiffPlanes()
+    {
+        double[]? planes = _squaredXDiffPlanes;
+        if (planes is null)
+            return;
+        _squaredXDiffPlanes = null;
+        System.Buffers.ArrayPool<double>.Shared.Return(planes);
     }
 
     /// <summary>
@@ -151,13 +202,95 @@ internal sealed class GPRegressor
     /// </summary>
     /// <param name="t">The nonnegative squared kernel distance between two input points.</param>
     /// <returns>The Matern-5/2 kernel value and derivative for the supplied distance argument.</returns>
-    private static (double Value, double Deriv) Matern52(double t)
+    internal static (double Value, double Deriv) Matern52(double t)
     {
         double u = Math.Sqrt(5.0 * t);
         double expPart = Math.Exp(-u);
         double value = expPart * ((5.0 / 3.0) * t + u + 1.0);
         double deriv = (-5.0 / 6.0) * (u + 1.0) * expPart;
         return (value, deriv);
+    }
+
+    /// <summary>
+    ///     <see cref="Matern52(double)" /> for every lane of <paramref name="t" />: each lane's value and derivative have
+    ///     the bits the scalar function gives that lane's distance (a NaN distance gives NaN in both forms, see the remarks).
+    /// </summary>
+    /// <param name="t">Nonnegative squared kernel distances, one per lane.</param>
+    /// <returns>The Matern-5/2 kernel value and derivative of every lane.</returns>
+    /// <remarks>
+    ///     <para>
+    ///         <b>Bit-identical vector form (2026-12-08 perf pass).</b> <c>5t</c>, <c>u = √(5t)</c>, the polynomial
+    ///         <c>((5/3·t) + u) + 1</c>, its product with the exponential and the derivative's <c>((-5/6)·(u + 1))·e^{-u}</c>
+    ///         are lane-wise IEEE operations in the scalar function's order and with its folded constants, each rounded once
+    ///         and none fused into a multiply-add (the JIT contracts nothing it is not asked to), so every lane rounds as the
+    ///         scalar expression does. <see cref="System.Numerics.Vector.SquareRoot{T}" /> is the correctly rounded square
+    ///         root on every tier (<c>sqrtpd</c>, or <see cref="Math.Sqrt" /> per element in the software fallback), the
+    ///         same double <see cref="Math.Sqrt" /> returns.
+    ///     </para>
+    ///     <para>
+    ///         Only <c>e^{-u}</c> stays per lane (<see cref="ExpOfNegatedLanes" />), from the same <see cref="Math.Exp" />
+    ///         the scalar function calls: a vector exponential rounds differently, so it would change the bits.
+    ///     </para>
+    ///     <para>
+    ///         <b>NaN.</b> A NaN distance gives a NaN value and derivative in both forms, but which NaN (its sign and
+    ///         payload) is not part of the contract: in <c>e^{-u}·(…)</c> two NaN operands meet (the exponential's, whose
+    ///         sign <c>-u</c> flipped, and the polynomial's), the processor returns one of them, and the JIT may order a
+    ///         multiplication's operands differently in the two forms (observed with .NET 8 on x64, 2026-12-08: the scalar
+    ///         function returned the distance's NaN, the vector form the exponential's; .NET 10 picked the same one in
+    ///         both). IEEE 754 leaves that choice open, and no result can depend on it: a NaN distance makes the whole fit
+    ///         NaN.
+    ///     </para>
+    ///     <para>
+    ///         Callers use it only when <see cref="System.Numerics.Vector.IsHardwareAccelerated" /> holds; the scalar
+    ///         <see cref="Matern52(double)" /> stays every other path and the columns after a row's last whole vector.
+    ///     </para>
+    /// </remarks>
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
+    internal static (System.Numerics.Vector<double> Value, System.Numerics.Vector<double> Deriv) Matern52(
+        System.Numerics.Vector<double> t)
+    {
+        System.Numerics.Vector<double> u = System.Numerics.Vector.SquareRoot(new System.Numerics.Vector<double>(5.0) * t);
+        System.Numerics.Vector<double> expPart = ExpOfNegatedLanes(u);
+        System.Numerics.Vector<double> value =
+            expPart * (new System.Numerics.Vector<double>(5.0 / 3.0) * t + u + System.Numerics.Vector<double>.One);
+        System.Numerics.Vector<double> deriv =
+            new System.Numerics.Vector<double>(-5.0 / 6.0) * (u + System.Numerics.Vector<double>.One) * expPart;
+        return (value, deriv);
+    }
+
+    /// <summary><c>Math.Exp(-u)</c> for every lane of <paramref name="u" />, written into one vector.</summary>
+    /// <param name="u">The lanes whose negation is exponentiated.</param>
+    /// <returns>A vector holding <c>e^{-u}</c> lane by lane.</returns>
+    /// <remarks>
+    ///     Each lane is negated and exponentiated by the scalar operations <see cref="Matern52(double)" /> uses
+    ///     (<c>-u</c> flips the sign bit, then <see cref="Math.Exp" />), so a lane gets exactly the scalar
+    ///     <c>expPart</c>, signed zeros and NaN payloads included; a vector negation could be lowered as <c>0 - u</c>,
+    ///     which turns <c>+0.0</c> into <c>+0.0</c> instead of <c>-0.0</c>.
+    /// </remarks>
+    private static System.Numerics.Vector<double> ExpOfNegatedLanes(System.Numerics.Vector<double> u)
+    {
+        System.Runtime.CompilerServices.Unsafe.SkipInit(out System.Numerics.Vector<double> result);
+        ref double lane0 = ref System.Runtime.CompilerServices.Unsafe.As<System.Numerics.Vector<double>, double>(ref result);
+        for (int lane = 0; lane < System.Numerics.Vector<double>.Count; lane++)
+            System.Runtime.CompilerServices.Unsafe.Add(ref lane0, lane) = Math.Exp(-u[lane]);
+        return result;
+    }
+
+    /// <summary>A vector whose first lane is <paramref name="first" /> and whose other lanes are <c>+0.0</c>.</summary>
+    /// <param name="first">The first lane's value.</param>
+    /// <returns>The vector <c>(first, 0.0, …, 0.0)</c>.</returns>
+    /// <remarks>
+    ///     <see cref="LossAndGrad" />'s diagonal term: adding it to a row's first vector (which starts on the diagonal)
+    ///     adds <c>ν</c> to the diagonal lane and <c>0.0</c> to the others, exactly the scalar
+    ///     <c>(i == j ? ν : 0.0)</c>. The lanes are cleared explicitly, so the result does not depend on whether stack
+    ///     memory is zeroed.
+    /// </remarks>
+    private static System.Numerics.Vector<double> FirstLaneOnly(double first)
+    {
+        Span<double> lanes = stackalloc double[System.Numerics.Vector<double>.Count];
+        lanes.Clear();
+        lanes[0] = first;
+        return new System.Numerics.Vector<double>(lanes);
     }
 
     /// <summary>The squared distance <c>S[i,j] = Σ_d squared_X_diff[i,j,d] · w[d]</c>.</summary>
@@ -171,17 +304,56 @@ internal sealed class GPRegressor
     /// <param name="s">The n × n buffer to fill; its previous contents are irrelevant.</param>
     /// <returns><paramref name="s" />, holding the weighted squared distances between the training rows.</returns>
     /// <exception cref="IndexOutOfRangeException"><paramref name="s" /> is smaller than n × n.</exception>
+    /// <remarks>
+    ///     <para>
+    ///         <b>Half the sums (2026-12-07 perf pass).</b> <c>S</c> is symmetric to the bit: <c>X[j,d] - X[i,d]</c> is
+    ///         exactly <c>-(X[i,d] - X[j,d])</c> under round-to-nearest, so both squares (and indicators) are the same
+    ///         double, and both sums add the same terms in the same dimension order. Each pair is summed once, on
+    ///         <c>j &gt;= i</c>, and written to both entries. (The training inputs are finite normalized parameters; a NaN
+    ///         input could carry another payload on the mirrored side.)
+    ///     </para>
+    ///     <para>
+    ///         <b>Vector path.</b> One lane per <c>j</c>: each lane starts at <c>0.0</c> and adds <c>plane_d[i, j] * w[d]</c>
+    ///         in dimension order, lane-wise, with no fused multiply-add, so every sum has the scalar bits; the columns
+    ///         after the last whole vector take the scalar path.
+    ///     </para>
+    /// </remarks>
     private double[,] SquaredDistance(double[,] s)
     {
         double[] w = InverseSquaredLengthscales;
+        int nn = _n * _n;
+        int lanes = System.Numerics.Vector<double>.Count;
+        double[] planeValues = SquaredXDiffPlanes;
+        ref double planes = ref System.Runtime.InteropServices.MemoryMarshal.GetArrayDataReference(planeValues);
         for (int i = 0; i < _n; i++)
-            for (int j = 0; j < _n; j++)
+        {
+            int j = i;
+            if (System.Numerics.Vector.IsHardwareAccelerated && _n - i >= lanes)
+            {
+                // Vector path: whole vectors of j from the diagonal on.
+                for (; j <= _n - lanes; j += lanes)
+                {
+                    var acc = System.Numerics.Vector<double>.Zero;
+                    for (int d = 0; d < _nParams; d++)
+                        acc += System.Numerics.Vector.LoadUnsafe(ref planes, (nuint)(d * nn + i * _n + j))
+                               * new System.Numerics.Vector<double>(w[d]);
+                    for (int lane = 0; lane < lanes; lane++)
+                    {
+                        s[i, j + lane] = acc[lane];
+                        s[j + lane, i] = acc[lane];
+                    }
+                }
+            }
+            // Scalar path: the columns after the last whole vector, or the whole upper row.
+            for (; j < _n; j++)
             {
                 double acc = 0.0;
                 for (int d = 0; d < _nParams; d++)
-                    acc += _squaredXDiff[i, j, d] * w[d];
+                    acc += planeValues[d * nn + i * _n + j] * w[d];
                 s[i, j] = acc;
+                s[j, i] = acc;
             }
+        }
         return s;
     }
 
@@ -190,14 +362,45 @@ internal sealed class GPRegressor
     ///     matching <c>GPRegressor.kernel()</c> with no arguments.
     /// </summary>
     /// <returns>The Matern-5/2 covariance matrix before adding observation noise.</returns>
+    /// <remarks>
+    ///     <b>Half the pairs, a vector at a time (2026-12-08 perf pass).</b> <c>S</c> is symmetric to the bit
+    ///     (<see cref="SquaredDistance(double[,])" /> writes one sum to both entries), so <c>K</c> is: each pair's value is
+    ///     taken once, on <c>j &gt;= i</c>, and written to both entries. Each row's pairs run a vector at a time where the
+    ///     hardware has vectors, through the bit-identical <see cref="Matern52(System.Numerics.Vector{double})" /> and a
+    ///     lane-wise product with the scale; the pairs after a row's last whole vector, and every pair without vector
+    ///     hardware, take the scalar <see cref="Matern52(double)" />.
+    /// </remarks>
     internal double[,] Kernel()
     {
         double[,] s = SquaredDistance();
         double scale = KernelScale;
         var k = new double[_n, _n];
+        int lanes = System.Numerics.Vector<double>.Count;
+        bool vectorPairs = System.Numerics.Vector.IsHardwareAccelerated;
+        var scaleVector = new System.Numerics.Vector<double>(scale);
         for (int i = 0; i < _n; i++)
-            for (int j = 0; j < _n; j++)
-                k[i, j] = scale * Matern52(s[i, j]).Value;
+        {
+            int j = i;
+            if (vectorPairs)
+            {
+                // Vector path: whole vectors of j from the diagonal on; each lane is also its mirrored entry.
+                for (; j <= _n - lanes; j += lanes)
+                {
+                    System.Numerics.Vector<double> kij =
+                        scaleVector * Matern52(System.Numerics.Vector.LoadUnsafe(ref s[i, j])).Value;
+                    System.Numerics.Vector.StoreUnsafe(kij, ref k[i, j]);
+                    for (int lane = 0; lane < lanes; lane++)
+                        k[j + lane, i] = kij[lane];
+                }
+            }
+            // Scalar path: the pairs after the last whole vector, or the whole upper row.
+            for (; j < _n; j++)
+            {
+                double kij = scale * Matern52(s[i, j]).Value;
+                k[i, j] = kij;
+                k[j, i] = kij;
+            }
+        }
         return k;
     }
 
@@ -243,36 +446,218 @@ internal sealed class GPRegressor
     /// <param name="x">Normalized input coordinates in search-space order; rectangular matrices contain one point per row.</param>
     /// <returns>The posterior mean and marginal variance at each query row.</returns>
     /// <exception cref="System.InvalidOperationException">The training covariance has not been prepared by CacheMatrix.</exception>
+    /// <remarks>
+    ///     <para>
+    ///         Computed <see cref="PosteriorRowBlock" /> query rows at a time (2026-12-07 perf pass): the acquisition
+    ///         optimizer asks for 2,048 candidates at once, and the whole cross-kernel matrix and its solve were two
+    ///         B × N_all large-object-heap matrices per trial (1.6 MB each at 100 points), most of a GP study's allocation
+    ///         and of its full collections. A row's mean, solve and variance read only that row, with the same operations
+    ///         in the same order as before (<see cref="LinAlg.CholeskySolveRightBlock" />), so every value keeps its bits.
+    ///     </para>
+    /// </remarks>
     internal (double[] Mean, double[] Var) Posterior(double[,] x)
     {
         if (_covYYChol is null)
             throw new InvalidOperationException("Call CacheMatrix before Posterior.");
 
         int b = x.GetLength(0);
-        double[,] covFxFX = Kernel(x, _xAll);   // (B, N_all)
-
         var mean = new double[b];
-        for (int i = 0; i < b; i++)
-        {
-            double s = 0.0;
-            for (int j = 0; j < _nAll; j++)
-                s += covFxFX[i, j] * _covYYInvY[j];
-            mean[i] = s;
-        }
-
-        // V = cov_fx_fX @ C⁻¹ = solve( X (L Lᵀ) = cov_fx_fX ) via two right-side triangular solves (X Lᵀ = cov_fx_fX,
-        // then X L = that), fused on one block (plan 15).
-        double[,] v = LinAlg.CholeskySolve(_covYYChol, covFxFX, left: false);
-
         var variance = new double[b];
-        for (int i = 0; i < b; i++)
+        if (b == 0)
+            return (mean, variance);
+
+        int nAll = _nAll;
+        int blockRows = Math.Min(b, PosteriorRowBlock);
+        double[] w = InverseSquaredLengthscales;
+        double scale = KernelScale;
+        // Pooled, and sized for one slice of rows: cov_fx_fX's rows, row-major, and the solve's transposed block.
+        double[] kernelBuffer = System.Buffers.ArrayPool<double>.Shared.Rent(Math.Max(blockRows * nAll, 1));
+        double[] solveBuffer = System.Buffers.ArrayPool<double>.Shared.Rent(Math.Max(blockRows * nAll, 1));
+        // The training rows by dimension ([d * N_all + j]), for KernelRows' vector path over training points (2026-12-07
+        // perf pass); built per call from _xAll's current values, and only when a batch is large enough to pay for it.
+        bool vectorRows = System.Numerics.Vector.IsHardwareAccelerated
+                          && nAll >= System.Numerics.Vector<double>.Count && b >= KernelRowsVectorMinBatch;
+        double[]? byDimension = vectorRows
+            ? System.Buffers.ArrayPool<double>.Shared.Rent(Math.Max(_nParams * nAll, 1))
+            : null;
+        try
         {
-            double s = 0.0;
-            for (int j = 0; j < _nAll; j++)
-                s += covFxFX[i, j] * v[i, j];
-            variance[i] = Math.Max(0.0, KernelScale - s);
+            if (byDimension is not null)
+            {
+                for (int d = 0; d < _nParams; d++)
+                    for (int j = 0; j < nAll; j++)
+                        byDimension[d * nAll + j] = _xAll[j, d];
+            }
+
+            for (int start = 0; start < b; start += blockRows)
+            {
+                int rows = Math.Min(blockRows, b - start);
+                Span<double> k = kernelBuffer.AsSpan(0, rows * nAll);
+                KernelRows(x, start, rows, _xAll, nAll, w, scale, k,                // cov_fx_fX[start .. start + rows)
+                    byDimension is null ? ReadOnlySpan<double>.Empty : byDimension.AsSpan(0, _nParams * nAll));
+
+                // mean = cov_fx_fX @ C⁻¹y, one sequential sum per row. Four rows run side by side (2026-12-07 perf
+                // pass): each sum is still its own chain in j order, but four independent chains hide the addition's
+                // latency that one chain waits on; the rows after the last group of four take the single-row loop.
+                int r = 0;
+                for (; r + 3 < rows; r += 4)
+                {
+                    double s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0;
+                    int o0 = r * nAll, o1 = o0 + nAll, o2 = o1 + nAll, o3 = o2 + nAll;
+                    for (int j = 0; j < nAll; j++)
+                    {
+                        double c = _covYYInvY[j];
+                        s0 += k[o0 + j] * c;
+                        s1 += k[o1 + j] * c;
+                        s2 += k[o2 + j] * c;
+                        s3 += k[o3 + j] * c;
+                    }
+                    mean[start + r] = s0;
+                    mean[start + r + 1] = s1;
+                    mean[start + r + 2] = s2;
+                    mean[start + r + 3] = s3;
+                }
+                for (; r < rows; r++)
+                {
+                    double s = 0.0;
+                    for (int j = 0; j < nAll; j++)
+                        s += k[r * nAll + j] * _covYYInvY[j];
+                    mean[start + r] = s;
+                }
+
+                // V = cov_fx_fX @ C⁻¹ = solve( X (L Lᵀ) = cov_fx_fX ) via two right-side triangular solves (X Lᵀ =
+                // cov_fx_fX, then X L = that), fused on one block (plan 15); the block holds V transposed.
+                Span<double> v = solveBuffer.AsSpan(0, nAll * rows);
+                LinAlg.CholeskySolveRightBlock(_covYYChol, k, rows, nAll, v);
+
+                // var = scale - Σ_j cov_fx_fX[r, j] · V[r, j], four rows side by side as for the mean.
+                r = 0;
+                for (; r + 3 < rows; r += 4)
+                {
+                    double s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0;
+                    int o0 = r * nAll, o1 = o0 + nAll, o2 = o1 + nAll, o3 = o2 + nAll;
+                    for (int j = 0; j < nAll; j++)
+                    {
+                        int vj = j * rows + r;
+                        s0 += k[o0 + j] * v[vj];
+                        s1 += k[o1 + j] * v[vj + 1];
+                        s2 += k[o2 + j] * v[vj + 2];
+                        s3 += k[o3 + j] * v[vj + 3];
+                    }
+                    variance[start + r] = Math.Max(0.0, KernelScale - s0);
+                    variance[start + r + 1] = Math.Max(0.0, KernelScale - s1);
+                    variance[start + r + 2] = Math.Max(0.0, KernelScale - s2);
+                    variance[start + r + 3] = Math.Max(0.0, KernelScale - s3);
+                }
+                for (; r < rows; r++)
+                {
+                    double s = 0.0;
+                    for (int j = 0; j < nAll; j++)
+                        s += k[r * nAll + j] * v[j * rows + r];
+                    variance[start + r] = Math.Max(0.0, KernelScale - s);
+                }
+            }
+        }
+        finally
+        {
+            System.Buffers.ArrayPool<double>.Shared.Return(kernelBuffer);
+            System.Buffers.ArrayPool<double>.Shared.Return(solveBuffer);
+            if (byDimension is not null)
+                System.Buffers.ArrayPool<double>.Shared.Return(byDimension);
         }
         return (mean, variance);
+    }
+
+    /// <summary>
+    ///     How many query rows <see cref="Posterior" /> computes at a time: large enough for the triangular sweeps' vector
+    ///     path to run whole vectors, small enough that a slice's two buffers stay out of the large object heap for a few
+    ///     hundred training points.
+    /// </summary>
+    private const int PosteriorRowBlock = 64;
+
+    /// <summary>
+    ///     The smallest query batch for which <see cref="Posterior" /> lays the training rows out by dimension for
+    ///     <see cref="KernelRows" />' vector path: the layout costs one pass over the training rows, which a single
+    ///     query row (the local search's point evaluations) would not earn back.
+    /// </summary>
+    private const int KernelRowsVectorMinBatch = 8;
+
+    /// <summary>
+    ///     Rows <paramref name="start" /> .. <paramref name="start" /> + <paramref name="rows" /> of
+    ///     <see cref="Kernel(double[,], double[,])" />'s <c>K[b, j]</c>, written row-major into <paramref name="k" />: the same
+    ///     sums in the same order, the same scale and Matérn 5/2 value.
+    /// </summary>
+    /// <param name="x1">The query rows (B × dim).</param>
+    /// <param name="start">The first query row.</param>
+    /// <param name="rows">How many query rows.</param>
+    /// <param name="x2">The training rows (N × dim).</param>
+    /// <param name="nn">How many training rows to read (N).</param>
+    /// <param name="w">The inverse squared length scales, read once by the caller.</param>
+    /// <param name="scale">The kernel scale, read once by the caller.</param>
+    /// <param name="k">At least rows × nn values; receives the kernel values.</param>
+    /// <param name="x2ByDimension">
+    ///     <paramref name="x2" /> laid out by dimension (<c>[d * nn + j]</c>, the same values) for the vector path, or empty
+    ///     for the scalar path alone.
+    /// </param>
+    /// <remarks>
+    ///     <b>Vector path (2026-12-07 perf pass).</b> One lane per training point: each lane's distance is accumulated as the
+    ///     scalar loop accumulates it (<c>acc = 0.0</c>, then <c>acc += sq * w[d]</c> in dimension order, the categorical
+    ///     indicator selected exactly as <c>sq &gt; 0.0 ? 1.0 : 0.0</c>, NaN included), with lane-wise IEEE operations and
+    ///     no fused multiply-add, so every distance has the scalar bits. Since the 2026-12-08 perf pass the Matérn value and
+    ///     the scale's product are vector operations too (<see cref="Matern52(System.Numerics.Vector{double})" />: the
+    ///     square root and the polynomial lane-wise, only <c>Math.Exp</c> per lane), with the same bits as the scalar
+    ///     function's. The training points after the last whole vector, and every point without vector hardware or a
+    ///     laid-out copy, take the scalar path.
+    /// </remarks>
+    private void KernelRows(
+        double[,] x1, int start, int rows, double[,] x2, int nn, double[] w, double scale, Span<double> k,
+        ReadOnlySpan<double> x2ByDimension)
+    {
+        int lanes = System.Numerics.Vector<double>.Count;
+        bool vector = System.Numerics.Vector.IsHardwareAccelerated && nn >= lanes && !x2ByDimension.IsEmpty;
+        ref double t0 = ref System.Runtime.InteropServices.MemoryMarshal.GetReference(x2ByDimension);
+        ref double k0 = ref System.Runtime.InteropServices.MemoryMarshal.GetReference(k);
+        var scaleVector = new System.Numerics.Vector<double>(scale);
+        for (int r = 0; r < rows; r++)
+        {
+            int i = start + r;
+            int j = 0;
+            if (vector)
+            {
+                // Vector path: whole vectors of training points.
+                for (; j <= nn - lanes; j += lanes)
+                {
+                    var acc = System.Numerics.Vector<double>.Zero;
+                    for (int d = 0; d < _nParams; d++)
+                    {
+                        var diff = new System.Numerics.Vector<double>(x1[i, d])
+                                   - System.Numerics.Vector.LoadUnsafe(ref t0, (nuint)(d * nn + j));
+                        var sq = diff * diff;
+                        if (_isCategorical[d])
+                            sq = System.Numerics.Vector.ConditionalSelect(
+                                System.Numerics.Vector.GreaterThan(sq, System.Numerics.Vector<double>.Zero),
+                                System.Numerics.Vector<double>.One, System.Numerics.Vector<double>.Zero);
+                        acc += sq * new System.Numerics.Vector<double>(w[d]);
+                    }
+                    // scale · M(t) for the whole vector: every lane has the scalar bits (see the remarks).
+                    System.Numerics.Vector.StoreUnsafe(scaleVector * Matern52(acc).Value, ref k0, (nuint)(r * nn + j));
+                }
+            }
+            // Scalar path: the training points after the last whole vector, or every point.
+            for (; j < nn; j++)
+            {
+                double acc = 0.0;
+                for (int d = 0; d < _nParams; d++)
+                {
+                    double diff = x1[i, d] - x2[j, d];
+                    double sq = diff * diff;
+                    if (_isCategorical[d])
+                        sq = sq > 0.0 ? 1.0 : 0.0;
+                    acc += sq * w[d];
+                }
+                k[r * nn + j] = scale * Matern52(acc).Value;
+            }
+        }
     }
 
     /// <summary>
@@ -358,39 +743,100 @@ internal sealed class GPRegressor
             mp[j] = deriv;
         }
 
-        double mean = 0.0;
-        for (int j = 0; j < _nAll; j++)
-            mean += k[j] * _covYYInvY[j];
-
         // V = C⁻¹ kᵀ via inv(Lᵀ)·inv(L)·k. The Lᵀ solve reads L transposed in place, the same operations as solving with
         // a materialized Lᵀ, without an n × n allocation per point (plan 15).
         double[] invLk = LinAlg.SolveTriangular(_covYYChol, k, upper: false);
         double[] v = LinAlg.SolveTriangular(_covYYChol, invLk, upper: false, transposeA: true);
 
+        // mean = k·C⁻¹y and the variance's k·V, each a sequential sum in j order, run side by side (2026-12-07 perf pass):
+        // the mean reads only k, so computing it after the solves changes nothing, and two independent chains hide the
+        // latency one chain waits on.
+        double mean = 0.0;
         double rawVar = scale;
         for (int j = 0; j < _nAll; j++)
-            rawVar -= k[j] * v[j];
+        {
+            double kj = k[j];
+            mean += kj * _covYYInvY[j];
+            rawVar -= kj * v[j];
+        }
         bool clamped = rawVar < 0.0;
         double variance = clamped ? 0.0 : rawVar;
 
         var dMean = new double[_nParams];
         var dVar = new double[_nParams];
-        for (int d = 0; d < _nParams; d++)
+        // The continuous dimensions two at a time: four independent chains (each dimension's ∂mean and ∂var sums, in j
+        // order as before). The categorical (Hamming) dimensions keep their zero derivative.
+        int d0 = NextContinuousDimension(-1);
+        while (d0 >= 0)
         {
-            if (_isCategorical[d])
-                continue;  // Hamming distance is piecewise constant → zero derivative.
-            double dm = 0.0;
-            double dv = 0.0;
+            int d1 = NextContinuousDimension(d0);
+            if (d1 < 0)
+            {
+                (dMean[d0], dVar[d0]) = PosteriorGradientDimension(x, d0, scale, w, mp, v, clamped);
+                break;
+            }
+
+            double dm0 = 0.0, dv0 = 0.0, dm1 = 0.0, dv1 = 0.0;
+            double w0 = w[d0], w1 = w[d1], x0 = x[d0], x1 = x[d1];
             for (int j = 0; j < _nAll; j++)
             {
-                double dkj = scale * mp[j] * w[d] * 2.0 * (x[d] - _xAll[j, d]);
-                dm += dkj * _covYYInvY[j];
-                dv += dkj * v[j];
+                // scale * mp[j] is the first product of both dimensions' dkj = scale * mp[j] * w[d] * 2.0 * (x[d] - X[j, d]),
+                // evaluated left to right; computing it once gives both the same value.
+                double scaledDeriv = scale * mp[j];
+                double dk0 = scaledDeriv * w0 * 2.0 * (x0 - _xAll[j, d0]);
+                double dk1 = scaledDeriv * w1 * 2.0 * (x1 - _xAll[j, d1]);
+                double c = _covYYInvY[j];
+                double vj = v[j];
+                dm0 += dk0 * c;
+                dv0 += dk0 * vj;
+                dm1 += dk1 * c;
+                dv1 += dk1 * vj;
             }
-            dMean[d] = dm;
-            dVar[d] = clamped ? 0.0 : -2.0 * dv;
+            dMean[d0] = dm0;
+            dVar[d0] = clamped ? 0.0 : -2.0 * dv0;
+            dMean[d1] = dm1;
+            dVar[d1] = clamped ? 0.0 : -2.0 * dv1;
+            d0 = NextContinuousDimension(d1);
         }
         return (mean, variance, dMean, dVar, clamped);
+    }
+
+    /// <summary>The first continuous (non-categorical) dimension after <paramref name="after" />, or -1.</summary>
+    /// <param name="after">The dimension to search after; -1 to search from the start.</param>
+    /// <returns>The dimension's index, or -1 when every later dimension is categorical.</returns>
+    private int NextContinuousDimension(int after)
+    {
+        for (int d = after + 1; d < _nParams; d++)
+            if (!_isCategorical[d])
+                return d;
+        return -1;
+    }
+
+    /// <summary>
+    ///     One continuous dimension's posterior mean and variance derivatives, as <see cref="PosteriorWithGrad" />
+    ///     computes them for a dimension left without a partner: <c>∂mean/∂x_d = Σ_j ∂k_j/∂x_d·C⁻¹y_j</c> and
+    ///     <c>∂var/∂x_d = −2·Σ_j ∂k_j/∂x_d·V_j</c> (0 where the variance is clamped), both sums in j order.
+    /// </summary>
+    /// <param name="x">The query point.</param>
+    /// <param name="d">The continuous dimension.</param>
+    /// <param name="scale">The kernel scale.</param>
+    /// <param name="w">The inverse squared length scales.</param>
+    /// <param name="mp">The Matérn derivatives M'(S_j) at the query point.</param>
+    /// <param name="v">V = C⁻¹kᵀ.</param>
+    /// <param name="clamped">Whether the variance was clamped at 0.</param>
+    /// <returns>The two derivatives.</returns>
+    private (double DMean, double DVar) PosteriorGradientDimension(
+        double[] x, int d, double scale, double[] w, double[] mp, double[] v, bool clamped)
+    {
+        double dm = 0.0;
+        double dv = 0.0;
+        for (int j = 0; j < _nAll; j++)
+        {
+            double dkj = scale * mp[j] * w[d] * 2.0 * (x[d] - _xAll[j, d]);
+            dm += dkj * _covYYInvY[j];
+            dv += dkj * v[j];
+        }
+        return (dm, clamped ? 0.0 : -2.0 * dv);
     }
 
     /// <summary>
@@ -454,16 +900,60 @@ internal sealed class GPRegressor
         double[,] k0 = _fitScratch.K0;   // M(S)
         double[,] mp = _fitScratch.Mp;   // M'(S)
         double[,] c = _fitScratch.C;     // C = s·M(S) + ν·I
+        // S is symmetric to the bit (SquaredDistance), so M(S), M'(S) and C are: each pair's Matérn value is taken once,
+        // on j >= i, and written to both entries (2026-12-07 perf pass: half the exp and sqrt calls of every evaluation).
+        // Off the diagonal both entries hold s * value + 0.0, the same expression the full loop evaluated twice.
+        // Since the 2026-12-08 perf pass a row's pairs run a vector at a time where the hardware has vectors: the vector
+        // Matern52 gives every lane the scalar value and derivative bits, C's lanes are s * value plus ν on the diagonal
+        // lane (the first lane of the row's first vector) and 0.0 elsewhere, the scalar expression lane-wise, and each lane
+        // is written to its mirrored entry too. The pairs after a row's last whole vector take the scalar loop.
+        int lanes = System.Numerics.Vector<double>.Count;
+        bool vectorPairs = System.Numerics.Vector.IsHardwareAccelerated;
+        var scaleVector = new System.Numerics.Vector<double>(s);
+        System.Numerics.Vector<double> diagonalAddend = FirstLaneOnly(nv);
         for (int i = 0; i < _n; i++)
-            for (int j = 0; j < _n; j++)
+        {
+            int j = i;
+            if (vectorPairs)
+            {
+                for (; j <= _n - lanes; j += lanes)
+                {
+                    (System.Numerics.Vector<double> value, System.Numerics.Vector<double> deriv) =
+                        Matern52(System.Numerics.Vector.LoadUnsafe(ref sq[i, j]));
+                    System.Numerics.Vector<double> cij =
+                        scaleVector * value + (j == i ? diagonalAddend : System.Numerics.Vector<double>.Zero);
+                    System.Numerics.Vector.StoreUnsafe(value, ref k0[i, j]);
+                    System.Numerics.Vector.StoreUnsafe(deriv, ref mp[i, j]);
+                    System.Numerics.Vector.StoreUnsafe(cij, ref c[i, j]);
+                    for (int lane = 0; lane < lanes; lane++)
+                    {
+                        int jl = j + lane;
+                        if (jl == i)
+                            continue;   // the diagonal entry is its own mirror
+                        k0[jl, i] = value[lane];
+                        mp[jl, i] = deriv[lane];
+                        c[jl, i] = cij[lane];
+                    }
+                }
+            }
+            for (; j < _n; j++)
             {
                 (double value, double deriv) = Matern52(sq[i, j]);
+                double cij = s * value + (i == j ? nv : 0.0);
                 k0[i, j] = value;
                 mp[i, j] = deriv;
-                c[i, j] = s * value + (i == j ? nv : 0.0);
+                c[i, j] = cij;
+                if (j != i)
+                {
+                    k0[j, i] = value;
+                    mp[j, i] = deriv;
+                    c[j, i] = cij;
+                }
             }
+        }
 
-        double[,] l = LinAlg.Cholesky(c);
+        // The factor and C⁻¹ below land in the scratch too (2026-12-07 perf pass): both are read only within this call.
+        double[,] l = LinAlg.Cholesky(c, _fitScratch.L);
         double logdetPart = 0.0;
         for (int i = 0; i < _n; i++)
             logdetPart -= Math.Log(l[i, i]);
@@ -476,10 +966,10 @@ internal sealed class GPRegressor
         double loss = -mll - logPrior;
 
         // ---- backward: C⁻¹ = L⁻ᵀL⁻¹, α = C⁻¹y, G = ½(ααᵀ - C⁻¹) ----
-        // The identity is built once per regressor; the solve only reads it. C⁻¹ = L⁻ᵀL⁻¹ is the solve with L, then Lᵀ,
-        // of the identity, the two triangular solves this used to spell out, fused on one block (plan 15).
-        double[,] identity = _fitScratch.Identity;
-        double[,] cInv = LinAlg.CholeskySolve(l, identity, left: true);        // L⁻ᵀL⁻¹ = C⁻¹
+        // C⁻¹ = L⁻ᵀL⁻¹ is the solve with L, then Lᵀ, of the identity, the two triangular solves this used to spell out,
+        // fused on one block (plan 15). Since the 2026-12-07 perf pass CholeskyInverse runs them without an identity
+        // matrix and without the first sweep's arithmetic on L⁻¹'s structural zeros, bit for bit the same solve.
+        double[,] cInv = LinAlg.CholeskyInverse(l, _fitScratch.CInv);   // L⁻ᵀL⁻¹ = C⁻¹
         double[] alpha = LinAlg.Dot(cInv, _yTrain);
 
         // ∂MLL/∂ν = ½(α·α - tr(C⁻¹))
@@ -496,25 +986,15 @@ internal sealed class GPRegressor
         double[,] g = _fitScratch.G;
         double[] gK0 = _fitScratch.GK0;
         double[,] p = _fitScratch.P;
-        int flat = 0;
-        for (int i = 0; i < _n; i++)
-            for (int j = 0; j < _n; j++)
-            {
-                double gij = 0.5 * (alpha[i] * alpha[j] - cInv[i, j]);
-                g[i, j] = gij;
-                gK0[flat++] = gij * k0[i, j];
-                p[i, j] = gij * mp[i, j];
-            }
+        FillGradientMatrices(alpha, cInv, k0, mp, g, gK0, p);
         double dmllDScale = MathUtil.PairwiseSum(gK0);
 
         var dmllDW = new double[n];
         double[] pd = _fitScratch.Pd;
         for (int d = 0; d < n; d++)
         {
-            flat = 0;
-            for (int i = 0; i < _n; i++)
-                for (int j = 0; j < _n; j++)
-                    pd[flat++] = p[i, j] * _squaredXDiff[i, j, d];
+            // pd = P ⊙ squared_X_diff[:, :, d], row-major: elementwise products, the same bits in any lane order.
+            MultiplyPlane(p, d, pd);
             dmllDW[d] = s * MathUtil.PairwiseSum(pd);
         }
 
@@ -534,6 +1014,96 @@ internal sealed class GPRegressor
     }
 
     /// <summary>
+    ///     <c>G = ½(ααᵀ - C⁻¹)</c>, <c>G ⊙ M(S)</c> (row-major, for its pairwise sum) and <c>P = G ⊙ M'(S)</c>, element by
+    ///     element as <see cref="LossAndGrad" /> computed them inline.
+    /// </summary>
+    /// <param name="alpha">α = C⁻¹y.</param>
+    /// <param name="cInv">C⁻¹, n × n.</param>
+    /// <param name="k0">M(S), n × n.</param>
+    /// <param name="mp">M'(S), n × n.</param>
+    /// <param name="g">Receives G, n × n.</param>
+    /// <param name="gK0">Receives G ⊙ M(S) flattened row-major, n² values.</param>
+    /// <param name="p">Receives P = G ⊙ M'(S), n × n.</param>
+    /// <remarks>
+    ///     Every element is <c>gij = 0.5 * (alpha[i] * alpha[j] - cInv[i, j])</c>, then <c>gij * k0[i, j]</c> and
+    ///     <c>gij * mp[i, j]</c>: no element reads another, so the vector path (one lane per <c>j</c>, lane-wise IEEE
+    ///     operations, no fused multiply-add) writes the scalar bits (2026-12-07 perf pass); the columns after the last whole
+    ///     vector take the scalar path.
+    /// </remarks>
+    private void FillGradientMatrices(
+        double[] alpha, double[,] cInv, double[,] k0, double[,] mp, double[,] g, double[] gK0, double[,] p)
+    {
+        int lanes = System.Numerics.Vector<double>.Count;
+        for (int i = 0; i < _n; i++)
+        {
+            double alphaI = alpha[i];
+            int j = 0;
+            if (System.Numerics.Vector.IsHardwareAccelerated && _n >= lanes)
+            {
+                // Vector path: whole vectors of j; the rows of the n × n matrices are contiguous.
+                var half = new System.Numerics.Vector<double>(0.5);
+                var ai = new System.Numerics.Vector<double>(alphaI);
+                ref double alpha0 = ref alpha[0];
+                ref double cInvRow = ref cInv[i, 0];
+                ref double k0Row = ref k0[i, 0];
+                ref double mpRow = ref mp[i, 0];
+                ref double gRow = ref g[i, 0];
+                ref double pRow = ref p[i, 0];
+                ref double gK0Row = ref gK0[i * _n];
+                for (; j <= _n - lanes; j += lanes)
+                {
+                    var gij = half * (ai * System.Numerics.Vector.LoadUnsafe(ref alpha0, (nuint)j)
+                                      - System.Numerics.Vector.LoadUnsafe(ref cInvRow, (nuint)j));
+                    System.Numerics.Vector.StoreUnsafe(gij, ref gRow, (nuint)j);
+                    System.Numerics.Vector.StoreUnsafe(gij * System.Numerics.Vector.LoadUnsafe(ref k0Row, (nuint)j), ref gK0Row, (nuint)j);
+                    System.Numerics.Vector.StoreUnsafe(gij * System.Numerics.Vector.LoadUnsafe(ref mpRow, (nuint)j), ref pRow, (nuint)j);
+                }
+            }
+            // Scalar path: the columns after the last whole vector, or the whole row.
+            for (; j < _n; j++)
+            {
+                double gij = 0.5 * (alphaI * alpha[j] - cInv[i, j]);
+                g[i, j] = gij;
+                gK0[i * _n + j] = gij * k0[i, j];
+                p[i, j] = gij * mp[i, j];
+            }
+        }
+    }
+
+    /// <summary>
+    ///     <c>pd = P ⊙ squared_X_diff[:, :, d]</c>, flattened row-major: <c>pd[i * n + j] = P[i, j] * plane_d[i, j]</c>.
+    /// </summary>
+    /// <param name="p">P, n × n.</param>
+    /// <param name="d">The dimension whose distance plane multiplies P.</param>
+    /// <param name="pd">Receives the n² products.</param>
+    /// <remarks>
+    ///     Independent elementwise products in the same operand order, so the vector path (2026-12-07 perf pass) writes the
+    ///     scalar bits; the elements after the last whole vector take the scalar path.
+    /// </remarks>
+    private void MultiplyPlane(double[,] p, int d, double[] pd)
+    {
+        int nn = _n * _n;
+        int planeStart = d * nn;
+        double[] planeValues = SquaredXDiffPlanes;
+        int k = 0;
+        if (System.Numerics.Vector.IsHardwareAccelerated && nn >= System.Numerics.Vector<double>.Count)
+        {
+            // Vector path: P is one contiguous row-major block, as is the plane.
+            int lanes = System.Numerics.Vector<double>.Count;
+            ref double p0 = ref p[0, 0];
+            ref double plane = ref planeValues[planeStart];
+            ref double out0 = ref pd[0];
+            for (; k <= nn - lanes; k += lanes)
+                System.Numerics.Vector.StoreUnsafe(
+                    System.Numerics.Vector.LoadUnsafe(ref p0, (nuint)k) * System.Numerics.Vector.LoadUnsafe(ref plane, (nuint)k),
+                    ref out0, (nuint)k);
+        }
+        // Scalar path: the elements after the last whole vector, or all of them.
+        for (; k < nn; k++)
+            pd[k] = p[k / _n, k % _n] * planeValues[planeStart + k];
+    }
+
+    /// <summary>
     ///     <see cref="LossAndGrad" />'s n × n scratch, created on its first call and reused by every later one (plan 15).
     /// </summary>
     /// <remarks>
@@ -546,7 +1116,7 @@ internal sealed class GPRegressor
 
     /// <summary>
     ///     Drops <see cref="LossAndGrad" />'s n × n scratch once a fit has finished evaluating the loss, so a regressor
-    ///     kept for its posterior (or as the next fit's warm start) does not keep nine n × n arrays alive with it.
+    ///     kept for its posterior (or as the next fit's warm start) does not keep ten n × n arrays alive with it.
     /// </summary>
     /// <remarks>A later <see cref="LossAndGrad" /> call simply allocates the scratch again.</remarks>
     internal void ReleaseFitScratch() => _fitScratch = null;
@@ -566,9 +1136,6 @@ internal sealed class GPRegressor
         /// <summary>The covariance C = s·M(S) + ν·I.</summary>
         internal readonly double[,] C;
 
-        /// <summary>The identity, the right-hand side whose solve gives L⁻¹; never written after construction.</summary>
-        internal readonly double[,] Identity;
-
         /// <summary>G = ½(ααᵀ - C⁻¹).</summary>
         internal readonly double[,] G;
 
@@ -581,6 +1148,12 @@ internal sealed class GPRegressor
         /// <summary>P ⊙ D[:, :, d] for one dimension d at a time, flattened row-major for the pairwise sum.</summary>
         internal readonly double[] Pd;
 
+        /// <summary>The Cholesky factor L of C (2026-12-07 perf pass); every element is overwritten by each factorization.</summary>
+        internal readonly double[,] L;
+
+        /// <summary>C⁻¹ = L⁻ᵀL⁻¹ (2026-12-07 perf pass); every element is overwritten by each solve.</summary>
+        internal readonly double[,] CInv;
+
         /// <summary>Allocates the buffers for <paramref name="n" /> training points.</summary>
         /// <param name="n">The number of training points.</param>
         internal FitScratch(int n)
@@ -589,13 +1162,12 @@ internal sealed class GPRegressor
             K0 = new double[n, n];
             Mp = new double[n, n];
             C = new double[n, n];
-            Identity = new double[n, n];
-            for (int i = 0; i < n; i++)
-                Identity[i, i] = 1.0;
             G = new double[n, n];
             GK0 = new double[n * n];
             P = new double[n, n];
             Pd = new double[n * n];
+            L = new double[n, n];
+            CInv = new double[n, n];
         }
     }
 
@@ -814,7 +1386,11 @@ internal sealed class GPRegressor
             ReleaseFitScratch();
         }
         if (res.WarnFlag != 0)
+        {
+            // The regressor is discarded (fit_kernel_params retries from the defaults); its planes go back now.
+            ReleaseSquaredXDiffPlanes();
             throw new InvalidOperationException("Optimization failed");
+        }
 
         double[] xOpt = res.X;
         for (int d = 0; d < nParams; d++)
@@ -822,6 +1398,9 @@ internal sealed class GPRegressor
         KernelScale = Math.Exp(xOpt[nParams]);
         NoiseVar = deterministicObjective ? minimumNoise : minimumNoise + Math.Exp(xOpt[nParams + 1]);
         CacheMatrix();
+        // The fitted regressor serves posterior queries (the cross-kernel reads the rows, not the planes) and the next
+        // trial's warm start (its parameters only): the planes go back to the pool, and a later Kernel() rebuilds them.
+        ReleaseSquaredXDiffPlanes();
         return this;
     }
 

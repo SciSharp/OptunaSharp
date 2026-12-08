@@ -48,8 +48,16 @@ internal static class MoeadOffspring
     {
         var parents = SelectParents(matingPool, crossover.NParents, rng);
 
-        var numericalSearchSpace = new OrderedDict<string, BaseDistribution>();
-        var categoricalSearchSpace = new OrderedDict<string, BaseDistribution>();
+        // Each part sized for its entries, and the child for every parameter (2026-12-07 perf pass: all three grew from
+        // empty on every trial). Same entries, same order.
+        int numericalCount = 0;
+        foreach (var (_, value) in searchSpace)
+        {
+            if (value is FloatDistribution or IntDistribution)
+                numericalCount++;
+        }
+        var numericalSearchSpace = new OrderedDict<string, BaseDistribution>(numericalCount);
+        var categoricalSearchSpace = new OrderedDict<string, BaseDistribution>(searchSpace.Count - numericalCount);
         foreach (var (key, value) in searchSpace)
         {
             if (value is FloatDistribution or IntDistribution)
@@ -58,7 +66,7 @@ internal static class MoeadOffspring
                 categoricalSearchSpace[key] = value;
         }
 
-        var childParams = new OrderedDict<string, object?>();
+        var childParams = new OrderedDict<string, object?>(searchSpace.Count);
 
         // Categorical: uniform crossover between the first and last selected parent (same rule the
         // NSGA-II crossover dispatcher uses for categorical parameters).
@@ -77,20 +85,17 @@ internal static class MoeadOffspring
         if (numericalSearchSpace.Count > 0)
         {
             var transform = new SearchSpaceTransform(numericalSearchSpace);
-            var numKeys = numericalSearchSpace.Keys.ToList();
             var parentsNumerical = new double[parents.Count][];
+            // The transform reads exactly the numerical names from each parent's own params, the row this built for it
+            // (2026-12-07 perf pass, as NSGA-II's crossover since plan 14): no per-parent dictionary and no NumSharp array,
+            // the same values in the same column order (Transform is np.array(TransformValues(...))).
             for (int i = 0; i < parents.Count; i++)
-            {
-                var row = new OrderedDict<string, object?>();
-                foreach (var k in numKeys)
-                    row[k] = parents[i].Params[k];
-                parentsNumerical[i] = transform.Transform(row).ToArray<double>();
-            }
+                parentsNumerical[i] = transform.TransformValues(parents[i].Params);
 
             var childNumericalArray = crossover.Crossover(parentsNumerical, rng, study, transform.RawBounds);
-            // View the crossover child zero-copy; Untransform copies it out, so dispose here.
-            using NDArray childNd = np.array(childNumericalArray, copy: false);
-            var childNumericalParams = transform.Untransform(childNd);
+            // The crossover child read as it is: Untransform(NDArray) copies its float64 values out and untransforms
+            // them with UntransformValues, so the values go there directly, without a NumSharp array around them.
+            var childNumericalParams = transform.UntransformValues(childNumericalArray);
             foreach (var (k, v) in childNumericalParams)
                 childParams[k] = v;
         }

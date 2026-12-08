@@ -71,18 +71,42 @@ public class RandomSampler : BaseSampler
     ///     <para>Why not the array form (plan 14): it built five NumSharp arrays per suggestion (the bounds, two column
     ///     views, the draws and the untransform's float64 copy) and left them to the finalizer, which made GC pauses 47 %
     ///     of a 40-parameter random search.</para>
+    ///     <para>
+    ///         <b>No transform object (2026-12-07 perf pass).</b> A one-parameter <see cref="SearchSpaceTransform" /> was still
+    ///         built per suggestion: the search-space dictionary, the bounds matrix, the column maps, the draws array and
+    ///         the untransform's result dictionary (about 1 KB and a sixth of a 6-parameter random trial). The draw now reads
+    ///         the same pieces directly: a numerical parameter's one row from <see cref="SearchSpaceTransform.NumericalBounds" />
+    ///         (the helper the transform's own layout calls) and its value from
+    ///         <see cref="SearchSpaceTransform.UntransformNumericalParam" />; a categorical parameter's rows are [0, 1], drawn
+    ///         in choice order, and the first maximum wins, as the transform's <c>np.argmax</c>. Same draws in the same
+    ///         order, same arithmetic, so the values and the generator's state are unchanged bit for bit.
+    ///     </para>
     /// </remarks>
     public override object? SampleIndependent(
         Study study, FrozenTrial trial, string paramName, BaseDistribution paramDistribution)
     {
-        var searchSpace = new OrderedDict<string, BaseDistribution>(1) { [paramName] = paramDistribution };
-        var trans = new SearchSpaceTransform(searchSpace);
-        // RawBounds is trans.bounds here: this transform does not rescale to the unit cube.
-        double[,] bounds = trans.RawBounds;
-        var transParams = new double[bounds.GetLength(0)];
-        for (int row = 0; row < transParams.Length; row++)
-            transParams[row] = NumPyDraws.Uniform(_rng.Rng, bounds[row, 0], bounds[row, 1]);
+        if (paramDistribution is CategoricalDistribution categorical)
+        {
+            // One [0, 1] row per choice, drawn in order (Uniform(0, 1) is NumPy's 0 + (1 - 0) * U), then np.argmax: a later
+            // row replaces the best only when strictly greater, so the first maximum wins.
+            int nChoices = categorical.Choices.Count;
+            int argmax = 0;
+            double best = NumPyDraws.Uniform(_rng.Rng, 0.0, 1.0);
+            for (int i = 1; i < nChoices; i++)
+            {
+                double v = NumPyDraws.Uniform(_rng.Rng, 0.0, 1.0);
+                if (v > best)
+                {
+                    best = v;
+                    argmax = i;
+                }
+            }
+            return categorical.ToExternalRepr(argmax);
+        }
 
-        return trans.UntransformValues(transParams)[paramName];
+        // A numerical parameter is one row; the transform's defaults are log-transformed and step-widened bounds.
+        var (low, high) = SearchSpaceTransform.NumericalBounds(paramDistribution, transformLog: true, transformStep: true);
+        return SearchSpaceTransform.UntransformNumericalParam(
+            NumPyDraws.Uniform(_rng.Rng, low, high), paramDistribution, transformLog: true);
     }
 }

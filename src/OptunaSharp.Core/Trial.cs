@@ -92,6 +92,15 @@ public class Trial : BaseTrial
     // to mutate in place); false while it is still the shared storage object, which must never be mutated.
     private bool _cacheAliasIsOwnCopy;
 
+    // _cacheAlias's FrozenTrial.StorageWriteVersion when this trial read it (2026-12-07 perf pass). The in-memory storage
+    // no longer hands the record out to this trial, so it may write that very object in place; an object whose count has
+    // moved since is, in Python's copy-on-write terms, a newer record than the one this trial was created from, and a cache
+    // that holds it must not be mirrored into (Python's cache could never hold this trial's object then).
+    private int _cacheAliasWriteVersion;
+
+    // GetLatestTrial's lazy system-attribute loader, created on first use and shared by every view of this trial.
+    private Func<OrderedDict<string, object?>>? _systemAttrsLoader;
+
     /// <param name="study">Study whose history and storage are used by the operation.</param>
     /// <param name="trialId">Storage identifier of the trial; distinct from its per-study trial number.</param>
     /// <summary>Binds to an existing trial record and invokes the sampler's BeforeTrial hook.</summary>
@@ -110,8 +119,22 @@ public class Trial : BaseTrial
 
         Storage = study.Storage;
 
-        FrozenTrial stored = Storage.GetTrial(TrialId);
-        _cachedFrozenTrial = DetachedCopy(stored);
+        FrozenTrial stored;
+        if (Storage.GetType() == typeof(InMemoryStorage))
+        {
+            // Read and copied under the storage's lock, without handing the record out: the storage keeps writing it in
+            // place, so this trial's first suggestion no longer copies the whole record (2026-12-07 perf pass). The write
+            // count read with it lets MirrorIntoThreadCache tell this object from the same object written in place since.
+            // Only the exact type: a subclass may override GetTrial.
+            (stored, _cachedFrozenTrial, _cacheAliasWriteVersion) =
+                ((InMemoryStorage)Storage).ReadForNewTrialObject(TrialId, DetachedCopy);
+        }
+        else
+        {
+            stored = Storage.GetTrial(TrialId);
+            _cachedFrozenTrial = DetachedCopy(stored);
+            _cacheAliasWriteVersion = stored.StorageWriteVersion;
+        }
         _cacheAlias = stored;
         _workerSampler = study.ThreadLocal.SamplerOverride;
         var filteredStudy = PrunerHelpers.FilterStudy(Study, _cachedFrozenTrial);
@@ -119,7 +142,10 @@ public class Trial : BaseTrial
         // Sampler monitors are entered through the sampler's EnterMonitor, so a Python-bridged sampler can release the
         // GIL while it waits: an objective that holds Py.GIL() must never block on the monitor (P3-1).
         var sampler = CurrentSampler;
-        sampler.Locked(() => sampler.BeforeTrial(filteredStudy, _cachedFrozenTrial));
+        // The arguments travel as a value tuple to a static lambda (2026-12-07 perf pass): the capturing lambda allocated a
+        // closure and a delegate for every trial. Same monitor, same call.
+        sampler.Locked((sampler, filteredStudy, trial: _cachedFrozenTrial),
+            static s => s.sampler.BeforeTrial(s.filteredStudy, s.trial));
 
         // NOTE(not522): Evaluate it lazily to get as latest search as possible.
         _relativeSearchSpace = null;
@@ -145,10 +171,14 @@ public class Trial : BaseTrial
                     // Inference and sampling form one sampler call, as in Python: a concurrent trial must not
                     // change the sampler's state between the two.
                     var sampler = CurrentSampler;
-                    sampler.Locked(() =>
+                    // A static lambda over a value tuple that carries the trial itself, so both fields are still written in
+                    // this order inside the monitor (a SampleRelative that throws leaves the search space set, as before),
+                    // without a closure and a delegate per trial (2026-12-07 perf pass).
+                    sampler.Locked((self: this, sampler, study), static s =>
                     {
-                        _relativeSearchSpace = sampler.InferRelativeSearchSpace(study, _cachedFrozenTrial);
-                        _relativeParams = sampler.SampleRelative(study, _cachedFrozenTrial, _relativeSearchSpace);
+                        s.self._relativeSearchSpace = s.sampler.InferRelativeSearchSpace(s.study, s.self._cachedFrozenTrial);
+                        s.self._relativeParams = s.sampler.SampleRelative(
+                            s.study, s.self._cachedFrozenTrial, s.self._relativeSearchSpace);
                     });
                 }
                 return _relativeParams;
@@ -162,14 +192,19 @@ public class Trial : BaseTrial
     /// </summary>
     /// <param name="stored">The record returned by the storage, possibly the storage's live object.</param>
     /// <returns>A record whose dictionaries no other object references.</returns>
+    /// <remarks>
+    ///     Each copy reserves the stored dictionary's capacity, which the in-memory storage sizes like the study's latest
+    ///     trial: the parameters this trial suggests then go in without reallocating (2026-12-07 perf pass). Capacity is
+    ///     not observable; the entries and their order are the stored record's.
+    /// </remarks>
     private static FrozenTrial DetachedCopy(FrozenTrial stored)
     {
         var copy = stored.ShallowCopy();
-        copy.ParamsDict = stored.ParamsDict.ShallowClone();
-        copy.DistributionsDict = stored.DistributionsDict.ShallowClone();
-        copy.UserAttrsDict = stored.UserAttrsDict.ShallowClone();
-        copy.SystemAttrsDict = stored.SystemAttrsDict.ShallowClone();
-        copy.IntermediateValues = stored.IntermediateValues.ShallowClone();
+        copy.ParamsDict = stored.ParamsDict.ShallowClone(stored.ParamsDict.Capacity);
+        copy.DistributionsDict = stored.DistributionsDict.ShallowClone(stored.DistributionsDict.Capacity);
+        copy.UserAttrsDict = stored.UserAttrsDict.ShallowClone(stored.UserAttrsDict.Capacity);
+        copy.SystemAttrsDict = stored.SystemAttrsDict.ShallowClone(stored.SystemAttrsDict.Capacity);
+        copy.IntermediateValues = stored.IntermediateValues.ShallowClone(stored.IntermediateValues.Capacity);
         return copy;
     }
 
@@ -313,7 +348,7 @@ public class Trial : BaseTrial
             // to the objective or to a later pruning decision on this Trial instance.
             Storage.SetTrialIntermediateValue(TrialId, step, value);
             _cachedFrozenTrial.IntermediateValues[step] = value;
-            MirrorIntoThreadCache(t => t.IntermediateValues[step] = value);
+            MirrorIntoThreadCache((step, value), static (t, s) => t.IntermediateValues[s.step] = s.value);
         }
     }
 
@@ -357,7 +392,7 @@ public class Trial : BaseTrial
         {
             Storage.SetTrialUserAttr(TrialId, key, value);
             _cachedFrozenTrial.UserAttrsDict[key] = value;
-            MirrorIntoThreadCache(t => t.UserAttrsDict[key] = value);
+            MirrorIntoThreadCache((key, value), static (t, s) => t.UserAttrsDict[s.key] = s.value);
         }
     }
 
@@ -387,9 +422,9 @@ public class Trial : BaseTrial
             Storage.SetTrialUserAttrs(TrialId, attrs);
             foreach (var (key, value) in attrs)
                 _cachedFrozenTrial.UserAttrsDict[key] = value;
-            MirrorIntoThreadCache(t =>
+            MirrorIntoThreadCache(attrs, static (t, a) =>
             {
-                foreach (var (key, value) in attrs)
+                foreach (var (key, value) in a)
                     t.UserAttrsDict[key] = value;
             });
         }
@@ -412,14 +447,19 @@ public class Trial : BaseTrial
         // One suggestion is one step: two threads suggesting the same name on this trial must not both sample it.
         using (MonitorGate.Scope(_syncRoot))
         {
-            var trial = GetLatestTrial();
+            // Python builds `trial = self._get_latest_trial()` here, a shallow view of the cached trial. Only the sampler's
+            // independent call and the pruner's study filter below can see that view; every other branch reads its
+            // dictionaries, which are the cached trial's own (a shallow copy shares them), so those reads go to the cached
+            // trial and the view is built only where it is passed on (2026-12-07 perf pass: one FrozenTrial per suggestion
+            // was a quarter of a random-sampled study's allocation). Nothing else in between changes the cached trial.
+            var cached = _cachedFrozenTrial;
 
             object? paramValue;
-            if (trial.DistributionsDict.ContainsKey(name))
+            if (cached.DistributionsDict.ContainsKey(name))
             {
                 // No need to sample if already suggested.
-                Distribution.CheckDistributionCompatibility(trial.DistributionsDict[name], distribution);
-                paramValue = trial.ParamsDict[name];
+                Distribution.CheckDistributionCompatibility(cached.DistributionsDict[name], distribution);
+                paramValue = cached.ParamsDict[name];
             }
             else
             {
@@ -439,24 +479,64 @@ public class Trial : BaseTrial
                 }
                 else
                 {
-                    var study = PrunerHelpers.FilterStudy(Study, trial);
                     // Concurrent trials share this sampler and its random generator (see BaseSampler.SyncRoot),
-                    // unless each worker has its own (SamplerConcurrency.PerWorker).
+                    // unless each worker has its own (SamplerConcurrency.PerWorker). The arguments travel as a value tuple
+                    // to a static lambda: no closure or delegate per suggestion.
                     var sampler = CurrentSampler;
-                    paramValue = sampler.Locked(() => sampler.SampleIndependent(study, trial, name, distribution));
+                    Study study;
+                    FrozenTrial trial;
+                    if (sampler.GetType() == typeof(RandomSampler) && !Study.Pruner.FiltersStudy)
+                    {
+                        // RandomSampler's own SampleIndependent reads neither its study nor its trial (it draws from the
+                        // distribution alone; RandomSamplerDoesNotReadItsTrialTests pins it), and a pruner that does not
+                        // filter makes FilterStudy return Study itself without reading the trial. So the view would be
+                        // built and never read: the cached trial is passed in its place. The exact type is required, since
+                        // a subclass may override SampleIndependent and read the trial.
+                        study = Study;
+                        trial = cached;
+                    }
+                    else
+                    {
+                        trial = GetLatestTrial();
+                        study = PrunerHelpers.FilterStudy(Study, trial);
+                    }
+                    paramValue = sampler.Locked(
+                        (sampler, study, trial, name, distribution),
+                        static s => s.sampler.SampleIndependent(s.study, s.trial, s.name, s.distribution));
                 }
 
                 // `paramValue` is validated here (invalid value like NaN raises ValueError).
                 double paramValueInInternalRepr = distribution.ToInternalRepr(paramValue);
-                storage.SetTrialParam(trialId, name, paramValueInInternalRepr, distribution);
+                if (storage.GetType() == typeof(InMemoryStorage)
+                    && ((paramValue is double && distribution.GetType() == typeof(FloatDistribution))
+                        || (paramValue is long l && distribution.GetType() == typeof(IntDistribution)
+                            && (long)paramValueInInternalRepr == l)))
+                {
+                    // The storage would box the external value again, and this box already holds exactly it
+                    // (2026-12-07 perf pass: one box per suggestion was a tenth of a random-sampled study's allocation),
+                    // so the storage keeps this box, which the trial keeps too:
+                    // - a boxed double under exactly FloatDistribution: its internal value is that double (PyFloat's
+                    //   identity case) and the base ToExternalRepr, which the exact type does not override, boxes it back;
+                    // - a boxed long under exactly IntDistribution whose internal double converts back to the same long:
+                    //   IntDistribution.ToExternalRepr is that very conversion. A long the double cannot hold exactly
+                    //   (beyond 2^53) converts to another value and takes the general path, as before.
+                    // The exact storage type is required, since a subclass may override SetTrialParam and must see the
+                    // call it overrides.
+                    ((InMemoryStorage)storage).SetTrialParam(
+                        trialId, name, paramValueInInternalRepr, distribution, paramValue);
+                }
+                else
+                {
+                    storage.SetTrialParam(trialId, name, paramValueInInternalRepr, distribution);
+                }
 
                 object? externalValue = paramValue is CategoricalChoice choice ? choice.Value : paramValue;
                 _cachedFrozenTrial.DistributionsDict[name] = distribution;
                 _cachedFrozenTrial.ParamsDict[name] = externalValue;
-                MirrorIntoThreadCache(t =>
+                MirrorIntoThreadCache((name, distribution, externalValue), static (t, s) =>
                 {
-                    t.DistributionsDict[name] = distribution;
-                    t.ParamsDict[name] = externalValue;
+                    t.DistributionsDict[s.name] = s.distribution;
+                    t.ParamsDict[s.name] = s.externalValue;
                 });
             }
             return paramValue is CategoricalChoice c ? c.Value : paramValue;
@@ -545,12 +625,23 @@ public class Trial : BaseTrial
         using (MonitorGate.Scope(_syncRoot))
         {
             var latestTrial = _cachedFrozenTrial.ShallowCopy();
-            latestTrial.SetLazySystemAttrs(() => Storage.GetTrialSystemAttrs(TrialId) is OrderedDict<string, object?> d
-                ? d
-                : new OrderedDict<string, object?>(Storage.GetTrialSystemAttrs(TrialId)));
+            // One loader delegate per trial instead of one per call: it reads the storage afresh on every invocation, so
+            // sharing it across the views changes nothing a view sees (2026-12-07 perf pass).
+            latestTrial.SetLazySystemAttrs(_systemAttrsLoader ??= LoadSystemAttrs);
             return latestTrial;
         }
     }
+
+    /// <summary>
+    ///     The system attributes of this trial as the storage holds them now: the storage's own dictionary when it is an
+    ///     <see cref="OrderedDict{TKey, TValue}" />, otherwise a copy in one; the lazy loader of <see cref="GetLatestTrial" />'s views.
+    /// </summary>
+    /// <returns>The trial's current system attributes.</returns>
+    /// <exception cref="NumSharp.KeyError">The trial was removed from storage.</exception>
+    private OrderedDict<string, object?> LoadSystemAttrs()
+        => Storage.GetTrialSystemAttrs(TrialId) is OrderedDict<string, object?> d
+            ? d
+            : new OrderedDict<string, object?>(Storage.GetTrialSystemAttrs(TrialId));
 
     /// <summary>Return parameters to be optimized.</summary>
     public override IReadOnlyDictionary<string, object?> Params
@@ -639,7 +730,7 @@ public class Trial : BaseTrial
 
             Storage.SetTrialSystemAttr(TrialId, constraintKey, value);
             _cachedFrozenTrial.SystemAttrsDict[constraintKey] = value;
-            MirrorIntoThreadCache(t => t.SystemAttrsDict[constraintKey] = value);
+            MirrorIntoThreadCache((constraintKey, value), static (t, s) => t.SystemAttrsDict[s.constraintKey] = s.value);
         }
     }
 
@@ -664,17 +755,28 @@ public class Trial : BaseTrial
     ///     slot of this trial's number is examined, since <c>GetAllTrials</c> lists trials in number order; a storage
     ///     that hands out copies never matches, which keeps its behavior as it was.</para>
     /// </remarks>
+    /// <typeparam name="TState">The write's arguments, usually a value tuple, so the call sites pass static lambdas.</typeparam>
+    /// <param name="state">The write's arguments, handed to <paramref name="apply" />.</param>
     /// <param name="apply">The write just applied to <see cref="_cachedFrozenTrial" />, re-applied to the private copy.</param>
-    private void MirrorIntoThreadCache(Action<FrozenTrial> apply)
+    /// <remarks>
+    ///     The state-passing form (2026-12-07 perf pass): every suggestion used to allocate a closure and a delegate here
+    ///     even though the cache almost never holds this trial; static lambdas over a value tuple allocate nothing.
+    /// </remarks>
+    private void MirrorIntoThreadCache<TState>(TState state, Action<FrozenTrial, TState> apply)
     {
         var cache = Study.ThreadLocal.CachedAllTrials;
         int number = _cachedFrozenTrial.Number;
         if (cache is null || number < 0 || number >= cache.Count || !ReferenceEquals(cache[number], _cacheAlias))
             return;
+        // The storage's own object, written in place since this trial read it: a newer record (see _cacheAliasWriteVersion).
+        // A cache that took it before any such write (the object was handed out to it, so it was copied before the write
+        // instead) still matches, as before. The trial's own private copy is never compared.
+        if (!_cacheAliasIsOwnCopy && _cacheAlias.StorageWriteVersion != _cacheAliasWriteVersion)
+            return;
 
         if (_cacheAliasIsOwnCopy)
         {
-            apply(_cacheAlias);
+            apply(_cacheAlias, state);
             return;
         }
 

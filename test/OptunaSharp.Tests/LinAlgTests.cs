@@ -86,6 +86,258 @@ public class LinAlgTests
             }
     }
 
+    /// <summary>
+    ///     The column-block sweep (2026-12-07 perf pass: eight vectors of columns, then single vectors, then scalar columns,
+    ///     each block held in registers through every row) gives every right-hand side exactly the scalar substitution
+    ///     sequence, bit for bit: <c>s = b[i]</c>, <c>s -= op(a)[i, j] * x[j]</c> for the solved unknowns in ascending
+    ///     order, <c>x[i] = s / op(a)[i, i]</c>. Every block width from 1 to 70 right-hand sides (whole eight-vector
+    ///     blocks, single vectors and scalar tails on any vector width), both triangles, left and right solves (the right
+    ///     solve sweeps the transposed system), and several orders.
+    /// </summary>
+    [TestMethod]
+    public void SolveTriangular_EveryBlockWidth_MatchesTheScalarSequence_BitForBit()
+    {
+        var rng = new Random(20261207);
+        foreach (int n in new[] { 1, 2, 5, 17, 40 })
+        {
+            foreach (bool upper in new[] { false, true })
+            {
+                var a = new double[n, n];
+                for (int i = 0; i < n; i++)
+                {
+                    for (int j = 0; j < n; j++)
+                    {
+                        bool inTriangle = upper ? j >= i : j <= i;
+                        // Off-triangle garbage must never be read; the diagonal stays away from zero.
+                        a[i, j] = inTriangle ? rng.NextDouble() * 2 - 1 : double.NaN;
+                    }
+                    a[i, i] = 1.5 + rng.NextDouble();
+                }
+
+                for (int width = 1; width <= 70; width++)
+                {
+                    // Left: a X = b, one right-hand side per column of b (n × width).
+                    var bLeft = RandomMatrix(rng, n, width);
+                    var xLeft = LinAlg.SolveTriangular(a, bLeft, upper, left: true);
+                    for (int c = 0; c < width; c++)
+                    {
+                        var column = new double[n];
+                        for (int i = 0; i < n; i++)
+                            column[i] = bLeft[i, c];
+                        var expected = ScalarSubstitution(a, column, upper, transpose: false);
+                        for (int i = 0; i < n; i++)
+                            BitConverter.DoubleToInt64Bits(xLeft[i, c]).Should().Be(
+                                BitConverter.DoubleToInt64Bits(expected[i]), $"left n={n} upper={upper} width={width} ({i},{c})");
+                    }
+
+                    // Right: X a = b, one right-hand side per row of b (width × n): aᵀ x = b[r, :].
+                    var bRight = RandomMatrix(rng, width, n);
+                    var xRight = LinAlg.SolveTriangular(a, bRight, upper, left: false);
+                    for (int r = 0; r < width; r++)
+                    {
+                        var row = new double[n];
+                        for (int j = 0; j < n; j++)
+                            row[j] = bRight[r, j];
+                        var expected = ScalarSubstitution(a, row, upper, transpose: true);
+                        for (int j = 0; j < n; j++)
+                            BitConverter.DoubleToInt64Bits(xRight[r, j]).Should().Be(
+                                BitConverter.DoubleToInt64Bits(expected[j]), $"right n={n} upper={upper} width={width} ({r},{j})");
+                    }
+                }
+            }
+        }
+    }
+
+    /// <summary>
+    ///     The single-right-hand-side solve (2026-12-07 perf pass: forward substitution runs two rows side by side) gives
+    ///     exactly the scalar substitution sequence, bit for bit, for even and odd orders, both triangles, with and without
+    ///     the transpose, NaN outside the triangle (never read) and special values in the right-hand side.
+    /// </summary>
+    [TestMethod]
+    public void SolveTriangularVector_MatchesTheScalarSequence_BitForBit()
+    {
+        var rng = new Random(20261208);
+        double[] specials = { 0.0, -0.0, 1e300, -1e-300, double.PositiveInfinity, double.NaN };
+        for (int n = 0; n <= 41; n++)
+        {
+            foreach (bool upper in new[] { false, true })
+            {
+                foreach (bool transpose in new[] { false, true })
+                {
+                    var a = new double[n, n];
+                    for (int i = 0; i < n; i++)
+                    {
+                        for (int j = 0; j < n; j++)
+                            a[i, j] = (upper ? j >= i : j <= i) ? rng.NextDouble() * 2 - 1 : double.NaN;
+                        a[i, i] = (rng.Next(2) == 0 ? -1 : 1) * (0.5 + rng.NextDouble());
+                    }
+                    var b = new double[n];
+                    for (int i = 0; i < n; i++)
+                        b[i] = rng.Next(10) == 0 ? specials[rng.Next(specials.Length)] : rng.NextDouble() * 2 - 1;
+
+                    double[] actual = LinAlg.SolveTriangular(a, b, upper, transposeA: transpose);
+                    double[] expected = ScalarSubstitution(a, b, upper, transpose);
+                    for (int i = 0; i < n; i++)
+                        BitConverter.DoubleToInt64Bits(actual[i]).Should().Be(
+                            BitConverter.DoubleToInt64Bits(expected[i]), $"n={n} upper={upper} transpose={transpose} x[{i}]");
+                }
+            }
+        }
+    }
+
+    /// <summary>
+    ///     <see cref="LinAlg.CholeskyInverse" /> (2026-12-07 perf pass: the forward sweep skips <c>L⁻¹</c>'s structural
+    ///     zeros) gives exactly <see cref="LinAlg.CholeskySolve(double[,], double[,], bool)" /> of the identity, bit for bit,
+    ///     for orders around every block boundary (eight-vector blocks, single vectors, scalar tails on any vector width),
+    ///     with NaN garbage in the factor's unread upper triangle and in the result buffer before the call.
+    /// </summary>
+    [TestMethod]
+    public void CholeskyInverse_MatchesTheIdentitySolve_BitForBit()
+    {
+        var rng = new Random(20261208);
+        foreach (int n in new[] { 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 32, 33, 36, 40, 63, 64, 65, 70, 100 })
+        {
+            // A random symmetric positive-definite matrix: M Mᵀ + n I, factored by the production Cholesky.
+            var m = RandomMatrix(rng, n, n);
+            var spd = new double[n, n];
+            for (int i = 0; i < n; i++)
+                for (int j = 0; j < n; j++)
+                {
+                    double sum = 0.0;
+                    for (int k = 0; k < n; k++)
+                        sum += m[i, k] * m[j, k];
+                    spd[i, j] = sum + (i == j ? n : 0.0);
+                }
+            var l = LinAlg.Cholesky(spd);
+            // The upper triangle is never read by either solve; garbage there would show if it were.
+            for (int i = 0; i < n; i++)
+                for (int j = i + 1; j < n; j++)
+                    l[i, j] = double.NaN;
+
+            AssertSameAsIdentitySolve(l, $"n={n}");
+        }
+    }
+
+    /// <summary>
+    ///     A factor that does not keep the structural zeros exactly +0.0 (NaN, zero or negative on the diagonal, a
+    ///     non-finite entry below it) takes the full sweep, so the result is still the identity solve's, bit for bit, NaN
+    ///     payloads included; a +∞ diagonal keeps the zeros (+0.0 / +∞ = +0.0) and takes the skipping sweep.
+    /// </summary>
+    [TestMethod]
+    public void CholeskyInverse_FactorsOutsideTheSkipCondition_MatchTheIdentitySolve_BitForBit()
+    {
+        var rng = new Random(7);
+        foreach (int n in new[] { 3, 9, 40 })
+        {
+            foreach (string defect in new[] { "nan-diagonal", "zero-diagonal", "negative-diagonal", "inf-below", "nan-below", "inf-diagonal" })
+            {
+                var l = new double[n, n];
+                for (int i = 0; i < n; i++)
+                {
+                    for (int j = 0; j < i; j++)
+                        l[i, j] = rng.NextDouble() * 2 - 1;
+                    l[i, i] = 1.5 + rng.NextDouble();
+                }
+                int at = n / 2;
+                switch (defect)
+                {
+                    case "nan-diagonal": l[at, at] = double.NaN; break;
+                    case "zero-diagonal": l[at, at] = 0.0; break;
+                    case "negative-diagonal": l[at, at] = -2.0; break;
+                    case "inf-below": l[at, 0] = double.PositiveInfinity; break;
+                    case "nan-below": l[n - 1, at] = double.NaN; break;
+                    case "inf-diagonal": l[at, at] = double.PositiveInfinity; break;
+                }
+                AssertSameAsIdentitySolve(l, $"n={n} {defect}");
+            }
+        }
+    }
+
+    /// <summary><see cref="LinAlg.CholeskyInverse" /> refuses a non-square factor and a result of the wrong shape.</summary>
+    [TestMethod]
+    public void CholeskyInverse_WrongShapes_Throw()
+    {
+        ((Action)(() => LinAlg.CholeskyInverse(new double[3, 4], new double[3, 3]))).Should().Throw<ArgumentException>();
+        ((Action)(() => LinAlg.CholeskyInverse(new double[3, 3], new double[3, 4]))).Should().Throw<ArgumentException>();
+        ((Action)(() => LinAlg.CholeskyInverse(new double[3, 3], new double[2, 2]))).Should().Throw<ArgumentException>();
+    }
+
+    /// <summary>
+    ///     Asserts that <see cref="LinAlg.CholeskyInverse" /> of <paramref name="l" /> equals the identity solve bit for
+    ///     bit, writing every element of a NaN-filled result buffer.
+    /// </summary>
+    /// <param name="l">The lower-triangular factor.</param>
+    /// <param name="because">The case, for the failure message.</param>
+    private static void AssertSameAsIdentitySolve(double[,] l, string because)
+    {
+        int n = l.GetLength(0);
+        var identity = new double[n, n];
+        for (int i = 0; i < n; i++)
+            identity[i, i] = 1.0;
+        var expected = LinAlg.CholeskySolve(l, identity, left: true);
+        var actual = new double[n, n];
+        for (int i = 0; i < n; i++)
+            for (int j = 0; j < n; j++)
+                actual[i, j] = double.NaN;
+        LinAlg.CholeskyInverse(l, actual).Should().BeSameAs(actual);
+        for (int i = 0; i < n; i++)
+            for (int j = 0; j < n; j++)
+                BitConverter.DoubleToInt64Bits(actual[i, j]).Should().Be(
+                    BitConverter.DoubleToInt64Bits(expected[i, j]), $"{because} ({i},{j})");
+    }
+
+    /// <summary>A rows × cols matrix of uniform values in [-1, 1).</summary>
+    /// <param name="rng">The generator.</param>
+    /// <param name="rows">The row count.</param>
+    /// <param name="cols">The column count.</param>
+    /// <returns>The matrix.</returns>
+    private static double[,] RandomMatrix(Random rng, int rows, int cols)
+    {
+        var m = new double[rows, cols];
+        for (int i = 0; i < rows; i++)
+            for (int j = 0; j < cols; j++)
+                m[i, j] = rng.NextDouble() * 2 - 1;
+        return m;
+    }
+
+    /// <summary>
+    ///     The reference substitution for one right-hand side, written out: forward when <c>op(a)</c> is lower
+    ///     triangular, back substitution otherwise, with the solved unknowns subtracted in ascending order.
+    /// </summary>
+    /// <param name="a">The triangular matrix in its stored orientation.</param>
+    /// <param name="b">The right-hand side.</param>
+    /// <param name="upper">Whether <paramref name="a" /> is upper triangular as stored.</param>
+    /// <param name="transpose">Whether to solve with <paramref name="a" />'s transpose.</param>
+    /// <returns>The solution.</returns>
+    private static double[] ScalarSubstitution(double[,] a, double[] b, bool upper, bool transpose)
+    {
+        int n = b.Length;
+        var x = new double[n];
+        bool effectiveUpper = upper ^ transpose;
+        double Op(int i, int j) => transpose ? a[j, i] : a[i, j];
+        if (!effectiveUpper)
+        {
+            for (int i = 0; i < n; i++)
+            {
+                double s = b[i];
+                for (int j = 0; j < i; j++)
+                    s -= Op(i, j) * x[j];
+                x[i] = s / Op(i, i);
+            }
+        }
+        else
+        {
+            for (int i = n - 1; i >= 0; i--)
+            {
+                double s = b[i];
+                for (int j = i + 1; j < n; j++)
+                    s -= Op(i, j) * x[j];
+                x[i] = s / Op(i, i);
+            }
+        }
+        return x;
+    }
+
     // ---- Eigh ---------------------------------------------------------------------------------
 
     [TestMethod]

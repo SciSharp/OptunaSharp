@@ -110,6 +110,16 @@ internal static class TpeTrialSplit
         }
 
         var (belowComplete, aboveComplete) = SplitCompleteTrials(complete, study, nBelow);
+        if (pruned.Count == 0 && infeasible.Count == 0 && running.Count == 0)
+        {
+            // Only complete trials (the common case: every TPE ask of an unconstrained, unpruned study). The pruned and
+            // infeasible splits of empty lists are two empty lists each, so the concatenations below would copy
+            // belowComplete and aboveComplete element for element: they are the same lists, already the caller's own
+            // (2026-12-07 perf pass; each empty split also built its LINQ pipeline). SortByNumber orders them as before.
+            SortByNumber(belowComplete);
+            SortByNumber(aboveComplete);
+            return (belowComplete, aboveComplete);
+        }
         nBelow = Math.Max(0, nBelow - belowComplete.Count);
         var (belowPruned, abovePruned) = SplitPrunedTrials(pruned, study, nBelow);
         nBelow = Math.Max(0, nBelow - belowPruned.Count);
@@ -159,6 +169,9 @@ internal static class TpeTrialSplit
         // and the two sides built at their final sizes instead of three intermediate lists per ask.
         int n = trials.Count;
         bool descending = study.Directions[0] != StudyDirection.Minimize;
+        if (nBelow is >= 0 and <= SelectionMaxBelow)
+            return SelectBestInPositionOrder(trials, nBelow, descending);
+
         var keyed = new ValueThenPosition[n];
         for (int i = 0; i < n; i++)
             keyed[i] = new ValueThenPosition(trials[i].Value!.Value, i, descending);
@@ -168,6 +181,94 @@ internal static class TpeTrialSplit
         var above = new List<FrozenTrial>(n - nBelow);
         for (int r = 0; r < n; r++)
             (r < nBelow ? below : above).Add(trials[keyed[r].Position]);
+        return (below, above);
+    }
+
+    /// <summary>
+    ///     The largest preferred group <see cref="SelectBestInPositionOrder" /> handles: its working set lives on the stack
+    ///     (16 bytes per entry plus 4 per position), and the default gammas cap the group at 25.
+    /// </summary>
+    private const int SelectionMaxBelow = 64;
+
+    /// <summary>
+    ///     The single-objective split without sorting the history (2026-12-07 perf pass): the <paramref name="nBelow" />
+    ///     best trials by (value, position) are selected in one pass, and both sides are returned in input order.
+    /// </summary>
+    /// <param name="trials">The complete trials, each with a value.</param>
+    /// <param name="nBelow">The size of the preferred group, from 0 to <see cref="SelectionMaxBelow" />, at most <c>trials.Count</c>.</param>
+    /// <param name="descending">Whether larger values are better (a maximized objective).</param>
+    /// <returns>The preferred and the remaining trials, each in the order of <paramref name="trials" />.</returns>
+    /// <exception cref="InvalidOperationException">A trial has no value (read for every trial, in order, as the sorting path does).</exception>
+    /// <remarks>
+    ///     <para>
+    ///         <b>The same split.</b> <see cref="ValueThenPosition" /> is a total order (positions are distinct), so the
+    ///         preferred group is one set, whichever algorithm finds it: the first <paramref name="nBelow" /> entries of
+    ///         the sorted keys, or the <paramref name="nBelow" /> smallest keys kept here. The sorting path returned the
+    ///         sides in value order, this one in input order; <see cref="SplitTrials" />, the only caller, sorts both sides
+    ///         by trial number before returning them, and trial numbers are unique, so the returned lists are identical.
+    ///     </para>
+    ///     <para>
+    ///         <b>Cost.</b> A TPE ask split its whole history by a full sort (n log n comparisons) and then sorted the
+    ///         larger side back by number (another n log n). Here each trial costs one comparison with the current
+    ///         worst kept key, plus a shift of at most <paramref name="nBelow" /> entries for the few that enter; the
+    ///         sampler's history is read in trial-number order, so both sides come out ascending and the sort by number
+    ///         finds nothing to do.
+    ///     </para>
+    /// </remarks>
+    private static (List<FrozenTrial> Below, List<FrozenTrial> Above) SelectBestInPositionOrder(
+        IReadOnlyList<FrozenTrial> trials, int nBelow, bool descending)
+    {
+        int n = trials.Count;
+        // The best keys so far, ascending: best[count - 1] is the worst kept one, the one a newcomer must beat.
+        Span<ValueThenPosition> best = stackalloc ValueThenPosition[nBelow];
+        int count = 0;
+        for (int i = 0; i < n; i++)
+        {
+            // Every value is read, in order, as the sorting path reads them: a trial without one throws at the same trial.
+            var key = new ValueThenPosition(trials[i].Value!.Value, i, descending);
+            int at;
+            if (count < nBelow)
+            {
+                at = count++;
+            }
+            else if (nBelow > 0 && key.CompareTo(best[nBelow - 1]) < 0)
+            {
+                at = nBelow - 1;   // the worst kept key leaves; the newcomer moves up from its slot
+            }
+            else
+            {
+                continue;
+            }
+            // Insertion step: shift every kept key that sorts after the newcomer one slot down.
+            while (at > 0 && key.CompareTo(best[at - 1]) < 0)
+            {
+                best[at] = best[at - 1];
+                at--;
+            }
+            best[at] = key;
+        }
+
+        // The selected positions in input order, then one pass splitting the history: members below, the rest above.
+        Span<int> positions = stackalloc int[nBelow];
+        for (int r = 0; r < nBelow; r++)
+            positions[r] = best[r].Position;
+        positions.Sort();
+
+        var below = new List<FrozenTrial>(nBelow);
+        var above = new List<FrozenTrial>(n - nBelow);
+        int next = 0;
+        for (int i = 0; i < n; i++)
+        {
+            if (next < nBelow && positions[next] == i)
+            {
+                below.Add(trials[i]);
+                next++;
+            }
+            else
+            {
+                above.Add(trials[i]);
+            }
+        }
         return (below, above);
     }
 
@@ -345,12 +446,22 @@ internal static class TpeTrialSplit
         System.Diagnostics.Debug.Assert(0 < nBelow && nBelow < trials.Count);
 
         var directions = study.Directions;
-        // lvals = np.array([trial.values]) * [(-1 if MAXIMIZE else 1) per objective].
-        var lvals = trials
-            .Select(trial => trial.Values!
-                .Select((v, i) => (directions[i] == StudyDirection.Maximize ? -1.0 : 1.0) * v)
-                .ToArray())
-            .ToArray();
+        // lvals = np.array([trial.values]) * [(-1 if MAXIMIZE else 1) per objective]: the same product per value as the
+        // LINQ projection this replaces (2026-12-08 perf pass: its iterators and enumerators were allocated per trial on
+        // every MOTPE sample), with the signs read once.
+        int nObjectives = directions.Count;
+        var signs = new double[nObjectives];
+        for (int i = 0; i < nObjectives; i++)
+            signs[i] = directions[i] == StudyDirection.Maximize ? -1.0 : 1.0;
+        var lvals = new double[trials.Count][];
+        for (int t = 0; t < lvals.Length; t++)
+        {
+            var values = trials[t].Values!;
+            var row = new double[values.Count];
+            for (int i = 0; i < row.Length; i++)
+                row[i] = signs[i] * values[i];
+            lvals[t] = row;
+        }
 
         var nondominationRanks = MultiObjective.FastNonDominationRank(lvals, nBelow: nBelow);
 
@@ -455,7 +566,11 @@ internal sealed class TpeSplitCache
     private OptunaSharp.Storages.BaseStorage? _storage;
     private int _studyId;
     private int _nBelow;
+    // The key: the records of the cached split, in order, in the first _trialCount slots. The array is kept and refilled
+    // across misses (2026-12-07 perf pass): a multivariate TPE ask misses on every new trial, and a new history-sized
+    // copy per ask was the sampler's largest per-ask reference array. Slots past the count hold no record.
     private FrozenTrial[] _trials = Array.Empty<FrozenTrial>();
+    private int _trialCount;
     private List<FrozenTrial> _below = new();
     private List<FrozenTrial> _above = new();
 
@@ -523,17 +638,31 @@ internal sealed class TpeSplitCache
         {
             var (below, above) = TpeTrialSplit.SplitTrials(study, trials, nBelow);
             // Stored only after the split succeeded, so a throwing split leaves the previous entry consistent.
-            var key = new FrozenTrial[trials.Count];
-            for (int i = 0; i < key.Length; i++)
-                key[i] = trials[i];
+            StoreKey(trials);
             _storage = study.Storage;
             _studyId = study.StudyId;
             _nBelow = nBelow;
-            _trials = key;
             _below = below;
             _above = above;
             Computed++;
         }
+    }
+
+    /// <summary>
+    ///     Makes <paramref name="trials" /> the key: copies them into the kept array, growing it (to at least double) only
+    ///     when it is too small, and clears the slots a shorter key no longer uses so they hold no record alive.
+    /// </summary>
+    /// <param name="trials">The records just split, in order.</param>
+    private void StoreKey(IReadOnlyList<FrozenTrial> trials)
+    {
+        int count = trials.Count;
+        if (_trials.Length < count)
+            _trials = new FrozenTrial[Math.Max(count, 2 * _trials.Length)];
+        else if (count < _trialCount)
+            Array.Clear(_trials, count, _trialCount - count);
+        for (int i = 0; i < count; i++)
+            _trials[i] = trials[i];
+        _trialCount = count;
     }
 
     /// <summary>Whether the cached split was computed from exactly these records of this study with this size.</summary>
@@ -544,9 +673,9 @@ internal sealed class TpeSplitCache
     private bool Matches(Study study, IReadOnlyList<FrozenTrial> trials, int nBelow)
     {
         if (_storage is null || !ReferenceEquals(_storage, study.Storage) || _studyId != study.StudyId
-            || _nBelow != nBelow || _trials.Length != trials.Count)
+            || _nBelow != nBelow || _trialCount != trials.Count)
             return false;
-        for (int i = 0; i < _trials.Length; i++)
+        for (int i = 0; i < _trialCount; i++)
         {
             if (!ReferenceEquals(_trials[i], trials[i]))
                 return false;
