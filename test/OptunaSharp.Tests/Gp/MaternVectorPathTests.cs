@@ -11,7 +11,9 @@ namespace OptunaSharp.Tests.Gp;
 ///     GP studies would change. These tests compare the two forms bit for bit on random distances across the whole range
 ///     the kernel sees, on the special values (both zeros, the smallest subnormal, infinity, NaN), and with every lane
 ///     position holding each special value, for both copies of the regressor (the Optuna-parity stack and the model-based
-///     samplers' fork).
+///     samplers' fork). A NaN result must be NaN in both forms, whatever its sign and payload: when two NaN operands meet
+///     in a product the processor returns one of them, and the JIT may order the operands differently in the two forms
+///     (.NET 8 did, 2026-12-08), which IEEE 754 allows and no result depends on.
 /// </summary>
 [TestClass]
 public class MaternVectorPathTests
@@ -31,7 +33,10 @@ public class MaternVectorPathTests
         }
     }
 
-    /// <summary>Each special value in each lane position, beside ordinary distances: the scalar bits, NaN included.</summary>
+    /// <summary>
+    ///     Each special value in each lane position, beside ordinary distances: the scalar bits, or NaN where the scalar
+    ///     function gives NaN.
+    /// </summary>
     [TestMethod]
     public void SpecialValues_InEveryLane_MatchTheScalarFunction_BitForBit()
     {
@@ -54,7 +59,7 @@ public class MaternVectorPathTests
 
     /// <summary>
     ///     Compares one vector of distances through the vector and scalar forms of both regressor copies, value and
-    ///     derivative, by their IEEE bits.
+    ///     derivative, by their IEEE bits; a NaN only by being NaN (see the class summary).
     /// </summary>
     /// <param name="distances">One distance per lane; exactly <see cref="Vector{T}.Count" /> values.</param>
     private static void AssertLanesMatch(double[] distances)
@@ -67,10 +72,25 @@ public class MaternVectorPathTests
         {
             (double scalarValue, double scalarDeriv) = GPRegressor.Matern52(distances[lane]);
             string because = $"t = {distances[lane]:R} (bits {BitConverter.DoubleToInt64Bits(distances[lane]):X16}), lane {lane}";
-            BitConverter.DoubleToInt64Bits(value[lane]).Should().Be(BitConverter.DoubleToInt64Bits(scalarValue), because);
-            BitConverter.DoubleToInt64Bits(deriv[lane]).Should().Be(BitConverter.DoubleToInt64Bits(scalarDeriv), because);
-            BitConverter.DoubleToInt64Bits(forkValue[lane]).Should().Be(BitConverter.DoubleToInt64Bits(scalarValue), because);
-            BitConverter.DoubleToInt64Bits(forkDeriv[lane]).Should().Be(BitConverter.DoubleToInt64Bits(scalarDeriv), because);
+            AssertSameBits(value[lane], scalarValue, because);
+            AssertSameBits(deriv[lane], scalarDeriv, because);
+            AssertSameBits(forkValue[lane], scalarValue, because);
+            AssertSameBits(forkDeriv[lane], scalarDeriv, because);
         }
+    }
+
+    /// <summary>Asserts that a lane holds the scalar result's IEEE bits, or any NaN where the scalar result is NaN.</summary>
+    /// <param name="lane">The vector form's result for one lane.</param>
+    /// <param name="scalar">The scalar function's result for that lane's distance.</param>
+    /// <param name="because">The distance and lane, for the failure message.</param>
+    private static void AssertSameBits(double lane, double scalar, string because)
+    {
+        if (double.IsNaN(scalar))
+        {
+            // Which NaN a product of two NaNs returns depends on the operand order the JIT chose (class summary).
+            double.IsNaN(lane).Should().BeTrue(because);
+            return;
+        }
+        BitConverter.DoubleToInt64Bits(lane).Should().Be(BitConverter.DoubleToInt64Bits(scalar), because);
     }
 }

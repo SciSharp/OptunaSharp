@@ -213,7 +213,7 @@ internal sealed class GPRegressor
 
     /// <summary>
     ///     <see cref="Matern52(double)" /> for every lane of <paramref name="t" />: each lane's value and derivative have
-    ///     the bits the scalar function gives that lane's distance.
+    ///     the bits the scalar function gives that lane's distance (a NaN distance gives NaN in both forms, see the remarks).
     /// </summary>
     /// <param name="t">Nonnegative squared kernel distances, one per lane.</param>
     /// <returns>The Matern-5/2 kernel value and derivative of every lane.</returns>
@@ -230,6 +230,15 @@ internal sealed class GPRegressor
     ///     <para>
     ///         Only <c>e^{-u}</c> stays per lane (<see cref="ExpOfNegatedLanes" />), from the same <see cref="Math.Exp" />
     ///         the scalar function calls: a vector exponential rounds differently, so it would change the bits.
+    ///     </para>
+    ///     <para>
+    ///         <b>NaN.</b> A NaN distance gives a NaN value and derivative in both forms, but which NaN (its sign and
+    ///         payload) is not part of the contract: in <c>e^{-u}·(…)</c> two NaN operands meet (the exponential's, whose
+    ///         sign <c>-u</c> flipped, and the polynomial's), the processor returns one of them, and the JIT may order a
+    ///         multiplication's operands differently in the two forms (observed with .NET 8 on x64, 2026-12-08: the scalar
+    ///         function returned the distance's NaN, the vector form the exponential's; .NET 10 picked the same one in
+    ///         both). IEEE 754 leaves that choice open, and no result can depend on it: a NaN distance makes the whole fit
+    ///         NaN.
     ///     </para>
     ///     <para>
     ///         Callers use it only when <see cref="System.Numerics.Vector.IsHardwareAccelerated" /> holds; the scalar
