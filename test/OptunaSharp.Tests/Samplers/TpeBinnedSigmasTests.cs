@@ -161,6 +161,33 @@ public class TpeBinnedSigmasTests
     }
 
     /// <summary>
+    ///     Since the 2026-12-08 perf pass whole vectors of centers are tested against the domain together, and the
+    ///     elements after the last whole vector one by one: a center outside the domain, or NaN, must refuse wherever it
+    ///     sits, in a vector or in the scalar tail, and a refusal must leave the caller's buffer untouched.
+    /// </summary>
+    [TestMethod]
+    public void BinnedWidths_FallBack_WhereverTheRefusedCenterSits()
+    {
+        // 17 centers: whole vectors of every width up to 16, then a scalar tail; the bad center visits every position.
+        const int n = 17;
+        foreach (double bad in new[] { double.NaN, -0.01, 1.01, double.NegativeInfinity, double.PositiveInfinity })
+        {
+            for (int position = 0; position < n; position++)
+            {
+                var mus = new double[n];
+                for (int i = 0; i < n; i++)
+                    mus[i] = (i + 0.5) / n;
+                mus[position] = bad;
+                var sigmas = new double[n];
+                Array.Fill(sigmas, 42.0);
+                bool written = ParzenEstimator.BinnedRawSigmas(mus, 0.0, 1.0, 1.0 / 19.0, 19, false, sigmas);
+                written.Should().BeFalse($"center {position} is {bad:R}");
+                sigmas.Should().AllSatisfy(s => s.Should().Be(42.0), "a refusal writes nothing");
+            }
+        }
+    }
+
+    /// <summary>
     ///     End to end through <see cref="ParzenEstimator.ComputeSigmas" />: the widths for a 975-center history (the size
     ///     of a 1,000-trial run's "above" group) equal the sort-based computation, with and without the magic clip (without
     ///     it the binned path is never used).
