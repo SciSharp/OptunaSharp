@@ -246,7 +246,10 @@ internal sealed class SearchSpaceTransform
             nBounds += d is CategoricalDistribution c ? c.Choices.Count : 1;
 
         var bounds = new double[nBounds, 2];
-        var columnToEncodedColumns = new List<long[]>();
+        // One column group per distribution, so the list is sized for them all (2026-12-08 perf pass): samplers build a
+        // transform per trial (the NSGA crossovers one per child), and growing the list from empty reallocated its array
+        // several times for a few dozen parameters. The groups and their order are unchanged.
+        var columnToEncodedColumns = new List<long[]>(searchSpace.Count);
         var encodedColumnToColumn = new long[nBounds];
 
         int boundIdx = 0;
