@@ -424,21 +424,6 @@ public class MoeaDSampler : BaseSampler
     // ---- steady-state population reconstruction --------------------------------------------------
 
     /// <summary>
-    ///     Advance the in-memory per-subproblem population to cover every completed offspring, then return
-    ///     it (index i ↔ subproblem i). The initial population is the first N completed trials without a
-    ///     subproblem stamp; each offspring (a completed trial carrying <see cref="AttrKeySubproblem" />) is
-    ///     folded once, in trial-number order: it updates the ideal point and replaces up to
-    ///     <see cref="_nReplacements" /> neighbors whose scalarized fitness it improves.
-    /// </summary>
-    /// <param name="decomposition">The study's decomposition (weights built), advanced in place; caller holds the state lock.</param>
-    /// <param name="study">Study supplying trial history, objective directions, and storage.</param>
-    /// <param name="completed">Completed trial snapshots available for harvesting.</param>
-    /// <param name="signs">One multiplier per objective: +1 for minimization and -1 for maximization.</param>
-    /// <returns>The incumbent trial population reconstructed from persisted replacement history.</returns>
-    /// <exception cref="System.FormatException">A stored subproblem stamp cannot be parsed as an integer.</exception>
-    /// <exception cref="System.InvalidCastException">A stored subproblem stamp does not support integer conversion.</exception>
-    /// <exception cref="System.OverflowException">A stored subproblem stamp exceeds Int32.</exception>
-    /// <summary>
     ///     The mating pool of a subproblem's neighborhood: <c>neighbors.Select(j =&gt; population[j]).ToList()</c> as a loop
     ///     (2026-12-07 perf pass: the lambda captured the population, which made SampleRelative allocate a closure on
     ///     every ask). The same members in the same order.
@@ -454,6 +439,21 @@ public class MoeaDSampler : BaseSampler
         return pool;
     }
 
+    /// <summary>
+    ///     Advance the in-memory per-subproblem population to cover every completed offspring, then return
+    ///     it (index i ↔ subproblem i). The initial population is the first N completed trials without a
+    ///     subproblem stamp; each offspring (a completed trial carrying <see cref="AttrKeySubproblem" />) is
+    ///     folded once, in trial-number order: it updates the ideal point and replaces up to
+    ///     <see cref="_nReplacements" /> neighbors whose scalarized fitness it improves.
+    /// </summary>
+    /// <param name="decomposition">The study's decomposition (weights built), advanced in place; caller holds the state lock.</param>
+    /// <param name="study">Study supplying trial history, objective directions, and storage.</param>
+    /// <param name="completed">Completed trial snapshots available for harvesting.</param>
+    /// <param name="signs">One multiplier per objective: +1 for minimization and -1 for maximization.</param>
+    /// <returns>The incumbent trial population reconstructed from persisted replacement history.</returns>
+    /// <exception cref="System.FormatException">A stored subproblem stamp cannot be parsed as an integer.</exception>
+    /// <exception cref="System.InvalidCastException">A stored subproblem stamp does not support integer conversion.</exception>
+    /// <exception cref="System.OverflowException">A stored subproblem stamp exceeds Int32.</exception>
     private List<FrozenTrial> ReconstructPopulation(
         StudyDecomposition decomposition, Study study, List<FrozenTrial> completed, double[] signs)
     {
