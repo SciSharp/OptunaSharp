@@ -177,6 +177,73 @@ public class Run3SamplerRobustnessBugTests
     }
 
     /// <summary>
+    ///     QA-96: a configuration that a sampler accepts must not fail later inside a trial. LM-CMA, VkD-CMA and
+    ///     OpenAI-ES take arguments their algorithms cannot run with and then end the study mid-run with a NaN
+    ///     parameter (<c>ValueError: `nan` is invalid value.</c>) or a raw <c>IndexOutOfRangeException</c>; the
+    ///     constructor should reject (or the sampler clamp) them, as SNES, DE, PSO, TuRBO, MOEA/D and RVEA do for their
+    ///     own invalid arguments.
+    /// </summary>
+    /// <param name="config">Which sampler and argument to build; see the switch for the exact constructor call.</param>
+    /// <remarks>
+    ///     Measured on <c>9c55c23</c>, minimizing <c>a² + b²</c> over <c>[-1, 1]²</c>, 40 trials, seed 0:
+    ///     <c>VkdCmaSampler(kInit: 2)</c> (k equal to the dimension) gives a NaN parameter at trial 7 with or without
+    ///     <c>kAdapt</c>; <c>kInit: 3</c> throws <c>IndexOutOfRangeException</c> in <c>VkdCma.KAdaptation</c> at trial
+    ///     7; <c>kInit: -1</c> throws <c>ArgumentOutOfRangeException</c> from a <c>List</c> capacity at trial 1.
+    ///     <c>LmCmaSampler(nVectors: 1)</c> throws <c>IndexOutOfRangeException</c> in <c>LmCma.UpdateSet</c> at trial
+    ///     13, <c>nVectors: 0</c> at trial 7, and <c>nVectors: -1</c> an <c>OverflowException</c> at trial 1.
+    ///     <c>LmCmaSampler(popsize: 1)</c> and <c>VkdCmaSampler(popsize: 1)</c> give a NaN parameter at trial 2 (Optuna's
+    ///     own <c>CmaEsSampler(popsize=1)</c> fails its first CMA-ES trial with cmaes' assertion message instead, which
+    ///     the port reproduces). <c>OpenAiEsSampler(sigma: 0)</c> gives a NaN parameter at trial 9, while
+    ///     <c>SnesSampler</c> and <c>XnesSampler</c> reject a zero sigma in their constructors. The dimension of the
+    ///     search space is only known at the first relative sample, so for <c>kInit</c> a clamp to the dimension minus
+    ///     one (or a clear error there) is the realistic fix.
+    /// </remarks>
+    [TestMethod]
+    [OpenBugs]
+    [DataRow("vkd_kinit_eq_dim")]
+    [DataRow("vkd_kinit_gt_dim")]
+    [DataRow("vkd_kinit_negative")]
+    [DataRow("lm_nvectors_1")]
+    [DataRow("lm_nvectors_0")]
+    [DataRow("lm_popsize_1")]
+    [DataRow("vkd_popsize_1")]
+    [DataRow("openaies_sigma_0")]
+    public void AcceptedConfiguration_NeverFailsInsideATrial(string config)
+    {
+        BaseSampler sampler;
+        try
+        {
+            sampler = config switch
+            {
+                "vkd_kinit_eq_dim" => new VkdCmaSampler(seed: 0, kInit: 2),
+                "vkd_kinit_gt_dim" => new VkdCmaSampler(seed: 0, kInit: 3),
+                "vkd_kinit_negative" => new VkdCmaSampler(seed: 0, kInit: -1),
+                "lm_nvectors_1" => new LmCmaSampler(seed: 0, nVectors: 1),
+                "lm_nvectors_0" => new LmCmaSampler(seed: 0, nVectors: 0),
+                "lm_popsize_1" => new LmCmaSampler(seed: 0, popsize: 1),
+                "vkd_popsize_1" => new VkdCmaSampler(seed: 0, popsize: 1),
+                "openaies_sigma_0" => new OpenAiEsSampler(seed: 0, sigma: 0),
+                _ => throw new ArgumentOutOfRangeException(nameof(config), config, "unknown configuration"),
+            };
+        }
+        catch (Exception e) when (e is ArgumentException or NumSharp.ValueError)
+        {
+            // Rejecting the argument up front is one of the two acceptable outcomes: the test then passes.
+            return;
+        }
+
+        var study = Optuna.CreateStudy(sampler: sampler);
+        Exception? error = RunCatching(study, t =>
+        {
+            double a = t.SuggestFloat("a", -1, 1);
+            double b = t.SuggestFloat("b", -1, 1);
+            return new[] { a * a + b * b };
+        }, nTrials: 40);
+
+        error.Should().BeNull($"{config} was accepted by the constructor, so its study must run, but trial {study.Trials.Count - 1} threw {error}");
+    }
+
+    /// <summary>
     ///     QA-93: MOEA/D must survive an enqueued trial whose parameters lie outside the distributions. Optuna keeps such a
     ///     value (it warns <c>Fixed parameter x with value 50.0 is out of range ...</c>) and the trial completes; once it
     ///     is in MOEA/D's initial population, later children come out NaN and the study ends with
