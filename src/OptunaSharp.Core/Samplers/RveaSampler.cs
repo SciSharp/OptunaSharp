@@ -75,6 +75,10 @@ public class RveaSampler : BaseGASampler
     private readonly double[,]? _referencePoints;
     private readonly int? _dividingParameter;
 
+    // The crossover's parent count: the fewest survivors SelectParent may hand the child generation, which draws that many
+    // distinct parents per child. A custom childGenerationStrategy still gets at least this many (2 for the default SBX).
+    private readonly int _parentsPerMating;
+
     private readonly Func<Study, OrderedDict<string, BaseDistribution>, List<FrozenTrial>, OrderedDict<string, object?>>
         _childGenerationStrategy;
     private readonly Action<Study, FrozenTrial, TrialState, IReadOnlyList<double>?> _afterTrialStrategy;
@@ -156,6 +160,7 @@ public class RveaSampler : BaseGASampler
                 $"Using {crossover}," +
                 $" the population size should be greater than or equal to {crossover.NParents}." +
                 $" The specified `population_size` is {populationSize}.");
+        _parentsPerMating = crossover.NParents;
 
         _randomSampler = new RandomSampler(seed);
         _rng = new LazyRandomState(seed);
@@ -207,7 +212,9 @@ public class RveaSampler : BaseGASampler
             study, () => new RveaApdSurvival(referenceVectors, _alpha, _adaptFreq, _nMaxGenerations));
         var combined = GetPopulation(study, generation - 1);
         combined.AddRange(GetParentPopulation(study, generation - 1));
-        return survival.Select(study, combined, generation);
+        // At least as many parents as one mating draws: the NSGA-II parent selection picks them without replacement, and a
+        // survival that occupied a single niche (a flat objective) left it short and crashing (QA-92).
+        return survival.Select(study, combined, generation, minSurvivors: _parentsPerMating);
     }
 
     /// <inheritdoc />

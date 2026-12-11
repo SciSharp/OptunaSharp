@@ -27,6 +27,8 @@ internal static class SamplerFactory
     /// <param name="kwargsJson">An optional JSON object containing sampler constructor arguments.</param>
     /// <returns>The constructed built-in sampler instance.</returns>
     /// <exception cref="NumSharp.AttributeError">No concrete built-in sampler has the requested name.</exception>
+    /// <exception cref="NumSharp.TypeError">A keyword names no parameter of any of the sampler's constructors: Python's
+    ///     <c>&lt;Name&gt;.__init__() got an unexpected keyword argument '&lt;key&gt;'</c>.</exception>
     /// <exception cref="NumSharp.ValueError">The keyword JSON is not an object or no constructor can bind all supplied arguments.</exception>
     /// <exception cref="System.Reflection.TargetInvocationException">The selected sampler constructor throws; its cause is preserved as the inner exception.</exception>
     internal static BaseSampler Create(string name, string? kwargsJson)
@@ -60,10 +62,27 @@ internal static class SamplerFactory
     /// <param name="name">The unqualified built-in sampler class name.</param>
     /// <param name="kwargs">Decoded constructor arguments, using Python snake_case or CLR parameter names.</param>
     /// <returns>The sampler instance returned by the matching constructor.</returns>
-    /// <exception cref="NumSharp.ValueError">No public constructor can bind all supplied arguments.</exception>
+    /// <exception cref="NumSharp.TypeError">A keyword names no parameter of any public constructor; the first such keyword,
+    ///     in the order given, is named, in Python's words.</exception>
+    /// <exception cref="NumSharp.ValueError">Every keyword is known, but no public constructor can bind all supplied
+    ///     arguments (a value of the wrong type, or a required parameter missing).</exception>
     /// <exception cref="System.Reflection.TargetInvocationException">The selected sampler constructor throws.</exception>
     private static object Construct(Type type, string name, Dictionary<string, object?> kwargs)
     {
+        // Python binds keyword arguments before the constructor body runs, so an unknown keyword fails first, with a
+        // TypeError that names it. The port reported only that no constructor bound, listing every key, so a misspelled
+        // keyword (n_startup_trial) did not say which one to fix (QA-95 of docs/qa/QA_RUN_2026-12-11.md). A key is unknown
+        // when no public constructor has a parameter of that name, compared as the binding below compares them. Keys are
+        // checked in the order given (the JSON object's order, kept by ParseKwargs), so the first unknown one is named, as
+        // Python names the first.
+        var knownNames = new HashSet<string>(
+            type.GetConstructors().SelectMany(c => c.GetParameters()).Select(p => Normalize(p.Name!)));
+        foreach (string key in kwargs.Keys)
+        {
+            if (!knownNames.Contains(Normalize(key)))
+                throw new NumSharp.TypeError($"{name}.__init__() got an unexpected keyword argument '{key}'");
+        }
+
         // Try constructors widest-first; take the first that binds every parameter AND consumes every
         // provided kwarg (so an unknown kwarg is an error, like Python's `unexpected keyword argument`).
         foreach (var ctor in type.GetConstructors().OrderByDescending(c => c.GetParameters().Length))

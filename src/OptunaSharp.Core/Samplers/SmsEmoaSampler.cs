@@ -308,7 +308,15 @@ public class SmsEmoaSampler : BaseSampler
     /// <summary>ideal/nadir over the pre-merge parent population (pymoo estimates them here, adding 1e-32 to nadir).</summary>
     /// <param name="parents">Selected parent individuals in crossover order.</param>
     /// <param name="signs">One multiplier per objective: +1 for minimization and -1 for maximization.</param>
-    /// <returns>Coordinate-wise minimum and maximum objective vectors.</returns>
+    /// <returns>Coordinate-wise minimum and maximum of the finite objective values; an objective with no finite value
+    ///     keeps <c>+inf</c>/<c>−inf</c>, which the survival's normalization treats as an empty range.</returns>
+    /// <remarks>
+    ///     Infinite values are left out of both bounds. Optuna stores <c>±inf</c> as a COMPLETE value, and one such
+    ///     survivor made the normalization box infinite: every normalized coordinate became <c>inf/inf</c> = NaN and
+    ///     the hypervolume rejected the population, ending the study (QA-90 of <c>docs/qa/QA_RUN_2026-12-11.md</c>).
+    ///     <see cref="SmsEmoaSurvival" /> places the infinite values itself. With only finite values the bounds are the
+    ///     same as before, so ordinary runs are unchanged.
+    /// </remarks>
     private static (double[] Ideal, double[] Nadir) IdealNadir(List<FrozenTrial> parents, double[] signs)
     {
         int m = signs.Length;
@@ -324,6 +332,8 @@ public class SmsEmoaSampler : BaseSampler
             var loss = Loss(t, signs);
             for (int j = 0; j < m; j++)
             {
+                // Only finite values bound the box (see the remarks).
+                if (!double.IsFinite(loss[j])) continue;
                 if (loss[j] < ideal[j]) ideal[j] = loss[j];
                 if (loss[j] > nadir[j]) nadir[j] = loss[j];
             }

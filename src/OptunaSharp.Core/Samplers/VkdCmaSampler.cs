@@ -90,10 +90,20 @@ public sealed class VkdCmaSampler : BaseSampler
     /// <param name="warnIndependentSampling">Emit a warning when a parameter is sampled independently.</param>
     /// <param name="seed">Random seed for VkD-CMA.</param>
     /// <param name="considerPrunedTrials">If <c>true</c>, PRUNED trials are considered for sampling (experimental).</param>
-    /// <param name="popsize">Population size λ (default <c>4 + ⌊3 ln n⌋</c>).</param>
-    /// <param name="kInit">Initial rank k of the low-rank covariance term (default 0 — starts diagonal and grows).</param>
+    /// <param name="popsize">Population size λ (default <c>4 + ⌊3 ln n⌋</c>). At least 2: the recombination keeps
+    ///     μ = ⌊λ/2⌋ parents, and μ = 0 leaves no weights to recombine.</param>
+    /// <param name="kInit">Initial rank k of the low-rank covariance term (default 0 — starts diagonal and grows). Not
+    ///     negative. The largest usable rank is one less than the search space's dimension, which is known only at the
+    ///     first relative sample: a larger value is lowered to it there, with a warning.</param>
     /// <param name="kAdapt">Whether the rank k adapts online (PPSN-2016 model selection); default <c>true</c>.</param>
     /// <summary>Configures covariance adaptation with a diagonal-plus-low-rank model of the numerical search space.</summary>
+    /// <exception cref="ArgumentException"><paramref name="popsize" /> is given and below 2, or <paramref name="kInit" />
+    ///     is negative.</exception>
+    /// <remarks>
+    ///     Both values are checked here rather than when the optimizer is built: the optimizer is built at the first
+    ///     relative sample, inside a trial, so a value accepted here used to fail a later trial instead (QA-96 of
+    ///     <c>docs/qa/QA_RUN_2026-12-11.md</c>).
+    /// </remarks>
     public VkdCmaSampler(
         int nStartupTrials = 1,
         BaseSampler? independentSampler = null,
@@ -104,6 +114,10 @@ public sealed class VkdCmaSampler : BaseSampler
         int? kInit = null,
         bool kAdapt = true)
     {
+        if (popsize is < 2)
+            throw new ArgumentException($"popsize must be at least 2, got {popsize}.", nameof(popsize));
+        if (kInit is < 0)
+            throw new ArgumentException($"kInit must not be negative, got {kInit}.", nameof(kInit));
         _independentSampler = independentSampler ?? new RandomSampler(seed);
         _nStartupTrials = nStartupTrials;
         _warnIndependentSampling = warnIndependentSampling;
@@ -360,6 +374,10 @@ public sealed class VkdCmaSampler : BaseSampler
     /// <param name="lower">Lower bound of each transformed numerical coordinate.</param>
     /// <param name="upper">Upper bound of each transformed numerical coordinate.</param>
     /// <returns>The initialized proposal optimizer.</returns>
+    /// <remarks>
+    ///     A requested initial rank at or above the dimension is lowered to <c>dimension − 1</c> here, with a warning: the
+    ///     constructor could not check it, because the dimension is known only now.
+    /// </remarks>
     private VkdCma InitOptimizer(double[] lower, double[] upper)
     {
         int nDim = lower.Length;
@@ -370,8 +388,22 @@ public sealed class VkdCmaSampler : BaseSampler
         for (int i = 0; i < nDim; i++) sigma0 = Math.Min(sigma0, (upper[i] - lower[i]) / 6);
         sigma0 = Math.Max(sigma0, Eps);
 
+        // The low-rank term holds at most nDim − 1 vectors (k < N, the bound VkD-CMA's own k-adaptation keeps). A larger
+        // requested rank used to fail inside a trial: k = N made the low-rank update singular and every candidate NaN, and
+        // k > N indexed past the rank arrays (QA-96 of docs/qa/QA_RUN_2026-12-11.md). Lowering it keeps the user's intent
+        // ("start with as much rank as possible") within what the model can represent. The clamped value is what the
+        // optimizer stores, so a restored optimizer never sees the oversized one.
+        int? kInit = _kInit;
+        if (kInit is { } requested && requested > nDim - 1)
+        {
+            Logger.Warning(
+                $"`VkdCmaSampler`'s kInit={requested} is not below the search space's dimension {nDim}; " +
+                $"using {nDim - 1}, the largest rank the low-rank term can hold.");
+            kInit = nDim - 1;
+        }
+
         int seed = (int)_cmaRng.Rng.randint(1, 2147483646);
-        return new VkdCma(mean, sigma0, seed: seed, populationSize: _popsize, kInit: _kInit, kAdapt: _kAdapt);
+        return new VkdCma(mean, sigma0, seed: seed, populationSize: _popsize, kInit: kInit, kAdapt: _kAdapt);
     }
 
     /// <inheritdoc />

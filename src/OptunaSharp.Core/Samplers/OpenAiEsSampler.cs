@@ -4,6 +4,7 @@
 // package), so — like DifferentialEvolutionSampler / LmCmaSampler — this is a native implementation
 // validated by convergence, on NumSharp's NumPy-exact MT19937 (never System.Random).
 
+using System;
 using OptunaSharp.Internal;
 using OptunaSharp.Logging;
 using OptunaSharp.Samplers.EvolutionStrategy;
@@ -75,6 +76,15 @@ public sealed class OpenAiEsSampler : EvolutionStrategySampler
     /// <param name="beta2">Adam second-moment decay coefficient (default 0.999).</param>
     /// <param name="adamEpsilon">Adam numerical-stability term (default 1e-8).</param>
     /// <summary>Configures OpenAI-ES proposals and its independent startup and unsupported-parameter fallback.</summary>
+    /// <exception cref="ArgumentException"><paramref name="sigma" /> is not strictly positive and finite;
+    ///     <paramref name="popsize" /> is given and below 2; or <paramref name="mirrored" /> is set and the given
+    ///     <paramref name="popsize" /> is odd.</exception>
+    /// <remarks>
+    ///     These are checked here rather than when the optimizer is built: the optimizer is built at the first relative
+    ///     sample, inside a trial, so a value accepted here used to fail a later trial instead (QA-96 of
+    ///     <c>docs/qa/QA_RUN_2026-12-11.md</c>: σ = 0 turned the gradient estimate into 0/0 and every later candidate into
+    ///     NaN). The default population is always valid: it is rounded up to even when mirrored.
+    /// </remarks>
     public OpenAiEsSampler(
         int nStartupTrials = 1,
         BaseSampler? independentSampler = null,
@@ -94,6 +104,16 @@ public sealed class OpenAiEsSampler : EvolutionStrategySampler
         double adamEpsilon = 1e-8)
         : base(nStartupTrials, independentSampler, warnIndependentSampling, seed)
     {
+        // !(sigma > 0) also rejects NaN, which `sigma <= 0` lets through; an infinite σ puts every candidate on the box
+        // edge and the perturbations at ±inf, so it is rejected with it.
+        if (!(sigma > 0) || double.IsPositiveInfinity(sigma))
+            throw new ArgumentException($"sigma must be strictly positive and finite, got {sigma}.", nameof(sigma));
+        // The same population checks OpenEsOptimizer makes, made before the first trial (see the remarks).
+        if (popsize is < 2)
+            throw new ArgumentException($"Population size must be at least 2, got {popsize}.", nameof(popsize));
+        if (mirrored && popsize is { } p && p % 2 != 0)
+            throw new ArgumentException(
+                $"Mirrored (antithetic) sampling requires an even population size, got {p}.", nameof(popsize));
         _sigma = sigma;
         _learningRate = learningRate;
         _popsize = popsize;

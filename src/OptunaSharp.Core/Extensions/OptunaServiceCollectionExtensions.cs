@@ -24,15 +24,17 @@ namespace OptunaSharp.Extensions;
 ///     <see cref="ServiceLifetime.Transient" />: every study the factory builds gets its own instance, as
 ///     every Python <c>create_study()</c> call builds its own default sampler. Storages are shared
 ///     infrastructure and default to <see cref="ServiceLifetime.Singleton" />. An instance registration is
-///     always a singleton, shared by every study.
+///     always a singleton, shared by every study, so a sampler registered as an instance serves one study only
+///     (see <see cref="AddOptunaSampler(IServiceCollection, BaseSampler)" />).
 ///     </para>
 /// </summary>
 /// <example>
 ///     <code>
-///     services.AddOptunaSampler(new TPESampler(seed: 0));
+///     services.AddOptunaSampler(_ => new TPESampler(seed: 0));   // a fresh sampler for every study
 ///     services.AddOptunaStorage("sqlite:///study.db");
 ///     services.AddOptunaStudyFactory(o => o.DefaultDirection = StudyDirection.Maximize);
-///     // elsewhere:  var study = provider.GetRequiredService&lt;IOptunaStudyFactory&gt;().CreateStudy("run-42");
+///     // elsewhere:  var factory = provider.GetRequiredService&lt;IOptunaStudyFactory&gt;();
+///     //             var study = factory.CreateStudy("run-42");   // later runs: CreateStudy("run-43"), ...
 ///     </code>
 /// </example>
 public static class OptunaServiceCollectionExtensions
@@ -40,16 +42,27 @@ public static class OptunaServiceCollectionExtensions
     // -------------------------------------------------------------------------------- sampler
 
     /// <summary>
-    ///     Register a pre-built sampler as the application's <see cref="BaseSampler" /> singleton.
-    ///     <b>Footgun:</b> every study the factory builds then shares this one instance, and most samplers
-    ///     keep per-study state (the GA samplers' generation trackers, an RNG stream, TPE's search-space
-    ///     cache) and are not thread-safe. Prefer the factory overload, whose default lifetime is transient,
-    ///     unless exactly one study uses the container at a time.
+    ///     Register a pre-built sampler as the application's <see cref="BaseSampler" /> singleton: only for a
+    ///     container that builds <b>one</b> study. <b>Footgun:</b> every study the factory builds shares this one
+    ///     instance, and a sampler object serves one study, as in Optuna. Once it has sampled for one study, a
+    ///     second study in the same storage fails its first relative sample with
+    ///     <c>ValueError: `IntersectionSearchSpace` cannot handle multiple studies.</c>, even when the studies run
+    ///     one after another; this holds for every sampler whose relative search space is an intersection over
+    ///     the study's trials (<see cref="TPESampler" />, which is multivariate by default for one objective,
+    ///     <see cref="CmaEsSampler" />, <see cref="GPSampler" />, the genetic samplers, ...). Other per-study state
+    ///     (an RNG stream, generation trackers) is shared too. For more than one study, use the factory overload,
+    ///     whose default lifetime is transient.
     /// </summary>
     /// <param name="services">The service collection to add to.</param>
     /// <param name="sampler">The sampler instance shared by every study built from this container.</param>
     /// <returns>The same <paramref name="services" />, for chaining.</returns>
     /// <exception cref="ArgumentNullException"><paramref name="services" /> or <paramref name="sampler" /> is <c>null</c>.</exception>
+    /// <remarks>
+    ///     This summary used to allow sharing "unless exactly one study uses the container at a time", and the class
+    ///     example registered an instance and then built studies by name; sequential studies fail the same way as
+    ///     concurrent ones (QA-97 of <c>docs/qa/QA_RUN_2026-12-11.md</c>, confirmed against Optuna 5.0.0, where one
+    ///     <c>TPESampler</c> or <c>CmaEsSampler</c> passed to two <c>create_study</c> calls fails identically).
+    /// </remarks>
     public static IServiceCollection AddOptunaSampler(this IServiceCollection services, BaseSampler sampler)
     {
         ArgumentNullException.ThrowIfNull(services);
@@ -66,8 +79,9 @@ public static class OptunaServiceCollectionExtensions
     /// <param name="factory">Builds the sampler from the resolved <see cref="IServiceProvider" />.</param>
     /// <param name="lifetime">
     ///     The registration lifetime; defaults to <see cref="ServiceLifetime.Transient" />, so the study
-    ///     factory hands every study a fresh sampler. <see cref="ServiceLifetime.Singleton" /> shares one
-    ///     sampler, and its per-study state, across all studies.
+    ///     factory hands every study a fresh sampler. <see cref="ServiceLifetime.Singleton" /> (and a
+    ///     <see cref="ServiceLifetime.Scoped" /> one resolved twice from one scope) shares one sampler, and its
+    ///     per-study state, across all studies, with the one-study limit the instance overload documents.
     /// </param>
     /// <returns>The same <paramref name="services" />, for chaining.</returns>
     /// <exception cref="ArgumentNullException"><paramref name="services" /> or <paramref name="factory" /> is <c>null</c>.</exception>

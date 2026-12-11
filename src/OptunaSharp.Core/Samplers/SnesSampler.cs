@@ -54,7 +54,10 @@ public sealed class SnesSampler : EvolutionStrategySampler
     /// <param name="etaSigma">Scale learning rate η_σ; <c>null</c> uses the Table 1 default <c>(3 + ln d)/(5√d)</c>.</param>
     /// <param name="popsize">Population size λ per generation; <c>null</c> uses the Table 1 default <c>4 + ⌊3 ln d⌋</c>.</param>
     /// <summary>Configures SNES proposals and its independent startup and unsupported-parameter fallback.</summary>
-    /// <exception cref="System.ArgumentException">The initial scale σ is not strictly positive.</exception>
+    /// <exception cref="System.ArgumentException">The initial scale σ is not strictly positive, or
+    ///     <paramref name="popsize" /> is given and below 2 (checked here because the optimizer is built at the first
+    ///     relative sample, inside a trial, where the same check used to fail a later trial; QA-96 of
+    ///     <c>docs/qa/QA_RUN_2026-12-11.md</c>).</exception>
     public SnesSampler(
         int nStartupTrials = 1,
         BaseSampler? independentSampler = null,
@@ -67,6 +70,9 @@ public sealed class SnesSampler : EvolutionStrategySampler
         : base(nStartupTrials, independentSampler, warnIndependentSampling, seed)
     {
         if (sigma <= 0) throw new ArgumentException("sigma must be strictly positive.", nameof(sigma));
+        // SnesOptimizer's own population check, made before the first trial (see the exception note).
+        if (popsize is < 2)
+            throw new ArgumentException($"Population size must be at least 2, got {popsize}.", nameof(popsize));
         _sigma = sigma;
         _etaMu = etaMu;
         _etaSigma = etaSigma;

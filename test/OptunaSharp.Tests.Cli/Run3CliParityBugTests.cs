@@ -9,8 +9,8 @@ using OptunaSharp.Storages;
 namespace OptunaSharp.Tests.Cli;
 
 /// <summary>
-///     Open parity bug in the <c>optunasharp</c> CLI found by the 2026-12-11 QA run (<c>docs/qa/QA_RUN_2026-12-11.md</c>,
-///     QA-95). The test fails today and passes once fixed, at which point its <c>OpenBugs</c> category should be removed.
+///     Parity bug in the <c>optunasharp</c> CLI found by the 2026-12-11 QA run (<c>docs/qa/QA_RUN_2026-12-11.md</c>,
+///     QA-95), fixed the same day; the test now guards the fix.
 /// </summary>
 [TestClass]
 public class Run3CliParityBugTests
@@ -50,11 +50,16 @@ public class Run3CliParityBugTests
     ///     <c>populationsize</c>) is the usual way to hit it, and Python's message is the one that tells the user what to
     ///     fix. QA-64 (structured kwargs) fixed the binding of JSON objects and arrays, not this error path. The second
     ///     QA run (2026-11-10, direction E17) saw that Python-specific crash texts get the port's own <c>ValueError</c>
-    ///     texts and chose not to list them; this one is filed because the port's text drops the offending key, and the
-    ///     owner may still close it as a dialect difference.
+    ///     texts and chose not to list them; this one is filed because the port's text drops the offending key.
+    ///     <para>
+    ///         <b>Fixed 2026-12-11:</b> <c>SamplerFactory.Construct</c> first checks every keyword against the parameter
+    ///         names of all public constructors (compared as the binding compares them, so <c>n_startup_trials</c> and
+    ///         <c>nStartupTrials</c> are both known) and throws <c>NumSharp.TypeError</c> with Python's text for the first
+    ///         unknown one, in the order given. Known keywords that still cannot bind (a value of the wrong type, a missing
+    ///         required parameter) keep the port's <c>ValueError</c>.
+    ///     </para>
     /// </remarks>
     [TestMethod]
-    [TestCategory("OpenBugs")]
     public void Ask_UnknownSamplerKeyword_RaisesTypeErrorNamingItLikeOptuna()
     {
         string path = Path.Combine(Path.GetTempPath(), $"optunasharp-cli-qa95-{Guid.NewGuid():N}.db");

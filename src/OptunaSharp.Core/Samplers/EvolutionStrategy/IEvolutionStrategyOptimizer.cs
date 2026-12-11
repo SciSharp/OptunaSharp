@@ -48,7 +48,10 @@ internal interface IEvolutionStrategyOptimizer
     ///     step, advancing <see cref="Generation" />. Candidates are the <b>actually-evaluated</b> decision
     ///     vectors (transformed back into <c>[0, 1]^d</c>), each paired with its <b>minimization-oriented</b>
     ///     objective value (the caller negates for a maximizing study). Order need not follow the ask index —
-    ///     each optimizer recovers the per-candidate noise from the vector itself.
+    ///     each optimizer recovers the per-candidate noise from the vector itself. A sampler that sets
+    ///     <c>EvolutionStrategySampler.TellsAskedCandidates</c> (xNES) instead passes each of its own members as
+    ///     <see cref="Ask" /> returned it, before clamping and grid snapping, so the recovered noise is the drawn noise;
+    ///     the value is still the evaluated point's.
     /// </summary>
     /// <param name="solutions">Exactly <see cref="PopulationSize" /> (decision vector, value) pairs for one generation.</param>
     void Tell(IReadOnlyList<(double[] X, double Value)> solutions);

@@ -24,6 +24,7 @@ using System.Collections.Generic;
 using System.Linq;
 using NumSharp;
 using OptunaSharp.Internal;
+using OptunaSharp.Logging;
 
 namespace OptunaSharp.Samplers.EvolutionStrategy;
 
@@ -44,6 +45,9 @@ namespace OptunaSharp.Samplers.EvolutionStrategy;
 internal sealed class XnesOptimizer : IEvolutionStrategyOptimizer
 {
     private const double SigmaEps = 1e-300;   // keeps σ strictly positive
+
+    // The xNES sampler's logger (same name as XnesSampler's): Tell warns there when it drops a generation's update.
+    private static readonly Logger Logger = OptunaLogging.GetLogger("optuna.samplers.xnes");
 
     private readonly int _nDim;
     private readonly int _popsize;
@@ -123,13 +127,28 @@ internal sealed class XnesOptimizer : IEvolutionStrategyOptimizer
 
     /// <inheritdoc />
     /// <exception cref="System.ArgumentException">The number of solutions differs from the population size.</exception>
-    /// <exception cref="NumSharp.LinAlgError">The transform σB is singular, so the per-candidate noise cannot be recovered.</exception>
+    /// <remarks>
+    ///     <para>
+    ///         The update is all or nothing. When the per-candidate solve fails (<c>σB</c> singular), the matrix
+    ///         exponential fails, or the new mean, step size or transform holds a NaN or infinity, the generation is still
+    ///         consumed (<see cref="Generation" /> advances, so the next generation draws fresh noise) but the
+    ///         distribution stays as it was, and a warning names the generation. Before, such a step was committed or
+    ///         thrown, and either way the study ended at the next ask with a NaN parameter or <c>LinAlgError</c> (QA-91 of
+    ///         <c>docs/qa/QA_RUN_2026-12-11.md</c>).
+    ///     </para>
+    ///     <para>
+    ///         The sampler now tells its own members as asked (<c>EvolutionStrategySampler.TellsAskedCandidates</c>), so
+    ///         the reconstructed noise is the drawn noise and a dropped step should be rare; the guard is the backstop for
+    ///         what the sampler still tells as evaluated (enqueued points, trials stored by older versions). A step that
+    ///         is finite is committed exactly as before, bit for bit.
+    ///     </para>
+    /// </remarks>
     public void Tell(IReadOnlyList<(double[] X, double Value)> solutions)
     {
         if (solutions.Count != _popsize)
             throw new ArgumentException($"Must tell exactly {_popsize} solutions for one generation.", nameof(solutions));
 
-        // Reconstruct each standardized noise s = (σB)⁻¹(x − µ) from the actually-evaluated candidate. One
+        // Reconstruct each standardized noise s = (σB)⁻¹(x − µ) from the told candidate. One
         // shared coefficient matrix σB is solved per candidate (small d/λ, so a per-solution solve is fine).
         var scaledB = new double[_nDim, _nDim];
         for (int r = 0; r < _nDim; r++)
@@ -137,11 +156,20 @@ internal sealed class XnesOptimizer : IEvolutionStrategyOptimizer
                 scaledB[r, c] = _sigma * _b[r, c];
 
         var s = new double[_popsize][];
-        for (int i = 0; i < _popsize; i++)
+        try
         {
-            var rhs = new double[_nDim];
-            for (int j = 0; j < _nDim; j++) rhs[j] = solutions[i].X[j] - _mean[j];
-            s[i] = LinAlg.Solve(scaledB, rhs);
+            for (int i = 0; i < _popsize; i++)
+            {
+                var rhs = new double[_nDim];
+                for (int j = 0; j < _nDim; j++) rhs[j] = solutions[i].X[j] - _mean[j];
+                s[i] = LinAlg.Solve(scaledB, rhs);
+            }
+        }
+        catch (LinAlgError e)
+        {
+            // σB is singular: no noise can be recovered, so there is no step to take (see the remarks).
+            DropUpdate($"the transform σB is singular ({e.Message})");
+            return;
         }
 
         // Rank ascending by objective (best = lowest); NaN sinks to the worst rank. Utilities aligned by rank.
@@ -181,14 +209,18 @@ internal sealed class XnesOptimizer : IEvolutionStrategyOptimizer
             for (int b = 0; b < _nDim; b++)
                 gradB[a, b] = gradM[a, b] - (a == b ? gradSigma : 0.0);
 
-        // µ ← µ + η_µ·σ·(B·∇δ).
+        // The new state is built in locals and committed only when all of it is finite (see the remarks). Each value is
+        // computed with the same operations, in the same order, as the in-place update this replaces.
+
+        // µ ← µ + η_µ·σ·(B·∇δ), with the σ and B of this generation.
         double[] bDelta = LinAlg.Dot(_b, gradDelta);
+        var newMean = new double[_nDim];
         for (int j = 0; j < _nDim; j++)
-            _mean[j] += _etaMu * _sigma * bDelta[j];
+            newMean[j] = _mean[j] + _etaMu * _sigma * bDelta[j];
 
         // σ ← σ·exp(η_σ/2·∇σ).
-        _sigma *= Math.Exp(0.5 * _etaSigma * gradSigma);
-        if (_sigma < SigmaEps) _sigma = SigmaEps;
+        double newSigma = _sigma * Math.Exp(0.5 * _etaSigma * gradSigma);
+        if (newSigma < SigmaEps) newSigma = SigmaEps;
 
         // B ← B·exp(η_B/2·∇B): scale the symmetric direction, matrix-exponentiate it, and right-multiply B.
         var scaledGradB = new double[_nDim, _nDim];
@@ -196,10 +228,66 @@ internal sealed class XnesOptimizer : IEvolutionStrategyOptimizer
         for (int a = 0; a < _nDim; a++)
             for (int b = 0; b < _nDim; b++)
                 scaledGradB[a, b] = bScale * gradB[a, b];
-        double[,] expB = ExpmSymmetric(scaledGradB);
-        _b = LinAlg.Dot(_b, expB);
+        double[,] newB;
+        try
+        {
+            newB = LinAlg.Dot(_b, ExpmSymmetric(scaledGradB));
+        }
+        catch (LinAlgError e)
+        {
+            // eigh did not converge (a non-finite gradient reaches it as NaN entries): no transform step exists.
+            DropUpdate($"the matrix exponential of the transform step failed ({e.Message})");
+            return;
+        }
 
+        if (!double.IsFinite(newSigma) || !AllFinite(newMean) || !AllFinite(newB))
+        {
+            DropUpdate("the updated mean, step size or transform is not finite");
+            return;
+        }
+
+        _mean = newMean;
+        _sigma = newSigma;
+        _b = newB;
         _generation++;
+    }
+
+    /// <summary>
+    ///     Consumes the current generation without changing the distribution, and logs why: the fallback of
+    ///     <see cref="Tell" /> when a step cannot be computed or is not finite.
+    /// </summary>
+    /// <param name="reason">What went wrong, for the warning.</param>
+    /// <remarks>
+    ///     The generation still advances: the next generation's noise comes from the next <c>(seed, generation)</c> stream,
+    ///     so the same failing population is not asked again, and the sampler's generation bookkeeping (which counts
+    ///     members by generation) stays consistent.
+    /// </remarks>
+    private void DropUpdate(string reason)
+    {
+        Logger.Warning(
+            $"`XnesSampler` dropped the update of generation {_generation}: {reason}. " +
+            "The search distribution is kept as it was.");
+        _generation++;
+    }
+
+    /// <summary>Whether every element of <paramref name="values" /> is finite (neither NaN nor ±inf).</summary>
+    /// <param name="values">The vector to check.</param>
+    /// <returns>True when all elements are finite.</returns>
+    private static bool AllFinite(double[] values)
+    {
+        foreach (double v in values)
+            if (!double.IsFinite(v)) return false;
+        return true;
+    }
+
+    /// <summary>Whether every element of <paramref name="values" /> is finite (neither NaN nor ±inf).</summary>
+    /// <param name="values">The matrix to check.</param>
+    /// <returns>True when all elements are finite.</returns>
+    private static bool AllFinite(double[,] values)
+    {
+        foreach (double v in values)
+            if (!double.IsFinite(v)) return false;
+        return true;
     }
 
     /// <summary>

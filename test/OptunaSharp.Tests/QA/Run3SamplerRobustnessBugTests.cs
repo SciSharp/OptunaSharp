@@ -10,10 +10,11 @@ namespace OptunaSharp.Tests.QA;
 
 /// <summary>
 ///     Crash bugs in the samplers that have no Optuna counterpart, found by the 2026-12-11 QA run
-///     (<c>docs/qa/QA_RUN_2026-12-11.md</c>, QA-90 to QA-93). There is no Python oracle for these samplers, so each test
-///     states the contract Optuna gives every sampler: a value Optuna accepts as a COMPLETE result (an infinite value, a
-///     constant value, an enqueued out-of-range parameter) never makes the next <c>Ask</c> throw. Each test fails today
-///     and passes once its sampler is fixed, at which point its <c>[OpenBugs]</c> attribute should be removed.
+///     (<c>docs/qa/QA_RUN_2026-12-11.md</c>, QA-90 to QA-93 and QA-96). There is no Python oracle for these samplers, so
+///     each test states the contract Optuna gives every sampler: a value Optuna accepts as a COMPLETE result (an infinite
+///     value, a constant value, an enqueued out-of-range parameter) never makes the next <c>Ask</c> throw, and a
+///     configuration the constructor accepts never fails inside a trial. All of them were fixed on 2026-12-11 (see each
+///     test's <b>Fixed</b> note); the tests now guard the fixes.
 /// </summary>
 /// <remarks>
 ///     Every study runs single-threaded with a fixed seed, so a failure reproduces exactly; the xNES and MOEA/D tests
@@ -72,9 +73,15 @@ public class Run3SamplerRobustnessBugTests
     ///     at trial 10 (minimized) and trial 9 (maximized); <c>+inf</c> with both minimized happens to finish. In the
     ///     2026-12-11 fuzz, 9 of 28 two- and three-objective SMS-EMOA runs with occasional infinite values crashed this
     ///     way; NSGA-II, NSGA-III, MOEA/D, RVEA, AGE-MOEA-2, JANUS-MOO and MOTPE never did.
+    ///     <para>
+    ///         <b>Fixed 2026-12-11:</b> <c>IdealNadir</c> bounds the normalization box with finite values only, a
+    ///         <c>+inf</c> loss normalizes onto the reference point (it contributes nothing), a <c>−inf</c> loss is placed a
+    ///         reference span below the column's best finite coordinate (<c>SmsEmoaSurvival.FloorNegativeInfinity</c>, so
+    ///         it ranks first with a finite contribution), and a NaN coordinate goes to the reference point. Seeded runs
+    ///         without infinite values are bit-identical to before.
+    ///     </para>
     /// </remarks>
     [TestMethod]
-    [OpenBugs]
     [DataRow(double.PositiveInfinity, true)]
     [DataRow(double.NegativeInfinity, false)]
     [DataRow(double.NegativeInfinity, true)]
@@ -114,9 +121,20 @@ public class Run3SamplerRobustnessBugTests
     ///     <c>exp(η_B/2·∇B)</c> overflows <c>B</c> (or makes <c>σB</c> singular). Nothing checks that the updated
     ///     distribution is finite. Known since 2026-11-08 as catalog Open item 31 (a 3-D quadratic failed 6 of 100
     ///     seeds), where xNES was only left out of the parallel no-repeat test; this is the first test that pins it.
+    ///     <para>
+    ///         <b>Fixed 2026-12-11:</b> the ES base records each member's candidate index, and xNES
+    ///         (<c>TellsAskedCandidates</c>) is told every member as it was asked, before the clamp and the grid snap, so
+    ///         the reconstructed noise is the drawn <c>N(0, I)</c> noise paired with the evaluated point's value. A trial
+    ///         enqueued with fixed parameters is still told as evaluated. <c>XnesOptimizer.Tell</c> also commits a step
+    ///         only when the new mean, step size and transform are finite and the solve and matrix exponential succeed,
+    ///         otherwise it consumes the generation without moving and warns. On 20 seeds per problem the fixed xNES
+    ///         crashes nowhere (the old one crashed 19/20 on a stepped float, 9/20 with the optimum on the box edge, 3/20
+    ///         on ints, 2/20 on Rosenbrock) and its median best value is equal or better on sphere-5, quad-10, the edge,
+    ///         int and stepped problems, within the spread on Rosenbrock-3 and log-3. Seeded xNES trajectories differ from
+    ///         before wherever a member was clamped or snapped; SNES and OpenAI-ES are unchanged.
+    ///     </para>
     /// </remarks>
     [TestMethod]
-    [OpenBugs]
     [DataRow("floats", 150)]
     [DataRow("ints", 150)]
     [DataRow("stepped", 150)]
@@ -154,9 +172,16 @@ public class Run3SamplerRobustnessBugTests
     ///     each kind crash at trial 8 with population 8. NSGA-II, NSGA-III, MOEA/D (all three scalarizations), SMS-EMOA,
     ///     AGE-MOEA-2, JANUS-MOO and MOTPE run both objectives to the end. A plateau is an ordinary objective shape
     ///     (a metric saturated at its maximum), so this is reachable in real studies.
+    ///     <para>
+    ///         <b>Fixed 2026-12-11:</b> the survival tops up to the crossover's parent count with the next-best individuals
+    ///         by APD when fewer niches are occupied (pymoo keeps one survivor but mates with replacement; the shared
+    ///         NSGA-II selection draws without replacement), mates the whole population when fewer finite individuals
+    ///         exist than parents, and computes vector norms through a rescaled path when <c>Σv²</c> overflows (in the
+    ///         survival and in the reference-vector adaptation). Seeded runs that had enough survivors and no overflow are
+    ///         bit-identical to before.
+    ///     </para>
     /// </remarks>
     [TestMethod]
-    [OpenBugs]
     [DataRow("flat")]
     [DataRow("huge")]
     public void Rvea_DegenerateObjectives_DoNotCrashAtTheFirstGeneration(string objectiveKind)
@@ -197,17 +222,32 @@ public class Run3SamplerRobustnessBugTests
     ///     <c>SnesSampler</c> and <c>XnesSampler</c> reject a zero sigma in their constructors. The dimension of the
     ///     search space is only known at the first relative sample, so for <c>kInit</c> a clamp to the dimension minus
     ///     one (or a clear error there) is the realistic fix.
+    ///     <para>
+    ///         <b>Fixed 2026-12-11:</b> the constructors reject what no search space can run: <c>LmCmaSampler</c>
+    ///         <c>popsize</c> or <c>nVectors</c> below 2, <c>VkdCmaSampler</c> <c>popsize</c> below 2 or a negative
+    ///         <c>kInit</c>, <c>OpenAiEsSampler</c> a σ that is not strictly positive and finite, and (the same class,
+    ///         found while fixing) a <c>popsize</c> below 2 on SNES, xNES and OpenAI-ES and an odd one on mirrored
+    ///         OpenAI-ES, which their optimizers used to reject only at the first relative sample. A <c>kInit</c> at or
+    ///         above the dimension is lowered to <c>dimension − 1</c> when VkD-CMA builds its optimizer, with a warning.
+    ///         The rows from <c>lm_nvectors_negative</c> on were added with the fix.
+    ///     </para>
     /// </remarks>
     [TestMethod]
-    [OpenBugs]
     [DataRow("vkd_kinit_eq_dim")]
     [DataRow("vkd_kinit_gt_dim")]
+    [DataRow("vkd_kinit_eq_dim_fixed_k")]
     [DataRow("vkd_kinit_negative")]
     [DataRow("lm_nvectors_1")]
     [DataRow("lm_nvectors_0")]
     [DataRow("lm_popsize_1")]
     [DataRow("vkd_popsize_1")]
     [DataRow("openaies_sigma_0")]
+    [DataRow("lm_nvectors_negative")]
+    [DataRow("openaies_sigma_nan")]
+    [DataRow("openaies_popsize_1")]
+    [DataRow("openaies_mirrored_odd")]
+    [DataRow("snes_popsize_1")]
+    [DataRow("xnes_popsize_1")]
     public void AcceptedConfiguration_NeverFailsInsideATrial(string config)
     {
         BaseSampler sampler;
@@ -217,12 +257,20 @@ public class Run3SamplerRobustnessBugTests
             {
                 "vkd_kinit_eq_dim" => new VkdCmaSampler(seed: 0, kInit: 2),
                 "vkd_kinit_gt_dim" => new VkdCmaSampler(seed: 0, kInit: 3),
+                // A fixed rank (no k-adaptation) gave the same NaN at k = N; the clamp must cover it too.
+                "vkd_kinit_eq_dim_fixed_k" => new VkdCmaSampler(seed: 0, kInit: 2, kAdapt: false),
                 "vkd_kinit_negative" => new VkdCmaSampler(seed: 0, kInit: -1),
                 "lm_nvectors_1" => new LmCmaSampler(seed: 0, nVectors: 1),
                 "lm_nvectors_0" => new LmCmaSampler(seed: 0, nVectors: 0),
                 "lm_popsize_1" => new LmCmaSampler(seed: 0, popsize: 1),
                 "vkd_popsize_1" => new VkdCmaSampler(seed: 0, popsize: 1),
                 "openaies_sigma_0" => new OpenAiEsSampler(seed: 0, sigma: 0),
+                "lm_nvectors_negative" => new LmCmaSampler(seed: 0, nVectors: -1),
+                "openaies_sigma_nan" => new OpenAiEsSampler(seed: 0, sigma: double.NaN),
+                "openaies_popsize_1" => new OpenAiEsSampler(seed: 0, popsize: 1, mirrored: false),
+                "openaies_mirrored_odd" => new OpenAiEsSampler(seed: 0, popsize: 5, mirrored: true),
+                "snes_popsize_1" => new SnesSampler(seed: 0, popsize: 1),
+                "xnes_popsize_1" => new XnesSampler(seed: 0, popsize: 1),
                 _ => throw new ArgumentOutOfRangeException(nameof(config), config, "unknown configuration"),
             };
         }
@@ -256,10 +304,16 @@ public class Run3SamplerRobustnessBugTests
     ///     runs the same scenario without a crash in Python Optuna and in the port alike (0/30 each), so the shared
     ///     operators survive the out-of-range parent there; the MOEA/D path (its neighborhood mating pool keeps the
     ///     out-of-range member, and <c>MoeadOffspring.Generate</c> transforms parents without clipping before SBX and the
-    ///     polynomial mutation) does not.
+    ///     polynomial mutation) does not. (NSGA-II survives because Optuna's <c>perform_crossover</c> redraws parents
+    ///     until the child lies in the search space.)
+    ///     <para>
+    ///         <b>Fixed 2026-12-11:</b> <c>MoeadOffspring.ClampIntoBounds</c> moves each transformed parent coordinate
+    ///         that lies outside its bounds onto the nearer bound before the crossover (NaN, the log of a non-positive
+    ///         value, to the lower one). Parents inside the box are untouched, so seeded runs without out-of-range
+    ///         parents are bit-identical to before.
+    ///     </para>
     /// </remarks>
     [TestMethod]
-    [OpenBugs]
     public void MoeaD_OutOfRangeEnqueuedTrial_DoesNotProduceNaNChildren()
     {
         var failures = new List<string>();

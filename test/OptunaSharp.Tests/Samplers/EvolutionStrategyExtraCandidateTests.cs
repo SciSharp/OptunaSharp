@@ -110,20 +110,29 @@ public class EvolutionStrategyExtraCandidateTests
     /// <param name="name"><c>openaies</c>, <c>snes</c> or <c>xnes</c>.</param>
     /// <param name="expectedDigest">SHA-256 of every suggested value's bits, from the code before the change.</param>
     /// <remarks>
-    ///     Pinned to Windows x64, where the digests were recorded. The samplers' updates call <c>Math.Exp</c> and
-    ///     <c>Math.Log</c>, which .NET takes from the platform's C library, and xNES decomposes through OpenBLAS; both
-    ///     can differ in the last bit on another OS or CPU, so elsewhere the case is inconclusive rather than red.
+    ///     <para>
+    ///         Pinned to Windows x64, where the digests were recorded. The samplers' updates call <c>Math.Exp</c> and
+    ///         <c>Math.Log</c>, which .NET takes from the platform's C library, and xNES decomposes through OpenBLAS; both
+    ///         can differ in the last bit on another OS or CPU, so elsewhere the case is inconclusive rather than red.
+    ///     </para>
     ///     <para>
     ///         The xNES digest also needs OpenBLAS's Haswell kernels, the ones it was recorded on. CI pins them except on
     ///         Windows on AMD CPUs with AVX-512, where OpenBLAS 0.3.34's forced Haswell kernels fault
     ///         (<c>.github/scripts/openblas_coretype.sh</c>), and OpenBLAS's own kernels there (Zen 4/5, 2026-11-14)
     ///         changed the xNES digest; the OpenAI-ES and SNES digests, which never reach OpenBLAS, held.
     ///     </para>
+    ///     <para>
+    ///         xNES's digest was re-recorded on 2026-12-11 (it was
+    ///         <c>B036282FCA3E2AF23CBC72344EEB69C5EFDB48D3451D85503C8A6E8434DBBC30</c>): the QA-91 fix tells xNES each member
+    ///         as it was asked rather than as it was evaluated (<c>EvolutionStrategySampler.TellsAskedCandidates</c>), which
+    ///         changes its update on purpose; the transform round trip alone already changes the told vector's last bits.
+    ///         The OpenAI-ES and SNES digests did not change with that fix, which is what their rows still check.
+    ///     </para>
     /// </remarks>
     [TestMethod]
     [DataRow("openaies", "015121A1E1D3C3FE7999286C8E9672EC4FEF4F89CC34029129D10412DF004B82")]
     [DataRow("snes", "61D84A7D142AB9AFA7C8C1C8DB8AF387CAA2FDF0E900111FF5D74635076884FF")]
-    [DataRow("xnes", "B036282FCA3E2AF23CBC72344EEB69C5EFDB48D3451D85503C8A6E8434DBBC30")]
+    [DataRow("xnes", "2D5F2B3B6F01F268A3EB1887CCE05FED4F83581EB09D1B592B76A5D9E62B61DB")]
     public void SeededSequentialStudy_KeepsItsTrajectory(string name, string expectedDigest)
     {
         if (!OperatingSystem.IsWindows() || RuntimeInformation.ProcessArchitecture != Architecture.X64)

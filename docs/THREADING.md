@@ -698,8 +698,9 @@ and ends, around one native call to OpenBLAS).
     worker's (`ParallelReads.ReadInLockstep(readsOnOwnThreads: true)`), with the
     per-worker instances too; with populations larger than a round, so a generation's trials finish before the
     generation is complete; and in whole `Optimize(nJobs: 16)` runs, where no sampler that never re-proposes a
-    finished point evaluated a point twice in 120 trials (xNES aside: its distribution can degenerate one trial at
-    a time too, plan 12 §8; REMBO aside since 2026-11-14, below). The rounds alone were not enough: a first JANUS fix,
+    finished point evaluated a point twice in 120 trials (xNES aside: its distribution could degenerate one trial
+    at a time too, plan 12 §8; fixed 2026-12-11 by QA-91, it still clamps two members onto one box corner in a few
+    runs out of 100; REMBO aside since 2026-11-14, below). The rounds alone were not enough: a first JANUS fix,
     which freed a slot once its trial finished, passed every volley and still repeated 41–65 points in 120 trials
     of `Optimize(nJobs: 16)`, because rounds release a population of 7 together.
   - **History repeats are not collisions.** The genetic samplers, DE, JANUS-DE, PSO and LM-CMA re-propose finished

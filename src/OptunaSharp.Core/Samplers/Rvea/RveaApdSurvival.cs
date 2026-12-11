@@ -64,14 +64,33 @@ internal sealed class RveaApdSurvival
 
     /// <summary>
     ///     Select the survivors of the combined population at generation <paramref name="generation" /> — at
-    ///     most one per reference vector. Individuals with a non-finite objective are dropped (they cannot be
-    ///     placed on the unit sphere); if that leaves nothing, the population is returned unchanged.
+    ///     most one per reference vector, topped up to <paramref name="minSurvivors" /> when fewer niches are
+    ///     occupied. Individuals with a non-finite objective are dropped (they cannot be placed on the unit
+    ///     sphere); if that leaves nothing, the population is returned unchanged.
     /// </summary>
     /// <param name="study">Study supplying trial history, objective directions, and storage.</param>
     /// <param name="population">Individuals available for survival or reproduction.</param>
     /// <param name="generation">Zero-based generation whose individuals or optimizer state are requested.</param>
-    /// <returns>The individuals retained by the configured survival rule, in selection order.</returns>
-    internal List<FrozenTrial> Select(Study study, List<FrozenTrial> population, int generation)
+    /// <param name="minSurvivors">The fewest survivors the caller can mate: the crossover's parent count. Fewer than
+    ///     that are returned only when the population itself is smaller.</param>
+    /// <returns>The individuals retained by the configured survival rule, in selection order (the top-up, if any,
+    ///     after the niche survivors).</returns>
+    /// <remarks>
+    ///     <para>
+    ///         The top-up is this port's answer to a population that occupies fewer niches than a mating needs parents.
+    ///         A constant objective puts every translated vector at the ideal point, so every angle is 90° and everyone
+    ///         lands in niche 0; one survivor remained, and the NSGA-II parent selection, which draws parents without
+    ///         replacement, then ended the study with <c>ValueError: high &lt;= 0</c> (QA-92 of
+    ///         <c>docs/qa/QA_RUN_2026-12-11.md</c>). pymoo keeps the single survivor too, but its random mating selection
+    ///         draws with replacement, so it mates the survivor with itself. Topping up with the next-best individuals by
+    ///         APD keeps parents distinct, as the shared NSGA-II operators require.
+    ///     </para>
+    ///     <para>
+    ///         Every run that had at least <paramref name="minSurvivors" /> survivors before is unchanged: the top-up
+    ///         runs only when the survivors are fewer, and such a run used to crash at its next relative sample.
+    ///     </para>
+    /// </remarks>
+    internal List<FrozenTrial> Select(Study study, List<FrozenTrial> population, int generation, int minSurvivors = 1)
     {
         var directions = study.Directions;
         int m = directions.Count;
@@ -103,6 +122,11 @@ internal sealed class RveaApdSurvival
         }
         if (feasible.Count == 0)
             return population;
+        // Too few finite individuals to mate: the selection below can return at most feasible.Count of them, so the
+        // ones dropped for a non-finite value are mated too, rather than leaving the parent selection short (see the
+        // remarks; their infinite values compare by dominance in the NSGA-II tournament like any other value).
+        if (feasible.Count < minSurvivors)
+            return population;
 
         double[][] f = lossList.ToArray();
         int n = f.Length;
@@ -120,14 +144,11 @@ internal sealed class RveaApdSurvival
         for (int i = 0; i < n; i++)
         {
             translated[i] = new double[m];
-            double s = 0.0;
             for (int j = 0; j < m; j++)
-            {
-                double v = f[i][j] - _ideal[j];
-                translated[i][j] = v;
-                s += v * v;
-            }
-            distToIdeal[i] = Math.Max(Math.Sqrt(s), 1e-64);
+                translated[i][j] = f[i][j] - _ideal[j];
+            // The norm as before (√Σv², summed in the same order) unless Σv² overflows: objectives of magnitude 1e155 and
+            // up made it +inf, every unit vector 0, every angle 90° and everyone niche 0 (QA-92); see OverflowSafeNorm.
+            distToIdeal[i] = Math.Max(OverflowSafeNorm(translated[i]), 1e-64);
         }
 
         // Acute angle of each individual to each reference vector; niche = nearest reference vector.
@@ -177,6 +198,32 @@ internal sealed class RveaApdSurvival
             survivors.Add(survivor);
         }
 
+        // Fewer occupied niches than a mating needs parents (a flat objective, or a degenerate geometry that puts
+        // everyone in one niche): top up with the best remaining individuals by their APD to their own niche, the
+        // survival's own measure, lowest index first on ties so the order is deterministic (see the remarks).
+        if (survivors.Count < minSurvivors)
+        {
+            var chosen = new HashSet<int>(survivors);
+            var rest = new List<(double Apd, int Index)>(n - survivors.Count);
+            for (int i = 0; i < n; i++)
+            {
+                if (chosen.Contains(i)) continue;
+                int k = niche[i];
+                double penalty = mCoef * ratioAlpha * (acuteAngle[i][k] / _gamma[k]);
+                rest.Add((distToIdeal[i] * (1.0 + penalty), i));
+            }
+            // A NaN APD (an angle of NaN when the translated vector itself overflowed) sorts last, after every real one.
+            rest.Sort((a, b) =>
+            {
+                int byApd = double.IsNaN(a.Apd) || double.IsNaN(b.Apd)
+                    ? double.IsNaN(a.Apd).CompareTo(double.IsNaN(b.Apd))
+                    : a.Apd.CompareTo(b.Apd);
+                return byApd != 0 ? byApd : a.Index.CompareTo(b.Index);
+            });
+            for (int r = 0; r < rest.Count && survivors.Count < minSurvivors; r++)
+                survivors.Add(rest[r].Index);
+        }
+
         // Nadir over the survivors (original scale) — the range estimate the next adaptation uses.
         var nadir = new double[m];
         for (int j = 0; j < m; j++) nadir[j] = double.NegativeInfinity;
@@ -217,9 +264,10 @@ internal sealed class RveaApdSurvival
         var result = new double[rows.Length][];
         for (int k = 0; k < rows.Length; k++)
         {
-            double norm = 0.0;
-            for (int j = 0; j < rows[k].Length; j++) norm += rows[k][j] * rows[k][j];
-            norm = Math.Sqrt(norm);
+            // Same sum and order as before; only an overflowing Σv² takes the rescaled path. Adapt scales the vectors by
+            // the objective ranges, so ranges of 1e155 and up used to make the norm +inf and every adapted vector zero
+            // (QA-92 of docs/qa/QA_RUN_2026-12-11.md).
+            double norm = OverflowSafeNorm(rows[k]);
             if (norm <= 0.0)
             {
                 result[k] = fallback is not null ? (double[])fallback[k].Clone() : (double[])rows[k].Clone();
@@ -230,6 +278,41 @@ internal sealed class RveaApdSurvival
             result[k] = row;
         }
         return result;
+    }
+
+    /// <summary>
+    ///     The Euclidean norm of <paramref name="v" />: <c>√Σv²</c>, summed left to right exactly as the survival always
+    ///     did, unless that sum overflows to infinity, in which case the vector is first divided by its largest absolute
+    ///     component (<c>max|v|·√Σ(v/max|v|)²</c>).
+    /// </summary>
+    /// <param name="v">A finite vector; it is not modified.</param>
+    /// <returns>The norm; <c>+inf</c> only when <paramref name="v" /> holds an infinite component (a translated loss
+    ///     whose subtraction overflowed), NaN never for finite input.</returns>
+    /// <remarks>
+    ///     The plain formula overflows once a component reaches about 1.3e154, far below <see cref="double.MaxValue" />,
+    ///     and an infinite norm turns every unit vector into zeros. The rescaled form is not used for every vector
+    ///     because it rounds differently in the last bits, which would change the trajectory of every ordinary run;
+    ///     taking it only after an overflow keeps those runs bit-identical.
+    /// </remarks>
+    private static double OverflowSafeNorm(double[] v)
+    {
+        double s = 0.0;
+        for (int j = 0; j < v.Length; j++) s += v[j] * v[j];
+        if (!double.IsPositiveInfinity(s))
+            return Math.Sqrt(s);
+
+        double scale = 0.0;
+        for (int j = 0; j < v.Length; j++) scale = Math.Max(scale, Math.Abs(v[j]));
+        // An infinite component: no finite norm exists, and dividing by an infinite scale would give NaN.
+        if (double.IsPositiveInfinity(scale))
+            return double.PositiveInfinity;
+        double t = 0.0;
+        for (int j = 0; j < v.Length; j++)
+        {
+            double r = v[j] / scale;
+            t += r * r;
+        }
+        return scale * Math.Sqrt(t);
     }
 
     /// <summary>calc_gamma: for each reference vector, the smallest angle to any other reference vector

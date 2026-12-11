@@ -198,6 +198,11 @@ public class SamplerParallelReadTests
     ///     within 120 trials. One then clamped candidates onto corners of the box and repeated them; five failed the
     ///     study with a NaN parameter or a singular matrix (found 2026-11-08, not concurrency). An interleaving acts as
     ///     another seed, so the run could repeat a corner or fail. The volleys above, 64 trials, stay clear of it.
+    ///     Re-measured after the QA-91 fix (2026-12-11, xNES now tells its members as asked): no seed fails, sequentially
+    ///     or with 16 workers, but 2 of 100 sequential runs and 3 of 100 parallel ones still evaluate one corner twice
+    ///     early on (seed 27 at trial 14): with σ₀ = 0.3 of the box, two members of a generation can overshoot the same
+    ///     bounds and clamp onto the same corner. That is the clamp, not a degenerate distribution, and it keeps xNES out
+    ///     of a test that requires no repeat at all.
     /// </remarks>
     /// <param name="name">The sampler under test (see <see cref="SamplerNJobsSweepTests.Make" />).</param>
     [TestMethod]

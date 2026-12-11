@@ -113,6 +113,9 @@ internal static class SmsEmoaSurvival
             var norm = new double[current.Count][];
             for (int i = 0; i < current.Count; i++)
                 norm[i] = Normalize(loss[current[i]], ideal, nadir, refPoint);
+            // A −inf loss survives Normalize as −inf, which no hypervolume can hold; give it a finite place that still
+            // ranks it first on its objective (QA-90).
+            FloorNegativeInfinity(norm, refPoint);
 
             double hvAll = Hypervolume.ComputeHypervolume(norm, refPoint);
             int worst = 0;
@@ -141,7 +144,15 @@ internal static class SmsEmoaSurvival
     /// <param name="ideal">Ideal objective vector used as the normalization origin.</param>
     /// <param name="nadir">Upper objective normalization reference.</param>
     /// <param name="refPoint">Hypervolume reference coordinates used for normalization.</param>
-    /// <returns>The objective loss normalized between the ideal and reference points.</returns>
+    /// <returns>The objective loss normalized between the ideal and reference points. A <c>+inf</c> loss lands on the
+    ///     reference point (it contributes nothing on that objective); a <c>−inf</c> loss stays <c>−inf</c> for
+    ///     <see cref="FloorNegativeInfinity" /> to place; a NaN coordinate goes to the reference point.</returns>
+    /// <remarks>
+    ///     The bounds come from finite values only (<c>SmsEmoaSampler.IdealNadir</c>), so a finite loss normalizes exactly
+    ///     as it always did. NaN can still arise when <c>loss − ideal</c> and the range both overflow to infinity
+    ///     (objectives spanning more than <see cref="double.MaxValue" />); a NaN coordinate breaks the hypervolume's
+    ///     "dominates or equals the reference point" contract, so it is treated as the worst place, the reference point.
+    /// </remarks>
     private static double[] Normalize(double[] loss, double[] ideal, double[] nadir, double[] refPoint)
     {
         var r = new double[loss.Length];
@@ -149,9 +160,47 @@ internal static class SmsEmoaSurvival
         {
             double denom = nadir[j] - ideal[j];
             double v = denom > 0 ? (loss[j] - ideal[j]) / denom : 0.0;
-            r[j] = Math.Min(v, refPoint[j]);
+            // Math.Min returns NaN when either argument is NaN, so NaN needs its own branch (see the remarks).
+            r[j] = double.IsNaN(v) ? refPoint[j] : Math.Min(v, refPoint[j]);
         }
         return r;
+    }
+
+    /// <summary>
+    ///     Replaces each <c>−inf</c> normalized coordinate with a finite one a full reference span below the best finite
+    ///     coordinate of its column, in place.
+    /// </summary>
+    /// <param name="norm">The normalized rows of the front being trimmed; modified in place.</param>
+    /// <param name="refPoint">The normalized reference point; its coordinate is the span used below the column's best.</param>
+    /// <remarks>
+    ///     A <c>−inf</c> loss (a maximized objective that reported <c>+inf</c>, or a minimized one that reported
+    ///     <c>−inf</c>) is better than every finite value on that objective, so it should be kept before any of them; but
+    ///     a hypervolume with an infinite coordinate is infinite, and the contributions <c>inf − inf</c> are NaN. Placing
+    ///     it strictly below every finite coordinate of the column (the column's best, or the ideal point's 0 when that is
+    ///     lower, minus the reference span) keeps that order and gives it a large, finite contribution. Several
+    ///     <c>−inf</c> values in one column share the same place. A row set without <c>−inf</c> (every ordinary run) is
+    ///     left untouched.
+    /// </remarks>
+    private static void FloorNegativeInfinity(double[][] norm, double[] refPoint)
+    {
+        for (int j = 0; j < refPoint.Length; j++)
+        {
+            bool hasNegativeInfinity = false;
+            // Start from the ideal point's normalized coordinate: every finite parent lies at or above 0, and only an
+            // offspring better than the parents' ideal goes below it.
+            double best = 0.0;
+            for (int i = 0; i < norm.Length; i++)
+            {
+                double v = norm[i][j];
+                if (double.IsNegativeInfinity(v)) hasNegativeInfinity = true;
+                else if (v < best) best = v;
+            }
+            if (!hasNegativeInfinity) continue;
+
+            double floor = best - refPoint[j];
+            for (int i = 0; i < norm.Length; i++)
+                if (double.IsNegativeInfinity(norm[i][j])) norm[i][j] = floor;
+        }
     }
 
     /// <summary>Copies all row references except the row being excluded from a hypervolume calculation.</summary>

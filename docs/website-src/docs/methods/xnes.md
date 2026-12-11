@@ -76,6 +76,14 @@ OptunaSharp uses `B` consistently in both — `z = μ + σ·B·s` and `μ ← μ
 reference pybrain / evosax implementations, so the sample map and the mean-gradient map are the same
 operator `σB`.
 
+**Bounded search spaces.** Each candidate is clamped into the search box and snapped onto int or step grids
+before it is evaluated. xNES is told every member *as it was asked* (re-derived from the member's recorded
+position in its generation), paired with the value of the point actually evaluated, so its update always
+sees the drawn `N(0, I)` noise. Until 2026-12-11 it was told the evaluated point instead; once the mean
+drifted outside the box, the noise rebuilt from clamped points grew without bound and the study ended with a
+NaN parameter or a singular matrix (QA-91). A trial enqueued with fixed parameters is still told as
+evaluated, and a step whose result would not be finite is skipped with a warning rather than applied.
+
 ## Relationship to the lineage
 
 - **To [SNES](snes.md):** xNES generalizes SNES's diagonal covariance to a full one, regaining rotation

@@ -90,7 +90,11 @@ internal static class MoeadOffspring
             // (2026-12-07 perf pass, as NSGA-II's crossover since plan 14): no per-parent dictionary and no NumSharp array,
             // the same values in the same column order (Transform is np.array(TransformValues(...))).
             for (int i = 0; i < parents.Count; i++)
+            {
                 parentsNumerical[i] = transform.TransformValues(parents[i].Params);
+                // An enqueued (or added) out-of-range trial can be a parent; the operators need parents inside the box.
+                ClampIntoBounds(parentsNumerical[i], transform.RawBounds);
+            }
 
             var childNumericalArray = crossover.Crossover(parentsNumerical, rng, study, transform.RawBounds);
             // The crossover child read as it is: Untransform(NDArray) copies its float64 values out and untransforms
@@ -115,6 +119,42 @@ internal static class MoeadOffspring
         }
 
         return childParams;
+    }
+
+    /// <summary>
+    ///     Moves every transformed parent coordinate that lies outside its column's bounds onto the nearer bound, in
+    ///     place, so the crossover and mutation operators only ever see parents inside the search box.
+    /// </summary>
+    /// <param name="row">One parent's transformed numerical coordinates, in the transform's column order; modified in place.</param>
+    /// <param name="rawBounds">The transform's per-column <c>[low, high]</c> bounds, as handed to the crossover.</param>
+    /// <remarks>
+    ///     <para>
+    ///         A parent lies outside the search space only when the user enqueued (or added) a trial whose values are out
+    ///         of range, which Optuna allows with a "Fixed parameter ... is out of range" warning; such a trial completes
+    ///         and joins MOEA/D's population. SBX assumes parents inside the box: for an outside parent its β turns
+    ///         negative, a fractional power of a negative number is NaN, and the NaN child ended the study with
+    ///         <c>ValueError: `nan` is invalid value.</c> (QA-93 of <c>docs/qa/QA_RUN_2026-12-11.md</c>: 12 of 30 seeds). The
+    ///         NSGA-II family survives the same parent only because Optuna's <c>perform_crossover</c> redraws parents
+    ///         until the child lies in the search space; MOEA/D mates once per child from its neighborhood, which keeps the
+    ///         outside member, so it clamps the parent instead of redrawing.
+    ///     </para>
+    ///     <para>
+    ///         A coordinate inside its bounds is left untouched, so a run whose parents are all in range (every run
+    ///         without out-of-range enqueued trials) is bit-identical to one without this step. NaN, which only the log of
+    ///         a non-positive value below a log distribution's positive <c>low</c> can produce, goes to the lower bound,
+    ///         like <c>−inf</c> (the log of 0).
+    ///     </para>
+    /// </remarks>
+    private static void ClampIntoBounds(double[] row, double[,] rawBounds)
+    {
+        for (int j = 0; j < row.Length; j++)
+        {
+            double low = rawBounds[j, 0], high = rawBounds[j, 1];
+            double v = row[j];
+            // Written as two comparisons rather than Math.Clamp so that NaN (which fails both) is caught explicitly.
+            if (double.IsNaN(v) || v < low) row[j] = low;
+            else if (v > high) row[j] = high;
+        }
     }
 
     /// <summary>Draw <paramref name="nParents" /> distinct members of <paramref name="pool" /> uniformly at

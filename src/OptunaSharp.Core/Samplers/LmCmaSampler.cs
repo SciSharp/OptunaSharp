@@ -92,9 +92,20 @@ public sealed class LmCmaSampler : BaseSampler
     /// <param name="warnIndependentSampling">Emit a warning when a parameter is sampled independently.</param>
     /// <param name="seed">Random seed for LM-CMA.</param>
     /// <param name="considerPrunedTrials">If <c>true</c>, PRUNED trials are considered for sampling (experimental).</param>
-    /// <param name="popsize">Population size λ (default <c>4 + ⌊3 ln n⌋</c>, the paper's value).</param>
-    /// <param name="nVectors">Number of stored direction vectors m (default <c>4 + ⌊3 ln n⌋</c>; the paper notes ≈√n can do better when memory allows).</param>
+    /// <param name="popsize">Population size λ (default <c>4 + ⌊3 ln n⌋</c>, the paper's value). At least 2: the
+    ///     recombination keeps μ = ⌊λ/2⌋ parents, and μ = 0 leaves no weights to recombine.</param>
+    /// <param name="nVectors">Number of stored direction vectors m (default <c>4 + ⌊3 ln n⌋</c>; the paper notes ≈√n can
+    ///     do better when memory allows). At least 2: once the store is full, the update replaces one of the two closest
+    ///     consecutive vectors, which needs a pair.</param>
     /// <summary>Configures limited-memory covariance adaptation for a fixed numerical search space.</summary>
+    /// <exception cref="ArgumentException"><paramref name="popsize" /> or <paramref name="nVectors" /> is given and below 2.</exception>
+    /// <remarks>
+    ///     Both values are checked here rather than when the optimizer is built: the optimizer is built at the first
+    ///     relative sample, inside a trial, so a value accepted here used to fail a later trial instead (QA-96 of
+    ///     <c>docs/qa/QA_RUN_2026-12-11.md</c>: <c>nVectors</c> 0 or 1 threw <see cref="IndexOutOfRangeException" /> once
+    ///     the store filled, a negative one <see cref="OverflowException" />, and <c>popsize</c> 1 drove every candidate to
+    ///     NaN).
+    /// </remarks>
     public LmCmaSampler(
         int nStartupTrials = 1,
         BaseSampler? independentSampler = null,
@@ -104,6 +115,10 @@ public sealed class LmCmaSampler : BaseSampler
         int? popsize = null,
         int? nVectors = null)
     {
+        if (popsize is < 2)
+            throw new ArgumentException($"popsize must be at least 2, got {popsize}.", nameof(popsize));
+        if (nVectors is < 2)
+            throw new ArgumentException($"nVectors must be at least 2, got {nVectors}.", nameof(nVectors));
         _independentSampler = independentSampler ?? new RandomSampler(seed);
         _nStartupTrials = nStartupTrials;
         _warnIndependentSampling = warnIndependentSampling;

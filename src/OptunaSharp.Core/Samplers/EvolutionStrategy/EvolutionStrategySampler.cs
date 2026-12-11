@@ -5,8 +5,8 @@
 // optimizer across trials, chunking optimizer state into system attrs, the independent-sampling fallback —
 // is identical. This base captures that common structure once, following the `CmaEsSampler` idiom exactly:
 // each trial restores the optimizer from history, completes a generation once `popsize` solutions exist
-// (reconstructing the population from stored trial params, never from persisted noise), and asks one
-// candidate clamped to the transformed [0,1] box.
+// (reconstructing the population from stored trial params, or, for xNES, re-asking each member from its recorded
+// candidate index; never from persisted noise), and asks one candidate clamped to the transformed [0,1] box.
 
 using System;
 using System.Collections.Generic;
@@ -63,6 +63,30 @@ public abstract class EvolutionStrategySampler : BaseSampler
 
     /// <summary>The logger namespace for this sampler (e.g. <c>"optuna.samplers.openai_es"</c>).</summary>
     protected abstract Logger SamplerLogger { get; }
+
+    /// <summary>
+    ///     Whether the optimizer is told each member as it was <b>asked</b> (re-derived from the member's recorded
+    ///     candidate index, before the clamp into the box and the snap to the parameter grids) instead of as it was
+    ///     evaluated. Off by default; <see cref="XnesSampler" /> turns it on.
+    /// </summary>
+    /// <remarks>
+    ///     <para>
+    ///         Telling the evaluated point makes the optimizer reconstruct each member's noise from a clamped or rounded
+    ///         vector. For a diagonal scale (SNES) or an isotropic one (OpenAI-ES) that only biases the update; xNES
+    ///         solves <c>(σB)⁻¹(x − µ)</c> with its full transform, and once its mean left the box the reconstructed noise
+    ///         grew without bound as σ shrank, the matrix exponential overflowed <c>B</c> or made <c>σB</c> singular, and
+    ///         the study ended with a NaN parameter or <c>LinAlgError</c> (QA-91 of <c>docs/qa/QA_RUN_2026-12-11.md</c>:
+    ///         4 of 40 seeds on a plain two-float problem, 35 of 40 with a stepped float). Telling the asked candidate
+    ///         gives back exactly the drawn <c>N(0, I)</c> noise, paired with the value of the point actually evaluated:
+    ///         the usual non-Lamarckian treatment of a repaired candidate.
+    ///     </para>
+    ///     <para>
+    ///         A member that was not this sampler's own proposal keeps the old treatment: a trial enqueued with fixed
+    ///         parameters records no candidate index (its evaluated point is the information to learn from), and neither
+    ///         does any trial stored before the index existed.
+    ///     </para>
+    /// </remarks>
+    private protected virtual bool TellsAskedCandidates => false;
 
     /// <summary>
     ///     Builds the initial optimizer for a fresh study: the caller supplies the transformed box center
@@ -170,7 +194,12 @@ public abstract class EvolutionStrategySampler : BaseSampler
             var solutions = new List<(double[] X, double Value)>(optimizer.PopulationSize);
             foreach (var t in solutionTrials.Take(optimizer.PopulationSize))
             {
-                double[] x = trans.Transform(t.Params).ToArray<double>();
+                // The member as asked when the sampler tells asked candidates and the trial recorded its index (see
+                // TellsAskedCandidates); the optimizer is still in the state that asked this generation, so Ask(index)
+                // re-derives the very vector handed out. Otherwise the member as evaluated, re-transformed.
+                double[] x = TellsAskedCandidates && t.SystemAttrs.TryGetValue(AttrKeyCandidate, out var candidate)
+                    ? optimizer.Ask(Convert.ToInt32(candidate))
+                    : trans.Transform(t.Params).ToArray<double>();
                 double y = study.Direction == StudyDirection.Minimize ? t.Value!.Value : -t.Value!.Value;
                 solutions.Add((x, y));
             }
@@ -200,6 +229,10 @@ public abstract class EvolutionStrategySampler : BaseSampler
             esParams[i] = Math.Min(Math.Max(esParams[i], lower[i]), upper[i]);   // clamp to the [0,1] box
 
         study.Storage.SetTrialSystemAttr(trial.TrialId, AttrKeyGeneration, optimizer.Generation);
+        // The index lets the tell re-derive this member as asked (TellsAskedCandidates). Not for a trial enqueued with
+        // fixed parameters: what it evaluates is the user's point, not this proposal, so it is told as evaluated.
+        if (TellsAskedCandidates && !trial.SystemAttrs.ContainsKey("fixed_params"))
+            study.Storage.SetTrialSystemAttr(trial.TrialId, AttrKeyCandidate, index);
 
         // View the candidate zero-copy; Untransform copies it into a managed dict, so dispose here.
         using NDArray nd = np.array(esParams, copy: false);
@@ -218,6 +251,16 @@ public abstract class EvolutionStrategySampler : BaseSampler
 
     /// <summary>The system-attribute key prefix of the serialized optimizer state's chunks.</summary>
     private string AttrKeyOptimizer => _attrKeyOptimizer ??= AttrPrefix + "optimizer";
+
+    // Cache behind AttrKeyCandidate, built on first use like the keys above.
+    private string? _attrKeyCandidate;
+
+    /// <summary>
+    ///     The system-attr key holding a member's position in its generation (its <c>Ask</c> index), e.g.
+    ///     <c>"xnes:candidate"</c>. Written only when <see cref="TellsAskedCandidates" /> is on and the trial has no
+    ///     fixed parameters; a trial without it is told as evaluated.
+    /// </summary>
+    private string AttrKeyCandidate => _attrKeyCandidate ??= AttrPrefix + "candidate";
 
     /// <summary>Reassembles serialized optimizer chunks in numeric chunk order.</summary>
     /// <param name="optimizerAttrs">Stored serialized optimizer chunks keyed by chunk identifier.</param>

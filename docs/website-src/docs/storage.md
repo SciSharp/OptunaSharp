@@ -322,9 +322,10 @@ Limits and costs:
   ([THREADING.md §6.3](https://github.com/SciSharp/OptunaSharp/blob/main/docs/THREADING.md)). Whole repeated
   points in 120 trials at `nJobs: 16` (in memory, three runs), against one trial at a time:
   - TPE, Random, CMA-ES, VkD-CMA, QMC, PartialFixed, OpenAI-ES, SNES, JANUS, JANUS-DE, GP, TuRBO and REMBO:
-    none. JANUS used to repeat 30 without `nJobs` lanes, JANUS-DE 29, REMBO 51, LM-CMA 24 and TuRBO 4. xNES can
-    degenerate on this kind of bounded problem, one trial at a time too, and then repeats points clamped onto
-    the box's corners.
+    none. JANUS used to repeat 30 without `nJobs` lanes, JANUS-DE 29, REMBO 51, LM-CMA 24 and TuRBO 4. xNES used
+    to degenerate on this kind of bounded problem, one trial at a time too; since 2026-12-11 it no longer does
+    (0 failures in 100 seeds, sequential or with 16 workers), but in 2–3 of 100 runs two members of a
+    generation are still clamped onto the same corner of the box early on, so it can repeat that point.
   - The genetic samplers (NSGA-II/III, SMS-EMOA, AGE-MOEA-2, RVEA, MOEA/D and the JANUS multi-objective
     family), DE, PSO and LM-CMA copy a finished point as often in parallel as one at a time, by design: a child
     that copies its parent, a mutant clamped onto a corner of the box (JANUS-DE's DE host too), a particle at

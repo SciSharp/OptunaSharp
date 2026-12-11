@@ -60,7 +60,10 @@ public sealed class XnesSampler : EvolutionStrategySampler
     /// <param name="etaB">Transform learning rate η_B; <c>null</c> uses the Table 1 default (equal to η_σ).</param>
     /// <param name="popsize">Population size λ per generation; <c>null</c> uses the Table 1 default <c>4 + ⌊3 ln d⌋</c>.</param>
     /// <summary>Configures xNES proposals and its independent startup and unsupported-parameter fallback.</summary>
-    /// <exception cref="System.ArgumentException">The initial step size σ is not strictly positive.</exception>
+    /// <exception cref="System.ArgumentException">The initial step size σ is not strictly positive, or
+    ///     <paramref name="popsize" /> is given and below 2 (checked here because the optimizer is built at the first
+    ///     relative sample, inside a trial, where the same check used to fail a later trial; QA-96 of
+    ///     <c>docs/qa/QA_RUN_2026-12-11.md</c>).</exception>
     public XnesSampler(
         int nStartupTrials = 1,
         BaseSampler? independentSampler = null,
@@ -74,6 +77,9 @@ public sealed class XnesSampler : EvolutionStrategySampler
         : base(nStartupTrials, independentSampler, warnIndependentSampling, seed)
     {
         if (sigma <= 0) throw new ArgumentException("sigma must be strictly positive.", nameof(sigma));
+        // XnesOptimizer's own population check, made before the first trial (see the exception note).
+        if (popsize is < 2)
+            throw new ArgumentException($"Population size must be at least 2, got {popsize}.", nameof(popsize));
         _sigma = sigma;
         _etaMu = etaMu;
         _etaSigma = etaSigma;
@@ -86,6 +92,15 @@ public sealed class XnesSampler : EvolutionStrategySampler
 
     /// <inheritdoc />
     protected override Logger SamplerLogger => Logger;
+
+    /// <inheritdoc />
+    /// <remarks>
+    ///     On for xNES: its tell reconstructs each member's noise through the full transform, <c>(σB)⁻¹(x − µ)</c>, and
+    ///     a clamped or grid-snapped member made that noise, and then <c>B</c>, blow up (QA-91 of
+    ///     <c>docs/qa/QA_RUN_2026-12-11.md</c>). Seeded xNES runs therefore differ from releases before this change
+    ///     wherever a member was clamped or snapped.
+    /// </remarks>
+    private protected override bool TellsAskedCandidates => true;
 
     /// <inheritdoc />
     private protected override IEvolutionStrategyOptimizer CreateOptimizer(double[] boxCenter, int nDim, uint seed)
