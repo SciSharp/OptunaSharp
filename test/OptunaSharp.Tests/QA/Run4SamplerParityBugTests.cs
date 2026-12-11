@@ -89,7 +89,9 @@ public class Run4SamplerParityBugTests
     ///     <c>x = 0.4406489868843162</c> and trial 1's <c>x = -0.9997712503653102</c>; the port gives the same first two
     ///     and <c>-1.0</c>. Found by the QA run 4 API fuzzer (programs 193 and 258 of 300 with <c>QMCSampler</c>) and
     ///     shrunk with <c>bisect_qmc.py</c>. Only QMC reads RUNNING trials through the cache, so the other samplers that
-    ///     use the zero-copy view (TPE, which reads finished trials only) cannot be affected.</para>
+    ///     use the zero-copy view (TPE, which reads finished trials only) cannot be affected. Only
+    ///     <see cref="OptunaSharp.Storages.InMemoryStorage" /> (the default storage) has the zero-copy view: on a journal
+    ///     file the port's reads fill the cache and match Optuna (the <c>ask</c> interleaving, checked the same day).</para>
     /// </remarks>
     /// <param name="reset">What resets the cache between the two suggestions: <c>tell</c> (trial 0 failed, three asks)
     ///     or <c>ask</c> (a third ask between trial 0's two suggestions).</param>
