@@ -1,0 +1,217 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using AwesomeAssertions;
+using OptunaSharp.Collections;
+using OptunaSharp.Logging;
+using OptunaSharp.Samplers;
+
+namespace OptunaSharp.Tests.QA;
+
+/// <summary>
+///     Crash bugs in the samplers that have no Optuna counterpart, found by the 2026-12-11 QA run
+///     (<c>docs/qa/QA_RUN_2026-12-11.md</c>, QA-90 to QA-93). There is no Python oracle for these samplers, so each test
+///     states the contract Optuna gives every sampler: a value Optuna accepts as a COMPLETE result (an infinite value, a
+///     constant value, an enqueued out-of-range parameter) never makes the next <c>Ask</c> throw. Each test fails today
+///     and passes once its sampler is fixed, at which point its <c>[OpenBugs]</c> attribute should be removed.
+/// </summary>
+/// <remarks>
+///     Every study runs single-threaded with a fixed seed, so a failure reproduces exactly; the xNES and MOEA/D tests
+///     sweep many seeds because their numerical failure depends on the trajectory, and naming every failing seed in the
+///     assertion message keeps the report useful on a CPU whose OpenBLAS kernels shift where the trajectory breaks.
+/// </remarks>
+[TestClass]
+public class Run3SamplerRobustnessBugTests
+{
+    /// <summary>
+    ///     Runs <paramref name="nTrials" /> trials and returns the exception the optimize loop threw, or null.
+    /// </summary>
+    /// <param name="study">The study to optimize; its sampler is the one under test.</param>
+    /// <param name="objective">A multi-objective objective; single-objective callers wrap their value in an array.</param>
+    /// <param name="nTrials">The number of trials to run.</param>
+    /// <returns>The exception that ended the run early, or null when every trial ran.</returns>
+    /// <remarks>
+    ///     A sampler exception escapes <c>Study.Optimize</c> (the optimize loop catches only the objective's own
+    ///     exceptions listed in <c>catch</c>), which is exactly what these tests detect. The logger is silenced for the
+    ///     run because a failing sampler logs a stack trace per trial, and restored afterwards so other tests keep their
+    ///     verbosity.
+    /// </remarks>
+    private static Exception? RunCatching(Study study, Func<Trial, IReadOnlyList<double>> objective, int nTrials)
+    {
+        int verbosity = OptunaLogging.GetVerbosity();
+        OptunaLogging.SetVerbosity(LogLevel.Critical);
+        try
+        {
+            study.Optimize(objective, nTrials: nTrials);
+            return null;
+        }
+        catch (Exception e)
+        {
+            return e;
+        }
+        finally
+        {
+            // Global logging state: always restore it, or later tests log at the wrong level.
+            OptunaLogging.SetVerbosity(verbosity);
+        }
+    }
+
+    /// <summary>
+    ///     QA-90: SMS-EMOA must survive an infinite objective value. Optuna stores <c>±inf</c> as a COMPLETE value (only
+    ///     NaN fails a trial), and the NSGA-II family keeps running; SMS-EMOA's survival throws
+    ///     <c>ValueError: All points must dominate or equal the reference point ...</c> once the infinite trial joins a
+    ///     generation's merge.
+    /// </summary>
+    /// <param name="badValue">The infinite value trial 2 reports for its first objective.</param>
+    /// <param name="secondDirectionMaximize">Whether the second objective is maximized (it changes which trial breaks).</param>
+    /// <remarks>
+    ///     <c>SmsEmoaSampler.IdealNadir</c> takes the ideal and nadir over the survivors including the infinite loss, so
+    ///     <c>Normalize</c> computes <c>(loss − ideal) / (nadir − ideal)</c> as <c>inf / inf</c> (or <c>(−inf) − (−inf)</c>)
+    ///     = NaN, <c>Math.Min(NaN, ref)</c> keeps the NaN, and <c>Hypervolume.ComputeHypervolume</c> rejects the point.
+    ///     Measured on <c>9c55c23</c>: <c>+inf</c> with the second objective maximized throws at trial 7, <c>−inf</c>
+    ///     at trial 10 (minimized) and trial 9 (maximized); <c>+inf</c> with both minimized happens to finish. In the
+    ///     2026-12-11 fuzz, 9 of 28 two- and three-objective SMS-EMOA runs with occasional infinite values crashed this
+    ///     way; NSGA-II, NSGA-III, MOEA/D, RVEA, AGE-MOEA-2, JANUS-MOO and MOTPE never did.
+    /// </remarks>
+    [TestMethod]
+    [OpenBugs]
+    [DataRow(double.PositiveInfinity, true)]
+    [DataRow(double.NegativeInfinity, false)]
+    [DataRow(double.NegativeInfinity, true)]
+    public void SmsEmoa_InfiniteObjectiveValue_DoesNotCrashSurvival(double badValue, bool secondDirectionMaximize)
+    {
+        var study = Optuna.CreateStudy(
+            directions: new[] { StudyDirection.Minimize, secondDirectionMaximize ? StudyDirection.Maximize : StudyDirection.Minimize },
+            sampler: new SmsEmoaSampler(populationSize: 4, seed: 0));
+
+        Exception? error = RunCatching(study, t =>
+        {
+            double x = t.SuggestFloat("x", 0, 1);
+            double y = t.SuggestFloat("y", 0, 1);
+            // Trial 2 of the random initial population reports an infinite first objective; all others are finite.
+            return new[] { t.Number == 2 ? badValue : x, 1 - x + y };
+        }, nTrials: 12);
+
+        error.Should().BeNull($"an infinite objective value is a COMPLETE result Optuna accepts, but the run threw {error}");
+        study.Trials.Count.Should().Be(12);
+    }
+
+    /// <summary>
+    ///     QA-91: xNES must not hand out NaN parameters or throw from its own update. On plain bounded problems the study
+    ///     ends with <c>ValueError: `nan` is invalid value.</c> (a NaN candidate) or <c>LinAlgError</c> (the solve of
+    ///     <c>σB</c> in <c>XnesOptimizer.Tell</c>, or <c>eigh</c> in its matrix exponential).
+    /// </summary>
+    /// <param name="space">Which search space the objective suggests: <c>floats</c>, <c>ints</c> or <c>stepped</c>.</param>
+    /// <param name="nTrials">The trials per seed; enough for the measured failures to appear.</param>
+    /// <remarks>
+    ///     Measured on <c>9c55c23</c> (popsize 4, seeds 0-39, 150 trials): two floats in <c>[-1, 1]</c> minimizing
+    ///     <c>a² + b²</c> crash in 4/40 seeds (seed 5 at trial 41), two ints in <c>[0, 10]</c> in 3/40 (seed 0 at trial
+    ///     117, <c>Singular matrix</c>), a stepped float plus a float in 35/40 (seed 0 at trial 67), and with default
+    ///     settings a log/int/stepped space crashed in 4/4 seeds within 200 trials. SNES, OpenAI-ES, LM-CMA, VkD-CMA, DE and
+    ///     PSO crash in none of the same runs. <c>XnesOptimizer.Tell</c> reconstructs each noise vector as
+    ///     <c>s = (σB)⁻¹(x − µ)</c> from the candidate as evaluated; once the sampler clamps or rounds a candidate the
+    ///     reconstructed <c>s</c> no longer comes from <c>N(0, I)</c>, its outer products blow up <c>∇M</c>, and
+    ///     <c>exp(η_B/2·∇B)</c> overflows <c>B</c> (or makes <c>σB</c> singular). Nothing checks that the updated
+    ///     distribution is finite. Known since 2026-11-08 as catalog Open item 31 (a 3-D quadratic failed 6 of 100
+    ///     seeds), where xNES was only left out of the parallel no-repeat test; this is the first test that pins it.
+    /// </remarks>
+    [TestMethod]
+    [OpenBugs]
+    [DataRow("floats", 150)]
+    [DataRow("ints", 150)]
+    [DataRow("stepped", 150)]
+    public void Xnes_PlainBoundedProblems_NeverProduceNaNOrSingularUpdates(string space, int nTrials)
+    {
+        var failures = new List<string>();
+        for (int seed = 0; seed < 40; seed++)
+        {
+            var study = Optuna.CreateStudy(sampler: new XnesSampler(seed: seed, popsize: 4));
+            Exception? error = RunCatching(study, t => space switch
+            {
+                "floats" => new[] { Math.Pow(t.SuggestFloat("a", -1, 1), 2) + Math.Pow(t.SuggestFloat("b", -1, 1), 2) },
+                "ints" => new[] { Math.Pow(t.SuggestInt("a", 0, 10) - 3, 2) + t.SuggestInt("b", 0, 10) },
+                _ => new[] { Math.Pow(t.SuggestFloat("a", -1, 1, step: 0.25), 2) + Math.Pow(t.SuggestFloat("b", -1, 1), 2) },
+            }, nTrials);
+            if (error is not null)
+                failures.Add($"seed {seed} at trial {study.Trials.Count - 1}: {error.GetType().Name}: {error.Message}");
+        }
+
+        failures.Should().BeEmpty("xNES must keep its search distribution finite on a bounded {0} problem", space);
+    }
+
+    /// <summary>
+    ///     QA-92: RVEA must survive a constant objective and objectives of huge magnitude. At the first generation
+    ///     boundary (trial = population size) the study ends with NumPy's <c>ValueError: high &lt;= 0</c>: the
+    ///     angle-penalized-distance survival keeps one individual, and drawing two parents from it calls
+    ///     <c>randint(0, 0)</c>.
+    /// </summary>
+    /// <param name="objectiveKind"><c>flat</c> returns <c>[1, 1]</c> for every trial; <c>huge</c> returns <c>1e300·a</c> terms.</param>
+    /// <remarks>
+    ///     <c>RveaApdSurvival.Select</c> translates every loss vector by the ideal point and divides by its length. A
+    ///     constant objective makes every translated vector zero (length floored at <c>1e-64</c>), and squares of
+    ///     <c>1e300</c>-sized values overflow the length to infinity; either way every dot product with a reference vector
+    ///     is 0, every individual falls into niche 0, and one survivor remains. Measured on <c>9c55c23</c>: 4/4 seeds of
+    ///     each kind crash at trial 8 with population 8. NSGA-II, NSGA-III, MOEA/D (all three scalarizations), SMS-EMOA,
+    ///     AGE-MOEA-2, JANUS-MOO and MOTPE run both objectives to the end. A plateau is an ordinary objective shape
+    ///     (a metric saturated at its maximum), so this is reachable in real studies.
+    /// </remarks>
+    [TestMethod]
+    [OpenBugs]
+    [DataRow("flat")]
+    [DataRow("huge")]
+    public void Rvea_DegenerateObjectives_DoNotCrashAtTheFirstGeneration(string objectiveKind)
+    {
+        var study = Optuna.CreateStudy(
+            directions: new[] { StudyDirection.Minimize, StudyDirection.Minimize },
+            sampler: new RveaSampler(populationSize: 8, seed: 0));
+
+        Exception? error = RunCatching(study, t =>
+        {
+            double a = t.SuggestFloat("a", 0, 1);
+            double b = t.SuggestFloat("b", 0, 1);
+            return objectiveKind == "flat" ? new[] { 1.0, 1.0 } : new[] { 1e300 * a, 1e300 * (1 - a) + b };
+        }, nTrials: 30);
+
+        error.Should().BeNull($"a {objectiveKind} objective is a valid study, but the run threw {error}");
+        study.Trials.Count.Should().Be(30);
+    }
+
+    /// <summary>
+    ///     QA-93: MOEA/D must survive an enqueued trial whose parameters lie outside the distributions. Optuna keeps such a
+    ///     value (it warns <c>Fixed parameter x with value 50.0 is out of range ...</c>) and the trial completes; once it
+    ///     is in MOEA/D's initial population, later children come out NaN and the study ends with
+    ///     <c>ValueError: `nan` is invalid value.</c>
+    /// </summary>
+    /// <remarks>
+    ///     Measured on <c>9c55c23</c> (population 6, 3 neighbors, 60 trials, x and y in <c>[-5, 5]</c>, enqueued
+    ///     <c>{x: 50, y: -40}</c>): 12 of 30 seeds crash, seed 0 at trial 6, the first offspring. With x alone 6/30, with an
+    ///     extra int parameter 8/30. NSGA-II with every crossover (SBX, VSBX, BLX-α, SPX, UNDX) plus polynomial mutation
+    ///     runs the same scenario without a crash in Python Optuna and in the port alike (0/30 each), so the shared
+    ///     operators survive the out-of-range parent there; the MOEA/D path (its neighborhood mating pool keeps the
+    ///     out-of-range member, and <c>MoeadOffspring.Generate</c> transforms parents without clipping before SBX and the
+    ///     polynomial mutation) does not.
+    /// </remarks>
+    [TestMethod]
+    [OpenBugs]
+    public void MoeaD_OutOfRangeEnqueuedTrial_DoesNotProduceNaNChildren()
+    {
+        var failures = new List<string>();
+        for (int seed = 0; seed < 30; seed++)
+        {
+            var study = Optuna.CreateStudy(
+                directions: new[] { StudyDirection.Minimize, StudyDirection.Minimize },
+                sampler: new MoeaDSampler(populationSize: 6, nNeighbors: 3, seed: seed));
+            study.EnqueueTrial(new OrderedDict<string, object?> { ["x"] = 50.0, ["y"] = -40.0 });
+            Exception? error = RunCatching(study, t =>
+            {
+                double x = t.SuggestFloat("x", -5, 5);
+                double y = t.SuggestFloat("y", -5, 5);
+                return new[] { x * x + y * y, (x - 1) * (x - 1) };
+            }, nTrials: 60);
+            if (error is not null)
+                failures.Add($"seed {seed} at trial {study.Trials.Count - 1}: {error.GetType().Name}: {error.Message}");
+        }
+
+        failures.Should().BeEmpty("an enqueued out-of-range trial is legal in Optuna and must not poison MOEA/D's offspring");
+    }
+}
