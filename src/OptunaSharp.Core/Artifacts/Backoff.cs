@@ -32,7 +32,17 @@ public class Backoff : IArtifactStore
     /// <param name="multiplier">Positive factor applied to the delay after each failed attempt.</param>
     /// <param name="minDelay">Positive first retry delay in seconds.</param>
     /// <param name="maxDelay">Delay cap in seconds; must exceed minDelay.</param>
-    /// <remarks>Constructor preconditions are debug assertions. ArtifactNotFound is never retried, and the final provider exception is rethrown.</remarks>
+    /// <exception cref="ArgumentException">
+    ///     <paramref name="maxRetries" />, <paramref name="multiplier" /> or <paramref name="minDelay" /> is not positive,
+    ///     or <paramref name="maxDelay" /> does not exceed <paramref name="minDelay" /> (NaN included): Optuna's
+    ///     <c>AssertionError</c>. The message is the condition as Optuna asserts it, which is what its traceback shows.
+    /// </exception>
+    /// <remarks>
+    ///     <para><c>maxRetries</c> counts every attempt, the first included, so 0 is not "no retries": Optuna rejects it,
+    ///     and before QA-109 the port's retry loop then ran zero times, so <c>Write</c> returned without writing and
+    ///     <c>UploadArtifact</c> recorded an artifact whose content was never stored.</para>
+    ///     <para>ArtifactNotFound is never retried, and the final provider exception is rethrown.</para>
+    /// </remarks>
     public Backoff(
         IArtifactStore backend,
         int maxRetries = 10,
@@ -41,10 +51,17 @@ public class Backoff : IArtifactStore
         double maxDelay = 30)
     {
         _backend = backend;
-        System.Diagnostics.Debug.Assert(maxRetries > 0);
-        System.Diagnostics.Debug.Assert(multiplier > 0);
-        System.Diagnostics.Debug.Assert(minDelay > 0);
-        System.Diagnostics.Debug.Assert(maxDelay > minDelay);
+        // Optuna's bare asserts, which raise AssertionError in every Python run; Debug.Assert, which these were, is compiled
+        // out of the Release build that ships (QA-109). AssertionError maps to ArgumentException, as in QA-80's Cma checks;
+        // the comparisons are negated so a NaN fails them, as it fails Python's.
+        if (!(maxRetries > 0))
+            throw new ArgumentException("max_retries > 0", nameof(maxRetries));
+        if (!(multiplier > 0))
+            throw new ArgumentException("multiplier > 0", nameof(multiplier));
+        if (!(minDelay > 0))
+            throw new ArgumentException("min_delay > 0", nameof(minDelay));
+        if (!(maxDelay > minDelay))
+            throw new ArgumentException("max_delay > min_delay", nameof(maxDelay));
         _maxRetries = maxRetries;
         _multiplier = multiplier;
         _minDelay = minDelay;

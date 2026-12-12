@@ -63,18 +63,17 @@ public class ErrorContractParityBugTests
     }
 
     /// <summary>
-    ///     QA-16 (artifacts): <see cref="Backoff" /> must reject a non-positive retry count at construction, as
-    ///     Python's <c>assert max_retries &gt; 0</c> does; in Release the port accepts it and then silently skips
-    ///     every upload.
+    ///     QA-16 (artifacts; fixed 2026-12-12 as QA-109, which QA run 4 found again): <see cref="Backoff" /> must reject a
+    ///     non-positive retry count at construction, as Python's <c>assert max_retries &gt; 0</c> does; in Release the
+    ///     port accepted it and then silently skipped every upload.
     /// </summary>
     /// <remarks>
-    ///     With <c>maxRetries: 0</c> the retry loop of <see cref="Backoff.Write" /> never runs, so the call returns
-    ///     without writing anything (silent data loss), and <see cref="Backoff.OpenReader" /> throws "must not
-    ///     reach here". Python fails fast with <c>AssertionError</c> in <c>Backoff.__init__</c>. The remarks on
-    ///     the constructor already call these "debug assertions".
+    ///     With <c>maxRetries: 0</c> the retry loop of <see cref="Backoff.Write" /> never ran, so the call returned
+    ///     without writing anything (silent data loss), and <see cref="Backoff.OpenReader" /> threw "must not
+    ///     reach here". Python fails fast with <c>AssertionError</c> in <c>Backoff.__init__</c>; the port's four checks are
+    ///     now real <see cref="ArgumentException" />s (<c>Run4ArtifactsParityBugTests</c> pins all four).
     /// </remarks>
     [TestMethod]
-    [OpenBugs]
     public void Backoff_ZeroRetries_RejectedAtConstruction()
     {
         string dir = Path.Combine(Path.GetTempPath(), "optunasharp-qa-backoff-" + Guid.NewGuid().ToString("N"));
