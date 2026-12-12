@@ -43,6 +43,15 @@
     <PackageReference Include="Pomelo.EntityFrameworkCore.MySql" Version="9.0.0" />
   </ItemGroup>
 
+  <!-- The MySQL driver, referenced directly so every consumer gets a patched one (QA-101, 2026-12-12).
+       Pomelo pulls MySqlConnector >= 2.3.5 (8.0.3) / >= 2.4.0 (9.0.0), and NuGet resolves the lowest version a range
+       allows. That lowest version is inside GHSA-473q-m89c-ghf8: the account password is sent in clear text before the
+       server certificate is verified in zero-configuration TLS mode (vulnerable < 2.6.1, patched in 2.6.1).
+       2.6.2 (2026-08-11) satisfies both Pomelo ranges on both TFMs. -->
+  <ItemGroup>
+    <PackageReference Include="MySqlConnector" Version="2.6.2" />
+  </ItemGroup>
+
   <!-- Optional Microsoft.Extensions.DependencyInjection wire-up (OptunaSharp.Storages.EFCore.Extensions).
        TFM-matched version from ../../Directory.Build.props (8.0.x on net8.0 — clean, thanks to the EF Core
        provider split above — 10.0.x on net10.0). -->
