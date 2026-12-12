@@ -153,12 +153,13 @@ public class Run4SamplerParityBugTests
     }
 
     /// <summary>
-    ///     QA-106:<c>QMCSampler.SampleIndependent</c> must fill the per-ask trial cache, as Optuna's
+    ///     QA-106 (fixed 2026-12-12): <c>QMCSampler.SampleIndependent</c> must fill the per-ask trial cache, as Optuna's
     ///     <c>sample_independent</c> does with <c>study._get_trials(deepcopy=False, states=_SUGGESTED_STATES,
-    ///     use_cache=True)</c>. The port reads through <c>Study.GetTrialsForSampler</c>, which for the in-memory storage
+    ///     use_cache=True)</c>. The port read through <c>Study.GetTrialsForSampler</c>, which for the in-memory storage
     ///     is a zero-copy view of the live trial list (dce5885, 2026-11-09, the plan-14 TPE pass) and never fills the
-    ///     cache. The cache is then filled later, by the next trial's <c>infer_relative_search_space</c>, and shows
-    ///     parameters Optuna's older snapshot does not.
+    ///     cache. The cache was then filled later, by the next trial's <c>infer_relative_search_space</c>, and showed
+    ///     parameters Optuna's older snapshot does not. <c>QMCSampler.FirstSuggestedTrial</c> now takes the snapshot
+    ///     whenever it finds no COMPLETE or PRUNED trial, the only time QMC reads RUNNING trials from it.
     /// </summary>
     /// <remarks>
     ///     <para>Until a trial finishes COMPLETE or PRUNED, QMC unions the distributions of the RUNNING trials it reads
@@ -180,7 +181,6 @@ public class Run4SamplerParityBugTests
     /// <param name="reset">What resets the cache between the two suggestions: <c>tell</c> (trial 0 failed, three asks)
     ///     or <c>ask</c> (a third ask between trial 0's two suggestions).</param>
     [TestMethod]
-    [OpenBugs]
     [DataRow("tell")]
     [DataRow("ask")]
     public void Qmc_IndependentDrawAfterCacheReset_FreezesTheSnapshotLikeOptuna(string reset)

@@ -124,11 +124,18 @@ public class QMCSampler : BaseSampler
     /// </summary>
     /// <param name="study">The study being sampled.</param>
     /// <returns>The first finished-and-suggested trial in number order, or null.</returns>
+    /// <exception cref="NumSharp.KeyError">The study no longer exists in storage.</exception>
     /// <remarks>
-    ///     Reads through <see cref="Study.GetTrialsForSampler" /> and stops at the first match (Rustuna plan 13, item S3):
-    ///     the history is in number order, so the first match is the minimum. On an in-memory storage that read is the
-    ///     zero-copy view and the first trial is usually the answer, so an ask costs O(1) instead of a copy and a sort
-    ///     of the whole history; elsewhere it is Optuna's read, cache included.
+    ///     <para>Reads through <see cref="Study.GetTrialsForSampler" /> and stops at the first match (Rustuna plan 13,
+    ///     item S3): the history is in number order, so the first match is the minimum. On an in-memory storage that
+    ///     read is the zero-copy view and the first trial is usually the answer, so an ask costs O(1) instead of a copy
+    ///     and a sort of the whole history; elsewhere it is Optuna's read, cache included.</para>
+    ///     <para>Optuna's read also takes the per-ask trial snapshot (<c>cached_all_trials</c>) when there is none, and
+    ///     the zero-copy view does not. While no trial is COMPLETE or PRUNED, that snapshot's timing is observable:
+    ///     <see cref="InferRelativeSearchSpace" /> unions the RUNNING trials' distributions from it, and a snapshot
+    ///     taken later shows parameters Optuna's does not (QA-106). So a read that finds no such trial takes the
+    ///     snapshot as Optuna's would. Once one exists, the union is never read again and the finished records the
+    ///     other readers see do not change, so the snapshot is not taken and the O(1) read stays.</para>
     /// </remarks>
     private static FrozenTrial? FirstSuggestedTrial(Study study)
     {
@@ -137,6 +144,10 @@ public class QMCSampler : BaseSampler
             if (Array.IndexOf(SuggestedStates, past.State) >= 0)
                 return past;
         }
+
+        // Still in the warm-up: take the snapshot now, where Optuna's _get_trials(use_cache=True) takes it (QA-106).
+        // A no-op when it exists already, as it always does for a storage without the zero-copy view.
+        study.GetTrialsInternal(deepcopy: false, states: null, useCache: true);
         return null;
     }
 
