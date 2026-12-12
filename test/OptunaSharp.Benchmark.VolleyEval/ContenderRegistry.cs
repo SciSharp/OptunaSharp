@@ -39,6 +39,16 @@ public static class ContenderRegistry
     ///     knobs and constructs the sampler, so replaying the winning recipe through a <see cref="FixedTrial" />
     ///     rebuilds exactly the tuned sampler.
     /// </summary>
+    /// <remarks>
+    ///     <c>cmaes</c> is Optuna's CMA-ES (<c>learnCategoricals: false</c> in both builds), not the port's default
+    ///     <see cref="CmaEsSampler" />. Since <c>5db50cf</c> (2026-12-01) that default learns categorical parameters
+    ///     with CatCMA with margin. The suite is built around Optuna's sampler, which hands every categorical
+    ///     parameter to its independent sampler. On a purely categorical challenge it is then RandomSampler bit for
+    ///     bit: the inertness test <c>CmaFamily_IsInert_OnCategorical_Nk</c> and the
+    ///     <c>nk_landscape:home-wins-column</c> gate depend on that, and both failed while the contender followed the
+    ///     default (QA-102, 2026-12-12). To score CatCMA, add a contender of its own under another name, so that
+    ///     neither expectation silently changes meaning.
+    /// </remarks>
     public static IReadOnlyList<Contender> All { get; } = new[]
     {
         new Contender("random", seed => new RandomSampler(seed)),
@@ -63,12 +73,16 @@ public static class ContenderRegistry
                 nStartupTrials: (int)t.SuggestInt("n_startup_trials", 5, 20),
                 deterministicObjective: Bool(t, "deterministic_objective"))),
 
-        new Contender("cmaes", seed => new CmaEsSampler(seed: seed), tunedBuild: (t, seed) =>
+        // Optuna's CMA-ES, pinned (QA-102): since 5db50cf the port's default CmaEsSampler is CatCMA, which learns
+        // categoricals. VolleyEval's design measures Optuna's sampler, which is inert on categoricals and falls back to
+        // its independent sampler there (the inertness test, the nk_landscape gate, BENCHMARK_VOLLEYEVAL_PLAN.md).
+        new Contender("cmaes", seed => new CmaEsSampler(seed: seed, learnCategoricals: false), tunedBuild: (t, seed) =>
             new CmaEsSampler(
                 sigma0: t.SuggestFloat("sigma0", 0.05, 2.0, log: true),
                 nStartupTrials: (int)t.SuggestInt("n_startup_trials", 1, 5),
                 useSeparableCma: Bool(t, "use_separable_cma"),
-                seed: seed)),
+                seed: seed,
+                learnCategoricals: false)),
 
         new Contender("lmcma", seed => new LmCmaSampler(seed: seed), tunedBuild: (t, seed) =>
             new LmCmaSampler(
