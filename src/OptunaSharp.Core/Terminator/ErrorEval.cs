@@ -48,10 +48,17 @@ public class CrossValidationErrorEvaluator : BaseErrorEvaluator
     /// <returns>The corrected standard error calculated from the best trial's cross-validation scores.</returns>
     /// <exception cref="NumSharp.ValueError">The best completed trial does not contain reported cross-validation scores.</exception>
     /// <exception cref="NumSharp.TypeError">A stored cross-validation score is not numeric.</exception>
+    /// <exception cref="ArgumentException">
+    ///     <paramref name="trials" /> holds no COMPLETE trial: Optuna's bare <c>assert len(trials) &gt; 0</c> (QA-16).
+    /// </exception>
     public override double Evaluate(IReadOnlyList<FrozenTrial> trials, StudyDirection studyDirection)
     {
         var completeTrials = trials.Where(t => t.State == TrialState.Complete).ToList();
-        Debug.Assert(completeTrials.Count > 0);
+        // Optuna asserts a complete trial exists. This was a Debug.Assert, gone from the Release build, which then failed on
+        // completeTrials[0] with an incidental ArgumentOutOfRangeException (QA-16). AssertionError maps to ArgumentException
+        // (QA-80); a bare assert has no message, so the message is its condition.
+        if (!(completeTrials.Count > 0))
+            throw new ArgumentException("len(trials) > 0");
 
         // Python `max`/`min` return the FIRST extremal element on ties.
         FrozenTrial bestTrial = completeTrials[0];

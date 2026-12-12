@@ -435,6 +435,10 @@ internal static class TpeTrialSplit
     /// <param name="study">The study supplying trial history, objective directions, and storage.</param>
     /// <param name="nBelow">The number of trials to assign to the preferred group or to cover by Pareto ranks.</param>
     /// <returns>The preferred Pareto-ranked trials and the remainder, using hypervolume to split a partial rank.</returns>
+    /// <exception cref="ArgumentException">
+    ///     <paramref name="nBelow" /> is negative or above the trial count, which only a custom <c>gamma</c> can produce:
+    ///     Optuna's bare <c>assert 0 &lt; n_below &lt; len(trials)</c>, which fails the trial (QA-16).
+    /// </exception>
     internal static (List<FrozenTrial> Below, List<FrozenTrial> Above) SplitCompleteTrialsMultiObjective(
         IReadOnlyList<FrozenTrial> trials, Study study, int nBelow)
     {
@@ -443,7 +447,11 @@ internal static class TpeTrialSplit
         if (nBelow == trials.Count)
             return (trials.ToList(), new List<FrozenTrial>());
 
-        System.Diagnostics.Debug.Assert(0 < nBelow && nBelow < trials.Count);
+        // Optuna asserts the open interval, so a gamma returning a negative count fails the trial with AssertionError().
+        // This was a Debug.Assert, gone from the Release build, and the split went on with that count (QA-16).
+        // AssertionError maps to ArgumentException (QA-80); a bare assert has no message, so the message is its condition.
+        if (!(0 < nBelow && nBelow < trials.Count))
+            throw new ArgumentException("0 < n_below < len(trials)");
 
         var directions = study.Directions;
         // lvals = np.array([trial.values]) * [(-1 if MAXIMIZE else 1) per objective]: the same product per value as the

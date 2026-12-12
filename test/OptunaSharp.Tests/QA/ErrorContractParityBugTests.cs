@@ -91,21 +91,21 @@ public class ErrorContractParityBugTests
     }
 
     /// <summary>
-    ///     QA-16 (third instance): multi-objective TPE must fail a trial whose <c>gamma</c> asks for a negative number
-    ///     of "below" trials, as Optuna's <c>assert 0 &lt; n_below &lt; len(trials)</c> does; the port's
-    ///     <c>Debug.Assert</c> is compiled out and the split carries on with <c>nBelow = -1</c>.
+    ///     QA-16 (third instance; fixed 2026-12-12): multi-objective TPE must fail a trial whose <c>gamma</c> asks for a
+    ///     negative number of "below" trials, as Optuna's <c>assert 0 &lt; n_below &lt; len(trials)</c> does; the port's
+    ///     <c>Debug.Assert</c> was compiled out and the split carried on with <c>nBelow = -1</c>. It now throws
+    ///     <see cref="ArgumentException" />, which fails the trial.
     /// </summary>
     /// <remarks>
     ///     <c>_split_complete_trials_multi_objective</c> returns early for <c>n_below == 0</c> and
     ///     <c>n_below == len(trials)</c> and asserts the open interval otherwise. With
     ///     <c>TPESampler(seed=1, n_startup_trials=2, gamma=lambda n: -1)</c> on a two-objective study, Optuna fails
     ///     trials 2-4 with <c>AssertionError()</c> (logged as "Trial 2 failed with parameters: {} because of the
-    ///     following error: AssertionError()."); the port completes them. <c>gamma</c> is deprecated since 4.9, so this
-    ///     only bites custom callables. Same class: <c>CrossValidationErrorEvaluator.evaluate([])</c> raises
-    ///     <c>AssertionError</c> in Python and <see cref="ArgumentOutOfRangeException" /> here.
+    ///     following error: AssertionError()."); the port completed them. <c>gamma</c> is deprecated since 4.9, so this
+    ///     only bites custom callables. The fourth instance, <c>CrossValidationErrorEvaluator</c>, is pinned by
+    ///     <see cref="CrossValidationErrorEvaluator_NoCompleteTrial_RaisesLikePythonAssert" />.
     /// </remarks>
     [TestMethod]
-    [OpenBugs]
     public void TpeMultiObjective_NegativeGamma_FailsTrialsLikePythonAssert()
     {
 #pragma warning disable CS0618 // gamma is deprecated in Optuna 4.9, as in the port; the test needs it.
@@ -120,6 +120,32 @@ public class ErrorContractParityBugTests
 
         study.Trials.ConvertAll(t => t.State).Should().Equal(
             TrialState.Complete, TrialState.Complete, TrialState.Fail, TrialState.Fail, TrialState.Fail);
+    }
+
+    /// <summary>
+    ///     QA-16 (fourth instance, NIT; fixed 2026-12-12): <c>CrossValidationErrorEvaluator</c> given no COMPLETE trial must
+    ///     fail on Optuna's <c>assert len(trials) &gt; 0</c>. The port's <c>Debug.Assert</c> was compiled out and the
+    ///     evaluator failed one line later, on <c>completeTrials[0]</c>, with an incidental
+    ///     <see cref="ArgumentOutOfRangeException" />; it now throws <see cref="ArgumentException" /> on the condition.
+    /// </summary>
+    /// <remarks>
+    ///     Observed 2026-12-12 with Optuna 5.0.0: <c>CrossValidationErrorEvaluator().evaluate([], MINIMIZE)</c> and the same
+    ///     with only a RUNNING trial both raise <c>AssertionError('')</c>. The assert has no message, so the port's is
+    ///     its condition, and the exact type is checked so the incidental subclass cannot pass.
+    /// </remarks>
+    /// <param name="withRunningTrial">Whether the list holds one RUNNING trial instead of being empty.</param>
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public void CrossValidationErrorEvaluator_NoCompleteTrial_RaisesLikePythonAssert(bool withRunningTrial)
+    {
+        var trials = new List<FrozenTrial>();
+        if (withRunningTrial)
+            trials.Add(FrozenTrial.CreateTrial(state: TrialState.Running));
+
+        Action act = () => new OptunaSharp.Terminator.CrossValidationErrorEvaluator().Evaluate(trials, StudyDirection.Minimize);
+
+        act.Should().ThrowExactly<ArgumentException>().WithMessage("len(trials) > 0");
     }
 
     /// <summary>
