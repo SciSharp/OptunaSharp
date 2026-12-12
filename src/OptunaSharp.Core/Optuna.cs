@@ -188,7 +188,10 @@ public static class Optuna
     /// <param name="fromStudyName">Name of the existing source study.</param>
     /// <param name="fromStorage">Storage from which metadata and trials are read.</param>
     /// <param name="toStorage">Storage in which the new study is created.</param>
-    /// <param name="toStudyName">Destination name; null reuses the source name.</param>
+    /// <param name="toStudyName">
+    ///     Destination name; <see langword="null" /> or an empty string reuses the source name, as Optuna's
+    ///     <c>to_study_name or from_study_name</c> does.
+    /// </param>
     /// <exception cref="NumSharp.KeyError">The source study is absent.</exception>
     /// <exception cref="NumSharp.ValueError">A copied trial has an objective count incompatible with the study.</exception>
     /// <remarks>The copy is incremental. A failure can leave the destination study with only part of its metadata or trials.</remarks>
@@ -202,7 +205,9 @@ public static class Optuna
         // Backends need not share a transaction. The new study remains visible if a later metadata
         // or trial copy fails, matching the incremental copy contract.
         var toStudy = CreateStudy(
-            studyName: toStudyName ?? fromStudyName,
+            // Python's `to_study_name or from_study_name`: an empty name is falsy too, so it copies under the source
+            // name. `??` replaced only null and created a study named "" (QA-103).
+            studyName: string.IsNullOrEmpty(toStudyName) ? fromStudyName : toStudyName,
             storage: toStorage,
             directions: fromStudy.Directions,
             loadIfExists: false);

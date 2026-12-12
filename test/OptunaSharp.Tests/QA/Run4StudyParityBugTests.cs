@@ -5,25 +5,23 @@ namespace OptunaSharp.Tests.QA;
 
 /// <summary>
 ///     Study-utility parity bugs found by QA run 4 (2026-12-11, <c>docs/qa/QA_RUN4_2026-12-11.md</c>). Expected values
-///     are Optuna 5.0.0's (the vendored <c>refs/optuna</c>). Each test fails today and passes once fixed, at which point
-///     its <c>[OpenBugs]</c> category should be removed and the test kept as a regression guard.
+///     are Optuna 5.0.0's (the vendored <c>refs/optuna</c>). Fixed on 2026-12-12; the test stays as a regression guard.
 /// </summary>
 [TestClass]
 public class Run4StudyParityBugTests
 {
     /// <summary>
-    ///     QA-103: Optuna's <c>copy_study</c> names the copy <c>to_study_name or from_study_name</c>, so an empty
-    ///     <c>to_study_name</c> (falsy in Python) copies the study under its source name. The port's <c>CopyStudy</c>
-    ///     uses <c>toStudyName ?? fromStudyName</c>, which only replaces <see langword="null" />, and creates a study
-    ///     whose name is the empty string.
+    ///     QA-103 (fixed 2026-12-12): Optuna's <c>copy_study</c> names the copy <c>to_study_name or from_study_name</c>,
+    ///     so an empty <c>to_study_name</c> (falsy in Python) copies the study under its source name. The port's
+    ///     <c>CopyStudy</c> used <c>toStudyName ?? fromStudyName</c>, which only replaces <see langword="null" />, and
+    ///     created a study whose name is the empty string. It now treats an empty name as absent.
     /// </summary>
     /// <remarks>
     ///     Observed 2026-12-11 with Optuna 5.0.0 on two in-memory storages: <c>copy_study(from_study_name="src", ...,
-    ///     to_study_name="")</c> leaves <c>get_all_study_names(dst) == ['src']</c>; the port leaves <c>['']</c>. The same
+    ///     to_study_name="")</c> leaves <c>get_all_study_names(dst) == ['src']</c>; the port left <c>['']</c>. The same
     ///     Python-truthiness-vs-<c>??</c> class as QA-100 (the LightGBM tuner's <c>eval_at</c>).
     /// </remarks>
     [TestMethod]
-    [OpenBugs]
     public void CopyStudy_EmptyTargetName_CopiesUnderTheSourceName()
     {
         var src = new InMemoryStorage();
