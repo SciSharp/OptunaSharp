@@ -78,6 +78,19 @@ public class FrozenTrial : BaseTrial
     /// <remarks>Copies start at 0; only the object's identity together with its count means anything.</remarks>
     internal int StorageWriteVersion;
 
+    /// <summary>
+    ///     How many writes this record's lineage has taken per dictionary group, counted by the storages that hand out
+    ///     their own records (in-memory and journal) on the version each write lands in (QA-105). A <see cref="Trial" />
+    ///     compares a cached version's counts with those it read at creation to know which groups that version still
+    ///     shares with it in Python's copy-on-write terms (<c>Trial.MirrorIntoThreadCache</c>).
+    /// </summary>
+    /// <remarks>
+    ///     Carried by <see cref="ShallowCopy" />, which both storages use to make a record's next version; not by
+    ///     <see cref="DeepCopy" />, whose copies leave the storage and are never compared. Zero in every record of the
+    ///     other storages.
+    /// </remarks>
+    internal Internal.TrialRecordWriteCounts WriteCounts;
+
     // Lazy system-attrs loading used by Trial._get_latest_trial (Python: _LazyTrialSystemAttrs).
     private Func<OrderedDict<string, object?>>? _systemAttrsLoader;
 
@@ -792,6 +805,8 @@ public class FrozenTrial : BaseTrial
             values: null);
         copy._values = _values;
         copy._systemAttrsLoader = _systemAttrsLoader;
+        // The storages make a record's next version with this copy: the lineage's write counts go with it (QA-105).
+        copy.WriteCounts = WriteCounts;
         return copy;
     }
 

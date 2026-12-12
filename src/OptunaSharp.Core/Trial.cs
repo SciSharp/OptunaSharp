@@ -82,15 +82,29 @@ public class Trial : BaseTrial
     /// </summary>
     private BaseSampler CurrentSampler => _workerSampler ?? Study.Sampler;
 
-    // The record the current thread's study trial cache may hold for this trial, for MirrorIntoThreadCache: first
-    // the storage's own object as of construction, then this trial's private copy once it replaced that object in
-    // the cache. Python's Trial mutates the storage object it was created from; the port mutates a detached copy
-    // (see the constructor) and mirrors the visibility through this alias instead.
+    // The storage's own record of this trial as of construction, for MirrorIntoThreadCache. Python's Trial mutates the
+    // storage object it was created from; the port mutates a detached copy (see the constructor) and mirrors the
+    // visibility instead. For a storage that hands out a record it never copies, a cache holding this very object is
+    // mirrored into as before; the in-memory and journal storages are matched through write counts instead (QA-105).
     private FrozenTrial _cacheAlias;
 
-    // True once _cacheAlias is this trial's private copy in the current thread's cache (written only here and safe
-    // to mutate in place); false while it is still the shared storage object, which must never be mutated.
-    private bool _cacheAliasIsOwnCopy;
+    // This trial's private copy in the current thread's cache, once a write replaced a storage record there with it
+    // (written only here and safe to mutate in place); null before. A cache refetched since holds a storage record again.
+    private FrozenTrial? _mirrorCopy;
+
+    // The dictionary groups _mirrorCopy shares with this trial, decided when it was placed: the trial's later writes to
+    // these groups are applied to it, writes to the others are not (Python's cached record kept its own dictionaries).
+    private TrialRecordGroups _mirrorShares;
+
+    // The write counts of the storage's record as of construction, read under the storage's lock (QA-105). A record version
+    // of this trial in the cache still shares a dictionary group with Python's Trial object exactly when the group's count
+    // has not moved since.
+    private readonly TrialRecordWriteCounts _creationWriteCounts;
+
+    // True for the storages that hand out their own records and replace them copy-on-write per dictionary group, as
+    // Optuna's in-memory and journal storages do: every version of this trial's record in the cache is then a version of
+    // the object Python's Trial mutates. Exact types only, like the in-memory read below: a subclass may copy on read.
+    private readonly bool _storageSharesRecords;
 
     // _cacheAlias's FrozenTrial.StorageWriteVersion when this trial read it (2026-12-07 perf pass). The in-memory storage
     // no longer hands the record out to this trial, so it may write that very object in place; an object whose count has
@@ -136,6 +150,10 @@ public class Trial : BaseTrial
             _cacheAliasWriteVersion = stored.StorageWriteVersion;
         }
         _cacheAlias = stored;
+        // The copy carries the record's write counts as read with it (under the in-memory storage's lock above).
+        _creationWriteCounts = _cachedFrozenTrial.WriteCounts;
+        _storageSharesRecords = Storage.GetType() == typeof(InMemoryStorage)
+                                || Storage.GetType() == typeof(Storages.Journal.JournalStorage);
         _workerSampler = study.ThreadLocal.SamplerOverride;
         var filteredStudy = PrunerHelpers.FilterStudy(Study, _cachedFrozenTrial);
 
@@ -348,7 +366,8 @@ public class Trial : BaseTrial
             // to the objective or to a later pruning decision on this Trial instance.
             Storage.SetTrialIntermediateValue(TrialId, step, value);
             _cachedFrozenTrial.IntermediateValues[step] = value;
-            MirrorIntoThreadCache((step, value), static (t, s) => t.IntermediateValues[s.step] = s.value);
+            MirrorIntoThreadCache(
+                TrialRecordGroups.IntermediateValues, (step, value), static (t, s) => t.IntermediateValues[s.step] = s.value);
         }
     }
 
@@ -392,7 +411,8 @@ public class Trial : BaseTrial
         {
             Storage.SetTrialUserAttr(TrialId, key, value);
             _cachedFrozenTrial.UserAttrsDict[key] = value;
-            MirrorIntoThreadCache((key, value), static (t, s) => t.UserAttrsDict[s.key] = s.value);
+            MirrorIntoThreadCache(
+                TrialRecordGroups.UserAttrs, (key, value), static (t, s) => t.UserAttrsDict[s.key] = s.value);
         }
     }
 
@@ -422,7 +442,7 @@ public class Trial : BaseTrial
             Storage.SetTrialUserAttrs(TrialId, attrs);
             foreach (var (key, value) in attrs)
                 _cachedFrozenTrial.UserAttrsDict[key] = value;
-            MirrorIntoThreadCache(attrs, static (t, a) =>
+            MirrorIntoThreadCache(TrialRecordGroups.UserAttrs, attrs, static (t, a) =>
             {
                 foreach (var (key, value) in a)
                     t.UserAttrsDict[key] = value;
@@ -533,7 +553,7 @@ public class Trial : BaseTrial
                 object? externalValue = paramValue is CategoricalChoice choice ? choice.Value : paramValue;
                 _cachedFrozenTrial.DistributionsDict[name] = distribution;
                 _cachedFrozenTrial.ParamsDict[name] = externalValue;
-                MirrorIntoThreadCache((name, distribution, externalValue), static (t, s) =>
+                MirrorIntoThreadCache(TrialRecordGroups.Params, (name, distribution, externalValue), static (t, s) =>
                 {
                     t.DistributionsDict[s.name] = s.distribution;
                     t.ParamsDict[s.name] = s.externalValue;
@@ -730,7 +750,10 @@ public class Trial : BaseTrial
 
             Storage.SetTrialSystemAttr(TrialId, constraintKey, value);
             _cachedFrozenTrial.SystemAttrsDict[constraintKey] = value;
-            MirrorIntoThreadCache((constraintKey, value), static (t, s) => t.SystemAttrsDict[s.constraintKey] = s.value);
+            MirrorIntoThreadCache(
+                TrialRecordGroups.SystemAttrs,
+                (constraintKey, value),
+                static (t, s) => t.SystemAttrsDict[s.constraintKey] = s.value);
         }
     }
 
@@ -740,51 +763,96 @@ public class Trial : BaseTrial
     ///     applies to <c>_cached_frozen_trial</c>: suggestions, reports, user attributes and constraints.
     /// </summary>
     /// <remarks>
-    ///     <para>Python: <c>Study._thread_local.cached_all_trials</c> (reset by every <c>ask</c>) holds the storage's
-    ///     objects as of its fetch. <c>Trial</c> mutates the object the in-memory storage held when the trial was
-    ///     created, while the storage itself replaces it copy-on-write. So the cache sees this trial's writes exactly
-    ///     when it was fetched before the trial's first storage write. <c>QMCSampler.infer_relative_search_space</c>
-    ///     reads RUNNING trials' distributions from that cache. In a batch of asks, trial 1's first suggestion
-    ///     therefore sees trial 0's parameter and takes Sobol point 0. Without this, the port sampled trials
-    ///     1…k-1 of the first batch at random and shifted the whole QMC sequence (QA-31).</para>
-    ///     <para>Thread-safety: the shared storage object is never mutated (that was the data race the detached
-    ///     <c>_cachedFrozenTrial</c> fixed). The cache list belongs to the calling thread alone (<c>GetAllTrials</c>
-    ///     returns a fresh list), so the first matching write puts a private copy of this trial in place of the
-    ///     storage object, and later writes mutate that copy, as Python mutates its shared one. Caches of other
-    ///     threads are not touched: in Python their view depends on fetch timing, which no test can pin. Only the
-    ///     slot of this trial's number is examined, since <c>GetAllTrials</c> lists trials in number order; a storage
-    ///     that hands out copies never matches, which keeps its behavior as it was.</para>
+    ///     <para>Python: <c>Study._thread_local.cached_all_trials</c> (reset by every <c>ask</c> and <c>tell</c>) holds
+    ///     the storage's objects as of its fetch. <c>Trial</c> mutates the dictionaries of the object the storage held
+    ///     when the trial was created, while the storage replaces the record copy-on-write. That copy is shallow: a
+    ///     write gives a fresh dictionary only to the group it writes (<see cref="TrialRecordGroups" />), and every
+    ///     other dictionary stays shared with the trial's object. So a cached version of the record shows the trial's
+    ///     later writes to a group exactly when no write to that group came between the trial's creation and the
+    ///     fetch. <c>QMCSampler.infer_relative_search_space</c> reads RUNNING trials' distributions from that cache:
+    ///     in a batch of asks, trial 1's first suggestion sees trial 0's parameter and takes Sobol point 0 (QA-31),
+    ///     even when every trial of the batch set a user attribute or reported a value first (QA-105).</para>
+    ///     <para>Which groups a cached version shares is read from write counts. The in-memory and journal storages
+    ///     count every write per group on the version it lands in, and this trial read the counts at creation
+    ///     (<see cref="FrozenTrial.WriteCounts" />). The in-memory storage writes a record nobody holds in place
+    ///     rather than copying it, so neither the object's identity nor its dictionaries' identities tell a
+    ///     written group from an unwritten one; the counts do. Other storages keep the earlier rule: only the very
+    ///     object read at creation, unwritten since, is mirrored into, and it shares every group. A storage that hands
+    ///     out copies never matches.</para>
+    ///     <para>Thread-safety: no storage record is ever mutated (that was the data race the detached
+    ///     <c>_cachedFrozenTrial</c> fixed); a record handed out to a cache is never written again, so its counts are
+    ///     stable. The cache list belongs to the calling thread alone (<c>GetAllTrials</c> returns a fresh list), so
+    ///     the first write to a shared group puts a private copy in place of the storage record: the record's
+    ///     dictionaries for the groups it does not share, this trial's for those it does. Later writes to the shared
+    ///     groups mutate that copy, as Python mutates its shared dictionaries. Caches of other threads are not
+    ///     touched: in Python their view depends on fetch timing, which no test can pin. Only the slot of this
+    ///     trial's number is examined, since <c>GetAllTrials</c> lists trials in number order.</para>
+    ///     <para>The state-passing form (2026-12-07 perf pass): every suggestion used to allocate a closure and a delegate
+    ///     here even though the cache almost never holds this trial; static lambdas over a value tuple allocate
+    ///     nothing.</para>
     /// </remarks>
     /// <typeparam name="TState">The write's arguments, usually a value tuple, so the call sites pass static lambdas.</typeparam>
+    /// <param name="group">The dictionary group the write changed; it is mirrored only where the cached record shares it.</param>
     /// <param name="state">The write's arguments, handed to <paramref name="apply" />.</param>
     /// <param name="apply">The write just applied to <see cref="_cachedFrozenTrial" />, re-applied to the private copy.</param>
-    /// <remarks>
-    ///     The state-passing form (2026-12-07 perf pass): every suggestion used to allocate a closure and a delegate here
-    ///     even though the cache almost never holds this trial; static lambdas over a value tuple allocate nothing.
-    /// </remarks>
-    private void MirrorIntoThreadCache<TState>(TState state, Action<FrozenTrial, TState> apply)
+    private void MirrorIntoThreadCache<TState>(TrialRecordGroups group, TState state, Action<FrozenTrial, TState> apply)
     {
         var cache = Study.ThreadLocal.CachedAllTrials;
         int number = _cachedFrozenTrial.Number;
-        if (cache is null || number < 0 || number >= cache.Count || !ReferenceEquals(cache[number], _cacheAlias))
+        if (cache is null || number < 0 || number >= cache.Count)
             return;
-        // The storage's own object, written in place since this trial read it: a newer record (see _cacheAliasWriteVersion).
-        // A cache that took it before any such write (the object was handed out to it, so it was copied before the write
-        // instead) still matches, as before. The trial's own private copy is never compared.
-        if (!_cacheAliasIsOwnCopy && _cacheAlias.StorageWriteVersion != _cacheAliasWriteVersion)
-            return;
+        FrozenTrial cached = cache[number];
 
-        if (_cacheAliasIsOwnCopy)
+        // This trial's own copy, placed by an earlier write in this cache's lifetime: it takes the writes to the groups it
+        // shares and keeps its own dictionaries for the rest.
+        if (ReferenceEquals(cached, _mirrorCopy))
         {
-            apply(_cacheAlias, state);
+            if ((_mirrorShares & group) != 0)
+                apply(cached, state);
             return;
         }
 
-        // First write the cache can see: replace the shared storage object with a private copy that already
-        // carries every write so far (this one included), then keep mutating that copy.
-        var copy = DetachedCopy(_cachedFrozenTrial);
+        TrialRecordGroups shares;
+        if (_storageSharesRecords && cached.TrialId == TrialId)
+        {
+            // A version of this trial's record (the creation-time object or a later copy): it shares each group nobody
+            // has written since this trial read the counts. A version taken after a user attribute or a report still
+            // shares the parameters, which is what QMC's RUNNING union reads (QA-105).
+            shares = cached.WriteCounts.SharedWith(_creationWriteCounts);
+        }
+        else if (ReferenceEquals(cached, _cacheAlias) && cached.StorageWriteVersion == _cacheAliasWriteVersion)
+        {
+            // Any other storage that handed out the object this trial was created from, unwritten since: Python's Trial
+            // mutates that object itself, so every group is shared (the rule before QA-105, unchanged for them).
+            shares = TrialRecordGroups.All;
+        }
+        else
+        {
+            return;
+        }
+
+        if ((shares & group) == 0)
+            return;
+
+        // First write the cache can see: replace the storage record (never mutated) with a private copy holding the
+        // record's own dictionaries, then this trial's current dictionaries for every shared group. Those already carry
+        // this write and every earlier one, as Python's shared dictionaries would.
+        FrozenTrial copy = DetachedCopy(cached);
+        if ((shares & TrialRecordGroups.Params) != 0)
+        {
+            copy.ParamsDict = _cachedFrozenTrial.ParamsDict.ShallowClone(_cachedFrozenTrial.ParamsDict.Capacity);
+            copy.DistributionsDict =
+                _cachedFrozenTrial.DistributionsDict.ShallowClone(_cachedFrozenTrial.DistributionsDict.Capacity);
+        }
+        if ((shares & TrialRecordGroups.UserAttrs) != 0)
+            copy.UserAttrsDict = _cachedFrozenTrial.UserAttrsDict.ShallowClone(_cachedFrozenTrial.UserAttrsDict.Capacity);
+        if ((shares & TrialRecordGroups.SystemAttrs) != 0)
+            copy.SystemAttrsDict = _cachedFrozenTrial.SystemAttrsDict.ShallowClone(_cachedFrozenTrial.SystemAttrsDict.Capacity);
+        if ((shares & TrialRecordGroups.IntermediateValues) != 0)
+            copy.IntermediateValues =
+                _cachedFrozenTrial.IntermediateValues.ShallowClone(_cachedFrozenTrial.IntermediateValues.Capacity);
         cache[number] = copy;
-        _cacheAlias = copy;
-        _cacheAliasIsOwnCopy = true;
+        _mirrorCopy = copy;
+        _mirrorShares = shares;
     }
 }

@@ -1205,6 +1205,8 @@ internal sealed partial class JournalStorageReplayResult
         var distributions = trial.DistributionsDict.ShallowClone();
         distributions[paramName] = distribution;
         trial.DistributionsDict = distributions;
+        // The new version no longer shares the parameter group with a Trial created before it (QA-105).
+        trial.WriteCounts.Count(TrialRecordGroups.Params);
         _trials[trialId] = trial;
     }
 
@@ -1260,6 +1262,7 @@ internal sealed partial class JournalStorageReplayResult
             trial.IntermediateValues = trial.IntermediateValues.ShallowClone();
             // 64-bit: Python accepts any int step, and one past Int32 used to make every C# load of the study throw.
             trial.IntermediateValues[ToLong(log["step"])] = ToDouble(log["intermediate_value"]);
+            trial.WriteCounts.Count(TrialRecordGroups.IntermediateValues);
             _trials[trialId] = trial;
         }
     }
@@ -1281,6 +1284,7 @@ internal sealed partial class JournalStorageReplayResult
             trial.UserAttrsDict = trial.UserAttrsDict.ShallowClone();
             foreach (var (key, value) in attr)
                 trial.UserAttrsDict[key] = value;
+            trial.WriteCounts.Count(TrialRecordGroups.UserAttrs);
             _trials[trialId] = trial;
         }
     }
@@ -1302,6 +1306,7 @@ internal sealed partial class JournalStorageReplayResult
             trial.SystemAttrsDict = trial.SystemAttrsDict.ShallowClone();
             foreach (var (key, value) in attr)
                 trial.SystemAttrsDict[key] = value;
+            trial.WriteCounts.Count(TrialRecordGroups.SystemAttrs);
             _trials[trialId] = trial;
         }
     }

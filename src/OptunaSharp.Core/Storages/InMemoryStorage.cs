@@ -420,7 +420,7 @@ public class InMemoryStorage : BaseStorage
 
             // Set param. In place while the storage alone holds the record; otherwise an own copy first, as Optuna's
             // copy-on-write does (WritableTrialUnlocked).
-            trial = WritableTrialUnlocked(trialId);
+            trial = WritableTrialUnlocked(trialId, TrialRecordGroups.Params);
             // The caller's box when it has one: the same double ToExternalRepr would box (see the internal overload).
             trial.ParamsDict[name] = boxedExternal ?? distribution.ToExternalRepr(paramValueInternal);
             trial.DistributionsDict[name] = distribution;
@@ -433,6 +433,10 @@ public class InMemoryStorage : BaseStorage
     ///     13, item S4).
     /// </summary>
     /// <param name="trialId">The trial being written; the caller holds the lock and has checked it is updatable.</param>
+    /// <param name="group">
+    ///     The dictionary group the write changes, counted on the returned record (<see cref="FrozenTrial.WriteCounts" />)
+    ///     so a <see cref="Trial" /> can tell which groups a version it finds in its cache still shares with it (QA-105).
+    /// </param>
     /// <returns>A record the caller may change in place; it stays the stored record.</returns>
     /// <remarks>
     ///     <para>
@@ -447,13 +451,16 @@ public class InMemoryStorage : BaseStorage
     ///         lock through <see cref="GetTrialsPrefixView" />, so it must be published whole, never changed in place.
     ///     </para>
     /// </remarks>
-    private FrozenTrial WritableTrialUnlocked(int trialId)
+    private FrozenTrial WritableTrialUnlocked(int trialId, TrialRecordGroups group)
     {
         var trial = GetTrialUnlocked(trialId);
         if (trial.StorageExclusive)
         {
             // Written in place: counted, so a trial that read this object before can tell it changed (StorageWriteVersion).
             trial.StorageWriteVersion++;
+            // In Python's terms this write replaced the group's dictionary in a new record version, whether or not this
+            // object is copied: a version read after it no longer shares the group with the trial (QA-105).
+            trial.WriteCounts.Count(group);
             return trial;
         }
 
@@ -466,6 +473,8 @@ public class InMemoryStorage : BaseStorage
         own.SystemAttrsDict = trial.SystemAttrsDict.ShallowClone(trial.SystemAttrsDict.Capacity);
         own.IntermediateValues = trial.IntermediateValues.ShallowClone(trial.IntermediateValues.Capacity);
         own.StorageExclusive = true;
+        // The copy carries the lineage's counts (ShallowCopy); this write is the copy's own, the old version keeps its.
+        own.WriteCounts.Count(group);
         SetTrial(trialId, own);
         WriteCopyCount++;
         return own;
@@ -700,7 +709,7 @@ public class InMemoryStorage : BaseStorage
             CheckTrialIsUpdatable(trialId, trial.State);
 
             // In place unless a reader may hold the record (WritableTrialUnlocked).
-            WritableTrialUnlocked(trialId).IntermediateValues[step] = intermediateValue;
+            WritableTrialUnlocked(trialId, TrialRecordGroups.IntermediateValues).IntermediateValues[step] = intermediateValue;
         }
     }
 
@@ -717,7 +726,7 @@ public class InMemoryStorage : BaseStorage
             CheckTrialIsUpdatable(trialId, trial.State);
 
             // In place unless a reader may hold the record (WritableTrialUnlocked).
-            WritableTrialUnlocked(trialId).UserAttrsDict[key] = value;
+            WritableTrialUnlocked(trialId, TrialRecordGroups.UserAttrs).UserAttrsDict[key] = value;
         }
     }
 
@@ -733,7 +742,7 @@ public class InMemoryStorage : BaseStorage
             CheckTrialIsUpdatable(trialId, trial.State);
 
             // In place unless a reader may hold the record (WritableTrialUnlocked).
-            WritableTrialUnlocked(trialId).SystemAttrsDict[key] = value;
+            WritableTrialUnlocked(trialId, TrialRecordGroups.SystemAttrs).SystemAttrsDict[key] = value;
         }
     }
 
@@ -755,7 +764,7 @@ public class InMemoryStorage : BaseStorage
             CheckTrialIsUpdatable(trialId, trial.State);
 
             // One writable record for every entry: in place unless a reader may hold it (WritableTrialUnlocked).
-            var userAttrs = WritableTrialUnlocked(trialId).UserAttrsDict;
+            var userAttrs = WritableTrialUnlocked(trialId, TrialRecordGroups.UserAttrs).UserAttrsDict;
             foreach (var (key, value) in attrs)
                 userAttrs[key] = value;
         }
@@ -775,7 +784,7 @@ public class InMemoryStorage : BaseStorage
             var trial = GetTrialUnlocked(trialId);
             CheckTrialIsUpdatable(trialId, trial.State);
 
-            var systemAttrs = WritableTrialUnlocked(trialId).SystemAttrsDict;
+            var systemAttrs = WritableTrialUnlocked(trialId, TrialRecordGroups.SystemAttrs).SystemAttrsDict;
             foreach (var (key, value) in attrs)
                 systemAttrs[key] = value;
         }
