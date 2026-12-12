@@ -13,7 +13,6 @@ using System.IO;
 using OptunaSharp;
 using OptunaSharp.Samplers;
 using OptunaSharp.Visualization.Plotly;
-using Plotly.NET;
 using Plotly.NET.CSharp;
 
 var study = Optuna.CreateStudy(sampler: new RandomSampler(0));
@@ -24,14 +23,14 @@ study.Optimize(trial =>
     return (x - 2) * (x - 2) + (y + 3) * (y + 3);
 }, nTrials: 50);
 
-GenericChart chart = PlotlyVisualization.PlotOptimizationHistory(study);
+Plotly.NET.GenericChart chart = PlotlyVisualization.PlotOptimizationHistory(study);
 chart.SaveHtml("history.html");
-File.WriteAllText("history.json", GenericChart.toJson(chart));
+File.WriteAllText("history.json", Plotly.NET.GenericChart.toJson(chart));
 // Optional for an interactive local session:
 chart.Show();
 ```
 
-`SaveHtml` and `Show` are Plotly.NET.CSharp extensions; `Show` opens a browser. `GenericChart.toJson` exports the figure representation, useful for inspection or integration with a Plotly frontend. Generating the chart or writing its JSON does not launch a browser. `IsAvailable` is always `true` because Plotly.NET is a required package dependency; it is not a browser or display-environment probe. [Public facade](https://github.com/SciSharp/OptunaSharp/blob/main/src/OptunaSharp.Visualization.Plotly/PlotlyVisualization.cs), [JSON inspection tests](https://github.com/SciSharp/OptunaSharp/blob/main/test/OptunaSharp.Tests/Visualization/Plotly/PlotlyChartCustomizationTests.cs).
+`SaveHtml` and `Show` are Plotly.NET.CSharp extensions; `Show` opens a browser. The example imports `Plotly.NET.CSharp` alone and writes `Plotly.NET.GenericChart` in full: `Plotly.NET` defines its own `SaveHtml` and `Show` extensions on `GenericChart`, so a file that imports both namespaces cannot call them without error CS0121 ("the call is ambiguous"). `GenericChart.toJson` exports the figure representation, useful for inspection or integration with a Plotly frontend. Generating the chart or writing its JSON does not launch a browser. `IsAvailable` is always `true` because Plotly.NET is a required package dependency; it is not a browser or display-environment probe. [Public facade](https://github.com/SciSharp/OptunaSharp/blob/main/src/OptunaSharp.Visualization.Plotly/PlotlyVisualization.cs), [JSON inspection tests](https://github.com/SciSharp/OptunaSharp/blob/main/test/OptunaSharp.Tests/Visualization/Plotly/PlotlyChartCustomizationTests.cs).
 
 HTML output still needs a working plotly.js loading configuration in the browser. This package exposes Plotly.NET's chart and HTML configuration rather than implementing its own hosting or image-export service. It does not add a server-side PNG, SVG, or PDF export API or image-renderer dependency. The `staticPlot` configuration flag disables chart interaction; it does not convert the figure to a bitmap. [Package dependencies](https://github.com/SciSharp/OptunaSharp/blob/main/src/OptunaSharp.Visualization.Plotly/OptunaSharp.Visualization.Plotly.csproj), [configuration surface](https://github.com/SciSharp/OptunaSharp/blob/main/src/OptunaSharp.Visualization.Plotly/PlotlyChartCustomization.cs).
 

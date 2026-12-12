@@ -11,8 +11,7 @@ namespace OptunaSharp.Tests.QA;
 
 /// <summary>
 ///     Documentation bugs found by QA run 4 (2026-12-11, <c>docs/qa/QA_RUN4_2026-12-11.md</c>): published examples that
-///     do not compile. Each test fails today and passes once the page is fixed, at which point its <c>[OpenBugs]</c>
-///     category should be removed and the test kept as a regression guard.
+///     did not compile. Fixed on 2026-12-12; the test stays as a regression guard.
 /// </summary>
 /// <remarks>
 ///     The tests read the Markdown from the repository, found by walking up from the test binaries to
@@ -23,13 +22,14 @@ namespace OptunaSharp.Tests.QA;
 public class Run4DocsBugTests
 {
     /// <summary>
-    ///     QA-98: the Plotly integration page's first example ("Create and export a chart",
-    ///     <c>docs/website-src/integrations/visualization/plotly.md</c>) cannot compile. It imports both
+    ///     QA-98 (fixed 2026-12-12): the Plotly integration page's first example ("Create and export a chart",
+    ///     <c>docs/website-src/integrations/visualization/plotly.md</c>) could not compile. It imported both
     ///     <c>Plotly.NET</c> (for <c>GenericChart</c> and <c>GenericChart.toJson</c>) and <c>Plotly.NET.CSharp</c>, then
-    ///     calls <c>chart.SaveHtml("history.html")</c> and <c>chart.Show()</c> as extension methods. Both namespaces
+    ///     called <c>chart.SaveHtml("history.html")</c> and <c>chart.Show()</c> as extension methods. Both namespaces
     ///     define a <c>GenericChartExtensions</c> class with <c>SaveHtml</c> and <c>Show</c> extensions on
-    ///     <c>GenericChart</c>, so the C# compiler reports CS0121 ("The call is ambiguous between ...") at both calls,
-    ///     and a reader who pastes the example gets two errors.
+    ///     <c>GenericChart</c>, so the C# compiler reported CS0121 ("The call is ambiguous between ...") at both calls,
+    ///     and a reader who pasted the example got two errors. The block now imports <c>Plotly.NET.CSharp</c> alone and
+    ///     writes <c>Plotly.NET.GenericChart</c> in full, and the prose under it says why.
     /// </summary>
     /// <remarks>
     ///     Verified on 2026-12-11 by compiling the block verbatim against <c>OptunaSharp.Visualization.Plotly</c>
@@ -42,7 +42,6 @@ public class Run4DocsBugTests
     ///     (<c>Plotly.NET.CSharp.GenericChartExtensions.SaveHtml(chart, ...)</c>) or dropping one import fixes it.
     /// </remarks>
     [TestMethod]
-    [OpenBugs]
     public void PlotlyPage_ExamplesDoNotCallAmbiguousGenericChartExtensions()
     {
         string? root = FindRepositoryRoot();
