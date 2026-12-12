@@ -44,17 +44,17 @@ public class ErrorContractParityBugTests
     }
 
     /// <summary>
-    ///     QA-16: PED-ANOVA's quantile precondition must reject bad arguments in every build, as Python's
-    ///     <c>assert</c> does; the port uses <c>Debug.Assert</c>, which the Release package compiles out.
+    ///     QA-16 (PED-ANOVA; fixed 2026-12-12 as QA-108, which QA run 4 found again): PED-ANOVA's quantile precondition
+    ///     must reject bad arguments in every build, as Python's <c>assert</c> does; the port used <c>Debug.Assert</c>,
+    ///     which the Release package compiled out, and now throws <see cref="ArgumentException" />.
     /// </summary>
     /// <remarks>
     ///     Python: <c>PedAnovaImportanceEvaluator(target_quantile=0.5, region_quantile=0.2)</c> raises
     ///     <c>AssertionError: condition 0.0 &lt; `target_quantile` &lt; `region_quantile` &lt;= 1.0 must be
-    ///     satisfied</c>. The shipped (Release) OptunaSharp accepts it and computes importances from an empty or
-    ///     inverted region. Only meaningful when this test runs against a Release build, as CI does.
+    ///     satisfied</c>. The shipped (Release) OptunaSharp accepted it and computed importances from an empty or
+    ///     inverted region. <c>Run4ImportanceParityBugTests</c> pins seven invalid pairs.
     /// </remarks>
     [TestMethod]
-    [OpenBugs]
     public void PedAnova_InvalidQuantiles_RejectedInReleaseBuilds()
     {
         ((Action)(() => new PedAnovaImportanceEvaluator(targetQuantile: 0.5, regionQuantile: 0.2)))

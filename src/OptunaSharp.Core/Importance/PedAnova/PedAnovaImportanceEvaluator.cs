@@ -88,12 +88,23 @@ public sealed class PedAnovaImportanceEvaluator : BaseImportanceEvaluator
     ///     Whether the importance is measured in the local (<c>true</c>) or global space.
     /// </param>
     /// <summary>Configures the baseline region, reference-region convention, and smoothing used by PED-ANOVA.</summary>
+    /// <exception cref="ArgumentException">
+    ///     The quantiles break <c>0 &lt; targetQuantile &lt; regionQuantile &lt;= 1</c> (NaN included): Optuna's
+    ///     <c>AssertionError</c>, with its message.
+    /// </exception>
+    /// <remarks>
+    ///     Before QA-108 (QA-16) the check was a <c>Debug.Assert</c>, gone from the Release build: invalid quantiles were
+    ///     accepted, and evaluation then returned meaningless importances (a target at or above the region quantile split
+    ///     the importance equally) or threw <see cref="IndexOutOfRangeException" />.
+    /// </remarks>
     public PedAnovaImportanceEvaluator(
         double targetQuantile = 0.1, double regionQuantile = 1.0, bool evaluateOnLocal = true)
     {
-        System.Diagnostics.Debug.Assert(
-            0.0 < targetQuantile && targetQuantile < regionQuantile && regionQuantile <= 1.0,
-            "condition 0.0 < `target_quantile` < `region_quantile` <= 1.0 must be satisfied");
+        // Optuna's assert, which raises AssertionError in every Python run. AssertionError maps to ArgumentException with
+        // the assert's own message, as in QA-80's Cma checks; written as one negated chain so a NaN fails it as in Python.
+        if (!(0.0 < targetQuantile && targetQuantile < regionQuantile && regionQuantile <= 1.0))
+            throw new ArgumentException(
+                "condition 0.0 < `target_quantile` < `region_quantile` <= 1.0 must be satisfied");
         if (regionQuantile != 1.0 && !evaluateOnLocal)
             OptunaWarnings.Warn("If `evaluate_on_local` is False, `region_quantile` has no effect.");
 
