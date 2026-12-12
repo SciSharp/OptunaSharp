@@ -144,4 +144,32 @@
     <TieredPGO Condition="'$(TieredPGO)' == ''">true</TieredPGO>
   </PropertyGroup>
 
+  <!-- ====================================================================================
+       Test hosts' System.Text.Json on net8.0: a patched build (QA-104, 2026-12-12).
+
+       WHY. On net8.0 every MSTest project resolves the System.Text.Json PACKAGE through MSTest 4.5.x ->
+       Microsoft.Testing.Extensions.CodeCoverage 18.12.0, directly and via Microsoft.Extensions.DependencyModel.
+       Both ask for >= 10.0.10, and NuGet picks the lowest version a range allows. Two Microsoft advisories, each a
+       ".NET Denial of Service Vulnerability" rated high, cover >= 10.0.0, <= 10.0.15:
+         - GHSA-jhxf-6qff-p2jg (CVE-2026-128145, 2026-12-10);
+         - GHSA-mr7c-36pq-2g89 (CVE-2026-136570, 2026-12-11).
+       10.0.16, Microsoft's servicing release of 2026-12-08, is the patched build. A newer MSTest does not help
+       yet: 4.5.3 takes the same coverage extension, and 18.12.0 is its newest release.
+
+       SCOPE. Only projects named OptunaSharp.Tests*, and only on net8.0. On net10.0 System.Text.Json is the
+       shared framework's, which the installed runtime supplies, so a package reference there would not reach
+       the test host. No src/ project gains a dependency: no shipped package references System.Text.Json. The
+       condition reads the project NAME rather than IsTestProject: that property comes from a package's props,
+       which a first restore of a clean checkout has not imported yet, so the reference would be missing from
+       the very restore that resolves the graph.
+       test/OptunaSharp.Tests.PackageParity has its own self-contained Directory.Build.props, never sees this
+       file, and carries the same reference in its csproj.
+
+       REMOVE both when MSTest's code-coverage extension depends on a patched System.Text.Json.
+       Run4SupplyChainBugTests guards the loaded version either way.
+       ==================================================================================== -->
+  <ItemGroup Condition="'$(TargetFramework)' == 'net8.0' and '$(MSBuildProjectName.StartsWith(`OptunaSharp.Tests`))' == 'true'">
+    <PackageReference Include="System.Text.Json" Version="10.0.16" />
+  </ItemGroup>
+
 </Project>
