@@ -353,6 +353,11 @@ public static class PlotlyVisualization
     /// <param name="targetName">Label used for the selected objective on axes, hover text, or the colorbar.</param>
     /// <returns>A Plotly.NET chart that can be customized, displayed, or exported without modifying the study.</returns>
     /// <exception cref="NumSharp.ValueError">A scalar target is required for a multi-objective study, or a requested parameter does not exist.</exception>
+    /// <exception cref="System.DivideByZeroException">
+    ///     <paramref name="target" /> returns NaN for a trial: Optuna's <c>plot_rank</c> raises
+    ///     <c>ZeroDivisionError: division by zero</c> there, and the data layer (<c>Rank.GetInfo</c>) raises its port
+    ///     before any colour is drawn (QA-107).
+    /// </exception>
     /// <exception cref="System.Exception">A user-supplied selector or evaluator, or the study storage provider, fails; its exception propagates.</exception>
     public static GenericChart PlotRank(
         Study study,

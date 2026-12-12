@@ -85,6 +85,10 @@ public static class Rank
     /// <param name="targetName">The display label for the selected objective or custom target.</param>
     /// <returns>The pairwise parameter subplots, target values, and normalized average-rank color coordinates.</returns>
     /// <exception cref="NumSharp.ValueError">A requested parameter is absent from completed trials, or a multi-objective study has no scalar target selector.</exception>
+    /// <exception cref="DivideByZeroException">
+    ///     <paramref name="target" /> returns NaN for a trial. NaN has no rank, and Optuna raises
+    ///     <c>ZeroDivisionError: division by zero</c> at the same point; the message is Python's (QA-107).
+    /// </exception>
     public static RankPlotInfo GetInfo(
         Study study,
         IReadOnlyList<string>? @params = null,
@@ -263,11 +267,25 @@ public static class Rank
     /// </summary>
     /// <param name="data">The target values whose ranks are averaged across ties.</param>
     /// <returns>The order-based rank of each value, averaged across equal values.</returns>
+    /// <exception cref="DivideByZeroException">
+    ///     A value is NaN, which only a custom <c>target</c> can produce (<c>tell</c> fails a NaN objective). The message is
+    ///     Python's, <c>division by zero</c>; see the remarks.
+    /// </exception>
+    /// <remarks>
+    ///     NaN equals nothing, not even itself, so it occupies no position in the sorted array. Optuna's
+    ///     <c>sum(indices) / len(indices)</c> is then Python's int <c>0 / 0</c>, and <c>_get_rank_info</c> and
+    ///     <c>plot_rank</c> raise <c>ZeroDivisionError: division by zero</c>. The port raises
+    ///     <see cref="DivideByZeroException" /> with that message (QA-80's mapping of an incidental
+    ///     <c>ZeroDivisionError</c>, QA-107). Before the fix it divided doubles, returned a NaN rank and a NaN colour
+    ///     index, and <c>PlotlyVisualization.PlotRank</c> failed later with an unrelated <see cref="FormatException" />.
+    /// </remarks>
     private static double[] OrderWithSameOrderAveraging(double[] data)
     {
         var order = new double[data.Length];
         var sorted = (double[])data.Clone();
-        Array.Sort(sorted);  // finite/±inf match np.sort; NaN (only from custom targets) is an edge case.
+        // Finite values and ±inf sort as np.sort does. NaN sorts first here and last in NumPy, but any NaN raises below
+        // before an order is returned, so the difference is never observable.
+        Array.Sort(sorted);
         for (int i = 0; i < data.Length; i++)
         {
             double d = data[i];
@@ -279,6 +297,10 @@ public static class Rank
                     sum += j;
                     count++;
                 }
+            // Only NaN matches no position: Python's int 0 / 0 raises here (QA-107), where a double division would
+            // quietly return a NaN rank.
+            if (count == 0)
+                throw new DivideByZeroException("division by zero");
             order[i] = (double)sum / count;
         }
         return order;
