@@ -13,8 +13,8 @@ namespace OptunaSharp.Tests.Integration.LightGbm;
 ///     Parity bugs in the LightGBM tuner's metric handling found by QA run 4 (2026-12-11,
 ///     <c>docs/qa/QA_RUN4_2026-12-11.md</c>). The expected values are optuna-integration 5.0.0's (the vendored
 ///     <c>refs/optuna-integration</c>, identical to the installed 5.1.0.dev for this module), observed with
-///     <c>lightgbm.train</c> / <c>lightgbm.cv</c> monkeypatched to a recording fake. QA-99 was fixed on 2026-12-12 and
-///     its tests are regression guards; a test still in the <c>OpenBugs</c> category fails until its bug is fixed.
+///     <c>lightgbm.train</c> / <c>lightgbm.cv</c> monkeypatched to a recording fake. QA-99 and QA-100 were fixed on
+///     2026-12-12; the tests stay as regression guards.
 /// </summary>
 /// <remarks>
 ///     The tuner never needs a real LightGBM here: <see cref="RecordingTrainer" /> answers every validation name and
@@ -161,39 +161,83 @@ public class Run4LightGbmParityBugTests
     }
 
     /// <summary>
-    ///     QA-100: optuna-integration resolves the position for <c>ndcg</c> / <c>map</c> with Python's <c>or</c> chain,
-    ///     <c>params.get("eval_at") or params.get(f"{metric}_at") or params.get(f"{metric}_eval_at") or [1, 2, 3, 4, 5]</c>,
-    ///     so a falsy <c>eval_at</c> (an empty list, <c>0</c>) falls through to LightGBM's default and the tuner reads
-    ///     <c>ndcg@1</c>. The port's <c>BaseTuner.MetricWithEvalAt</c> chains with <c>??</c>, which only skips
-    ///     <see langword="null" />: an empty list aborts the first trial with <c>ValueError: The value of eval_at is
+    ///     QA-100 (fixed 2026-12-12): optuna-integration resolves the position for <c>ndcg</c> / <c>map</c> with Python's
+    ///     <c>or</c> chain, <c>params.get("eval_at") or params.get(f"{metric}_at") or params.get(f"{metric}_eval_at") or
+    ///     [1, 2, 3, 4, 5]</c>. A falsy <c>eval_at</c> (an empty list, <c>0</c>, <c>0.0</c>, <c>""</c>, <c>False</c>, an
+    ///     empty dict) therefore falls through to the next key and finally to LightGBM's default, and the tuner reads
+    ///     <c>ndcg@1</c>. The port's <c>BaseTuner.MetricWithEvalAt</c> chained with <c>??</c>, which skips only
+    ///     <see langword="null" />. An empty list aborted the first trial with <c>ValueError: The value of eval_at is
     ///     expected to be int or a list/tuple of int. 'System.Collections.Generic.List`1[System.Object]' is
-    ///     specified.</c>, and <c>0</c> makes the tuner read <c>ndcg@0</c>, a key LightGBM never writes.
+    ///     specified.</c>, and <c>0</c> made the tuner read <c>ndcg@0</c>, a key LightGBM never writes. It now takes
+    ///     the first value that is truthy in Python's sense.
     /// </summary>
     /// <remarks>
-    ///     Observed 2026-12-11 with Optuna's tuner over a recording <c>lgb.train</c>: both inputs read
-    ///     <c>best_score['valid_0']['ndcg@1']</c> and the full <c>run()</c> completes (65 trials, maximize).
-    ///     <see cref="LightGBMTunerCV" /> goes through the same function and fails the same way.
+    ///     Every row observed with Optuna's tuner over a recording <c>lgb.train</c>: the first two on 2026-12-11 through
+    ///     the full <c>run()</c> (65 trials, maximize), all of them on 2026-12-12 through
+    ///     <c>tune_feature_fraction(n_trials=1)</c>, as here. <see cref="LightGBMTunerCV" /> goes through the same function;
+    ///     Optuna's reads <c>ndcg@1-mean</c> for an empty list. No alias touches the three keys.
     /// </remarks>
-    /// <param name="emptyList"><see langword="true" /> for <c>eval_at: []</c>, else <c>eval_at: 0</c>.</param>
+    /// <param name="kind">Which parameters to set; the display names spell them out.</param>
+    /// <param name="pythonKey">The <c>best_score</c> key optuna-integration reads.</param>
+    /// <exception cref="ArgumentOutOfRangeException">A data row names a <paramref name="kind" /> the switch does not know.</exception>
     [TestMethod]
-    [TestCategory("OpenBugs")]
-    [DataRow(true, DisplayName = "eval_at: []")]
-    [DataRow(false, DisplayName = "eval_at: 0")]
-    public void FalsyEvalAt_FallsBackToLightGbmsDefaultPositions(bool emptyList)
+    [DataRow("empty list", "ndcg@1", DisplayName = "eval_at: []")]
+    [DataRow("zero", "ndcg@1", DisplayName = "eval_at: 0")]
+    [DataRow("zero float", "ndcg@1", DisplayName = "eval_at: 0.0")]
+    [DataRow("empty string", "ndcg@1", DisplayName = "eval_at: empty string")]
+    [DataRow("false", "ndcg@1", DisplayName = "eval_at: False")]
+    [DataRow("empty dict", "ndcg@1", DisplayName = "eval_at: {}")]
+    [DataRow("empty list, ndcg_at", "ndcg@3", DisplayName = "eval_at: [], then ndcg_at: 3")]
+    [DataRow("zero, ndcg_eval_at", "ndcg@2", DisplayName = "eval_at: 0, then ndcg_eval_at: [2, 4]")]
+    [DataRow("map: none, zero, map_eval_at", "map@7", DisplayName = "map: eval_at None, map_at 0, then map_eval_at: [7]")]
+    public void FalsyEvalAt_FallsBackToLightGbmsDefaultPositions(string kind, string pythonKey)
     {
-        var p = new Dictionary<string, object?>
+        string metric = kind.StartsWith("map", StringComparison.Ordinal) ? "map" : "ndcg";
+        var p = new Dictionary<string, object?> { ["objective"] = "lambdarank", ["metric"] = metric };
+        switch (kind)
         {
-            ["objective"] = "lambdarank",
-            ["metric"] = "ndcg",
-            ["eval_at"] = emptyList ? new List<object?>() : 0L,
-        };
+            case "empty list":
+                p["eval_at"] = new List<object?>();
+                break;
+            case "zero":
+                p["eval_at"] = 0L;
+                break;
+            case "zero float":
+                p["eval_at"] = 0.0;
+                break;
+            case "empty string":
+                p["eval_at"] = "";
+                break;
+            case "false":
+                p["eval_at"] = false;
+                break;
+            case "empty dict":
+                p["eval_at"] = new OptunaSharp.Collections.OrderedDict<string, object?>();
+                break;
+            case "empty list, ndcg_at":
+                p["eval_at"] = new List<object?>();
+                p["ndcg_at"] = 3L;
+                break;
+            case "zero, ndcg_eval_at":
+                p["eval_at"] = 0L;
+                p["ndcg_eval_at"] = new List<object?> { 2L, 4L };
+                break;
+            case "map: none, zero, map_eval_at":
+                // A present None is as falsy as a missing key; map_at's 0 is skipped too.
+                p["eval_at"] = null;
+                p["map_at"] = 0L;
+                p["map_eval_at"] = new List<object?> { 7L };
+                break;
+            default:
+                throw new ArgumentOutOfRangeException(nameof(kind), kind, "Unknown row.");
+        }
         var trainer = new RecordingTrainer();
         var tuner = new LightGBMTuner(p, Data(), new[] { Data() }, trainer: trainer);
 
         Action run = () => tuner.TuneFeatureFraction(nTrials: 1);
 
         run.Should().NotThrow();
-        trainer.MetricKeys.Should().Equal(new[] { "ndcg@1" }, "optuna-integration reads LightGBM's first default position");
+        trainer.MetricKeys.Should().Equal(new[] { pythonKey }, "optuna-integration takes the first truthy value of its `or` chain");
     }
 
     /// <summary>A small all-zero dataset; the recording trainer never reads it.</summary>

@@ -3,6 +3,7 @@ using System.Collections;
 using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
+using System.Numerics;
 using NumSharp;
 using OptunaSharp.Collections;
 using OptunaSharp.Internal;
@@ -75,20 +76,32 @@ public abstract class BaseTuner
     ///     The ranking cutoff is neither an integer nor a sequence: a float, a string or a dictionary, for example.
     /// </exception>
     /// <remarks>
-    ///     Every value that reaches a message or a key is printed the way Python prints it, never through the current
-    ///     culture (QA-99): the error names <c>'2.5'</c>, not de-DE's <c>'2,5'</c>, and <c>'{'a': 1}'</c> for a dictionary,
-    ///     and a negative position reads <c>ndcg@-1</c>, not sv-SE's U+2212 minus sign. Those keys and values match
-    ///     optuna-integration's, observed with its tuner over a recording <c>lgb.train</c>.
+    ///     <para>
+    ///         The position comes from Python's <c>or</c> chain, <c>eval_at or {metric}_at or {metric}_eval_at or
+    ///         [1, 2, 3, 4, 5]</c>, which takes the first <i>truthy</i> value (QA-100). A falsy <c>eval_at</c> (<c>[]</c>,
+    ///         <c>0</c>, <c>0.0</c>, <c>""</c>, <c>False</c>, <c>{}</c>) therefore falls through to the next key and finally to
+    ///         LightGBM's default positions, so the tuner reads <c>ndcg@1</c>. Before the fix a C# <c>??</c> chain skipped
+    ///         only a missing or <see langword="null" /> value: <c>0</c> read <c>ndcg@0</c>, a key LightGBM never writes,
+    ///         and <c>[]</c> stopped the first trial with the <see cref="NumSharp.ValueError" />.
+    ///     </para>
+    ///     <para>
+    ///         Every value that reaches a message or a key is printed the way Python prints it, never through the current
+    ///         culture (QA-99). The error names <c>'2.5'</c>, not de-DE's <c>'2,5'</c>, and <c>'{'a': 1}'</c> for a
+    ///         dictionary. A negative position reads <c>ndcg@-1</c>, not sv-SE's U+2212 minus sign. Those keys and values
+    ///         match optuna-integration's, observed with its tuner over a recording <c>lgb.train</c>.
+    ///     </para>
     /// </remarks>
     private string MetricWithEvalAt(string metric)
     {
         if (metric != "ndcg" && metric != "map")
             return metric;
 
+        // Python's `or` chain: the first truthy operand, and the default list (truthy) when the three keys are all falsy.
         object? evalAt =
-            LgbmParams.GetValueOrDefault("eval_at")
-            ?? LgbmParams.GetValueOrDefault($"{metric}_at")
-            ?? LgbmParams.GetValueOrDefault($"{metric}_eval_at")
+            FirstTruthy(
+                LgbmParams.GetValueOrDefault("eval_at"),
+                LgbmParams.GetValueOrDefault($"{metric}_at"),
+                LgbmParams.GetValueOrDefault($"{metric}_eval_at"))
             ?? new List<object?> { 1L, 2L, 3L, 4L, 5L };
 
         // Python's isinstance(eval_at, (list, tuple)). A dictionary is neither and takes the ValueError below, as in Optuna.
@@ -100,7 +113,8 @@ public abstract class BaseTuner
                 // Convert.ToInt64 reads [3.0] as ndcg@3 where Optuna's str() reads ndcg@3.0, a key LightGBM never writes;
                 // QA run 4 left that unfiled because the port's key is the one that exists. The digits are invariant.
                 return $"{metric}@{Convert.ToInt64(item, CultureInfo.InvariantCulture).ToString(CultureInfo.InvariantCulture)}";
-            // fall through on an empty sequence -> error below
+            // An empty sequence falls through to the error below. FirstTruthy already skips empty lists, arrays and
+            // dictionaries, so only an enumerable without a count can still be empty here.
         }
         // Python's isinstance(eval_at, int), which a bool passes: True reads ndcg@True, as in Optuna. PythonRepr prints
         // Python's spelling of both, so the key never depends on the culture.
@@ -111,6 +125,54 @@ public abstract class BaseTuner
             "The value of eval_at is expected to be int or a list/tuple of int. " +
             $"'{PythonRepr.Str(evalAt)}' is specified.");
     }
+
+    /// <summary>
+    ///     Python's <c>a or b or c</c> without its last operand: the first value that is truthy in Python's sense, or
+    ///     <see langword="null" /> when every value is falsy. Unlike a <c>??</c> chain, it also skips <c>0</c>,
+    ///     <c>[]</c> and the other falsy values.
+    /// </summary>
+    /// <param name="values">The chain's operands, in order.</param>
+    /// <returns>
+    ///     The first value for which <see cref="IsTruthy" /> holds, or <see langword="null" />; the caller supplies the
+    ///     chain's last operand with <c>??</c>.
+    /// </returns>
+    private static object? FirstTruthy(params object?[] values)
+    {
+        foreach (object? value in values)
+            if (IsTruthy(value))
+                return value;
+        return null;
+    }
+
+    /// <summary>
+    ///     Python's <c>bool(value)</c> over the values a LightGBM parameter dictionary carries: scalars, strings, lists,
+    ///     arrays and dictionaries. <c>None</c>, <c>False</c>, a numeric zero, an empty string and an empty container are
+    ///     falsy. Everything else is truthy, NaN included, since Python's <c>bool(float('nan'))</c> is <c>True</c>.
+    /// </summary>
+    /// <param name="value">A parameter value.</param>
+    /// <returns><see langword="false" /> exactly where Python's <c>bool(value)</c> is <c>False</c>.</returns>
+    /// <remarks>
+    ///     A container counts through the non-generic <see cref="ICollection" />, which lists, arrays and dictionaries
+    ///     implement. A value that only enumerates is treated as truthy, as Python treats a generator. Sets and generators
+    ///     never reach this check in a working Python run: the tuner JSON-encodes the parameters into each trial, and
+    ///     <c>json.dumps</c> raises <c>TypeError</c> for them (observed with <c>eval_at=set()</c>).
+    /// </remarks>
+    private static bool IsTruthy(object? value) => value switch
+    {
+        null => false,
+        bool b => b,
+        string s => s.Length > 0,
+        // NaN != 0 holds, so a NaN stays truthy, as in Python.
+        double d => d != 0.0,
+        float f => f != 0f,
+        decimal m => m != 0m,
+        BigInteger i => !i.IsZero,
+        // Every CLR integer, signed or unsigned, converts to decimal exactly.
+        sbyte or byte or short or ushort or int or uint or long or ulong
+            => Convert.ToDecimal(value, CultureInfo.InvariantCulture) != 0m,
+        ICollection c => c.Count > 0,
+        _ => true,
+    };
 
     /// <summary>Port of <c>higher_is_better</c> — is a larger metric value better?</summary>
     /// <returns>Whether the selected metric should be maximized.</returns>
