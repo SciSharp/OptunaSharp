@@ -5,6 +5,7 @@ using System.Globalization;
 using System.Linq;
 using NumSharp;
 using OptunaSharp.Collections;
+using OptunaSharp.Internal;
 
 namespace OptunaSharp.Integration.LightGbm;
 
@@ -66,8 +67,19 @@ public abstract class BaseTuner
 
     /// <summary>Port of <c>_metric_with_eval_at</c> — append <c>@k</c> for the ranking metrics.</summary>
     /// <param name="metric">The LightGBM metric name used for optimization or reporting.</param>
-    /// <returns>The ranking metric name with the resolved evaluation cutoff appended.</returns>
-    /// <exception cref="NumSharp.ValueError">The ranking cutoff is neither an integer nor an integer sequence.</exception>
+    /// <returns>
+    ///     The metric unchanged unless it is <c>ndcg</c> or <c>map</c>; for those, the metric with the first evaluation
+    ///     position appended (<c>ndcg@1</c>), the key LightGBM writes into <c>best_score</c>.
+    /// </returns>
+    /// <exception cref="NumSharp.ValueError">
+    ///     The ranking cutoff is neither an integer nor a sequence: a float, a string or a dictionary, for example.
+    /// </exception>
+    /// <remarks>
+    ///     Every value that reaches a message or a key is printed the way Python prints it, never through the current
+    ///     culture (QA-99): the error names <c>'2.5'</c>, not de-DE's <c>'2,5'</c>, and <c>'{'a': 1}'</c> for a dictionary,
+    ///     and a negative position reads <c>ndcg@-1</c>, not sv-SE's U+2212 minus sign. Those keys and values match
+    ///     optuna-integration's, observed with its tuner over a recording <c>lgb.train</c>.
+    /// </remarks>
     private string MetricWithEvalAt(string metric)
     {
         if (metric != "ndcg" && metric != "map")
@@ -79,18 +91,25 @@ public abstract class BaseTuner
             ?? LgbmParams.GetValueOrDefault($"{metric}_eval_at")
             ?? new List<object?> { 1L, 2L, 3L, 4L, 5L };
 
-        if (evalAt is IEnumerable seq and not string)
+        // Python's isinstance(eval_at, (list, tuple)). A dictionary is neither and takes the ValueError below, as in Optuna.
+        // It has to be excluded by name: every dictionary enumerates its entries, and OrderedDict<,> is even an IList, so
+        // the sequence case would hand a KeyValuePair to Convert.ToInt64 and throw InvalidCastException (QA-99).
+        if (evalAt is IEnumerable seq and not string and not IDictionary)
         {
             foreach (var item in seq)
-                return $"{metric}@{Convert.ToInt64(item, CultureInfo.InvariantCulture)}";
+                // Convert.ToInt64 reads [3.0] as ndcg@3 where Optuna's str() reads ndcg@3.0, a key LightGBM never writes;
+                // QA run 4 left that unfiled because the port's key is the one that exists. The digits are invariant.
+                return $"{metric}@{Convert.ToInt64(item, CultureInfo.InvariantCulture).ToString(CultureInfo.InvariantCulture)}";
             // fall through on an empty sequence -> error below
         }
-        else if (evalAt is int or long)
-            return $"{metric}@{evalAt}";
+        // Python's isinstance(eval_at, int), which a bool passes: True reads ndcg@True, as in Optuna. PythonRepr prints
+        // Python's spelling of both, so the key never depends on the culture.
+        else if (evalAt is bool or int or long)
+            return $"{metric}@{PythonRepr.Str(evalAt)}";
 
         throw new ValueError(
             "The value of eval_at is expected to be int or a list/tuple of int. " +
-            $"'{evalAt}' is specified.");
+            $"'{PythonRepr.Str(evalAt)}' is specified.");
     }
 
     /// <summary>Port of <c>higher_is_better</c> — is a larger metric value better?</summary>

@@ -145,10 +145,16 @@ public abstract class LightGbmBaseTuner : BaseTuner
         }
     }
 
-    /// <summary>Reads the configured metric name or the tuner's binary-logloss fallback.</summary>
-    /// <returns>The configured metric text, or binary_logloss when it is absent.</returns>
+    /// <summary>
+    ///     The <c>metric</c> parameter as optuna-integration's direction error prints it: Python's <c>str</c> of
+    ///     <c>params.get("metric", "binary_logloss")</c>. A list therefore reads <c>['auc', 'binary_logloss']</c>, after
+    ///     alias handling <c>['l2', 'l2']</c>, never the .NET type name <c>ToString()</c> gives (QA-99).
+    /// </summary>
+    /// <returns>
+    ///     Python's <c>str</c> of the configured metric (culture-invariant), or <c>binary_logloss</c> when the key is absent.
+    /// </returns>
     private string MetricName()
-        => LgbmParams.GetValueOrDefault("metric", "binary_logloss")?.ToString() ?? "binary_logloss";
+        => PythonRepr.Str(LgbmParams.GetValueOrDefault("metric", "binary_logloss"));
 
     /// <summary>Port of <c>best_score</c> — the value of the best booster (or ±inf before any trial).</summary>
     public double BestScore

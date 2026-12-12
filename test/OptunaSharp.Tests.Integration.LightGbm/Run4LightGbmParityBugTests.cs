@@ -10,11 +10,11 @@ using OptunaSharp.Integration.LightGbm;
 namespace OptunaSharp.Tests.Integration.LightGbm;
 
 /// <summary>
-///     Open parity bugs in the LightGBM tuner's metric handling found by QA run 4 (2026-12-11,
+///     Parity bugs in the LightGBM tuner's metric handling found by QA run 4 (2026-12-11,
 ///     <c>docs/qa/QA_RUN4_2026-12-11.md</c>). The expected values are optuna-integration 5.0.0's (the vendored
 ///     <c>refs/optuna-integration</c>, identical to the installed 5.1.0.dev for this module), observed with
-///     <c>lightgbm.train</c> / <c>lightgbm.cv</c> monkeypatched to a recording fake. Each test fails today and passes once
-///     fixed, at which point its <c>OpenBugs</c> category should be removed.
+///     <c>lightgbm.train</c> / <c>lightgbm.cv</c> monkeypatched to a recording fake. QA-99 was fixed on 2026-12-12 and
+///     its tests are regression guards; a test still in the <c>OpenBugs</c> category fails until its bug is fixed.
 /// </summary>
 /// <remarks>
 ///     The tuner never needs a real LightGBM here: <see cref="RecordingTrainer" /> answers every validation name and
@@ -26,12 +26,13 @@ namespace OptunaSharp.Tests.Integration.LightGbm;
 public class Run4LightGbmParityBugTests
 {
     /// <summary>
-    ///     QA-99: when a study is passed whose direction disagrees with the metric, optuna-integration raises
-    ///     <c>ValueError(f"Study direction is inconsistent with the metric {metric_name}. ...")</c>, where
+    ///     QA-99 (fixed 2026-12-12): when a study is passed whose direction disagrees with the metric, optuna-integration
+    ///     raises <c>ValueError(f"Study direction is inconsistent with the metric {metric_name}. ...")</c>, where
     ///     <c>metric_name</c> is the raw <c>params["metric"]</c>, so a list prints as its Python <c>str</c>
     ///     (<c>['auc', 'binary_logloss']</c>, after alias canonicalization <c>['l2', 'l2']</c>). The port's
-    ///     <c>LightGbmBaseTuner.MetricName()</c> uses <c>ToString()</c>, so the message names the .NET type:
+    ///     <c>LightGbmBaseTuner.MetricName()</c> used <c>ToString()</c>, so the message named the .NET type:
     ///     <c>... the metric System.Collections.Generic.List`1[System.Object]. Please set 'minimize' as the direction.</c>
+    ///     It now prints <c>PythonRepr.Str</c> of the value.
     /// </summary>
     /// <remarks>
     ///     A list metric never counts as "higher is better" in either implementation (the membership test is against
@@ -43,7 +44,6 @@ public class Run4LightGbmParityBugTests
     /// <param name="second">The second metric of the list.</param>
     /// <param name="pythonMetric">How optuna-integration prints the metric after its alias handling.</param>
     [TestMethod]
-    [TestCategory("OpenBugs")]
     [DataRow(false, "auc", "binary_logloss", "['auc', 'binary_logloss']", DisplayName = "LightGBMTuner, list metric")]
     [DataRow(false, "l2", "mse", "['l2', 'l2']", DisplayName = "LightGBMTuner, aliased list metric")]
     [DataRow(true, "auc", "binary_logloss", "['auc', 'binary_logloss']", DisplayName = "LightGBMTunerCV, list metric")]
@@ -60,43 +60,99 @@ public class Run4LightGbmParityBugTests
             ? () => _ = new LightGBMTunerCV(p, Data(), study: study, trainer: new RecordingTrainer())
             : () => _ = new LightGBMTuner(p, Data(), new[] { Data() }, study: study, trainer: new RecordingTrainer());
 
-        create.Should().Throw<ValueError>().WithMessage(
+        // Exact and case-sensitive: WithMessage is a case-insensitive wildcard match, looser than a verbatim message needs.
+        create.Should().Throw<ValueError>().Which.Message.Should().Be(
             $"Study direction is inconsistent with the metric {pythonMetric}. Please set 'minimize' as the direction.");
     }
 
     /// <summary>
-    ///     QA-99, the <c>eval_at</c> half: <c>_metric_with_eval_at</c> rejects an <c>eval_at</c> that is neither an int nor
-    ///     a list/tuple with <c>ValueError(f"... '{eval_at}' is specified.")</c>, Python's <c>str</c> of the value, which
-    ///     never depends on a locale. The port interpolates the boxed value, so under a culture with a decimal comma a
-    ///     float reads <c>'2,5'</c> instead of <c>'2.5'</c>. A dict never reaches the message at all: the port treats any
-    ///     enumerable as the list case and hands its first <c>KeyValuePair</c> to <c>Convert.ToInt64</c>, which throws
-    ///     <c>InvalidCastException</c> ("Unable to cast object of type 'System.Collections.Generic.KeyValuePair`2[...]'
-    ///     to type 'System.IConvertible'."), where Optuna raises the <c>ValueError</c> naming <c>'{'a': 1}'</c>.
+    ///     QA-99 (fixed 2026-12-12), the <c>eval_at</c> half: <c>_metric_with_eval_at</c> rejects an <c>eval_at</c> that is
+    ///     neither an int nor a list/tuple with <c>ValueError(f"... '{eval_at}' is specified.")</c>, Python's <c>str</c> of
+    ///     the value, which never depends on a locale. The port interpolated the boxed value, so under a culture with a
+    ///     decimal comma a float read <c>'2,5'</c> instead of <c>'2.5'</c>. A dict never reached the message at all: the
+    ///     port treated any enumerable as the list case and handed its first <c>KeyValuePair</c> to
+    ///     <c>Convert.ToInt64</c>, which threw <c>InvalidCastException</c> ("Unable to cast object of type
+    ///     'System.Collections.Generic.KeyValuePair`2[...]' to type 'System.IConvertible'."), where Optuna raises the
+    ///     <c>ValueError</c> naming <c>'{'a': 1}'</c>. A dictionary is now excluded from the sequence case and the message
+    ///     prints <c>PythonRepr.Str</c> of the value.
     /// </summary>
-    /// <remarks>Both observed 2026-12-11 against optuna-integration over a recording <c>lgb.train</c>.</remarks>
-    /// <param name="kind"><c>"float"</c> for <c>eval_at: 2.5</c>, <c>"dict"</c> for <c>eval_at: {"a": 1}</c>.</param>
+    /// <remarks>
+    ///     All three observed against optuna-integration over a recording <c>lgb.train</c> (the float and the dict on
+    ///     2026-12-11, NaN on 2026-12-12, whose Python <c>str</c> is <c>nan</c>). Each stops the run at its first trial.
+    /// </remarks>
+    /// <param name="kind"><c>"float"</c> for <c>eval_at: 2.5</c>, <c>"nan"</c> for NaN, <c>"dict"</c> for <c>eval_at: {"a": 1}</c>.</param>
     /// <param name="pythonText">How Optuna prints the value inside the message.</param>
     [TestMethod]
-    [TestCategory("OpenBugs")]
     [DataRow("float", "2.5", DisplayName = "eval_at: 2.5 under de-DE")]
+    [DataRow("nan", "nan", DisplayName = "eval_at: NaN under de-DE")]
     [DataRow("dict", "{'a': 1}", DisplayName = "eval_at: {'a': 1}")]
     public void EvalAtOfTheWrongType_RaisesValueErrorWithPythonsStr(string kind, string pythonText)
     {
         var previous = CultureInfo.CurrentCulture;
         try
         {
-            // de-DE writes 2.5 as "2,5"; the message must stay Python's '2.5' whatever the culture.
+            // de-DE writes 2.5 as "2,5" and NaN as "NaN"; the message must stay Python's '2.5' / 'nan' whatever the culture.
             CultureInfo.CurrentCulture = new CultureInfo("de-DE");
-            object evalAt = kind == "float"
-                ? 2.5
-                : new OptunaSharp.Collections.OrderedDict<string, object?> { ["a"] = 1L };
+            object evalAt = kind switch
+            {
+                "float" => 2.5,
+                "nan" => double.NaN,
+                _ => new OptunaSharp.Collections.OrderedDict<string, object?> { ["a"] = 1L },
+            };
             var p = new Dictionary<string, object?> { ["objective"] = "lambdarank", ["metric"] = "map", ["eval_at"] = evalAt };
             var tuner = new LightGBMTuner(p, Data(), new[] { Data() }, trainer: new RecordingTrainer());
 
             Action run = () => tuner.TuneFeatureFraction(nTrials: 1);
 
-            run.Should().Throw<ValueError>().WithMessage(
+            // Exact and case-sensitive: WithMessage's case-insensitive match would accept .NET's 'NaN' for Python's 'nan'.
+            run.Should().Throw<ValueError>().Which.Message.Should().Be(
                 $"The value of eval_at is expected to be int or a list/tuple of int. '{pythonText}' is specified.");
+        }
+        finally
+        {
+            CultureInfo.CurrentCulture = previous;
+        }
+    }
+
+    /// <summary>
+    ///     QA-99 (fixed 2026-12-12), the key half: the tuner reads <c>best_score[valid][f"{metric}@{eval_at}"]</c> with
+    ///     Python's <c>str</c> of the position, so a negative position reads <c>ndcg@-1</c> under every culture, and
+    ///     <c>eval_at: True</c> reads <c>ndcg@True</c> because <c>isinstance(True, int)</c> holds in Python. The port
+    ///     interpolated the position through the current culture, which under sv-SE writes the minus sign as U+2212, and
+    ///     rejected a bool with the <c>ValueError</c>. Neither key exists in a real LightGBM booster, so both runs end in a
+    ///     missing-key error there; the recording trainer shows which key each implementation asks for.
+    /// </summary>
+    /// <remarks>
+    ///     Observed 2026-12-12 with Optuna's tuner over a recording <c>lgb.train</c>: <c>-1</c> and <c>[-1, 3]</c> read
+    ///     <c>ndcg@-1</c>, <c>True</c> reads <c>ndcg@True</c>, and each completes the 65-trial <c>run()</c>.
+    /// </remarks>
+    /// <param name="kind"><c>"int"</c> for <c>eval_at: -1</c>, <c>"list"</c> for <c>[-1, 3]</c>, <c>"bool"</c> for <c>True</c>.</param>
+    /// <param name="pythonKey">The <c>best_score</c> key optuna-integration reads.</param>
+    [TestMethod]
+    [DataRow("int", "ndcg@-1", DisplayName = "eval_at: -1 under sv-SE")]
+    [DataRow("list", "ndcg@-1", DisplayName = "eval_at: [-1, 3] under sv-SE")]
+    [DataRow("bool", "ndcg@True", DisplayName = "eval_at: True")]
+    public void EvalAt_KeyIsPythonsSpellingOfThePosition(string kind, string pythonKey)
+    {
+        var previous = CultureInfo.CurrentCulture;
+        try
+        {
+            // sv-SE's NumberFormatInfo.NegativeSign is U+2212 (CLDR), so a culture-formatted -1 is not Python's "-1".
+            CultureInfo.CurrentCulture = new CultureInfo("sv-SE");
+            object evalAt = kind switch
+            {
+                "int" => -1L,
+                "list" => new List<object?> { -1L, 3L },
+                _ => true,
+            };
+            var p = new Dictionary<string, object?> { ["objective"] = "lambdarank", ["metric"] = "ndcg", ["eval_at"] = evalAt };
+            var trainer = new RecordingTrainer();
+            var tuner = new LightGBMTuner(p, Data(), new[] { Data() }, trainer: trainer);
+
+            Action run = () => tuner.TuneFeatureFraction(nTrials: 1);
+
+            run.Should().NotThrow();
+            trainer.MetricKeys.Should().Equal(new[] { pythonKey }, "optuna-integration reads Python's str of the position");
         }
         finally
         {
