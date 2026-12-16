@@ -88,6 +88,38 @@ public class SamplerParallelReadTests
     private static readonly HashSet<string> SeedCollisionOnce = new() { "cmaes", "vkd" };
 
     /// <summary>
+    ///     The samplers that may hand two trials the same point CLAMPED onto the box's bounds, one trial at a time as
+    ///     well: xNES, whose members can overshoot the same bounds and clamp onto one corner (the QA-91 re-measurement,
+    ///     2026-12-11: 2 of 100 sequential runs and 3 of 100 parallel ones). Their repeats and collisions are allowed only
+    ///     when the point lies on the bounds; any other repeat still fails as a lost read.
+    /// </summary>
+    /// <remarks>
+    ///     Added 2026-12-16, when a volley repeated <c>x=-10|y=-10|z=0.9999999999999999</c> (round 4, trial 33): the
+    ///     xNES row had been kept because 64-trial volleys "stay clear" of the clamp, which held in the QA session's runs
+    ///     but not in a later one.
+    /// </remarks>
+    private static readonly HashSet<string> ClampsOntoBounds = new() { "xnes" };
+
+    /// <summary>The continuous volley space's bounds per parameter (<see cref="ParallelReads.Space.Continuous" />).</summary>
+    private static readonly Dictionary<string, (double Low, double High)> ContinuousBounds = new()
+    {
+        ["x"] = (-10, 10), ["y"] = (-10, 10), ["z"] = (0, 1),
+    };
+
+    /// <summary>
+    ///     Whether a repeated point lies on the box's bounds: some coordinate within <c>1e-9</c> of its low or high end
+    ///     (a clamp lands exactly there, or one ulp off after the transform's round trip, as <c>z=0.9999999999999999</c>).
+    /// </summary>
+    /// <param name="vector">The repeat's parameter vector as <see cref="ParallelReads.Repeat.Vector" /> writes it
+    ///     (<c>key=value</c> pairs joined by <c>|</c>, values invariant).</param>
+    /// <returns>Whether any known parameter sits on a bound; unknown keys and non-numeric values never do.</returns>
+    private static bool IsOnBounds(string vector) =>
+        vector.Split('|').Select(pair => pair.Split('=', 2)).Any(kv =>
+            kv.Length == 2 && ContinuousBounds.TryGetValue(kv[0], out var b)
+            && double.TryParse(kv[1], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out double v)
+            && (Math.Abs(v - b.Low) < 1e-9 || Math.Abs(v - b.High) < 1e-9));
+
+    /// <summary>
     ///     Every Core sampler, shared by eight trials asked at once, as <c>Optimize(nJobs: 8)</c> shares it by default:
     ///     no two trials of a round receive one new point, and a sampler that never re-proposes a finished point does not
     ///     receive one either.
@@ -197,7 +229,8 @@ public class SamplerParallelReadTests
     ///     xNES is left out: one trial at a time, over 100 seeds of this objective, its distribution degenerated in 6
     ///     within 120 trials. One then clamped candidates onto corners of the box and repeated them; five failed the
     ///     study with a NaN parameter or a singular matrix (found 2026-11-08, not concurrency). An interleaving acts as
-    ///     another seed, so the run could repeat a corner or fail. The volleys above, 64 trials, stay clear of it.
+    ///     another seed, so the run could repeat a corner or fail. The volleys above keep xNES, allowing only repeats on
+    ///     the box's bounds (<see cref="ClampsOntoBounds" />): a 64-trial volley hit the clamp too (2026-12-16).
     ///     Re-measured after the QA-91 fix (2026-12-11, xNES now tells its members as asked): no seed fails, sequentially
     ///     or with 16 workers, but 2 of 100 sequential runs and 3 of 100 parallel ones still evaluate one corner twice
     ///     early on (seed 27 at trial 14): with σ₀ = 0.3 of the box, two members of a generation can overshoot the same
@@ -447,7 +480,8 @@ public class SamplerParallelReadTests
     /// <summary>
     ///     Asserts that every trial of every round was told, that no two trials of a round received one new point, and,
     ///     unless the sampler re-proposes finished points by design, that no trial received a told trial's point. The
-    ///     CMA samplers of <see cref="SeedCollisionOnce" /> may repeat one point, either way.
+    ///     CMA samplers of <see cref="SeedCollisionOnce" /> may repeat one point, either way, and the samplers of
+    ///     <see cref="ClampsOntoBounds" /> may repeat points that lie on the box's bounds.
     /// </summary>
     /// <param name="name">The sampler's name, which selects whether history repeats are allowed.</param>
     /// <param name="outcome">What the volley produced.</param>
@@ -460,6 +494,14 @@ public class SamplerParallelReadTests
         {
             outcome.Duplicates.Should().BeLessThanOrEqualTo(1,
                 "{0} repeats a point only when two trials' seeds collide, about once in 65,535 pairs: {1}", name, outcome);
+            return;
+        }
+        if (ClampsOntoBounds.Contains(name))
+        {
+            // A clamp coincidence is the sampler's own (it happens one trial at a time); a repeat off the bounds would be
+            // two trials handed one drawn point, the lost read this test exists to catch.
+            outcome.Repeats.Should().OnlyContain(r => IsOnBounds(r.Vector),
+                "{0} may repeat only points clamped onto the box's bounds: {1}", name, outcome);
             return;
         }
 
