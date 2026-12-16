@@ -968,11 +968,19 @@ public class CompactFinishedTrialsTests
     /// <param name="trials">Number of trials to run.</param>
     /// <returns>Bytes reachable only through the study and its storage, each side measured after a full collection.</returns>
     /// <remarks>
-    ///     The difference is taken across the release, not across the run. Whatever the process keeps for other reasons
-    ///     while the study runs (statics a first call initializes, the test host's captured output, objects a background
-    ///     thread of an earlier test holds) is still alive after the release, so it cancels out. Taken across the run, the
-    ///     macOS arm64 runner (.NET 8, 2026-12-16) counted 11.5 MB plain and 4.1 MB compact where x64 counts 4.3 and 0.66,
-    ///     and the bound failed there; the records themselves have the same layout on every 64-bit platform.
+    ///     <para>
+    ///         The difference is taken across the release, not across the run. Whatever the process keeps for other
+    ///         reasons while the study runs (statics a first call initializes, the test host's captured output, objects a
+    ///         background thread of an earlier test holds) is still alive after the release, so it cancels out.
+    ///     </para>
+    ///     <para>
+    ///         The numbers the test printed on 2026-12-16: x64 (Linux and Windows, both TFMs) 4.3 MB plain and 0.67 MB
+    ///         compact. On the macOS arm64 runner a difference across the run read 11.5 MB plain and 4.1 MB compact on
+    ///         .NET 8, and the bound failed; across the release it reads 11.5 MB plain on both TFMs and 1.3 MB compact on
+    ///         .NET 8, 0.67 MB (x64's figure) on .NET 10. About 2.8 MB of that compact figure was memory kept outside
+    ///         the study. The plain figure is the platform's own: <see cref="GC.GetTotalMemory(bool)" /> reports 2.6 times
+    ///         x64's bytes for the same plain records there by either method, for a reason not found yet.
+    ///     </para>
     /// </remarks>
     /// <exception cref="AssertFailedException">The storage is still reachable after the study is released.</exception>
     private static long RetainedBytes(bool compact, int trials)
