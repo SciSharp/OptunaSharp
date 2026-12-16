@@ -119,16 +119,31 @@ public class CatCmaWmOracleTests
     }
 
     /// <summary>
-    ///     Skips (Inconclusive) where the oracle cannot be reproduced bit for bit: it was captured on Windows x64, and
-    ///     its states carry every eigendecomposition, BLAS product and libm result of the run, as
-    ///     <c>CmaPickleOracleTests</c>' oracle does.
+    ///     Skips (Inconclusive) where the oracle cannot be reproduced bit for bit: it was captured on Windows x64 with
+    ///     OpenBLAS's Haswell kernels, and its states carry every eigendecomposition, BLAS product and libm result of the
+    ///     run, as <c>CmaPickleOracleTests</c>' oracle does.
     /// </summary>
-    /// <exception cref="AssertInconclusiveException">The host is not Windows x64.</exception>
+    /// <remarks>
+    ///     The kernel check is <c>CmaPickleOracleTests</c>' rule (1.1.0's 4cbbef1), which this guard lacked: CI pins
+    ///     <c>OPENBLAS_CORETYPE=Haswell</c> except on Windows on AMD CPUs with AVX-512, where OpenBLAS 0.3.34's forced
+    ///     Haswell kernels fault (<c>.github/scripts/openblas_coretype.sh</c>). A 1.2.0 rehearsal's Windows job landed on
+    ///     such a runner (run 49787666751, 2026-12-16) and OpenBLAS's own kernels left 34 of these cases a last bit or two
+    ///     away (the <c>mixed</c> replay's <c>A[2]</c> after its first tell: 1.7957784905570686 against the oracle's
+    ///     1.795778490557069); the same commit passed on the PR's Windows job, which ran pinned. Every case is skipped on
+    ///     other kernels: the states hold whatever BLAS product the run made.
+    /// </remarks>
+    /// <exception cref="AssertInconclusiveException">The host is not Windows x64, or OpenBLAS is not running its Haswell kernels.</exception>
     internal static void RequireOracleHost()
     {
         if (!OperatingSystem.IsWindows()
             || System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture != System.Runtime.InteropServices.Architecture.X64)
             Assert.Inconclusive("The CatCMAwM oracle was captured on Windows x64; other hosts' libm/OpenBLAS differ in the last bit.");
+        // openblas_get_corename(); null only without a loaded OpenBLAS, which OptunaSharp's module initializer rules out.
+        if (NumSharp.Interop.OpenBLAS.OpenBlasEngine.CoreName is not "Haswell")
+            Assert.Inconclusive(
+                "The CatCMAwM oracle was captured on OpenBLAS's Haswell kernels; this process runs " +
+                $"'{NumSharp.Interop.OpenBLAS.OpenBlasEngine.CoreName}' (OPENBLAS_CORETYPE=" +
+                $"{Environment.GetEnvironmentVariable("OPENBLAS_CORETYPE") ?? "unset"}), whose last bits differ.");
     }
 
     // ---- assertions ---------------------------------------------------------------------------------
