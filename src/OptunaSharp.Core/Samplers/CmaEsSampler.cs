@@ -251,8 +251,10 @@ public partial class CmaEsSampler : BaseSampler
 
     /// <summary>
     ///     OptunaSharp 1.0.0's constructor signature, kept only so that assemblies compiled against 1.0.0 still find it
-    ///     at run time. It is the public constructor with <c>reuseToldOptimizer: false</c>, Optuna's path, so a 1.0.0
-    ///     caller gets exactly the sampler it got before. New code never needs it.
+    ///     at run time. It is the public constructor with <c>reuseToldOptimizer: false</c> and every later parameter at
+    ///     its default, so a 1.0.0 caller gets what a recompiled caller gets: since 1.2.0 that includes
+    ///     <c>learnCategoricals: true</c> (CatCMA with margin over a space with a categorical parameter, not 1.0.0's
+    ///     trials there). New code never needs it.
     /// </summary>
     /// <param name="x0">
     ///     Initial parameter values for CMA-ES (external representation); <c>null</c> for the mean of the low and high of
@@ -282,6 +284,13 @@ public partial class CmaEsSampler : BaseSampler
     ///         compiled against 1.0.0 names the old one: without this overload such a call throws
     ///         <see cref="MissingMethodException" /> when it runs against 1.1.0 (for example, a library built on 1.0.0 that
     ///         an application uses together with OptunaSharp 1.1.0).
+    ///     </para>
+    ///     <para>
+    ///         <b>1.1.0's signature is not kept.</b> OptunaSharp 1.2.0 appended <c>learnCategoricals</c> and
+    ///         <c>catCmaEverySpace</c>, which retired 1.1.0's metadata signature (the one ending in
+    ///         <c>reuseToldOptimizer</c>) the same way; by the owner's decision for 1.2.0, code compiled against 1.1.0 is
+    ///         recompiled rather than shimmed, so such a call throws <see cref="MissingMethodException" /> until it is.
+    ///         The release notes' Breaking Changes say so.
     ///     </para>
     ///     <para>
     ///         It declares no default values on purpose. With defaults, every call that leaves out an argument
