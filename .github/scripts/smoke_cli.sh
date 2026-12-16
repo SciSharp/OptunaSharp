@@ -60,7 +60,21 @@ case "$input" in
     mkdir "$work/bin"
     case "$input" in
       *.tar.gz) tar -xzf "$input" -C "$work/bin" ;;
-      *) unzip -q "$input" -d "$work/bin" ;;
+      *)
+        # The .zip is a Windows archive. Git Bash on the 2026-12 runner images (Git 2.56.1) has no unzip
+        # (2026-12-16: "unzip: command not found"; the 2026-11 images with Git 2.56.0 had one), so fall back to
+        # Windows' own bsdtar (System32\tar.exe, the tool publish_cli.sh writes the .zip with), found through
+        # SYSTEMROOT because Git Bash's GNU tar comes first on PATH and cannot read a zip. bsdtar is a Windows
+        # program: give it a Windows path.
+        if command -v unzip >/dev/null 2>&1; then
+          unzip -q "$input" -d "$work/bin"
+        elif [ -n "${SYSTEMROOT:-}" ] && command -v cygpath >/dev/null 2>&1 \
+          && [ -x "$(cygpath -u "$SYSTEMROOT")/System32/tar.exe" ]; then
+          "$(cygpath -u "$SYSTEMROOT")/System32/tar.exe" -xf "$(cygpath -m "$input")" -C "$work/bin"
+        else
+          fail "no tool to extract $input: neither unzip nor Windows' System32/tar.exe is available."
+        fi
+        ;;
     esac
     # Point 1. The positional parameters are reused as the list of extracted files.
     set -- "$work/bin"/*
