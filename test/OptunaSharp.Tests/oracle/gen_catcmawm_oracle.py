@@ -27,10 +27,14 @@ untouched entry holds whatever memory held and would make the recorded pickles i
 those entries at zero; nothing but `should_stop` (which the sampler never calls) reads them.
 
 Run on Windows x64 with SciPy 1.18.1, the release OptunaSharp.Internal.ScipyCephes ports (the margin correction's
-normal CDF and chi-squared quantile come from it; SciPy 1.16.3 moved three cases by 1-2 ULP), cmaes 0.13.1 and
-optuna 5.0.0; the script refuses other SciPy and cmaes versions. On the owner's machine that is the tradingsystem
-conda env (numpy 2.4.4, OpenBLAS 0.3.31), not the PATH python:
-    C:/Users/ELI/anaconda3/envs/tradingsystem/python.exe test/OptunaSharp.Tests/oracle/gen_catcmawm_oracle.py
+normal CDF and chi-squared quantile come from it; SciPy 1.16.3 moved three cases by 1-2 ULP), cmaes 0.13.1,
+optuna 5.0.0 and NumPy 2.5.4; the script refuses other SciPy and cmaes versions. NumPy 2.5.4 is the NumPy whose
+wheel bundles the OpenBLAS NumSharp 0.81.0 ships (scipy-openblas 0.3.34), so CatCMAwM's eigendecompositions match
+the C# port's bit for bit; the first recording, under NumPy 2.4.4's OpenBLAS 0.3.31, left 8 of the oracle tests 1-8
+ULP off once OptunaSharp moved to NumSharp 0.81.0 (re-recorded 2026-12-16). On the owner's machine the PATH python
+(the interop suite's) has SciPy 1.16.3 and NumPy 2.4.2, so use an environment of its own, for example a venv with
+`pip install numpy==2.5.4 scipy==1.18.1 cmaes==0.13.1` and the vendored optuna (`pip install -e refs/optuna`):
+    <venv>/Scripts/python.exe test/OptunaSharp.Tests/oracle/gen_catcmawm_oracle.py
 """
 import hashlib
 import importlib.util
