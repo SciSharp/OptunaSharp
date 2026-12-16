@@ -5,6 +5,7 @@
 // validated by convergence, on NumSharp's NumPy-exact MT19937 (never System.Random).
 
 using System;
+using System.Globalization;
 using OptunaSharp.Internal;
 using OptunaSharp.Logging;
 using OptunaSharp.Samplers.EvolutionStrategy;
@@ -107,13 +108,15 @@ public sealed class OpenAiEsSampler : EvolutionStrategySampler
         // !(sigma > 0) also rejects NaN, which `sigma <= 0` lets through; an infinite σ puts every candidate on the box
         // edge and the perturbations at ±inf, so it is rejected with it.
         if (!(sigma > 0) || double.IsPositiveInfinity(sigma))
-            throw new ArgumentException($"sigma must be strictly positive and finite, got {sigma}.", nameof(sigma));
+            throw new ArgumentException(string.Create(CultureInfo.InvariantCulture,
+                $"sigma must be strictly positive and finite, got {PythonRepr.FloatRepr(sigma)}."), nameof(sigma));
         // The same population checks OpenEsOptimizer makes, made before the first trial (see the remarks).
         if (popsize is < 2)
-            throw new ArgumentException($"Population size must be at least 2, got {popsize}.", nameof(popsize));
+            throw new ArgumentException(string.Create(CultureInfo.InvariantCulture,
+                $"Population size must be at least 2, got {popsize}."), nameof(popsize));
         if (mirrored && popsize is { } p && p % 2 != 0)
-            throw new ArgumentException(
-                $"Mirrored (antithetic) sampling requires an even population size, got {p}.", nameof(popsize));
+            throw new ArgumentException(string.Create(CultureInfo.InvariantCulture,
+                $"Mirrored (antithetic) sampling requires an even population size, got {p}."), nameof(popsize));
         _sigma = sigma;
         _learningRate = learningRate;
         _popsize = popsize;

@@ -1,4 +1,5 @@
 using System;
+using System.Globalization;
 using System.Linq;
 using System.Net;
 using System.Net.Sockets;
@@ -120,7 +121,7 @@ public static class GrpcProxyServer
         // stable, so that warning is intentionally omitted (deliberate divergence).
         var app = MakeServer(storage, host, port, configureGrpc, configureBuilder);
         app.Start();
-        _logger.Info($"Server started at {host}:{port}");
+        _logger.Info(string.Create(CultureInfo.InvariantCulture, $"Server started at {host}:{port}"));
         _logger.Info("Listening...");
         app.WaitForShutdown();
     }

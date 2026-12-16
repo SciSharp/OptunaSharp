@@ -81,7 +81,9 @@ public class StudyTrialFilterTests
     [TestMethod]
     public void GetTrialsCachedReadOnly_SharesOneListPerSnapshotAndStateSet()
     {
-        OptunaSharp.Logging.OptunaLogging.SetVerbosity(OptunaSharp.Logging.LogLevel.Error);
+        // Scoped, not set: the verbosity is process-wide, and leaving it at ERROR silenced every warning a later test
+        // captures (the timeline's reversed-times warning tests read nothing when they ran after this one).
+        using var quiet = new Concurrency.QuietLogs(OptunaSharp.Logging.LogLevel.Error);
         Study study = Optuna.CreateStudy(sampler: new RandomSampler(seed: 0));
         study.Optimize(t =>
         {

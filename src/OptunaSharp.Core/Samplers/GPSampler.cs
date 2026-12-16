@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Linq;
 using System.Text.Json;
 using NumSharp;
@@ -176,7 +177,8 @@ public class GPSampler : BaseSampler
             {
                 int len = Math.Min(SystemAttrMaxLength, paramsStr.Length - i);
                 study.Storage.SetTrialSystemAttr(
-                    trial.TrialId, $"{RelativeParamsKey}:{i / SystemAttrMaxLength}",
+                    trial.TrialId, string.Create(CultureInfo.InvariantCulture,
+                        $"{RelativeParamsKey}:{i / SystemAttrMaxLength}"),
                     paramsStr.Substring(i, len));
             }
         }
@@ -658,6 +660,7 @@ public class GPSampler : BaseSampler
     /// <param name="paramName">Name of the parameter being suggested or looked up.</param>
     private void LogIndependentSampling(FrozenTrial trial, string paramName)
         => Logger.Warning(string.Format(
+            CultureInfo.InvariantCulture,
             IndependentSamplingWarningTemplate,
             paramName,
             trial.Number,
@@ -693,7 +696,8 @@ public class GPSampler : BaseSampler
 
         var parts = new List<string>();
         int i = 0;
-        while (trial.SystemAttrs.TryGetValue($"{RelativeParamsKey}:{i}", out object? v)
+        while (trial.SystemAttrs.TryGetValue(string.Create(CultureInfo.InvariantCulture,
+            $"{RelativeParamsKey}:{i}"), out object? v)
                && v is string s && s.Length > 0)
         {
             parts.Add(s);

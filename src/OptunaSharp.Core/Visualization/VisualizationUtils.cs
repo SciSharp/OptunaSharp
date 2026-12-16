@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Linq;
 using NumSharp;
 using OptunaSharp.Collections;
@@ -118,8 +119,8 @@ internal static class VisualizationUtils
             if (!double.IsFinite(value))
             {
                 if (withMessage)
-                    Logger.Warning(
-                        $"Trial {trial.Number} is omitted in visualization " +
+                    Logger.Warning(string.Create(CultureInfo.InvariantCulture,
+                        $"Trial {trial.Number} is omitted in visualization ") +
                         "because its objective value is inf or nan.");
             }
             else

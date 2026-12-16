@@ -33,7 +33,8 @@ internal static class PlotlyColors
         int n = RdYlBuR.Length;
         var scale = new object[n];
         for (int i = 0; i < n; i++)
-            scale[i] = new object[] { (double)i / (n - 1), $"rgb({RdYlBuR[i].R},{RdYlBuR[i].G},{RdYlBuR[i].B})" };
+            scale[i] = new object[] { (double)i / (n - 1), string.Create(CultureInfo.InvariantCulture,
+                $"rgb({RdYlBuR[i].R},{RdYlBuR[i].G},{RdYlBuR[i].B})") };
         return scale;
     }
 
@@ -97,7 +98,8 @@ internal static class PlotlyColors
     /// <param name="g">Green channel from zero through 255.</param>
     /// <param name="b">Blue channel from zero through 255.</param>
     /// <returns>An rgb(r.0, g.0, b.0) string.</returns>
-    private static string Rgb(int r, int g, int b) => $"rgb({r}.0, {g}.0, {b}.0)";
+    private static string Rgb(int r, int g, int b) => string.Create(CultureInfo.InvariantCulture,
+        $"rgb({r}.0, {g}.0, {b}.0)");
 
     // find_intermediate_color interpolates in 0-1 space (colors normalised by /255).
     /// <summary>Interpolates byte-range channels after normalizing both endpoints.</summary>
@@ -171,7 +173,7 @@ internal static class PlotlyColors
         if (exp < -4 || exp >= precision)
         {
             // scientific: mantissa with (precision-1) fractional digits, stripped, e±NN (min 2 digits).
-            string mantissa = (abs / Math.Pow(10, exp)).ToString("F" + (precision - 1), CultureInfo.InvariantCulture);
+            string mantissa = (abs / Math.Pow(10, exp)).ToString("F" + (precision - 1).ToString(CultureInfo.InvariantCulture), CultureInfo.InvariantCulture);
             mantissa = StripZeros(mantissa);
             string sign = exp < 0 ? "-" : "+";
             body = mantissa + "e" + sign + Math.Abs(exp).ToString("D2", CultureInfo.InvariantCulture);
@@ -179,7 +181,7 @@ internal static class PlotlyColors
         else
         {
             int fracDigits = Math.Max(0, precision - 1 - exp);
-            body = StripZeros(abs.ToString("F" + fracDigits, CultureInfo.InvariantCulture));
+            body = StripZeros(abs.ToString("F" + fracDigits.ToString(CultureInfo.InvariantCulture), CultureInfo.InvariantCulture));
         }
 
         return negative ? "-" + body : body;
@@ -193,6 +195,6 @@ internal static class PlotlyColors
         if (!s.Contains('.'))
             return s;
         s = s.TrimEnd('0');
-        return s.EndsWith(".") ? s.Substring(0, s.Length - 1) : s;
+        return s.EndsWith('.') ? s.Substring(0, s.Length - 1) : s;
     }
 }

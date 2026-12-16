@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Linq;
 using NumSharp;
 using OptunaSharp.Internal;
@@ -300,8 +301,8 @@ internal sealed partial class CatCmaWm
                 {
                     double lb = xSpace[i, 0], ub = xSpace[i, 1];
                     if (lb >= ub)
-                        throw new ValueError(
-                            $"Lower bound must be less than upper bound at index {i}: {PythonRepr.Repr(lb)} >= {PythonRepr.Repr(ub)}");
+                        throw new ValueError(string.Create(CultureInfo.InvariantCulture,
+                            $"Lower bound must be less than upper bound at index {i}: {PythonRepr.Repr(lb)} >= {PythonRepr.Repr(ub)}"));
                 }
                 _xSpace = (double[,])xSpace.Clone();
             }
@@ -336,7 +337,8 @@ internal sealed partial class CatCmaWm
             else
             {
                 if (mean.Length != _nmi)
-                    throw new ValueError($"Invalid shape of mean: expected length {_nmi}, but got {mean.Length}.");
+                    throw new ValueError(string.Create(CultureInfo.InvariantCulture,
+                        $"Invalid shape of mean: expected length {_nmi}, but got {mean.Length}."));
                 _mean = (double[])mean.Clone();
             }
             if (!_mean.All(v => Math.Abs(v) < MeanMax))
@@ -367,8 +369,8 @@ internal sealed partial class CatCmaWm
             else
             {
                 if (cov.GetLength(0) != _nmi || cov.GetLength(1) != _nmi)
-                    throw new ValueError(
-                        $"Invalid shape of covariance matrix: expected ({_nmi}, {_nmi}), but got ({cov.GetLength(0)}, {cov.GetLength(1)}).");
+                    throw new ValueError(string.Create(CultureInfo.InvariantCulture,
+                        $"Invalid shape of covariance matrix: expected ({_nmi}, {_nmi}), but got ({cov.GetLength(0)}, {cov.GetLength(1)})."));
                 _c = (double[,])cov.Clone();
             }
             _d = null;
@@ -407,7 +409,8 @@ internal sealed partial class CatCmaWm
             _k = (int[])cSpace!.Clone();
             for (int i = 0; i < _nca; i++)
                 if (_k[i] < 2)
-                    throw new ValueError($"All elements of c_space must be >= 2. Found {_k[i]} at index {i}.");
+                    throw new ValueError(string.Create(CultureInfo.InvariantCulture,
+                        $"All elements of c_space must be >= 2. Found {_k[i]} at index {i}."));
             _kmax = _k.Max();
             if (catParam is null)
             {
@@ -551,8 +554,8 @@ internal sealed partial class CatCmaWm
     internal void Tell(List<(Solution Solution, double Value)> solutions)
     {
         if (solutions.Count != _popsize)
-            throw new ValueError(
-                $"Must tell population_size-length solutions: expected {_popsize}, but got {solutions.Count}.");
+            throw new ValueError(string.Create(CultureInfo.InvariantCulture,
+                $"Must tell population_size-length solutions: expected {_popsize}, but got {solutions.Count}."));
 
         // list.sort(key=...): CPython's stable merge sort on `<`, NaN values included.
         PyListSort.Sort(solutions, (a, b) => a.Value < b.Value);
@@ -624,11 +627,11 @@ internal sealed partial class CatCmaWm
         {
             double[] row = zSpace[i];
             if (row.Length < 2)
-                throw new ValueError(
-                    $"z_space must be a sequence of arrays with length >= 2. Found length {row.Length} at index {i}: {PythonRepr.Repr(row)}");
+                throw new ValueError(string.Create(CultureInfo.InvariantCulture,
+                    $"z_space must be a sequence of arrays with length >= 2. Found length {row.Length} at index {i}: {PythonRepr.Repr(row)}"));
             if (row.Distinct().Count() < row.Length)
-                throw new ValueError(
-                    $"Elements in each array of z_space must be unique. Found duplicate at index {i}: {PythonRepr.Repr(row)}");
+                throw new ValueError(string.Create(CultureInfo.InvariantCulture,
+                    $"Elements in each array of z_space must be unique. Found duplicate at index {i}: {PythonRepr.Repr(row)}"));
         }
         int maxLength = zSpace.Max(r => r.Length);
         var grid = new double[zSpace.Length, maxLength];
@@ -652,13 +655,13 @@ internal sealed partial class CatCmaWm
     private double[,] ValidateCatParam(double[,] catParam)
     {
         if (catParam.GetLength(0) != _nca || catParam.GetLength(1) != _kmax)
-            throw new ValueError(
-                $"Invalid shape of categorical distribution parameter: expected ({_nca}, {_kmax}), got ({catParam.GetLength(0)}, {catParam.GetLength(1)}).");
+            throw new ValueError(string.Create(CultureInfo.InvariantCulture,
+                $"Invalid shape of categorical distribution parameter: expected ({_nca}, {_kmax}), got ({catParam.GetLength(0)}, {catParam.GetLength(1)})."));
         for (int i = 0; i < _nca; i++)
             for (int j = _k[i]; j < _kmax; j++)
                 if (catParam[i, j] != 0)
-                    throw new ValueError(
-                        $"Parameters in categorical distribution with fewer categories must be zero-padded at the end. Non-zero padding found at row {i}.");
+                    throw new ValueError(string.Create(CultureInfo.InvariantCulture,
+                        $"Parameters in categorical distribution with fewer categories must be zero-padded at the end. Non-zero padding found at row {i}."));
         foreach (double v in catParam)
             if (!(v >= 0 && v <= 1))
                 throw new ValueError("All elements in categorical distribution parameter must be between 0 and 1.");

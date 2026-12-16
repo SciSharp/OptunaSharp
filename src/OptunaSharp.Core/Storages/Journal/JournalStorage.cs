@@ -171,8 +171,8 @@ public class JournalStorage : BaseStorage
             // between the saves of one storage.
             int interval = preferred.DefaultSnapshotInterval;
             if (interval < 1)
-                throw new ArgumentException(
-                    $"The backend's DefaultSnapshotInterval must be at least 1, but it is {interval}.", nameof(logStorage));
+                throw new ArgumentException(string.Create(CultureInfo.InvariantCulture,
+                    $"The backend's DefaultSnapshotInterval must be at least 1, but it is {interval}."), nameof(logStorage));
             return interval;
         }
 
@@ -499,8 +499,8 @@ public class JournalStorage : BaseStorage
             SyncWithBackend();
             var trialIds = _replayResult.GetStudyTrialIds(studyId);
             if (trialIds.Count <= trialNumber)
-                throw new KeyError(
-                    $"No trial with trial_number={trialNumber} exists in study with study_id={studyId}.");
+                throw new KeyError(string.Create(CultureInfo.InvariantCulture,
+                    $"No trial with trial_number={trialNumber} exists in study with study_id={studyId}."));
             return trialIds[trialNumber];
         }
     }

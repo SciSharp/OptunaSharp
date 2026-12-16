@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Linq;
 using NumSharp;
 using OptunaSharp.Samplers;
@@ -60,9 +61,9 @@ public sealed class KFold : BaseCrossValidator
     public KFold(int nSplits = 5, bool shuffle = false, int? randomState = null)
     {
         if (nSplits <= 1)
-            throw new ValueError(
-                "k-fold cross-validation requires at least one train/test split by setting n_splits=2 " +
-                $"or more, got n_splits={nSplits}.");
+            throw new ValueError(string.Create(CultureInfo.InvariantCulture,
+                $"k-fold cross-validation requires at least one train/test split by setting n_splits=2 " +
+                $"or more, got n_splits={nSplits}."));
 
         if (!shuffle && randomState is not null)
             throw new ValueError(
@@ -82,9 +83,9 @@ public sealed class KFold : BaseCrossValidator
     public override IEnumerable<(int[] Train, int[] Test)> Split(int nSamples)
     {
         if (NSplits > nSamples)
-            throw new ValueError(
+            throw new ValueError(string.Create(CultureInfo.InvariantCulture,
                 $"Cannot have number of splits n_splits={NSplits} greater than the number of samples: " +
-                $"n_samples={nSamples}.");
+                $"n_samples={nSamples}."));
 
         // indices = arange(n); if shuffle: check_random_state(random_state).shuffle(indices)
         int[] indices;
@@ -188,8 +189,9 @@ public static partial class CrossValidation
                 return new PredefinedSplits(iterable);
             default:
                 throw new ValueError(
-                    "Expected `cv` as an integer, a cross-validation object, or an iterable yielding " +
-                    $"(train, test) splits as arrays of indices. Got {cv}.");
+                    string.Create(CultureInfo.InvariantCulture,
+                        $"Expected `cv` as an integer, a cross-validation object, or an iterable yielding " +
+                        $"(train, test) splits as arrays of indices. Got {cv}."));
         }
     }
 }

@@ -1,4 +1,5 @@
 using System.Collections.Generic;
+using System.Globalization;
 using System.Numerics;
 using NumSharp;
 
@@ -40,7 +41,8 @@ internal static class QuasiMonteCarlo
     internal static uint[][] SobolSv(int dim)
     {
         if (dim < 1 || dim > SobolDirectionNumbers.MaxDim)
-            throw new ValueError($"Sobol' dimension must be in 1..={SobolDirectionNumbers.MaxDim}, got {dim}.");
+            throw new ValueError(string.Create(CultureInfo.InvariantCulture,
+                $"Sobol' dimension must be in 1..={SobolDirectionNumbers.MaxDim}, got {dim}."));
         uint[][] sv = DirectionNumbers();
         var copy = new uint[dim][];
         for (int d = 0; d < dim; d++)
@@ -63,9 +65,11 @@ internal static class QuasiMonteCarlo
     internal static double[] SobolPoint(int dim, ulong n)
     {
         if (dim < 1 || dim > SobolDirectionNumbers.MaxDim)
-            throw new ValueError($"Sobol' dimension must be in 1..={SobolDirectionNumbers.MaxDim}, got {dim}.");
+            throw new ValueError(string.Create(CultureInfo.InvariantCulture,
+                $"Sobol' dimension must be in 1..={SobolDirectionNumbers.MaxDim}, got {dim}."));
         if (n >= Capacity)
-            throw new ValueError($"Sobol' point index must be below 2**{Bits}={Capacity}, got {n}.");
+            throw new ValueError(string.Create(CultureInfo.InvariantCulture,
+                $"Sobol' point index must be below 2**{Bits}={Capacity}, got {n}."));
 
         uint[][] sv = DirectionNumbers();
         var point = new double[dim];
@@ -150,7 +154,8 @@ internal static class QuasiMonteCarlo
     internal static double[] HaltonPoint(int dim, ulong n)
     {
         if (dim < 1 || dim > SobolDirectionNumbers.MaxDim)
-            throw new ValueError($"Halton dimension must be in 1..={SobolDirectionNumbers.MaxDim}, got {dim}.");
+            throw new ValueError(string.Create(CultureInfo.InvariantCulture,
+                $"Halton dimension must be in 1..={SobolDirectionNumbers.MaxDim}, got {dim}."));
 
         int[] primes = Primes();
         var point = new double[dim];
@@ -183,7 +188,8 @@ internal static class QuasiMonteCarlo
     internal static int[] HaltonPrimes(int dim)
     {
         if (dim < 1 || dim > SobolDirectionNumbers.MaxDim)
-            throw new ValueError($"Halton dimension must be in 1..={SobolDirectionNumbers.MaxDim}, got {dim}.");
+            throw new ValueError(string.Create(CultureInfo.InvariantCulture,
+                $"Halton dimension must be in 1..={SobolDirectionNumbers.MaxDim}, got {dim}."));
         return Primes()[..dim];
     }
 

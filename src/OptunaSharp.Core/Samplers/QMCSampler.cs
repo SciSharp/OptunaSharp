@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Linq;
 using System.Security.Cryptography;
 using System.Text;
@@ -401,6 +402,7 @@ public class QMCSampler : BaseSampler
     /// <param name="paramName">Name of the parameter being suggested or looked up.</param>
     private void LogIndependentSampling(FrozenTrial trial, string paramName)
         => _logger.Warning(string.Format(
+            CultureInfo.InvariantCulture,
             IndependentSamplingWarningTemplate,
             paramName,
             trial.Number,

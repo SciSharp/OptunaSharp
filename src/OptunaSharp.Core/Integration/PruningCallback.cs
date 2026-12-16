@@ -1,4 +1,5 @@
 using System;
+using System.Globalization;
 
 namespace OptunaSharp.Integration;
 
@@ -107,7 +108,8 @@ public class PruningCallback
     /// </summary>
     /// <param name="step">The step at which pruning was decided (64-bit, like every trial step).</param>
     /// <returns>The diagnostic message used when the callback raises TrialPruned.</returns>
-    protected virtual string FormatPrunedMessage(long step) => $"Trial was pruned at iteration {step}.";
+    protected virtual string FormatPrunedMessage(long step) => string.Create(CultureInfo.InvariantCulture,
+        $"Trial was pruned at iteration {step}.");
 
     /// <summary>
     ///     Report an intermediate <paramref name="value" /> for the given <paramref name="step" /> and, if

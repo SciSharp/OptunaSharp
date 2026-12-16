@@ -16,6 +16,7 @@
 
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 
 namespace OptunaSharp.Samplers.ModelBased.Gp;
 
@@ -69,7 +70,8 @@ internal static class Direct
             throw new ArgumentException("lb and ub must be non-empty and the same length.");
         for (int d = 0; d < k; d++)
             if (!(ub[d] > lb[d]))
-                throw new ArgumentException($"ub[{d}] must exceed lb[{d}].");
+                throw new ArgumentException(string.Create(CultureInfo.InvariantCulture,
+                    $"ub[{d}] must exceed lb[{d}]."));
 
         // Evaluate on the original box: map a unit-cube point through the affine box transform.
         double Eval(double[] unit)

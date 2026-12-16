@@ -8,6 +8,7 @@
 
 using System;
 using System.Collections.Concurrent;
+using System.Globalization;
 using NumSharp;
 using OptunaSharp.Collections;
 using OptunaSharp.Distributions;
@@ -92,7 +93,7 @@ internal sealed class RandomEmbeddingProjection
     /// <summary>The latent parameter name for coordinate <paramref name="i" /> in the shadow study.</summary>
     /// <param name="i">The zero-based latent coordinate index.</param>
     /// <returns>A stable name (<c>z0</c>, <c>z1</c>, …) identifying the coordinate in the low-dimensional space.</returns>
-    internal static string LatentName(int i) => $"z{i}";
+    internal static string LatentName(int i) => string.Create(CultureInfo.InvariantCulture, $"z{i}");
 
     /// <summary>
     ///     The latent search space the inner optimizer explores: <c>d</c> continuous coordinates, each on
@@ -188,7 +189,8 @@ internal sealed class RandomEmbeddingProjection
     internal double ProjectedUnit(int run, string name, double[] latentY)
     {
         if (latentY.Length != _dim)
-            throw new ArgumentException($"Latent point must have length {_dim}, but got {latentY.Length}.", nameof(latentY));
+            throw new ArgumentException(string.Create(CultureInfo.InvariantCulture,
+                $"Latent point must have length {_dim}, but got {latentY.Length}."), nameof(latentY));
 
         double[] row = ProjectionRow(run, name);
 

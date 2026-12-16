@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.Linq;
 using AwesomeAssertions;
@@ -343,8 +344,10 @@ public class JournalStorageTests
 
         var act = () => new JournalStorage(journal);
 
+        // The expectation is built invariantly, as the message is: under sv-SE a plain $"{interval}" says U+2212 for -2.
         act.Should().ThrowExactly<ArgumentException>().WithParameterName("logStorage")
-            .WithMessage($"The backend's DefaultSnapshotInterval must be at least 1, but it is {interval}.*");
+            .WithMessage(string.Create(CultureInfo.InvariantCulture,
+                $"The backend's DefaultSnapshotInterval must be at least 1, but it is {interval}.*"));
         journal.ReadsFrom.Should().BeEmpty();
     }
 

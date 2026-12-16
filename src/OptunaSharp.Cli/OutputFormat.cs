@@ -151,7 +151,7 @@ internal static class OutputFormat
                         .DefaultIfEmpty(0)
                         .Max();
                     for (int i = 0; i < maxLength; i++)
-                        header.Add($"{column.Name}_{i}");
+                        header.Add(string.Create(CultureInfo.InvariantCulture, $"{column.Name}_{i}"));
                 }
                 else
                 {
@@ -175,7 +175,7 @@ internal static class OutputFormat
                     {
                         int i = 0;
                         foreach (var v in (IEnumerable)value!)
-                            row[$"{column.Name}_{i++}"] = v;
+                            row[string.Create(CultureInfo.InvariantCulture, $"{column.Name}_{i++}")] = v;
                     }
                     else
                     {

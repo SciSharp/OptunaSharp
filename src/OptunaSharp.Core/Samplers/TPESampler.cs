@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Linq;
 using NumSharp;
 using OptunaSharp.Collections;
@@ -330,7 +331,7 @@ public class TPESampler : BaseSampler
                 int len = Math.Min(SystemAttrMaxLength, paramsStr.Length - i);
                 study.Storage.SetTrialSystemAttr(
                     trial.TrialId,
-                    $"{RelativeParamsKey}:{i / SystemAttrMaxLength}",
+                    string.Create(CultureInfo.InvariantCulture, $"{RelativeParamsKey}:{i / SystemAttrMaxLength}"),
                     paramsStr.Substring(i, len));
             }
         }
@@ -376,6 +377,7 @@ public class TPESampler : BaseSampler
             // Avoid independent warning at the first sampling of `param_name`.
             if (trials.Any(t => t.Params.ContainsKey(paramName)))
                 _logger.Warning(string.Format(
+                    CultureInfo.InvariantCulture,
                     IndependentSamplingWarningTemplate,
                     paramName,
                     trial.Number,
@@ -404,7 +406,8 @@ public class TPESampler : BaseSampler
 
         var paramsStrs = new List<string>();
         int i = 0;
-        while (trial.SystemAttrs.TryGetValue($"{RelativeParamsKey}:{i}", out var chunk)
+        while (trial.SystemAttrs.TryGetValue(string.Create(CultureInfo.InvariantCulture,
+            $"{RelativeParamsKey}:{i}"), out var chunk)
                && chunk is string s && s.Length > 0)
         {
             paramsStrs.Add(s);
@@ -743,13 +746,14 @@ public class TPESampler : BaseSampler
     {
         int sampleSize = samples.Count == 0 ? 0 : samples.Values.First().Length;
         if (sampleSize == 0)
-            throw new ValueError($"The size of `samples` must be positive, but got {sampleSize}.");
+            throw new ValueError(string.Create(CultureInfo.InvariantCulture,
+                $"The size of `samples` must be positive, but got {sampleSize}."));
 
         if (sampleSize != acquisitionFuncVals.Length)
-            throw new ValueError(
-                "The sizes of `samples` and `acquisition_func_vals` must be same, but got " +
-                "(samples.size, acquisition_func_vals.size) = " +
-                $"({sampleSize}, {acquisitionFuncVals.Length}).");
+            throw new ValueError(string.Create(CultureInfo.InvariantCulture,
+                $"The sizes of `samples` and `acquisition_func_vals` must be same, but got " +
+                $"(samples.size, acquisition_func_vals.size) = " +
+                $"({sampleSize}, {acquisitionFuncVals.Length})."));
 
         int bestIdx = ArgMax(acquisitionFuncVals);
         var result = new OrderedDict<string, double>(samples.Count);

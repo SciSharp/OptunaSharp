@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Linq;
 using NumSharp;
 
@@ -55,17 +56,17 @@ public class PercentilePruner : BasePruner
             throw new ValueError(
                 $"Percentile must be between 0 and 100 inclusive, but got percentile={Internal.PythonRepr.FloatRepr(percentile)}.");
         if (nStartupTrials < 0)
-            throw new ValueError(
-                $"Number of startup trials cannot be negative, but got n_startup_trials={nStartupTrials}.");
+            throw new ValueError(string.Create(CultureInfo.InvariantCulture,
+                $"Number of startup trials cannot be negative, but got n_startup_trials={nStartupTrials}."));
         if (nWarmupSteps < 0)
-            throw new ValueError(
-                $"Number of warmup steps cannot be negative, but got n_warmup_steps={nWarmupSteps}.");
+            throw new ValueError(string.Create(CultureInfo.InvariantCulture,
+                $"Number of warmup steps cannot be negative, but got n_warmup_steps={nWarmupSteps}."));
         if (intervalSteps < 1)
-            throw new ValueError(
-                $"Pruning interval steps must be at least 1, but got interval_steps={intervalSteps}.");
+            throw new ValueError(string.Create(CultureInfo.InvariantCulture,
+                $"Pruning interval steps must be at least 1, but got interval_steps={intervalSteps}."));
         if (nMinTrials < 1)
-            throw new ValueError(
-                $"Number of trials for pruning must be at least 1, but got n_min_trials={nMinTrials}.");
+            throw new ValueError(string.Create(CultureInfo.InvariantCulture,
+                $"Number of trials for pruning must be at least 1, but got n_min_trials={nMinTrials}."));
 
         _percentile = percentile;
         _nStartupTrials = nStartupTrials;

@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using NumSharp;
 using Python.Runtime;
 using OptunaSharp;
@@ -372,8 +373,8 @@ public sealed class PymooSampler : BaseSampler
                             // Optuna's constraint sign (> 0 violated, ≤ 0 feasible) IS pymoo's G ≤ 0.
                             gMatrix[k, c] = constraints.TryGetValue(_constraintKeys[c], out double cv)
                                 ? cv
-                                : throw new RuntimeError(
-                                    $"Trial#{t.Number} is missing constraint '{_constraintKeys[c]}'; every " +
+                                : throw new RuntimeError(string.Create(CultureInfo.InvariantCulture,
+                                    $"Trial#{t.Number} is missing constraint '{_constraintKeys[c]}'; every ") +
                                     "trial must carry the same constraints as the first completed trial.");
                     }
                     if (t.Number > lastToldTrialNumber)
@@ -581,8 +582,8 @@ public sealed class PymooSampler : BaseSampler
             for (int i = 0; i < refPoints.Length; i++)
             {
                 if (refPoints[i].Length != nObj)
-                    throw new NumSharp.ValueError(
-                        $"Each reference point must have {nObj} objectives; point {i} has {refPoints[i].Length}.");
+                    throw new NumSharp.ValueError(string.Create(CultureInfo.InvariantCulture,
+                        $"Each reference point must have {nObj} objectives; point {i} has {refPoints[i].Length}."));
                 for (int j = 0; j < nObj; j++)
                     matrix[i, j] = directions[j] == StudyDirection.Maximize ? -refPoints[i][j] : refPoints[i][j];
             }

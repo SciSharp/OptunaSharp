@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Linq;
 using NumSharp;
 using OptunaSharp.Gp;
@@ -233,7 +234,7 @@ public class EMMREvaluator : BaseImprovementEvaluator
     private static int ArgMax(double[] a, int count)
     {
         using NDArray values = np.array(a, copy: false);
-        using NDArray head = values[$":{count}"];
+        using NDArray head = values[string.Create(CultureInfo.InvariantCulture, $":{count}")];
         using NDArray index = np.argmax(head);
         return (int)(long)index;
     }

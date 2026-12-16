@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.ComponentModel;
+using System.Globalization;
 using System.Linq;
 using NumSharp;
 using OptunaSharp.Collections;
@@ -564,7 +565,7 @@ public partial class CmaEsSampler : BaseSampler
     /// <exception cref="KeyNotFoundException">A chunk index below the chunk count is missing (a storage edited by hand).</exception>
     private static string ConcatOptimizerAttrs(IReadOnlyDictionary<string, string> optimizerAttrs, string optimizerKey)
         => string.Concat(Enumerable.Range(0, optimizerAttrs.Count)
-            .Select(i => optimizerAttrs[$"{optimizerKey}:{i}"]));
+            .Select(i => optimizerAttrs[string.Create(CultureInfo.InvariantCulture, $"{optimizerKey}:{i}")]));
 
     /// <summary>Splits a serialized optimizer into storage-sized system-attribute chunks.</summary>
     /// <param name="optimizerStr">Tagged serialized optimizer state, after any chunk reassembly.</param>
@@ -585,7 +586,7 @@ public partial class CmaEsSampler : BaseSampler
         {
             int start = i * SystemAttrMaxLength;
             int end = Math.Min((i + 1) * SystemAttrMaxLength, optimizerLen);
-            attrs[$"{optimizerKey}:{i}"] = optimizerStr[start..end];
+            attrs[string.Create(CultureInfo.InvariantCulture, $"{optimizerKey}:{i}")] = optimizerStr[start..end];
         }
         return attrs;
     }
@@ -881,6 +882,7 @@ public partial class CmaEsSampler : BaseSampler
     private void LogIndependentSampling(FrozenTrial trial, string paramName)
     {
         Logger.Warning(string.Format(
+            CultureInfo.InvariantCulture,
             IndependentSamplingWarningTemplate,
             paramName,
             trial.Number,

@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Linq;
 using OptunaSharp.Collections;
 
@@ -278,7 +279,8 @@ internal static class TrialsDataframe
         /// <returns>The lexicographic comparison of the two column descriptors.</returns>
         public int Compare(string? x, string? y)
         {
-            if (long.TryParse(x, out long lx) && long.TryParse(y, out long ly))
+            if (long.TryParse(x, NumberStyles.Integer, CultureInfo.InvariantCulture, out long lx)
+                && long.TryParse(y, NumberStyles.Integer, CultureInfo.InvariantCulture, out long ly))
                 return lx.CompareTo(ly);
             return string.CompareOrdinal(x, y);
         }

@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using OptunaSharp.Internal;
 
 namespace OptunaSharp.Integration.LightGbm;
@@ -152,7 +153,8 @@ public class LightGBMPruningCallback
         _trial.Report(result.Score, iteration);
 
         if (_trial.ShouldPrune())
-            throw new TrialPruned($"Trial was pruned at iteration {iteration}.");
+            throw new TrialPruned(string.Create(CultureInfo.InvariantCulture,
+                $"Trial was pruned at iteration {iteration}."));
     }
 
     /// <summary>Formats evaluation results into a Python-style diagnostic list.</summary>

@@ -1,7 +1,9 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Linq;
 using NumSharp;
+using OptunaSharp.Internal;
 using OptunaSharp.Logging;
 
 namespace OptunaSharp.Visualization;
@@ -64,9 +66,10 @@ public static class Timeline
                 : trial.DatetimeComplete ?? datetimeStart + timedeltaForSmallBar;
             bool infeasible = trial.Constraints.Values.Any(x => x > 0);
             if (datetimeComplete < datetimeStart)
-                Logger.Warning(
+                Logger.Warning(string.Create(CultureInfo.InvariantCulture,
                     $"The start and end times for Trial {trial.Number} seem to be reversed. " +
-                    $"The start time is {datetimeStart} and the end time is {datetimeComplete}.");
+                    $"The start time is {PythonRepr.DatetimeStr(datetimeStart)} and the end time is " +
+                    $"{PythonRepr.DatetimeStr(datetimeComplete)}."));
             bars.Add(new TimelineBarInfo(
                 trial.Number, datetimeStart, datetimeComplete, trial.State,
                 VisualizationUtils.MakeHovertext(trial), infeasible));

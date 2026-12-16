@@ -1,3 +1,5 @@
+using System.Globalization;
+
 namespace OptunaSharp.Storages.Journal;
 
 /// <summary>
@@ -27,7 +29,8 @@ public static class RedisJournalProtocol
     /// <param name="prefix">The journal key namespace, shared by its counter, log records, and snapshot.</param>
     /// <param name="logNumber">The zero-based sequence number of the journal entry.</param>
     /// <returns>The namespaced Redis key for the requested journal record.</returns>
-    public static string LogKey(string prefix, long logNumber) => $"{prefix}:log:{logNumber}";
+    public static string LogKey(string prefix, long logNumber) => string.Create(CultureInfo.InvariantCulture,
+        $"{prefix}:log:{logNumber}");
 
     /// <summary>
     ///     Python Optuna's snapshot key, <c>{prefix}:snapshot</c>, where Python stores a pickle of its replay state.

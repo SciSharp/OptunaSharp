@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Linq;
 using NumSharp;
 using OptunaSharp.Logging;
@@ -46,8 +47,8 @@ internal static class TellHelpers
         }
         catch (KeyError e)
         {
-            throw new ValueError(
-                $"Cannot tell for trial with number {trialNumber} since it has not been created.", e);
+            throw new ValueError(string.Create(CultureInfo.InvariantCulture,
+                $"Cannot tell for trial with number {trialNumber} since it has not been created."), e);
         }
     }
 
@@ -92,8 +93,9 @@ internal static class TellHelpers
             return string.Join("; ", errors);
         if (study.Directions.Count != values.Count)
             return
-                $"The number of the values {values.Count} did not match the number of the objectives " +
-                $"{study.Directions.Count}";
+                string.Create(CultureInfo.InvariantCulture,
+                    $"The number of the values {values.Count} did not match the number of the objectives " +
+                    $"{study.Directions.Count}");
         return null;
     }
 
@@ -122,10 +124,10 @@ internal static class TellHelpers
         // Validate the trial argument.
         if (frozenTrial.State.IsFinished() && skipIfFinished)
         {
-            _logger.Info(
+            _logger.Info(string.Create(CultureInfo.InvariantCulture,
                 $"Skipped telling trial {frozenTrial.Number} with values " +
                 $"{FormatValues(valueOrValues)} and state {state?.PythonStr() ?? "None"} since trial was already finished. " +
-                $"Finished trial has values {FormatValues(frozenTrial.Values)} and state {frozenTrial.State.PythonStr()}.");
+                $"Finished trial has values {FormatValues(frozenTrial.Values)} and state {frozenTrial.State.PythonStr()}."));
             return (frozenTrial.State, frozenTrial.Values, null);
         }
         if (frozenTrial.State != TrialState.Running)

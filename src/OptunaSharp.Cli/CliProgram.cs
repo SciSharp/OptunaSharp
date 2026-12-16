@@ -549,7 +549,8 @@ public static class CliProgram
             }
 
             Trial trial = study.Ask(fixedDistributions);
-            Log.Info($"Asked trial {trial.Number} with parameters {ReprParams(trial.Params)}.");
+            Log.Info(string.Create(CultureInfo.InvariantCulture,
+                $"Asked trial {trial.Number} with parameters {ReprParams(trial.Params)}."));
 
             var record = new Dictionary<Column, object?>();
             var columns = new List<Column>();
@@ -624,7 +625,8 @@ public static class CliProgram
             double[]? objectiveValues = pr.GetValue(values) is { Length: > 0 } given ? given : null;
 
             study.Tell(number.Value, objectiveValues, trialState, pr.GetValue(skipIfFinished));
-            Log.Info($"Told trial {number.Value} with values {ReprValues(objectiveValues)} and state {StateRepr(trialState)}.");
+            Log.Info(string.Create(CultureInfo.InvariantCulture,
+                $"Told trial {number.Value} with values {ReprValues(objectiveValues)} and state {StateRepr(trialState)}."));
             return 0;
         }));
         return cmd;

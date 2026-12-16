@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Globalization;
 using System.Linq;
 using NumSharp;
 using OptunaSharp.Collections;
@@ -319,14 +320,14 @@ public class OptunaSearchCV
         trial.SetUserAttr("std_score_time", NanStd(scoreTime));
 
         for (int i = 0; i < testScore.Length; i++)
-            trial.SetUserAttr($"split{i}_test_score", testScore[i]);
+            trial.SetUserAttr(string.Create(CultureInfo.InvariantCulture, $"split{i}_test_score"), testScore[i]);
         trial.SetUserAttr("mean_test_score", NanMean(testScore));
         trial.SetUserAttr("std_test_score", NanStd(testScore));
 
         if (trainScore is not null)
         {
             for (int i = 0; i < trainScore.Length; i++)
-                trial.SetUserAttr($"split{i}_train_score", trainScore[i]);
+                trial.SetUserAttr(string.Create(CultureInfo.InvariantCulture, $"split{i}_train_score"), trainScore[i]);
             trial.SetUserAttr("mean_train_score", NanMean(trainScore));
             trial.SetUserAttr("std_train_score", NanStd(trainScore));
         }

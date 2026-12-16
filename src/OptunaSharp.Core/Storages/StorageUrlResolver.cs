@@ -1,4 +1,5 @@
 using System;
+using System.Globalization;
 using System.Linq;
 using System.Reflection;
 using NumSharp;
@@ -196,8 +197,8 @@ internal static class StorageUrlResolver
             })
             .ToArray();
         if (urlConstructors.Length != 1)
-            throw new InvalidOperationException(
-                $"{backendType.FullName} has {urlConstructors.Length} constructors taking a URL followed only by " +
+            throw new InvalidOperationException(string.Create(CultureInfo.InvariantCulture,
+                $"{backendType.FullName} has {urlConstructors.Length} constructors taking a URL followed only by ") +
                 "optional parameters instead of exactly one; the storage package and OptunaSharp versions do not match.");
 
         ConstructorInfo urlConstructor = urlConstructors[0];

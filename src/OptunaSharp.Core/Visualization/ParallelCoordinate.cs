@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Linq;
 using NumSharp;
 using OptunaSharp.Distributions;
@@ -117,7 +118,8 @@ public static class ParallelCoordinate
             var directions = study.Directions;
             var metricNames = study.MetricNames;
             var objectiveLabels = metricNames
-                ?? Enumerable.Range(0, directions.Count).Select(i => $"Objective {i}").ToList();
+                ?? Enumerable.Range(0, directions.Count).Select(i => string.Create(CultureInfo.InvariantCulture,
+                    $"Objective {i}")).ToList();
 
             objectiveDims = objectiveLabels
                 .Select((label, objectiveId) => BuildNumericalDimension(

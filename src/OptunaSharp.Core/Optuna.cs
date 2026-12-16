@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Linq;
 using NumSharp;
 using OptunaSharp.Collections;
@@ -222,9 +223,9 @@ public static class Optuna
         foreach (var trial in fromStudy.GetTrials(deepcopy: false))
         {
             if (trial.Values is not null && toStudy.Directions.Count != trial.Values.Count)
-                throw new ValueError(
+                throw new ValueError(string.Create(CultureInfo.InvariantCulture,
                     $"The added trial has {trial.Values.Count} values, which is different from the " +
-                    $"number of objectives {toStudy.Directions.Count} in the study (determined by " +
+                    $"number of objectives {toStudy.Directions.Count} in the study (determined by ") +
                     "Study.directions).");
             toStudy.Storage.CreateNewTrial(toStudy.StudyId, templateTrial: trial);
         }

@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Linq;
 using NumSharp;
 using OptunaSharp.Collections;
@@ -541,13 +542,14 @@ public class InMemoryStorage : BaseStorage
         lock (_lock)
         {
             if (!_studies.TryGetValue(studyId, out var study))
-                throw new KeyError($"No study with study_id {studyId} exists.");
+                throw new KeyError(string.Create(CultureInfo.InvariantCulture,
+                    $"No study with study_id {studyId} exists."));
 
             var trials = study.Trials;
             if (trials.Count <= trialNumber)
-                throw new KeyError(
+                throw new KeyError(string.Create(CultureInfo.InvariantCulture,
                     $"No trial with trial number {trialNumber} exists " +
-                    $"in study with study_id {studyId}.");
+                    $"in study with study_id {studyId}."));
 
             var trial = trials[trialNumber];
             System.Diagnostics.Debug.Assert(trial.Number == trialNumber);
@@ -934,7 +936,8 @@ public class InMemoryStorage : BaseStorage
     private void CheckStudyId(int studyId)
     {
         if (!_studies.ContainsKey(studyId))
-            throw new KeyError($"No study with study_id {studyId} exists.");
+            throw new KeyError(string.Create(CultureInfo.InvariantCulture,
+                $"No study with study_id {studyId} exists."));
     }
 
     /// <param name="trialId">Storage identifier of the trial; distinct from its per-study trial number.</param>
@@ -943,7 +946,8 @@ public class InMemoryStorage : BaseStorage
     private void CheckTrialId(int trialId)
     {
         if (!_trialIdToStudyIdAndNumber.ContainsKey(trialId))
-            throw new KeyError($"No trial with trial_id {trialId} exists.");
+            throw new KeyError(string.Create(CultureInfo.InvariantCulture,
+                $"No trial with trial_id {trialId} exists."));
     }
 
     private sealed class StudyInfo

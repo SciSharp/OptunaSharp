@@ -53,7 +53,8 @@ internal sealed class ProgressBar
             try
             {
                 var bestTrial = study.GetBestTrialInternal(deepcopy: false);
-                _postfix = $"Best trial: {bestTrial.Number}. Best value: {PythonRepr.FloatRepr(bestTrial.Value ?? double.NaN)}";
+                _postfix = string.Create(CultureInfo.InvariantCulture,
+                    $"Best trial: {bestTrial.Number}. Best value: {PythonRepr.FloatRepr(bestTrial.Value ?? double.NaN)}");
             }
             catch (NumSharp.ValueError)
             {
@@ -68,11 +69,12 @@ internal sealed class ProgressBar
             if (_nTrials is not null)
             {
                 int percent = (int)(100.0 * _count / _nTrials.Value);
-                progress = $"{percent,3}%| {_count}/{_nTrials.Value}";
+                progress = string.Create(CultureInfo.InvariantCulture, $"{percent,3}%| {_count}/{_nTrials.Value}");
             }
             else
             {
-                progress = $"{elapsedSeconds:0.00}s/{_timeout!.Value.ToString("0.00", CultureInfo.InvariantCulture)}s";
+                progress = string.Create(CultureInfo.InvariantCulture,
+                    $"{elapsedSeconds:0.00}s/{_timeout!.Value.ToString("0.00", CultureInfo.InvariantCulture)}s");
             }
 
             Console.Error.Write($"\r{_postfix} [{progress}]");

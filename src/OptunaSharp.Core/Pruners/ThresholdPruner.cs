@@ -1,4 +1,5 @@
 using System;
+using System.Globalization;
 using NumSharp;
 
 namespace OptunaSharp.Pruners;
@@ -51,9 +52,11 @@ public class ThresholdPruner : BasePruner
         if (lowerValue > upperValue)
             throw new ValueError("lower should be smaller than upper.");
         if (nWarmupSteps < 0)
-            throw new ValueError($"Number of warmup steps cannot be negative but got {nWarmupSteps}.");
+            throw new ValueError(string.Create(CultureInfo.InvariantCulture,
+                $"Number of warmup steps cannot be negative but got {nWarmupSteps}."));
         if (intervalSteps < 1)
-            throw new ValueError($"Pruning interval steps must be at least 1 but got {intervalSteps}.");
+            throw new ValueError(string.Create(CultureInfo.InvariantCulture,
+                $"Pruning interval steps must be at least 1 but got {intervalSteps}."));
 
         _lower = lowerValue;
         _upper = upperValue;

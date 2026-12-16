@@ -93,7 +93,9 @@ public sealed class MlNetLightGbmTrainer : ILightGbmTrainer, ILightGbmBoosterSto
         var bestScore = new Dictionary<string, IReadOnlyDictionary<string, double>>();
         for (int i = 0; i < request.ValidSets.Count; i++)
         {
-            string name = i < request.ValidNames.Count ? request.ValidNames[i] : $"valid_{i}";
+            string name = i < request.ValidNames.Count
+                ? request.ValidNames[i]
+                : string.Create(CultureInfo.InvariantCulture, $"valid_{i}");
             bestScore[name] = EvaluateMetrics(fit, request.ValidSets[i], request.Params);
         }
 
@@ -584,8 +586,10 @@ public sealed class MlNetLightGbmTrainer : ILightGbmTrainer, ILightGbmBoosterSto
         }
 
         var result = new Dictionary<string, double>();
-        foreach (int k in ndcgKs) result[$"ndcg@{k}"] = numGroups > 0 ? ndcgSums[k] / numGroups : 0.0;
-        foreach (int k in mapKs) result[$"map@{k}"] = numGroups > 0 ? mapSums[k] / numGroups : 0.0;
+        foreach (int k in ndcgKs) result[string.Create(CultureInfo.InvariantCulture,
+            $"ndcg@{k}")] = numGroups > 0 ? ndcgSums[k] / numGroups : 0.0;
+        foreach (int k in mapKs) result[string.Create(CultureInfo.InvariantCulture,
+            $"map@{k}")] = numGroups > 0 ? mapSums[k] / numGroups : 0.0;
         return result;
     }
 
@@ -922,7 +926,8 @@ public sealed class MlNetLightGbmTrainer : ILightGbmTrainer, ILightGbmBoosterSto
         var ml = new MLContext();
         for (int i = 0; i < booster.Boosters.Count; i++)
             if (booster.Boosters[i] is ITransformer m)   // skip degenerate-stump folds (null model)
-                ml.Model.Save(m, inputSchema: null, $"{path}.fold{i}{ModelExt}");
+                ml.Model.Save(m, inputSchema: null, string.Create(CultureInfo.InvariantCulture,
+                    $"{path}.fold{i}{ModelExt}"));
         WriteMeta(path + CvMetaExt, new CvMeta { BestIteration = booster.BestIteration, NumFolds = booster.Boosters.Count });
     }
 
@@ -937,7 +942,7 @@ public sealed class MlNetLightGbmTrainer : ILightGbmTrainer, ILightGbmBoosterSto
         var models = new List<object?>();
         for (int i = 0; i < meta.NumFolds; i++)
         {
-            string foldPath = $"{path}.fold{i}{ModelExt}";
+            string foldPath = string.Create(CultureInfo.InvariantCulture, $"{path}.fold{i}{ModelExt}");
             models.Add(File.Exists(foldPath) ? ml.Model.Load(foldPath, out _) : null);
         }
         return new CvBooster(models, meta.BestIteration);

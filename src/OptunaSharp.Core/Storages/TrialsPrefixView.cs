@@ -1,6 +1,7 @@
 using System;
 using System.Collections;
 using System.Collections.Generic;
+using System.Globalization;
 
 namespace OptunaSharp.Storages;
 
@@ -103,7 +104,8 @@ public sealed class TrialsPrefixView : IReadOnlyList<FrozenTrial>
         get
         {
             if ((uint)index >= (uint)Count)
-                throw new ArgumentOutOfRangeException(nameof(index), index, $"The view holds {Count} trials.");
+                throw new ArgumentOutOfRangeException(nameof(index), index, string.Create(CultureInfo.InvariantCulture,
+                    $"The view holds {Count} trials."));
             return Read(index);
         }
     }

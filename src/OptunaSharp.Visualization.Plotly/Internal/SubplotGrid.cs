@@ -1,4 +1,5 @@
 using DObj = DynamicObj.DynamicObj;
+using System.Globalization;
 using Plotly.NET;
 
 namespace OptunaSharp.Visualization.Plotly.Internal;
@@ -47,11 +48,11 @@ internal sealed class SubplotGrid
     /// <summary>Formats the trace-axis reference for a subplot.</summary>
     /// <param name="n">One-based row-major subplot index.</param>
     /// <returns>x or y for the first axis; otherwise the axis prefix followed by its index.</returns>
-    public static string XAnchor(int n) => n == 1 ? "x" : $"x{n}";
+    public static string XAnchor(int n) => n == 1 ? "x" : string.Create(CultureInfo.InvariantCulture, $"x{n}");
     /// <summary>Formats the trace-axis reference for a subplot.</summary>
     /// <param name="n">One-based row-major subplot index.</param>
     /// <returns>x or y for the first axis; otherwise the axis prefix followed by its index.</returns>
-    public static string YAnchor(int n) => n == 1 ? "y" : $"y{n}";
+    public static string YAnchor(int n) => n == 1 ? "y" : string.Create(CultureInfo.InvariantCulture, $"y{n}");
 
     /// <summary>Gets the mutable axis object for a subplot.</summary>
     /// <param name="n">One-based row-major subplot index.</param>
@@ -124,8 +125,8 @@ internal sealed class SubplotGrid
                     yax.SetValue("showticklabels", false);
                 }
 
-                layout.SetValue(n == 1 ? "xaxis" : $"xaxis{n}", xax);
-                layout.SetValue(n == 1 ? "yaxis" : $"yaxis{n}", yax);
+                layout.SetValue(n == 1 ? "xaxis" : string.Create(CultureInfo.InvariantCulture, $"xaxis{n}"), xax);
+                layout.SetValue(n == 1 ? "yaxis" : string.Create(CultureInfo.InvariantCulture, $"yaxis{n}"), yax);
                 xaxes[n] = xax;
                 yaxes[n] = yax;
             }

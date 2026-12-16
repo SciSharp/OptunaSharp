@@ -10,6 +10,7 @@
 
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Linq;
 using NumSharp;
 using OptunaSharp.Collections;
@@ -733,6 +734,7 @@ public sealed class TurboSampler : BaseSampler
     private void LogIndependentSampling(FrozenTrial trial, string paramName)
     {
         Logger.Warning(string.Format(
+            CultureInfo.InvariantCulture,
             IndependentSamplingWarningTemplate,
             paramName,
             trial.Number,

@@ -137,7 +137,8 @@ internal static class PyYamlSafeDump
                 events.Add(new SequenceEndEvent());
                 return;
             default:
-                throw new ArgumentException($"cannot represent an object: {value}");
+                throw new ArgumentException(string.Create(CultureInfo.InvariantCulture,
+                    $"cannot represent an object: {value}"));
         }
     }
 

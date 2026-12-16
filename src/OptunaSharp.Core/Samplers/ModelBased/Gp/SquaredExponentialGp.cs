@@ -22,6 +22,7 @@
 // LinAlg (Cholesky / triangular solve) unchanged.
 
 using System;
+using System.Globalization;
 using OptunaSharp.Internal;
 
 namespace OptunaSharp.Samplers.ModelBased.Gp;
@@ -228,7 +229,8 @@ internal sealed class SquaredExponentialGp
     internal (double Mean, double Var) Posterior(double[] xStar)
     {
         if (xStar.Length != _dim)
-            throw new ArgumentException($"Query point must have length {_dim}.", nameof(xStar));
+            throw new ArgumentException(string.Create(CultureInfo.InvariantCulture,
+                $"Query point must have length {_dim}."), nameof(xStar));
 
         var r = new double[_n];
         for (int j = 0; j < _n; j++)

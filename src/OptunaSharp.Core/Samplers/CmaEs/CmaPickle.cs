@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using NumSharp;
 using OptunaSharp.Internal;
 
@@ -215,7 +216,8 @@ internal static class CmaPickle
     /// <param name="position">The offending character's index.</param>
     /// <returns>The exception to throw.</returns>
     private static ValueError NonHex(int position)
-        => new($"non-hexadecimal number found in fromhex() arg at position {position}");
+        => new(string.Create(CultureInfo.InvariantCulture,
+            $"non-hexadecimal number found in fromhex() arg at position {position}"));
 
     /// <summary>Names an unpickled value for an error message.</summary>
     /// <param name="value">The value.</param>
@@ -279,7 +281,8 @@ internal static class CmaPickle
     internal static double[] Vector(PyInstance s, string key, int length)
         => s.Get(key) is NpArray { Doubles: { } d, Shape: { Length: 1 } shape } && shape[0] == length
             ? (double[])d.Clone()
-            : throw Mistyped(s, key, $"a float64 array of shape ({length},)");
+            : throw Mistyped(s, key, string.Create(CultureInfo.InvariantCulture,
+                $"a float64 array of shape ({length},)"));
 
     /// <summary>Reads a one-dimensional float64 array attribute that may be <c>None</c>.</summary>
     /// <param name="s">The unpickled instance.</param>
@@ -300,7 +303,8 @@ internal static class CmaPickle
     internal static double[,] Matrix(PyInstance s, string key, int rows, int cols)
     {
         if (s.Get(key) is not NpArray { Doubles: { } d, Shape: { Length: 2 } shape } || shape[0] != rows || shape[1] != cols)
-            throw Mistyped(s, key, $"a float64 array of shape ({rows}, {cols})");
+            throw Mistyped(s, key, string.Create(CultureInfo.InvariantCulture,
+                $"a float64 array of shape ({rows}, {cols})"));
         var m = new double[rows, cols];
         Buffer.BlockCopy(d, 0, m, 0, d.Length * sizeof(double));
         return m;
@@ -325,7 +329,8 @@ internal static class CmaPickle
     internal static long[] Int64Vector(PyInstance s, string key, int length)
         => s.Get(key) is NpArray { Longs: { } l, Shape: { Length: 1 } shape } && shape[0] == length
             ? (long[])l.Clone()
-            : throw Mistyped(s, key, $"an int64 array of shape ({length},)");
+            : throw Mistyped(s, key, string.Create(CultureInfo.InvariantCulture,
+                $"an int64 array of shape ({length},)"));
 
     /// <summary>Reads an int64 array of coordinate indices, each in <c>[0, dim)</c>.</summary>
     /// <param name="s">The unpickled instance.</param>
@@ -339,7 +344,9 @@ internal static class CmaPickle
         long[] raw = Int64Vector(s, key, length);
         var idx = new int[raw.Length];
         for (int i = 0; i < raw.Length; i++)
-            idx[i] = raw[i] >= 0 && raw[i] < dim ? (int)raw[i] : throw Mistyped(s, key, $"indices in [0, {dim})");
+            idx[i] = raw[i] >= 0 && raw[i] < dim
+                ? (int)raw[i]
+                : throw Mistyped(s, key, string.Create(CultureInfo.InvariantCulture, $"indices in [0, {dim})"));
         return idx;
     }
 

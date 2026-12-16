@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Linq;
 using NumSharp;
 
@@ -65,20 +66,21 @@ public sealed class Dataset
             if (row.Length != NumFeatures)
                 throw new ValueError("All rows of `data` must have the same number of features.");
         if (label is not null && label.Length != data.Length)
-            throw new ValueError(
-                $"`label` length ({label.Length}) must equal the number of rows ({data.Length}).");
+            throw new ValueError(string.Create(CultureInfo.InvariantCulture,
+                $"`label` length ({label.Length}) must equal the number of rows ({data.Length})."));
         if (weight is not null && weight.Length != data.Length)
-            throw new ValueError(
-                $"`weight` length ({weight.Length}) must equal the number of rows ({data.Length}).");
+            throw new ValueError(string.Create(CultureInfo.InvariantCulture,
+                $"`weight` length ({weight.Length}) must equal the number of rows ({data.Length})."));
         if (group is not null)
         {
             foreach (var g in group)
                 if (g <= 0)
-                    throw new ValueError($"Every `group` size must be positive; got {g}.");
+                    throw new ValueError(string.Create(CultureInfo.InvariantCulture,
+                        $"Every `group` size must be positive; got {g}."));
             int sum = group.Sum();
             if (sum != data.Length)
-                throw new ValueError(
-                    $"`group` sizes must sum to the number of rows ({data.Length}); got {sum}.");
+                throw new ValueError(string.Create(CultureInfo.InvariantCulture,
+                    $"`group` sizes must sum to the number of rows ({data.Length}); got {sum}."));
         }
 
         Label = label;

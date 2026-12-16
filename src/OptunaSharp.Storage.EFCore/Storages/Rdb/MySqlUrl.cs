@@ -590,7 +590,8 @@ internal static class MySqlUrl
             if (format == 's')
             {
                 if (value is not string text)
-                    throw new TypeError($"connect() argument {i + 1} must be str, not {PyValues.TypeName(value)}");
+                    throw new TypeError(string.Create(CultureInfo.InvariantCulture,
+                        $"connect() argument {i + 1} must be str, not {PyValues.TypeName(value)}"));
                 if (text.Contains('\0'))
                     throw new ValueError("embedded null character");
             }

@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Threading;
 using NumSharp;
 using OptunaSharp.Collections;
@@ -348,7 +349,7 @@ public class Trial : BaseTrial
                 "Trial.report is not supported for multi-objective optimization.");
 
         if (step < 0)
-            throw new ValueError($"`step={step}` must be non-negative.");
+            throw new ValueError(string.Create(CultureInfo.InvariantCulture, $"`step={step}` must be non-negative."));
 
         // The check and the write form one step under this trial's monitor, so the first report of a step wins
         // even when several threads report it at once (Optuna documents first-wins but races here).
@@ -357,8 +358,8 @@ public class Trial : BaseTrial
             if (_cachedFrozenTrial.IntermediateValues.ContainsKey(step))
             {
                 // Do nothing if already reported.
-                OptunaWarnings.Warn(
-                    $"The reported value is ignored because this `step={step}` is already reported.");
+                OptunaWarnings.Warn(string.Create(CultureInfo.InvariantCulture,
+                    $"The reported value is ignored because this `step={step}` is already reported."));
                 return;
             }
 

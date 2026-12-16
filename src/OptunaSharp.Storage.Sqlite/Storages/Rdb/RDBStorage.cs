@@ -375,7 +375,7 @@ public sealed partial class RDBStorage : BaseStorage, ICachedStorageBackend, IDi
     {
         // page_size / auto_vacuum only take effect on a fresh database, so apply them before any table.
         if (o.PageSize is not null)
-            ExecPragma($"page_size={o.PageSize.Value}");
+            ExecPragma(string.Create(CultureInfo.InvariantCulture, $"page_size={o.PageSize.Value}"));
         if (o.AutoVacuum is not null)
             ExecPragma($"auto_vacuum={o.AutoVacuum.Value.ToString().ToUpperInvariant()}");
         if (o.JournalMode is not null)
@@ -387,9 +387,9 @@ public sealed partial class RDBStorage : BaseStorage, ICachedStorageBackend, IDi
         if (busyTimeoutMs is not null)
             ExecPragma($"busy_timeout={busyTimeoutMs.Value.ToString(CultureInfo.InvariantCulture)}");
         if (o.CacheSize is not null)
-            ExecPragma($"cache_size={o.CacheSize.Value}");
+            ExecPragma(string.Create(CultureInfo.InvariantCulture, $"cache_size={o.CacheSize.Value}"));
         if (o.MmapSize is not null)
-            ExecPragma($"mmap_size={o.MmapSize.Value}");
+            ExecPragma(string.Create(CultureInfo.InvariantCulture, $"mmap_size={o.MmapSize.Value}"));
         if (o.TempStore is not null)
             ExecPragma($"temp_store={o.TempStore.Value.ToString().ToUpperInvariant()}");
         if (o.SecureDelete is not null)
@@ -1149,8 +1149,8 @@ public sealed partial class RDBStorage : BaseStorage, ICachedStorageBackend, IDi
             long? trialId = ScalarNullableLong(
                 "SELECT trial_id FROM trials WHERE number = $p0 AND study_id = $p1", null, trialNumber, studyId);
             if (trialId is null)
-                throw new KeyError(
-                    $"No trial with trial number {trialNumber} exists in study with study_id {studyId}.");
+                throw new KeyError(string.Create(CultureInfo.InvariantCulture,
+                    $"No trial with trial number {trialNumber} exists in study with study_id {studyId}."));
             return (int)trialId.Value;
         }
     }
@@ -1243,7 +1243,7 @@ public sealed partial class RDBStorage : BaseStorage, ICachedStorageBackend, IDi
                 {
                     if (i > 0)
                         sql.Append(',');
-                    sql.Append("$p").Append(args.Count);
+                    sql.Append("$p").Append(args.Count.ToString(CultureInfo.InvariantCulture));
                     args.Add(RdbModels.StateToDb(st));
                     i++;
                 }
@@ -1267,21 +1267,21 @@ public sealed partial class RDBStorage : BaseStorage, ICachedStorageBackend, IDi
                 // parameters, which SQLite binds to the same values. Rustuna also adds a (study_id, number) index; that
                 // changes Optuna's schema, so it is not taken.
                 string head = sql.ToString();
-                sql.Append(" AND trial_id > $p").Append(args.Count);
+                sql.Append(" AND trial_id > $p").Append(args.Count.ToString(CultureInfo.InvariantCulture));
                 args.Add(trialIdGreaterThan);
                 sql.Append(" UNION ALL ").Append(head).Append(" AND trial_id IN (");
                 for (int i = 0; i < included.Count; i++)
                 {
                     if (i > 0)
                         sql.Append(',');
-                    sql.Append("$p").Append(args.Count);
+                    sql.Append("$p").Append(args.Count.ToString(CultureInfo.InvariantCulture));
                     args.Add(included[i]);
                 }
                 sql.Append(')');
             }
             else if (trialIdGreaterThan > -1)
             {
-                sql.Append(" AND trial_id > $p").Append(args.Count);
+                sql.Append(" AND trial_id > $p").Append(args.Count.ToString(CultureInfo.InvariantCulture));
                 args.Add(trialIdGreaterThan);
             }
         }
@@ -1658,8 +1658,8 @@ public sealed partial class RDBStorage : BaseStorage, ICachedStorageBackend, IDi
     private static void CheckTrialIsUpdatableOrRaise((int Number, TrialState State, int StudyId) trial)
     {
         if (trial.State.IsFinished())
-            throw new UpdateFinishedTrialError(
-                $"Trial#{trial.Number} has already finished and can not be updated.");
+            throw new UpdateFinishedTrialError(string.Create(CultureInfo.InvariantCulture,
+                $"Trial#{trial.Number} has already finished and can not be updated."));
     }
 
     /// <summary>Converts an optional timestamp to its database representation without inventing a missing date.</summary>
@@ -1705,7 +1705,7 @@ public sealed partial class RDBStorage : BaseStorage, ICachedStorageBackend, IDi
             {
                 if (i > 0)
                     sql.Append(',');
-                sql.Append("$p").Append(i);
+                sql.Append("$p").Append(i.ToString(CultureInfo.InvariantCulture));
                 args[i] = trialIds[start + i];
             }
             sql.Append(')');
@@ -1727,7 +1727,7 @@ public sealed partial class RDBStorage : BaseStorage, ICachedStorageBackend, IDi
         if (tx is not null)
             cmd.Transaction = tx;
         for (int i = 0; i < args.Length; i++)
-            cmd.Parameters.AddWithValue("$p" + i, args[i] ?? DBNull.Value);
+            cmd.Parameters.AddWithValue("$p" + i.ToString(CultureInfo.InvariantCulture), args[i] ?? DBNull.Value);
         return cmd;
     }
 

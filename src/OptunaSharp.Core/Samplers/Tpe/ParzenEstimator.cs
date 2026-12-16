@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Linq;
 using NumSharp;
 using OptunaSharp.Collections;
@@ -767,17 +768,18 @@ internal sealed class ParzenEstimator
         }
 
         if (w.Any(x => x < 0))
-            throw new ValueError(
+            throw new ValueError(string.Create(CultureInfo.InvariantCulture,
                 $"The `weights` function is not allowed to return negative values {ArrRepr(w)}. " +
-                $"The argument of the `weights` function is {n}.");
+                $"The argument of the `weights` function is {n}."));
         if (w.Length > 0 && MathUtil.PairwiseSum(w) <= 0)
-            throw new ValueError(
+            throw new ValueError(string.Create(CultureInfo.InvariantCulture,
                 $"The `weight` function is not allowed to return all-zero values {ArrRepr(w)}." +
-                $" The argument of the `weights` function is {n}.");
+                $" The argument of the `weights` function is {n}."));
         if (!w.All(double.IsFinite))
             throw new ValueError(
                 "The `weights`function is not allowed to return infinite or NaN values " +
-                $"{ArrRepr(w)}. The argument of the `weights` function is {n}.");
+                string.Create(CultureInfo.InvariantCulture,
+                    $"{ArrRepr(w)}. The argument of the `weights` function is {n}."));
         return w;
     }
 }

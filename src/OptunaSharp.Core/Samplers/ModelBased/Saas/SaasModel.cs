@@ -11,6 +11,7 @@
 // Half-Cauchy density (scale s):  p(t|s) ∝ (s² + t²)⁻¹ · 1(t>0),  normalized  p(t|s) = (2 / (π s)) / (1 + (t/s)²).
 
 using System;
+using System.Globalization;
 
 namespace OptunaSharp.Samplers.ModelBased.Saas;
 
@@ -76,7 +77,8 @@ internal sealed class SaasModel
     internal SaasHyperparameters HyperparametersFromTheta(double[] theta)
     {
         if (theta.Length != LatentDim)
-            throw new ArgumentException($"theta length must be {LatentDim}.", nameof(theta));
+            throw new ArgumentException(string.Create(CultureInfo.InvariantCulture,
+                $"theta length must be {LatentDim}."), nameof(theta));
         double tau = Math.Exp(theta[0]);
         var rho = new double[_dim];
         for (int i = 0; i < _dim; i++)
@@ -101,7 +103,8 @@ internal sealed class SaasModel
     internal (double LogJoint, double[] Grad) LogJointAndGrad(double[] theta)
     {
         if (theta.Length != LatentDim)
-            throw new ArgumentException($"theta length must be {LatentDim}.", nameof(theta));
+            throw new ArgumentException(string.Create(CultureInfo.InvariantCulture,
+                $"theta length must be {LatentDim}."), nameof(theta));
 
         double logTau = theta[0];
         double tau = Math.Exp(logTau);
@@ -166,7 +169,8 @@ internal sealed class SaasModel
     internal SaasHyperparameters HyperparametersFromMapCoord(double[] q)
     {
         if (q.Length != _dim + 1)
-            throw new ArgumentException($"MAP coordinate length must be {_dim + 1}.", nameof(q));
+            throw new ArgumentException(string.Create(CultureInfo.InvariantCulture,
+                $"MAP coordinate length must be {_dim + 1}."), nameof(q));
         var rho = new double[_dim];
         for (int i = 0; i < _dim; i++)
             rho[i] = Math.Exp(q[i]);
@@ -189,7 +193,8 @@ internal sealed class SaasModel
     internal (double Objective, double[] Grad) MapObjectiveAndGrad(double[] q, double tau)
     {
         if (q.Length != _dim + 1)
-            throw new ArgumentException($"MAP coordinate length must be {_dim + 1}.", nameof(q));
+            throw new ArgumentException(string.Create(CultureInfo.InvariantCulture,
+                $"MAP coordinate length must be {_dim + 1}."), nameof(q));
         if (!(tau > 0.0))
             throw new ArgumentException("tau must be positive.", nameof(tau));
 

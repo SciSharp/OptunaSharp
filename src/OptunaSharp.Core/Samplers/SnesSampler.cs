@@ -5,6 +5,7 @@
 // on NumSharp's NumPy-exact MT19937 (never System.Random).
 
 using System;
+using System.Globalization;
 using OptunaSharp.Internal;
 using OptunaSharp.Logging;
 using OptunaSharp.Samplers.EvolutionStrategy;
@@ -72,7 +73,8 @@ public sealed class SnesSampler : EvolutionStrategySampler
         if (sigma <= 0) throw new ArgumentException("sigma must be strictly positive.", nameof(sigma));
         // SnesOptimizer's own population check, made before the first trial (see the exception note).
         if (popsize is < 2)
-            throw new ArgumentException($"Population size must be at least 2, got {popsize}.", nameof(popsize));
+            throw new ArgumentException(string.Create(CultureInfo.InvariantCulture,
+                $"Population size must be at least 2, got {popsize}."), nameof(popsize));
         _sigma = sigma;
         _etaMu = etaMu;
         _etaSigma = etaSigma;

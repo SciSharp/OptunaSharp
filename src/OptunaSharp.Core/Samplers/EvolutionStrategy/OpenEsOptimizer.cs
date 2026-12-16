@@ -18,6 +18,7 @@
 
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using NumSharp;
 
 namespace OptunaSharp.Samplers.EvolutionStrategy;
@@ -203,7 +204,8 @@ internal sealed class OpenEsOptimizer : IEvolutionStrategyOptimizer
     public void Tell(IReadOnlyList<(double[] X, double Value)> solutions)
     {
         if (solutions.Count != _popsize)
-            throw new ArgumentException($"Must tell exactly {_popsize} solutions for one generation.", nameof(solutions));
+            throw new ArgumentException(string.Create(CultureInfo.InvariantCulture,
+                $"Must tell exactly {_popsize} solutions for one generation."), nameof(solutions));
 
         // Reconstruct each perturbation from the actually-evaluated candidate using the CURRENT σ (the σ
         // that produced this generation — annealing happens only at the end of this method).

@@ -1,4 +1,5 @@
 using System;
+using System.Globalization;
 using System.IO;
 using System.Threading;
 using OptunaSharp.Logging;
@@ -95,7 +96,8 @@ public class Backoff : IArtifactStore
             {
                 if (i == _maxRetries - 1)
                     throw;
-                _logger.Warning($"Failed to open artifact={artifactId} n_retry={i}", e);
+                _logger.Warning(string.Create(CultureInfo.InvariantCulture,
+                    $"Failed to open artifact={artifactId} n_retry={i}"), e);
             }
             Thread.Sleep(TimeSpan.FromSeconds(GetSleepSecs(i)));
         }
@@ -125,7 +127,8 @@ public class Backoff : IArtifactStore
             {
                 if (i == _maxRetries - 1)
                     throw;
-                _logger.Warning($"Failed to open artifact={artifactId} n_retry={i}", e);
+                _logger.Warning(string.Create(CultureInfo.InvariantCulture,
+                    $"Failed to open artifact={artifactId} n_retry={i}"), e);
                 // A failed attempt may have consumed part of the stream. Restart from byte zero
                 // so retrying does not silently upload only the unconsumed suffix.
                 contentBody.Seek(0, SeekOrigin.Begin);

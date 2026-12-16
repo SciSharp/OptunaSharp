@@ -10,6 +10,7 @@
 
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Linq;
 using NumSharp;
 using OptunaSharp.Collections;
@@ -267,7 +268,7 @@ public abstract class EvolutionStrategySampler : BaseSampler
     /// <returns>The full serialized optimizer string in chunk-index order.</returns>
     private string ConcatOptimizerAttrs(IReadOnlyDictionary<string, string> optimizerAttrs)
         => string.Concat(Enumerable.Range(0, optimizerAttrs.Count)
-            .Select(i => optimizerAttrs[$"{AttrKeyOptimizer}:{i}"]));
+            .Select(i => optimizerAttrs[string.Create(CultureInfo.InvariantCulture, $"{AttrKeyOptimizer}:{i}")]));
 
     /// <summary>Splits a serialized optimizer into storage-sized system-attribute chunks.</summary>
     /// <param name="optimizerStr">Tagged serialized optimizer state, after any chunk reassembly.</param>
@@ -281,7 +282,7 @@ public abstract class EvolutionStrategySampler : BaseSampler
         {
             int start = i * SystemAttrMaxLength;
             int end = Math.Min((i + 1) * SystemAttrMaxLength, optimizerLen);
-            attrs[$"{AttrKeyOptimizer}:{i}"] = optimizerStr[start..end];
+            attrs[string.Create(CultureInfo.InvariantCulture, $"{AttrKeyOptimizer}:{i}")] = optimizerStr[start..end];
         }
         return attrs;
     }
@@ -326,6 +327,7 @@ public abstract class EvolutionStrategySampler : BaseSampler
     private void LogIndependentSampling(FrozenTrial trial, string paramName)
     {
         SamplerLogger.Warning(string.Format(
+            CultureInfo.InvariantCulture,
             IndependentSamplingWarningTemplate,
             paramName,
             trial.Number,

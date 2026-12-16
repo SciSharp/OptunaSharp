@@ -67,8 +67,8 @@ public sealed class OptunaHubProblem : IDisposable
         get
         {
             if (Directions.Count != 1)
-                throw new OptunaHubInteropException(
-                    $"'{Source}' is multi-objective ({Directions.Count} directions); use Objective, not SingleObjective.");
+                throw new OptunaHubInteropException(string.Create(CultureInfo.InvariantCulture,
+                    $"'{Source}' is multi-objective ({Directions.Count} directions); use Objective, not SingleObjective."));
             return trial => Evaluate(trial)[0];
         }
     }

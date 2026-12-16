@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Linq;
 using System.Security.Cryptography;
 using NumSharp;
@@ -334,9 +335,9 @@ public sealed class BoTorchSampler : BaseSampler
                 throw new ValueError("Candidates must be one or two-dimensional.");
             long candSize = Python.torch.Tensor.size_t(work, 0);
             if (candSize != nBounds)
-                throw new ValueError(
-                    "Candidates size must match with the given bounds. Actual candidates: " +
-                    $"{candSize}, bounds: {nBounds}.");
+                throw new ValueError(string.Create(CultureInfo.InvariantCulture,
+                    $"Candidates size must match with the given bounds. Actual candidates: " +
+                    $"{candSize}, bounds: {nBounds}."));
 
             return BoTorchInterop.ToNDArray(work);
         }

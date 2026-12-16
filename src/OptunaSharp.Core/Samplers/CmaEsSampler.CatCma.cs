@@ -366,8 +366,9 @@ public partial class CmaEsSampler
     /// <param name="expected">What the attribute should hold.</param>
     /// <returns>The exception to throw.</returns>
     private static ValueError MalformedSample(FrozenTrial trial, string key, string expected)
-        => new($"Trial #{trial.Number} was asked by CmaEsSampler's CatCMA but its system attribute `{key}` is missing " +
-               $"or malformed (expected {expected}); the generation it belongs to cannot be told.");
+        => new(string.Create(CultureInfo.InvariantCulture,
+            $"Trial #{trial.Number} was asked by CmaEsSampler's CatCMA but its system attribute `{key}` is missing " +
+            $"or malformed (expected {expected}); the generation it belongs to cannot be told."));
 
     /// <summary>A one-hot sample as JSON-friendly rows of booleans (padding columns included).</summary>
     /// <param name="c">The sample.</param>

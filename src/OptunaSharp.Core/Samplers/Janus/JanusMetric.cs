@@ -17,6 +17,7 @@
 // convergence tolerance this sampler is validated at.
 
 using System;
+using System.Globalization;
 using OptunaSharp.Internal;
 
 namespace OptunaSharp.Samplers.Janus;
@@ -125,7 +126,7 @@ internal static class JanusMetric
             int qDim = (int)Math.Ceiling(Math.Sqrt((double)d));
             return Math.Max(1, Math.Min(Math.Min(d, qSample), qDim));
         }
-        return int.TryParse(pcaK, out int v) ? Math.Max(1, Math.Min(v, d)) : Math.Max(1, Math.Min(1, d));
+        return int.TryParse(pcaK, NumberStyles.Integer, CultureInfo.InvariantCulture, out int v) ? Math.Max(1, Math.Min(v, d)) : Math.Max(1, Math.Min(1, d));
     }
 
     /// <summary>Reference <c>_pseudo_target</c>: shift/rank/log-transform the scalar values, mean-centered.</summary>

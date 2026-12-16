@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Linq;
 using NumSharp;
 using OptunaSharp.Internal;
@@ -568,7 +569,8 @@ internal sealed class CmaWm : ICmaOptimizer
         _nMaxResampling = CmaPickle.Int(s, "_n_max_resampling");
         int nZdim = CmaPickle.Int(s, "_n_zdim");
         if (nZdim < 0 || nZdim > nDim)
-            throw new ValueError($"The pickled cmaes CMAwM has n_zdim {nZdim} for {nDim} dimensions.");
+            throw new ValueError(string.Create(CultureInfo.InvariantCulture,
+                $"The pickled cmaes CMAwM has n_zdim {nZdim} for {nDim} dimensions."));
         _discreteIdx = CmaPickle.IndexVector(s, "_discrete_idx", nZdim, nDim);
         _discreteSpaceLow = CmaPickle.Vector(s, "_discrete_space_low", nZdim);
         _discreteSpaceSize = CmaPickle.Int64Vector(s, "_discrete_space_size", nZdim);
@@ -576,7 +578,8 @@ internal sealed class CmaWm : ICmaOptimizer
         // The grid is materialized here (see BuildGrid), so a size must fit an array; cmaes requires two choices.
         foreach (long size in _discreteSpaceSize)
             if (size < 2 || size > int.MaxValue)
-                throw new ValueError($"The pickled cmaes CMAwM has a discrete dimension with {size} choices.");
+                throw new ValueError(string.Create(CultureInfo.InvariantCulture,
+                    $"The pickled cmaes CMAwM has a discrete dimension with {size} choices."));
         _continuousIdx = CmaPickle.IndexVector(s, "_continuous_idx", nDim - nZdim, nDim);
         _continuousSpace = CmaPickle.Matrix(s, "_continuous_space", nDim - nZdim, 2);
 

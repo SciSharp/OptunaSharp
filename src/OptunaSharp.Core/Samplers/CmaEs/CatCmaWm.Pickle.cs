@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Linq;
 using NumSharp;
 using OptunaSharp.Internal;
@@ -183,7 +184,8 @@ internal sealed partial class CatCmaWm
             _pmut = CmaPickle.Vector(s, "_pmut", _nin);
             _intSucc = s.Get("_int_succ") is NpArray { Bools: { } succ, Shape: { Length: 1 } succShape } && succShape[0] == _nin
                 ? (bool[])succ.Clone()
-                : throw CmaPickle.Mistyped(s, "_int_succ", $"a bool array of shape ({_nin},)");
+                : throw CmaPickle.Mistyped(s, "_int_succ", string.Create(CultureInfo.InvariantCulture,
+                    $"a bool array of shape ({_nin},)"));
         }
 
         if (_useGaussian)
@@ -279,7 +281,10 @@ internal sealed partial class CatCmaWm
         long[] raw = CmaPickle.Int64Vector(s, key, length);
         var idx = new int[length];
         for (int i = 0; i < length; i++)
-            idx[i] = raw[i] == offset + i ? offset + i : throw CmaPickle.Mistyped(s, key, $"np.arange({offset}, {offset + length})");
+            idx[i] = raw[i] == offset + i
+                ? offset + i
+                : throw CmaPickle.Mistyped(s, key,
+                    string.Create(CultureInfo.InvariantCulture, $"np.arange({offset}, {offset + length})"));
         return idx;
     }
 

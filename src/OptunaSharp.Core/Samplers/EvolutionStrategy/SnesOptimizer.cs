@@ -14,6 +14,7 @@
 
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Linq;
 using NumSharp;
 
@@ -110,7 +111,8 @@ internal sealed class SnesOptimizer : IEvolutionStrategyOptimizer
     public void Tell(IReadOnlyList<(double[] X, double Value)> solutions)
     {
         if (solutions.Count != _popsize)
-            throw new ArgumentException($"Must tell exactly {_popsize} solutions for one generation.", nameof(solutions));
+            throw new ArgumentException(string.Create(CultureInfo.InvariantCulture,
+                $"Must tell exactly {_popsize} solutions for one generation."), nameof(solutions));
 
         // Reconstruct each standardized perturbation s = (x − μ)/σ from the actually-evaluated candidate.
         var s = new double[_popsize][];

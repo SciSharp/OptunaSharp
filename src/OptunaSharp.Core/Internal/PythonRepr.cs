@@ -15,6 +15,27 @@ namespace OptunaSharp.Internal;
 internal static class PythonRepr
 {
     /// <summary>
+    ///     CPython <c>str(datetime)</c> of a naive datetime, i.e. <c>isoformat(sep=" ")</c>: <c>YYYY-MM-DD HH:MM:SS</c>,
+    ///     plus <c>.ffffff</c> only when the microsecond is not zero. Use it wherever Optuna puts a datetime in an
+    ///     f-string; .NET's default <see cref="DateTime.ToString()" /> follows the machine's culture (<c>12/16/2026</c>,
+    ///     <c>16.12.2026</c>, AM/PM) and never matches.
+    /// </summary>
+    /// <param name="value">The naive local datetime (as Optuna stores trial datetimes); its kind is ignored.</param>
+    /// <returns>The text Python prints for the same datetime, identical under every culture.</returns>
+    /// <remarks>
+    ///     Python datetimes hold whole microseconds, .NET's ticks are 100 ns: the fraction is the truncated microsecond
+    ///     (<c>ffffff</c>), and a value whose only fraction is below one microsecond prints without one, as a Python
+    ///     datetime built from it would. The format is invariant because <c>:</c> in a custom .NET format is the culture's
+    ///     time separator, not a literal.
+    /// </remarks>
+    internal static string DatetimeStr(DateTime value) =>
+        value.ToString(
+            value.Ticks % TimeSpan.TicksPerSecond / TimeSpan.TicksPerMicrosecond == 0
+                ? "yyyy-MM-dd HH:mm:ss"
+                : "yyyy-MM-dd HH:mm:ss.ffffff",
+            CultureInfo.InvariantCulture);
+
+    /// <summary>
     ///     CPython <c>repr(float)</c>: the shortest decimal string that round-trips, formatted
     ///     fixed when the decimal point position is in (-4, 16], scientific otherwise
     ///     (see CPython <c>pystrtod.c: format_float_short</c>, mode 'r').

@@ -74,8 +74,10 @@ public readonly struct CategoricalChoice : IEquatable<CategoricalChoice>
         sbyte or byte or short or ushort or int or uint or long => new CategoricalChoice(Convert.ToInt64(value, CultureInfo.InvariantCulture)),
         ulong ul => ul <= long.MaxValue
             ? new CategoricalChoice((long)ul)
-            : throw new TypeError($"Choices for a categorical distribution should be None, bool, int, float or str, but got {value} of type {value.GetType().Name}."),
-        _ => throw new TypeError($"Choices for a categorical distribution should be None, bool, int, float or str, but got {value} of type {value.GetType().Name}."),
+            : throw new TypeError(string.Create(CultureInfo.InvariantCulture,
+                $"Choices for a categorical distribution should be None, bool, int, float or str, but got {value} of type {value.GetType().Name}.")),
+        _ => throw new TypeError(string.Create(CultureInfo.InvariantCulture,
+                $"Choices for a categorical distribution should be None, bool, int, float or str, but got {value} of type {value.GetType().Name}.")),
     };
 
     /// <summary>Wraps the scalar in the corresponding categorical representation.</summary>

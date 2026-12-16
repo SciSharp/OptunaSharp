@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Linq;
 using OptunaSharp.Collections;
 using OptunaSharp.Distributions;
@@ -133,9 +134,10 @@ internal sealed class CatCmaSearchSpace
         if (cells > MaxGridCells)
         {
             space = null;
-            refusal = $"the integer-like parameter `{widest}` takes {longest:N0} values, and CatCMA with margin would " +
-                      $"store {cells:N0} padded grid cells ({gridded.Count} parameters × {longest:N0}) in every generation's " +
-                      $"state, more than its limit of {MaxGridCells:N0}";
+            refusal = string.Create(CultureInfo.InvariantCulture,
+                $"the integer-like parameter `{widest}` takes {longest:N0} values, and CatCMA with margin would " +
+                $"store {cells:N0} padded grid cells ({gridded.Count} parameters × {longest:N0}) in every generation's " +
+                $"state, more than its limit of {MaxGridCells:N0}");
             return false;
         }
 

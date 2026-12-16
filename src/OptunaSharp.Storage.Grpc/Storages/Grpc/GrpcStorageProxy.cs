@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
@@ -52,7 +53,8 @@ public sealed class GrpcStorageProxy : BaseStorage, IDisposable, IAsyncDisposabl
     /// <param name="host">The hostname of the gRPC server.</param>
     /// <param name="port">The port of the gRPC server.</param>
     public GrpcStorageProxy(string host = "localhost", int port = 13000)
-        : this(CreateInsecureChannel($"http://{host}:{port}", configure: null), ownsChannel: true)
+        : this(CreateInsecureChannel(string.Create(CultureInfo.InvariantCulture,
+            $"http://{host}:{port}"), configure: null), ownsChannel: true)
     {
     }
 
@@ -69,7 +71,7 @@ public sealed class GrpcStorageProxy : BaseStorage, IDisposable, IAsyncDisposabl
     ///   before the channel is created; mutate it in place.</param>
     /// <exception cref="System.ArgumentNullException"><paramref name="configureChannel" /> is null.</exception>
     public GrpcStorageProxy(string host, int port, Action<GrpcChannelOptions> configureChannel)
-        : this(CreateInsecureChannel($"http://{host}:{port}",
+        : this(CreateInsecureChannel(string.Create(CultureInfo.InvariantCulture, $"http://{host}:{port}"),
                 configureChannel ?? throw new ArgumentNullException(nameof(configureChannel))),
                ownsChannel: true)
     {

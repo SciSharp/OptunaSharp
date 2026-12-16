@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Threading;
 using OptunaSharp.Internal;
 
@@ -120,7 +121,7 @@ public sealed class HeartbeatThread : BaseHeartbeatThread
         _stopEvent = new ManualResetEventSlim(false);
         var stopEvent = _stopEvent;
         // The name is what a failure report and a debugger show; it identifies the trial the thread served.
-        string name = $"OptunaSharp heartbeat (trial_id={_trialId})";
+        string name = string.Create(CultureInfo.InvariantCulture, $"OptunaSharp heartbeat (trial_id={_trialId})");
         _thread = new Thread(() => RecordHeartbeat(_trialId, _heartbeat, stopEvent, name))
         {
             IsBackground = true,

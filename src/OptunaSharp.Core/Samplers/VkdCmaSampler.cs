@@ -12,6 +12,7 @@
 
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Linq;
 using NumSharp;
 using OptunaSharp.Collections;
@@ -115,9 +116,11 @@ public sealed class VkdCmaSampler : BaseSampler
         bool kAdapt = true)
     {
         if (popsize is < 2)
-            throw new ArgumentException($"popsize must be at least 2, got {popsize}.", nameof(popsize));
+            throw new ArgumentException(string.Create(CultureInfo.InvariantCulture,
+                $"popsize must be at least 2, got {popsize}."), nameof(popsize));
         if (kInit is < 0)
-            throw new ArgumentException($"kInit must not be negative, got {kInit}.", nameof(kInit));
+            throw new ArgumentException(string.Create(CultureInfo.InvariantCulture,
+                $"kInit must not be negative, got {kInit}."), nameof(kInit));
         _independentSampler = independentSampler ?? new RandomSampler(seed);
         _nStartupTrials = nStartupTrials;
         _warnIndependentSampling = warnIndependentSampling;
@@ -284,7 +287,7 @@ public sealed class VkdCmaSampler : BaseSampler
     /// <returns>The full serialized optimizer string in chunk-index order.</returns>
     private static string ConcatOptimizerAttrs(IReadOnlyDictionary<string, string> optimizerAttrs)
         => string.Concat(Enumerable.Range(0, optimizerAttrs.Count)
-            .Select(i => optimizerAttrs[$"{AttrKeyOptimizer}:{i}"]));
+            .Select(i => optimizerAttrs[string.Create(CultureInfo.InvariantCulture, $"{AttrKeyOptimizer}:{i}")]));
 
     /// <summary>Splits a serialized optimizer into storage-sized system-attribute chunks.</summary>
     /// <param name="optimizerStr">Tagged serialized optimizer state, after any chunk reassembly.</param>
@@ -298,7 +301,7 @@ public sealed class VkdCmaSampler : BaseSampler
         {
             int start = i * SystemAttrMaxLength;
             int end = Math.Min((i + 1) * SystemAttrMaxLength, optimizerLen);
-            attrs[$"{AttrKeyOptimizer}:{i}"] = optimizerStr[start..end];
+            attrs[string.Create(CultureInfo.InvariantCulture, $"{AttrKeyOptimizer}:{i}")] = optimizerStr[start..end];
         }
         return attrs;
     }
@@ -396,9 +399,9 @@ public sealed class VkdCmaSampler : BaseSampler
         int? kInit = _kInit;
         if (kInit is { } requested && requested > nDim - 1)
         {
-            Logger.Warning(
+            Logger.Warning(string.Create(CultureInfo.InvariantCulture,
                 $"`VkdCmaSampler`'s kInit={requested} is not below the search space's dimension {nDim}; " +
-                $"using {nDim - 1}, the largest rank the low-rank term can hold.");
+                $"using {nDim - 1}, the largest rank the low-rank term can hold."));
             kInit = nDim - 1;
         }
 
@@ -429,6 +432,7 @@ public sealed class VkdCmaSampler : BaseSampler
     private void LogIndependentSampling(FrozenTrial trial, string paramName)
     {
         Logger.Warning(string.Format(
+            CultureInfo.InvariantCulture,
             IndependentSamplingWarningTemplate,
             paramName,
             trial.Number,

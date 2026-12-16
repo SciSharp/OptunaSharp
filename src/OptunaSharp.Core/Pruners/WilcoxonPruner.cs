@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Linq;
 using NumSharp;
 using OptunaSharp.Internal;
@@ -48,7 +49,8 @@ public class WilcoxonPruner : BasePruner
     public WilcoxonPruner(double pThreshold = 0.1, int nStartupSteps = 2)
     {
         if (nStartupSteps < 0)
-            throw new ValueError($"n_startup_steps must be nonnegative but got {nStartupSteps}.");
+            throw new ValueError(string.Create(CultureInfo.InvariantCulture,
+                $"n_startup_steps must be nonnegative but got {nStartupSteps}."));
         if (!(0.0 <= pThreshold && pThreshold <= 1.0))
             throw new ValueError($"p_threshold must be between 0 and 1 but got {PythonRepr.FloatRepr(pThreshold)}.");
 
@@ -68,9 +70,9 @@ public class WilcoxonPruner : BasePruner
 
         if (stepValues.Any(v => !double.IsFinite(v)))
         {
-            OptunaWarnings.Warn(
+            OptunaWarnings.Warn(string.Create(CultureInfo.InvariantCulture,
                 $"The intermediate values of the current trial (trial {trial.Number}) " +
-                $"contain infinity/NaNs. WilcoxonPruner will not prune this trial.");
+                $"contain infinity/NaNs. WilcoxonPruner will not prune this trial."));
             return false;
         }
 
@@ -100,9 +102,9 @@ public class WilcoxonPruner : BasePruner
 
         if (bestStepValues.Any(v => !double.IsFinite(v)))
         {
-            OptunaWarnings.Warn(
+            OptunaWarnings.Warn(string.Create(CultureInfo.InvariantCulture,
                 $"The intermediate values of the best trial (trial {bestTrial.Number}) " +
-                $"contain infinity/NaNs. WilcoxonPruner will not prune the current trial.");
+                $"contain infinity/NaNs. WilcoxonPruner will not prune the current trial."));
             return false;
         }
 

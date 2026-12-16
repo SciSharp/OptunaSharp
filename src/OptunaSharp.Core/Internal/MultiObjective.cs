@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Linq;
 using NumSharp;
 using OptunaSharp.Internal;
@@ -78,7 +79,8 @@ internal static class MultiObjective
         if (penalty.Length != lossValues.Length)
             throw new ValueError(
                 "The length of penalty and loss_values must be same, but got " +
-                $"len(penalty)={penalty.Length} and len(loss_values)={lossValues.Length}.");
+                string.Create(CultureInfo.InvariantCulture,
+                    $"len(penalty)={penalty.Length} and len(loss_values)={lossValues.Length}."));
 
         var ranks = Enumerable.Repeat(-1, lossValues.Length).ToArray();
         var feasibleIndices = new List<int>();

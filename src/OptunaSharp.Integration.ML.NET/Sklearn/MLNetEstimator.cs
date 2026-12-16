@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Globalization;
 using Microsoft.ML;
 using NumSharp;
 
@@ -76,7 +77,8 @@ public sealed class MLNetEstimator : ICrossValidationEstimator
         _errorScore = errorScore;
 
         if (folds < 2)
-            throw new ValueError($"folds must be at least 2, got {folds}.");
+            throw new ValueError(string.Create(CultureInfo.InvariantCulture,
+                $"folds must be at least 2, got {folds}."));
 
         _folds = new List<(IDataView, IDataView)>(folds);
         foreach (var split in _ml.Data.CrossValidationSplit(

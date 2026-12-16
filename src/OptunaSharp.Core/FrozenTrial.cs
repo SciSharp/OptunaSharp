@@ -1,6 +1,7 @@
 using System;
 using System.Collections;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Linq;
 using System.Threading;
 using NumSharp;
@@ -863,18 +864,18 @@ public class FrozenTrial : BaseTrial
     {
         var parts = new List<string>
         {
-            $"number={_number}",
+            string.Create(CultureInfo.InvariantCulture, $"number={_number}"),
             $"state={State.PythonStr()}",
             $"values={(_values is null ? "None" : PythonRepr.ListRepr(_values))}",
-            $"datetime_start={PythonRepr.Repr(_datetimeStart?.ToString("yyyy-MM-dd HH:mm:ss.ffffff"))}",
-            $"datetime_complete={PythonRepr.Repr(DatetimeComplete?.ToString("yyyy-MM-dd HH:mm:ss.ffffff"))}",
+            $"datetime_start={PythonRepr.Repr(_datetimeStart?.ToString("yyyy-MM-dd HH:mm:ss.ffffff", CultureInfo.InvariantCulture))}",
+            $"datetime_complete={PythonRepr.Repr(DatetimeComplete?.ToString("yyyy-MM-dd HH:mm:ss.ffffff", CultureInfo.InvariantCulture))}",
             // Every field is an IDictionary: an OrderedDict, or a compact record's view, which prints the same entries.
             $"params={PythonRepr.DictRepr((IDictionary)_params)}",
             $"user_attrs={PythonRepr.DictRepr((IDictionary)_userAttrs)}",
             $"system_attrs={PythonRepr.DictRepr((IDictionary)_systemAttrs)}",
             $"intermediate_values={PythonRepr.DictRepr(IntermediateValuesForRead)}",
             $"distributions={PythonRepr.DictRepr((IDictionary)_distributions)}",
-            $"trial_id={TrialId}",
+            string.Create(CultureInfo.InvariantCulture, $"trial_id={TrialId}"),
             "value=None",
         };
         return $"FrozenTrial({string.Join(", ", parts)})";

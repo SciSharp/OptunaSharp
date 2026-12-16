@@ -21,6 +21,7 @@
 
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Linq;
 using NumSharp;
 using OptunaSharp.Internal;
@@ -146,7 +147,8 @@ internal sealed class XnesOptimizer : IEvolutionStrategyOptimizer
     public void Tell(IReadOnlyList<(double[] X, double Value)> solutions)
     {
         if (solutions.Count != _popsize)
-            throw new ArgumentException($"Must tell exactly {_popsize} solutions for one generation.", nameof(solutions));
+            throw new ArgumentException(string.Create(CultureInfo.InvariantCulture,
+                $"Must tell exactly {_popsize} solutions for one generation."), nameof(solutions));
 
         // Reconstruct each standardized noise s = (σB)⁻¹(x − µ) from the told candidate. One
         // shared coefficient matrix σB is solved per candidate (small d/λ, so a per-solution solve is fine).
@@ -264,8 +266,8 @@ internal sealed class XnesOptimizer : IEvolutionStrategyOptimizer
     /// </remarks>
     private void DropUpdate(string reason)
     {
-        Logger.Warning(
-            $"`XnesSampler` dropped the update of generation {_generation}: {reason}. " +
+        Logger.Warning(string.Create(CultureInfo.InvariantCulture,
+            $"`XnesSampler` dropped the update of generation {_generation}: {reason}. ") +
             "The search distribution is kept as it was.");
         _generation++;
     }

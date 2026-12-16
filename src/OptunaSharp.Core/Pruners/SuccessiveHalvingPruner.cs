@@ -50,29 +50,30 @@ public class SuccessiveHalvingPruner : BasePruner
         // Rung budgets must increase, and bootstrap needs an explicit first rung so that every
         // participant competes under the same resource schedule from its first report.
         if (minResource is not null && minResource < 1)
-            throw new ValueError(
-                $"The value of `min_resource` is {minResource}, " +
+            throw new ValueError(string.Create(CultureInfo.InvariantCulture,
+                $"The value of `min_resource` is {minResource}, ") +
                 "but must be either `min_resource >= 1` or 'auto'");
 
         if (reductionFactor < 2)
-            throw new ValueError(
-                $"The value of `reduction_factor` is {reductionFactor}, " +
+            throw new ValueError(string.Create(CultureInfo.InvariantCulture,
+                $"The value of `reduction_factor` is {reductionFactor}, ") +
                 "but must be `reduction_factor >= 2`");
 
         if (minEarlyStoppingRate < 0)
-            throw new ValueError(
-                $"The value of `min_early_stopping_rate` is {minEarlyStoppingRate}, " +
+            throw new ValueError(string.Create(CultureInfo.InvariantCulture,
+                $"The value of `min_early_stopping_rate` is {minEarlyStoppingRate}, ") +
                 "but must be `min_early_stopping_rate >= 0`");
 
         if (bootstrapCount < 0)
-            throw new ValueError(
-                "The value of `bootstrap_count` is " +
-                $"{bootstrapCount}, but must be `bootstrap_count >= 0`");
+            throw new ValueError(string.Create(CultureInfo.InvariantCulture,
+                $"The value of `bootstrap_count` is " +
+                $"{bootstrapCount}, but must be `bootstrap_count >= 0`"));
 
         if (bootstrapCount > 0 && minResource is null)
             throw new ValueError(
                 "bootstrap_count > 0 and min_resource == 'auto' " +
-                $"are mutually incompatible, bootstrap_count is {bootstrapCount}");
+                string.Create(CultureInfo.InvariantCulture,
+                    $"are mutually incompatible, bootstrap_count is {bootstrapCount}"));
 
         _minResource = minResource;
         _reductionFactor = reductionFactor;

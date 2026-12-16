@@ -27,6 +27,7 @@
 
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Linq;
 using NumSharp;
 using OptunaSharp.Collections;
@@ -206,10 +207,10 @@ public class MoeaDSampler : BaseSampler
         mutation ??= new PolynomialMutation();
 
         if (populationSize < crossover.NParents)
-            throw new ValueError(
+            throw new ValueError(string.Create(CultureInfo.InvariantCulture,
                 $"Using {crossover}," +
                 $" the population size should be greater than or equal to {crossover.NParents}." +
-                $" The specified `population_size` is {populationSize}.");
+                $" The specified `population_size` is {populationSize}."));
 
         _populationSizeTarget = populationSize;
         _nNeighbors = nNeighbors;
@@ -540,7 +541,8 @@ public class MoeaDSampler : BaseSampler
     private static FrozenTrial Member(TrialsByNumber byNumber, int number)
         => byNumber.TryGetValue(number, out FrozenTrial trial)
             ? trial
-            : throw new KeyNotFoundException($"The given key '{number}' was not present in the dictionary.");
+            : throw new KeyNotFoundException(string.Create(CultureInfo.InvariantCulture,
+                $"The given key '{number}' was not present in the dictionary."));
 
     /// <summary>Per-objective sign so every objective becomes a minimization (Optuna internal convention).</summary>
     /// <param name="study">Study supplying trial history, objective directions, and storage.</param>

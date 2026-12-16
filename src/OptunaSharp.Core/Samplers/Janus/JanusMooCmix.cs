@@ -22,6 +22,7 @@
 
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Linq;
 using NumSharp;
 using OptunaSharp.Collections;
@@ -79,7 +80,7 @@ internal sealed class JanusMooCmix
         _cmixProb = cmixProb;
         _cmixWindow = string.Equals(cmixWindow, "auto", StringComparison.OrdinalIgnoreCase)
             ? 3 * populationSize
-            : (int.TryParse(cmixWindow, out int w) ? w : 3 * populationSize);
+            : (int.TryParse(cmixWindow, NumberStyles.Integer, CultureInfo.InvariantCulture, out int w) ? w : 3 * populationSize);
         _cmixRidge = cmixRidge;
         _cmixLambda = cmixLambda;
         _cmixSigma = cmixSigma;

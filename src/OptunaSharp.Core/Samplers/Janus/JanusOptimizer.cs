@@ -30,6 +30,7 @@
 
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Linq;
 using NumSharp;
 using OptunaSharp.Collections;
@@ -910,8 +911,8 @@ internal sealed class JanusOptimizer
     /// <exception cref="InvalidOperationException">Every slot of the pending generation was handed out already.</exception>
     internal OrderedDict<string, object?> Ask(int trialNumber)
         => AskSlot(trialNumber)
-           ?? throw new InvalidOperationException(
-               $"Every slot of JANUS generation {_generation} was handed out already; trial {trialNumber} gets none.");
+           ?? throw new InvalidOperationException(string.Create(CultureInfo.InvariantCulture,
+               $"Every slot of JANUS generation {_generation} was handed out already; trial {trialNumber} gets none."));
 
     /// <summary>
     ///     The slot of the pending generation to hand <paramref name="trialNumber" />: the one it already holds if it

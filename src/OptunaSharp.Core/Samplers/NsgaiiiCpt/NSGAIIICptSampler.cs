@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using NumSharp;
 using OptunaSharp.Collections;
 using OptunaSharp.Distributions;
@@ -135,10 +136,10 @@ public class NSGAIIICptSampler : BaseGASampler
         crossover ??= new UniformCrossover(swappingProb);
 
         if (populationSize < crossover.NParents)
-            throw new ValueError(
+            throw new ValueError(string.Create(CultureInfo.InvariantCulture,
                 $"Using {crossover}," +
                 $" the population size should be greater than or equal to {crossover.NParents}." +
-                $" The specified `population_size` is {populationSize}.");
+                $" The specified `population_size` is {populationSize}."));
 
         _randomSampler = new RandomSampler(seed);
         _rng = new LazyRandomState(seed);

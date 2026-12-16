@@ -2,6 +2,7 @@ using System;
 using System.Collections;
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
+using System.Globalization;
 using System.Runtime.CompilerServices;
 using System.Text;
 using System.Threading;
@@ -86,7 +87,8 @@ internal abstract class CompactDictionaryView<TKey, TValue> : ICompactDictionary
             ArgumentNullException.ThrowIfNull(key);
             int index = IndexOf(key);
             if (index < 0)
-                throw new KeyNotFoundException($"The given key '{key}' was not present in the dictionary.");
+                throw new KeyNotFoundException(string.Create(CultureInfo.InvariantCulture,
+                    $"The given key '{key}' was not present in the dictionary."));
             return ValueAt(index);
         }
     }

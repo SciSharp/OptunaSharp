@@ -1,6 +1,7 @@
 using System;
 using System.Buffers.Binary;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Numerics;
@@ -247,7 +248,8 @@ internal sealed class NpArray
         foreach (int d in Shape)
             count = checked(count * d);
         if (count != length)
-            throw new ArgumentException($"An array of shape ({string.Join(", ", Shape)}) holds {count} elements, not {length}.");
+            throw new ArgumentException(string.Create(CultureInfo.InvariantCulture,
+                $"An array of shape ({string.Join(", ", Array.ConvertAll(Shape, d => d.ToString(CultureInfo.InvariantCulture)))}) holds {count} elements, not {length}."));
     }
 }
 
@@ -1369,7 +1371,8 @@ internal static class PythonPickle
                         throw Error("only C-ordered numpy arrays are supported");
                     return MakeArray(dtype, ToShape(shape), buffer);
                 default:
-                    throw Error($"cannot apply {g.Module}.{g.Name} to {args.Length} arguments");
+                    throw Error(string.Create(CultureInfo.InvariantCulture,
+                        $"cannot apply {g.Module}.{g.Name} to {args.Length} arguments"));
             }
         }
 
@@ -1611,7 +1614,9 @@ internal static class PythonPickle
         /// <param name="index">The memo index.</param>
         /// <returns>The value stored under it.</returns>
         /// <exception cref="ValueError">The index was never stored.</exception>
-        private object? MemoAt(int index) => _memo.TryGetValue(index, out var value) ? value : throw Error($"memo index {index} was never stored");
+        private object? MemoAt(int index) => _memo.TryGetValue(index, out var value)
+            ? value
+            : throw Error(string.Create(CultureInfo.InvariantCulture, $"memo index {index} was never stored"));
 
         /// <summary>Casts a stack value to a tuple.</summary>
         /// <param name="value">The value.</param>
@@ -1665,6 +1670,7 @@ internal static class PythonPickle
         /// <summary>Builds the reader's error, with the offset where it happened.</summary>
         /// <param name="what">What went wrong.</param>
         /// <returns>The exception to throw.</returns>
-        private ValueError Error(string what) => new($"Cannot read the pickled CMA-ES optimizer state: {what} (at byte {_pos}).");
+        private ValueError Error(string what) => new(string.Create(CultureInfo.InvariantCulture,
+            $"Cannot read the pickled CMA-ES optimizer state: {what} (at byte {_pos})."));
     }
 }

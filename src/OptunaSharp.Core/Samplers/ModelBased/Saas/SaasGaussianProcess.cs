@@ -20,6 +20,7 @@
 // behavioral, paper-faithful port, not a byte-exact match against a foreign GP/NUTS library.
 
 using System;
+using System.Globalization;
 using OptunaSharp.Internal;
 
 namespace OptunaSharp.Samplers.ModelBased.Saas;
@@ -178,7 +179,8 @@ internal sealed class SaasGaussianProcess
         double[] rho = hp.Rho;
         double sigma = hp.KernelVariance;
         if (rho.Length != _dim)
-            throw new ArgumentException($"rho length must equal the input dimension {_dim}.", nameof(hp));
+            throw new ArgumentException(string.Create(CultureInfo.InvariantCulture,
+                $"rho length must equal the input dimension {_dim}."), nameof(hp));
 
         double[,] sqd = WeightedSquaredDistance(rho);
 
@@ -263,7 +265,8 @@ internal sealed class SaasGaussianProcess
         double[] rho = hp.Rho;
         double sigma = hp.KernelVariance;
         if (rho.Length != _dim)
-            throw new ArgumentException($"rho length must equal the input dimension {_dim}.", nameof(hp));
+            throw new ArgumentException(string.Create(CultureInfo.InvariantCulture,
+                $"rho length must equal the input dimension {_dim}."), nameof(hp));
 
         double[,] sqd = WeightedSquaredDistance(rho);
         var c = new double[_n, _n];
@@ -307,7 +310,8 @@ internal sealed class SaasGaussianProcess
     internal SaasPosterior Condition(SaasHyperparameters hp)
     {
         if (hp.Rho.Length != _dim)
-            throw new ArgumentException($"rho length must equal the input dimension {_dim}.", nameof(hp));
+            throw new ArgumentException(string.Create(CultureInfo.InvariantCulture,
+                $"rho length must equal the input dimension {_dim}."), nameof(hp));
 
         double[,] sqd = WeightedSquaredDistance(hp.Rho);
         var c = new double[_n, _n];

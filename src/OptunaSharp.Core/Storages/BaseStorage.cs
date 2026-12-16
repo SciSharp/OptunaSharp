@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Linq;
 using NumSharp;
 using OptunaSharp.Distributions;
@@ -284,7 +285,8 @@ public abstract class BaseStorage
     {
         var trials = GetAllTrials(studyId, deepcopy: false);
         if (trials.Count <= trialNumber)
-            throw new KeyError($"No trial with trial_number={trialNumber} exists in study with study_id={studyId}.");
+            throw new KeyError(string.Create(CultureInfo.InvariantCulture,
+                $"No trial with trial_number={trialNumber} exists in study with study_id={studyId}."));
         return trials[trialNumber].TrialId;
     }
 
@@ -545,8 +547,8 @@ public abstract class BaseStorage
         if (trialState.IsFinished())
         {
             var trial = GetTrial(trialId);
-            throw new UpdateFinishedTrialError(
-                $"Trial#{trial.Number} has already finished and can not be updated.");
+            throw new UpdateFinishedTrialError(string.Create(CultureInfo.InvariantCulture,
+                $"Trial#{trial.Number} has already finished and can not be updated."));
         }
     }
 }

@@ -244,7 +244,10 @@ internal static class PostgresUrl
                 List<string?[]> rows = tokens.Select(t => t.Contains(':') ? t.Split(':').Cast<string?>().ToArray() : new[] { t, null }).ToList();
                 int width = rows.Min(r => r.Length);
                 if (width != 2)
-                    throw new ValueError(width > 2 ? "too many values to unpack (expected 2)" : $"not enough values to unpack (expected 2, got {width})");
+                    throw new ValueError(width > 2
+                        ? "too many values to unpack (expected 2)"
+                        : string.Create(CultureInfo.InvariantCulture,
+                            $"not enough values to unpack (expected 2, got {width})"));
                 hosts = rows.Select(r => r[0]).ToArray();
                 portsText = rows.Select(r => r[1]).ToArray();
             }
@@ -616,8 +619,8 @@ internal static class PostgresUrl
                 {
                     // %c prints the one byte; psycopg2 decodes the message with replacement, so a non-ASCII byte is U+FFFD.
                     char shown = u[p] < 0x80 ? (char)u[p] : '\uFFFD';
-                    throw new FormatException(
-                        $"{prefix}unexpected character \"{shown}\" at position {p + 1} in URI (expected \":\" or \"/\"): \"{uri}\"");
+                    throw new FormatException(string.Create(CultureInfo.InvariantCulture,
+                        $"{prefix}unexpected character \"{shown}\" at position {p + 1} in URI (expected \":\" or \"/\"): \"{uri}\""));
                 }
             }
             else
@@ -1067,7 +1070,8 @@ internal static class PostgresUrl
         int hosts = (host ?? "").Split(',').Length;
         int ports = string.IsNullOrEmpty(port) ? 1 : port.Split(',').Length;
         if (ports != 1 && ports != hosts)
-            throw new FormatException($"could not match {ports} port numbers to {hosts} hosts");
+            throw new FormatException(string.Create(CultureInfo.InvariantCulture,
+                $"could not match {ports} port numbers to {hosts} hosts"));
     }
 
     /// <summary>
@@ -1163,7 +1167,8 @@ internal static class PostgresUrl
         if (length < 0)
             throw new FormatException($"invalid SCRAM {side} key");
         if (length != 32)
-            throw new FormatException($"invalid SCRAM {side} key length: {length}");
+            throw new FormatException(string.Create(CultureInfo.InvariantCulture,
+                $"invalid SCRAM {side} key length: {length}"));
     }
 
     /// <summary>
@@ -1287,7 +1292,8 @@ internal static class PostgresUrl
         string[] hosts = (host ?? "").Split(',');
         string[] ports = string.IsNullOrEmpty(port) ? new[] { "" } : port.Split(',');
         if (ports.Length != 1 && ports.Length != hosts.Length)
-            throw new FormatException($"could not match {ports.Length} port numbers to {hosts.Length} hosts");
+            throw new FormatException(string.Create(CultureInfo.InvariantCulture,
+                $"could not match {ports.Length} port numbers to {hosts.Length} hosts"));
         var endpoints = new (string Host, int Port)[hosts.Length];
         for (int i = 0; i < hosts.Length; i++)
         {

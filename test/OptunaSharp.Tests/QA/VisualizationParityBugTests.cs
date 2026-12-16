@@ -96,19 +96,20 @@ public class VisualizationParityBugTests
     }
 
     /// <summary>
-    ///     QA-32: the timeline's reversed-times warning must print the datetimes the way Python's <c>str(datetime)</c>
-    ///     does; the port interpolates <see cref="System.DateTime" /> with the current culture's default format.
+    ///     QA-32 (fixed 2026-12-16 by the 1.2.0 culture sweep): the timeline's reversed-times warning prints the
+    ///     datetimes the way Python's <c>str(datetime)</c> does (<c>PythonRepr.DatetimeStr</c>); the port used to
+    ///     interpolate <see cref="System.DateTime" /> with the current culture's default format.
     /// </summary>
     /// <remarks>
     ///     Optuna logs <c>f"... The start time is {datetime_start} and the end time is {datetime_complete}."</c>,
     ///     which gives <c>2026-01-02 03:10:00</c> and <c>2026-01-02 03:09:59.500000</c> (microseconds only when non-zero).
-    ///     The port's <c>{datetimeStart}</c> gives <c>1/2/2026 3:10:00 AM</c> and <c>1/2/2026 3:09:59 AM</c> under en-US,
-    ///     <c>01/02/2026 03:10:00</c> under the invariant culture (day-first or dotted under others), and always drops
-    ///     the fraction, so two different reversed pairs can print the same text. The timeline bars themselves match
-    ///     Optuna exactly.
+    ///     The port's <c>{datetimeStart}</c> gave <c>1/2/2026 3:10:00 AM</c> and <c>1/2/2026 3:09:59 AM</c> under en-US,
+    ///     <c>01/02/2026 03:10:00</c> under the invariant culture (day-first or dotted under others), and always dropped
+    ///     the fraction, so two different reversed pairs could print the same text. The timeline bars themselves match
+    ///     Optuna exactly. <c>CultureParityBugTests.PortedFloatsAndDatetimes_PrintLikePythonUnderAnyCulture</c> repeats
+    ///     the check under five cultures.
     /// </remarks>
     [TestMethod]
-    [OpenBugs]
     public void Timeline_ReversedTimesWarning_FormatsDatetimesLikePython()
     {
         var study = Optuna.CreateStudy();
@@ -117,6 +118,9 @@ public class VisualizationParityBugTests
             new OrderedDict<string, object?>(), new OrderedDict<string, BaseDistribution>(),
             new OrderedDict<string, object?>(), new OrderedDict<string, object?>(), new OrderedDict<long, double>(), 0));
         var handler = new CollectingHandler();
+        // The verbosity is process-wide: make sure WARNING records reach the handler whatever an earlier test left.
+        int verbosity = Logging.OptunaLogging.GetVerbosity();
+        Logging.OptunaLogging.SetVerbosity(Logging.LogLevel.Warning);
         Logging.OptunaLogging.AddHandler(handler);
         try
         {
@@ -125,6 +129,7 @@ public class VisualizationParityBugTests
         finally
         {
             Logging.OptunaLogging.RemoveHandler(handler);
+            Logging.OptunaLogging.SetVerbosity(verbosity);
         }
 
         handler.Messages.Should().Contain(

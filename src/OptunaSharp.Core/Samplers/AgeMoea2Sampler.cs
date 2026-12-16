@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using OptunaSharp.Collections;
 using OptunaSharp.Distributions;
 using OptunaSharp.Internal;
@@ -68,10 +69,10 @@ public class AgeMoea2Sampler : BaseGASampler
         crossover ??= new SBXCrossover(eta: 15.0);
 
         if (populationSize < crossover.NParents)
-            throw new NumSharp.ValueError(
+            throw new NumSharp.ValueError(string.Create(CultureInfo.InvariantCulture,
                 $"Using {crossover}," +
                 $" the population size should be greater than or equal to {crossover.NParents}." +
-                $" The specified `population_size` is {populationSize}.");
+                $" The specified `population_size` is {populationSize}."));
 
         _randomSampler = new RandomSampler(seed);
         _rng = new LazyRandomState(seed);

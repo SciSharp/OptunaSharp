@@ -10,6 +10,7 @@
 
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Linq;
 using NumSharp;
 using OptunaSharp.Collections;
@@ -116,9 +117,11 @@ public sealed class LmCmaSampler : BaseSampler
         int? nVectors = null)
     {
         if (popsize is < 2)
-            throw new ArgumentException($"popsize must be at least 2, got {popsize}.", nameof(popsize));
+            throw new ArgumentException(string.Create(CultureInfo.InvariantCulture,
+                $"popsize must be at least 2, got {popsize}."), nameof(popsize));
         if (nVectors is < 2)
-            throw new ArgumentException($"nVectors must be at least 2, got {nVectors}.", nameof(nVectors));
+            throw new ArgumentException(string.Create(CultureInfo.InvariantCulture,
+                $"nVectors must be at least 2, got {nVectors}."), nameof(nVectors));
         _independentSampler = independentSampler ?? new RandomSampler(seed);
         _nStartupTrials = nStartupTrials;
         _warnIndependentSampling = warnIndependentSampling;
@@ -276,7 +279,7 @@ public sealed class LmCmaSampler : BaseSampler
     /// <returns>The full serialized optimizer string in chunk-index order.</returns>
     private static string ConcatOptimizerAttrs(IReadOnlyDictionary<string, string> optimizerAttrs)
         => string.Concat(Enumerable.Range(0, optimizerAttrs.Count)
-            .Select(i => optimizerAttrs[$"{AttrKeyOptimizer}:{i}"]));
+            .Select(i => optimizerAttrs[string.Create(CultureInfo.InvariantCulture, $"{AttrKeyOptimizer}:{i}")]));
 
     /// <summary>Splits a serialized optimizer into storage-sized system-attribute chunks.</summary>
     /// <param name="optimizerStr">Tagged serialized optimizer state, after any chunk reassembly.</param>
@@ -290,7 +293,7 @@ public sealed class LmCmaSampler : BaseSampler
         {
             int start = i * SystemAttrMaxLength;
             int end = Math.Min((i + 1) * SystemAttrMaxLength, optimizerLen);
-            attrs[$"{AttrKeyOptimizer}:{i}"] = optimizerStr[start..end];
+            attrs[string.Create(CultureInfo.InvariantCulture, $"{AttrKeyOptimizer}:{i}")] = optimizerStr[start..end];
         }
         return attrs;
     }
@@ -404,6 +407,7 @@ public sealed class LmCmaSampler : BaseSampler
     private void LogIndependentSampling(FrozenTrial trial, string paramName)
     {
         Logger.Warning(string.Format(
+            CultureInfo.InvariantCulture,
             IndependentSamplingWarningTemplate,
             paramName,
             trial.Number,

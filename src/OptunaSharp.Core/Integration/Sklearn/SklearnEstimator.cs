@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using NumSharp;
 
 namespace OptunaSharp.Integration.Sklearn;
@@ -65,8 +66,8 @@ public sealed class SklearnEstimator : ICrossValidationEstimator
         _x = x ?? throw new ArgumentNullException(nameof(x));
         _y = y ?? throw new ArgumentNullException(nameof(y));
         if (_x.GetLength(0) != _y.Length)
-            throw new ValueError(
-                $"X has {_x.GetLength(0)} rows but y has {_y.Length} entries; they must match.");
+            throw new ValueError(string.Create(CultureInfo.InvariantCulture,
+                $"X has {_x.GetLength(0)} rows but y has {_y.Length} entries; they must match."));
         _cv = cv ?? new KFold(5);
         _scorer = scorer ?? Scorers.Default;
         _errorScore = errorScore;

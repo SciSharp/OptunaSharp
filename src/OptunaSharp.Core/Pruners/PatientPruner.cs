@@ -1,4 +1,5 @@
 using System;
+using System.Globalization;
 using System.Linq;
 using NumSharp;
 
@@ -41,7 +42,8 @@ public class PatientPruner : BasePruner
     public PatientPruner(BasePruner? wrappedPruner, int patience, double minDelta = 0.0)
     {
         if (patience < 0)
-            throw new ValueError($"patience cannot be negative but got {patience}.");
+            throw new ValueError(string.Create(CultureInfo.InvariantCulture,
+                $"patience cannot be negative but got {patience}."));
 
         if (minDelta < 0)
             throw new ValueError($"min_delta cannot be negative but got {Internal.PythonRepr.FloatRepr(minDelta)}.");

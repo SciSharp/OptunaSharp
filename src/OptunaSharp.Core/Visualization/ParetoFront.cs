@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Linq;
 using NumSharp;
 using OptunaSharp.Internal;
@@ -136,20 +137,22 @@ public static class ParetoFront
         }
 
         if (nTargets is not (2 or 3))
-            throw new ValueError(
-                "`plot_pareto_front` function only supports 2 or 3 targets." +
-                $" you used {nTargets} targets now.");
+            throw new ValueError(string.Create(CultureInfo.InvariantCulture,
+                $"`plot_pareto_front` function only supports 2 or 3 targets." +
+                $" you used {nTargets} targets now."));
 
         IReadOnlyList<string> resolvedTargetNames;
         if (targetNames is null)
         {
             var metricNames = study.MetricNames;
             resolvedTargetNames = metricNames
-                ?? Enumerable.Range(0, nTargets.Value).Select(i => $"Objective {i}").ToList();
+                ?? Enumerable.Range(0, nTargets.Value).Select(i => string.Create(CultureInfo.InvariantCulture,
+                    $"Objective {i}")).ToList();
         }
         else if (targetNames.Count != nTargets)
         {
-            throw new ValueError($"The length of `target_names` is supposed to be {nTargets}.");
+            throw new ValueError(string.Create(CultureInfo.InvariantCulture,
+                $"The length of `target_names` is supposed to be {nTargets}."));
         }
         else
         {

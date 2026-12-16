@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Linq;
 using NumSharp;
 using OptunaSharp.Internal;
@@ -124,7 +125,8 @@ internal class Cma : ICmaOptimizer
         if (sigma <= 0) throw new ArgumentException("sigma must be non-zero positive value");
         foreach (double m in mean)
             if (!(Math.Abs(m) < MeanMax))
-                throw new ArgumentException($"Abs of all elements of mean vector must be less than {MeanMax}");
+                throw new ArgumentException(string.Create(CultureInfo.InvariantCulture,
+                    $"Abs of all elements of mean vector must be less than {PythonRepr.FloatRepr(MeanMax)}"));
 
         int nDim = mean.Length;
         if (nDim <= 0) throw new ArgumentException("The dimension of mean must be positive");
@@ -477,7 +479,8 @@ internal class Cma : ICmaOptimizer
         _nDim = CmaPickle.Int(s, "_n_dim");
         _popsize = CmaPickle.Int(s, "_popsize");
         if (_nDim <= 0 || _popsize <= 0)
-            throw new ValueError($"The pickled cmaes CMA has n_dim {_nDim} and popsize {_popsize}; both must be positive.");
+            throw new ValueError(string.Create(CultureInfo.InvariantCulture,
+                $"The pickled cmaes CMA has n_dim {_nDim} and popsize {_popsize}; both must be positive."));
         _mu = CmaPickle.Int(s, "_mu");
         _muEff = CmaPickle.Float(s, "_mu_eff");
         _cc = CmaPickle.Float(s, "_cc");
@@ -653,8 +656,8 @@ internal class Cma : ICmaOptimizer
         foreach (var s in solutions)
             foreach (double v in s.X)
                 if (!(Math.Abs(v) < MeanMax))
-                    throw new ArgumentException(
-                        $"Abs of all param values must be less than {MeanMax} to avoid overflow errors");
+                    throw new ArgumentException(string.Create(CultureInfo.InvariantCulture,
+                        $"Abs of all param values must be less than {PythonRepr.FloatRepr(MeanMax)} to avoid overflow errors"));
         // NumPy's shape errors before any state changes (a cached optimizer must stay as it was restored).
         solutions = CheckTellShapes(solutions, _nDim);
 
@@ -948,7 +951,8 @@ internal class Cma : ICmaOptimizer
             if (s.X.Length != length)
                 throw new ValueError(
                     "setting an array element with a sequence. The requested array has an inhomogeneous shape after 1 " +
-                    $"dimensions. The detected shape was ({solutions.Count},) + inhomogeneous part.");
+                    string.Create(CultureInfo.InvariantCulture,
+                        $"dimensions. The detected shape was ({solutions.Count},) + inhomogeneous part."));
 
         if (length == nDim)
             return solutions;
@@ -968,11 +972,11 @@ internal class Cma : ICmaOptimizer
         // A one-dimensional mean broadcasts against any length in `x_k - self._mean`; the in-place update
         // `self._mean += ...` then cannot write the (length,) step into the (1,) mean.
         if (nDim == 1)
-            throw new ValueError(
-                $"non-broadcastable output operand with shape (1,) doesn't match the broadcast shape ({length},)");
+            throw new ValueError(string.Create(CultureInfo.InvariantCulture,
+                $"non-broadcastable output operand with shape (1,) doesn't match the broadcast shape ({length},)"));
         // NumPy's message for `x_k - self._mean`, trailing space included.
-        throw new ValueError(
-            $"operands could not be broadcast together with shapes ({solutions.Count},{length}) ({nDim},) ");
+        throw new ValueError(string.Create(CultureInfo.InvariantCulture,
+            $"operands could not be broadcast together with shapes ({solutions.Count},{length}) ({nDim},) "));
     }
 
     /// <summary>Accumulates a vector using the NumPy-compatible pairwise reduction order.</summary>

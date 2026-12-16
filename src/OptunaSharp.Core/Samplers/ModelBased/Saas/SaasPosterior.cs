@@ -5,6 +5,7 @@
 // the bag of posteriors (one per NUTS/MAP hyperparameter sample), Eqn (10).
 
 using System;
+using System.Globalization;
 using OptunaSharp.Internal;
 
 namespace OptunaSharp.Samplers.ModelBased.Saas;
@@ -61,7 +62,8 @@ internal sealed class SaasPosterior
     internal (double Mean, double Var) Predict(double[] xStar)
     {
         if (xStar.Length != _dim)
-            throw new ArgumentException($"Query point must have length {_dim}.", nameof(xStar));
+            throw new ArgumentException(string.Create(CultureInfo.InvariantCulture,
+                $"Query point must have length {_dim}."), nameof(xStar));
 
         var k = new double[_n];
         for (int j = 0; j < _n; j++)
@@ -102,7 +104,8 @@ internal sealed class SaasPosterior
     internal (double Mean, double Var, double[] DMean, double[] DVar, bool VarClamped) PredictWithGrad(double[] xStar)
     {
         if (xStar.Length != _dim)
-            throw new ArgumentException($"Query point must have length {_dim}.", nameof(xStar));
+            throw new ArgumentException(string.Create(CultureInfo.InvariantCulture,
+                $"Query point must have length {_dim}."), nameof(xStar));
 
         var k = new double[_n];
         for (int j = 0; j < _n; j++)

@@ -19,6 +19,7 @@
 
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Linq;
 using NumSharp;
 using OptunaSharp.Collections;
@@ -129,10 +130,10 @@ public class SmsEmoaSampler : BaseSampler
         mutation ??= new PolynomialMutation();
 
         if (populationSize < crossover.NParents)
-            throw new ValueError(
+            throw new ValueError(string.Create(CultureInfo.InvariantCulture,
                 $"Using {crossover}," +
                 $" the population size should be greater than or equal to {crossover.NParents}." +
-                $" The specified `population_size` is {populationSize}.");
+                $" The specified `population_size` is {populationSize}."));
 
         _populationSize = populationSize;
         _hvReferenceEps = hvReferenceEps;

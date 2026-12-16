@@ -15,6 +15,7 @@
 
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using NumSharp;
 using OptunaSharp.Internal;
 
@@ -201,7 +202,8 @@ internal sealed class De
     internal void Tell(IReadOnlyList<(double[] X, double Value)> solutions)
     {
         if (solutions.Count != _popsize)
-            throw new ArgumentException($"Must tell exactly {_popsize} target-ordered solutions.");
+            throw new ArgumentException(string.Create(CultureInfo.InvariantCulture,
+                $"Must tell exactly {_popsize} target-ordered solutions."));
         for (int i = 0; i < _popsize; i++)
         {
             double v = solutions[i].Value;

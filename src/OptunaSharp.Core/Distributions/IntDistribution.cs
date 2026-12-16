@@ -1,4 +1,5 @@
 using System;
+using System.Globalization;
 using NumSharp;
 using OptunaSharp.Collections;
 using OptunaSharp.Internal;
@@ -44,13 +45,16 @@ public class IntDistribution : BaseDistribution
                 "when `log` argument is True.");
 
         if (low > high)
-            throw new ValueError($"`low <= high` must hold, but got (low={low}, high={high}).");
+            throw new ValueError(string.Create(CultureInfo.InvariantCulture,
+                $"`low <= high` must hold, but got (low={low}, high={high})."));
 
         if (log && low < 1)
-            throw new ValueError($"`low >= 1` must hold for `log=True`, but got (low={low}, high={high}).");
+            throw new ValueError(string.Create(CultureInfo.InvariantCulture,
+                $"`low >= 1` must hold for `log=True`, but got (low={low}, high={high})."));
 
         if (step <= 0)
-            throw new ValueError($"`step > 0` must hold, but got step={step}.");
+            throw new ValueError(string.Create(CultureInfo.InvariantCulture,
+                $"`step > 0` must hold, but got step={step}."));
 
         Log = log;
         Step = step;
@@ -142,9 +146,9 @@ public class IntDistribution : BaseDistribution
         {
             long oldHigh = high;
             high = r / step * step + low;
-            OptunaWarnings.Warn(
+            OptunaWarnings.Warn(string.Create(CultureInfo.InvariantCulture,
                 $"The distribution is specified by [{low}, {oldHigh}] and step={step}, but the range is " +
-                $"not divisible by `step`. It will be replaced with [{low}, {high}].");
+                $"not divisible by `step`. It will be replaced with [{low}, {high}]."));
         }
         return high;
     }

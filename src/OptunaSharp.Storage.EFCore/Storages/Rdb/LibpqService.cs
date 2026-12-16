@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.Text;
 using OptunaSharp.Collections;
@@ -131,7 +132,8 @@ internal static class LibpqService
                 length--;
             lineNumber++;
             if (length >= LineBuffer - 1)
-                throw new FormatException($"line {lineNumber} too long in service file \"{path}\"");
+                throw new FormatException(string.Create(CultureInfo.InvariantCulture,
+                    $"line {lineNumber} too long in service file \"{path}\""));
             string line = Trim(content, position, end);
             position = end;
 
@@ -152,13 +154,16 @@ internal static class LibpqService
 
             int equals = line.IndexOf('=');
             if (equals < 0)
-                throw new FormatException($"syntax error in service file \"{path}\", line {lineNumber}");
+                throw new FormatException(string.Create(CultureInfo.InvariantCulture,
+                    $"syntax error in service file \"{path}\", line {lineNumber}"));
             string key = line.Substring(0, equals);
             string value = line.Substring(equals + 1);
             if (key == "service")
-                throw new FormatException($"nested service specifications not supported in service file \"{path}\", line {lineNumber}");
+                throw new FormatException(string.Create(CultureInfo.InvariantCulture,
+                    $"nested service specifications not supported in service file \"{path}\", line {lineNumber}"));
             if (!keywords.Contains(key))
-                throw new FormatException($"syntax error in service file \"{path}\", line {lineNumber}");
+                throw new FormatException(string.Create(CultureInfo.InvariantCulture,
+                    $"syntax error in service file \"{path}\", line {lineNumber}"));
             // "Set the parameter --- but don't override any previous explicit setting."
             if (!given.ContainsKey(key) && !found.ContainsKey(key))
                 found[key] = value;

@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Linq;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
@@ -947,9 +948,9 @@ public class Study
         trial.Validate();
 
         if (trial.Values is not null && Directions.Count != trial.Values.Count)
-            throw new ValueError(
+            throw new ValueError(string.Create(CultureInfo.InvariantCulture,
                 $"The added trial has {trial.Values.Count} values, which is different from the " +
-                $"number of objectives {Directions.Count} in the study (determined by " +
+                $"number of objectives {Directions.Count} in the study (determined by ") +
                 "Study.directions).");
 
         Storage.CreateNewTrial(StudyId, templateTrial: trial);
@@ -1008,7 +1009,8 @@ public class Study
                 continue;
             }
 
-            _logger.Debug($"Trial {trial.Number} popped from the trial queue.");
+            _logger.Debug(string.Create(CultureInfo.InvariantCulture,
+                $"Trial {trial.Number} popped from the trial queue."));
             return trial.TrialId;
         }
 
@@ -1122,8 +1124,8 @@ public class Study
                     named[metricNames[i]] = values[i];
                 trialValues = PythonRepr.DictRepr(named);
             }
-            _logger.Info(
-                $"Trial {number} finished with values: {trialValues} and parameters: {PythonRepr.DictRepr(@params)}.");
+            _logger.Info(string.Create(CultureInfo.InvariantCulture,
+                $"Trial {number} finished with values: {trialValues} and parameters: {PythonRepr.DictRepr(@params)}."));
         }
         else if (values.Count == 1)
         {
@@ -1134,11 +1136,13 @@ public class Study
                 trialValue = PythonRepr.DictRepr(new OrderedDict<string, object?> { [metricNames[0]] = values[0] });
 
             string message =
-                $"Trial {number} finished with value: {trialValue} and parameters: {PythonRepr.DictRepr(@params)}.";
+                string.Create(CultureInfo.InvariantCulture,
+                    $"Trial {number} finished with value: {trialValue} and parameters: {PythonRepr.DictRepr(@params)}.");
             try
             {
                 var bestTrial = GetBestTrialInternal(deepcopy: false);
-                message += $" Best is trial {bestTrial.Number} with value: {PythonRepr.FloatRepr(bestTrial.Value ?? double.NaN)}.";
+                message += string.Create(CultureInfo.InvariantCulture,
+                    $" Best is trial {bestTrial.Number} with value: {PythonRepr.FloatRepr(bestTrial.Value ?? double.NaN)}.");
             }
             catch (ValueError)
             {

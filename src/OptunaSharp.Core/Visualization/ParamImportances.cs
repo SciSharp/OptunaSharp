@@ -100,7 +100,8 @@ public static class ParamImportances
 
         int nObjectives = study.Directions.Count;
         IReadOnlyList<string> targetNames = metricNames
-            ?? Enumerable.Range(0, nObjectives).Select(i => $"{targetName} {i}").ToList();
+            ?? Enumerable.Range(0, nObjectives).Select(i => string.Create(CultureInfo.InvariantCulture,
+                $"{targetName} {i}")).ToList();
 
         var infos = new List<ImportancesInfo>();
         for (int objectiveId = 0; objectiveId < targetNames.Count; objectiveId++)

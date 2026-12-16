@@ -10,6 +10,7 @@
 
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using NumSharp;
 using OptunaSharp.Collections;
 using OptunaSharp.Distributions;
@@ -156,10 +157,10 @@ public class RveaSampler : BaseGASampler
         mutation ??= new PolynomialMutation();
 
         if (populationSize < crossover.NParents)
-            throw new ValueError(
+            throw new ValueError(string.Create(CultureInfo.InvariantCulture,
                 $"Using {crossover}," +
                 $" the population size should be greater than or equal to {crossover.NParents}." +
-                $" The specified `population_size` is {populationSize}.");
+                $" The specified `population_size` is {populationSize}."));
         _parentsPerMating = crossover.NParents;
 
         _randomSampler = new RandomSampler(seed);

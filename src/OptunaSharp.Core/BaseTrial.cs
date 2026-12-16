@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Linq;
 using OptunaSharp.Collections;
 using OptunaSharp.Distributions;
@@ -210,7 +211,9 @@ public abstract class BaseTrial
         // number-like or comma-joined string that could not round-trip back to a member.
         var names = choices.Select(c => (CategoricalChoice)(Enum.GetName(c)
             ?? throw new ArgumentException(
-                $"'{c}' is not a single declared member of enum '{typeof(TEnum).FullName}'.", nameof(choices))));
+                // An undefined value prints as its number, whose minus sign would follow the culture.
+                string.Create(CultureInfo.InvariantCulture,
+                    $"'{c}' is not a single declared member of enum '{typeof(TEnum).FullName}'."), nameof(choices))));
         return EnumCategorical.Resolve<TEnum>(SuggestCategorical(name, names).Value);
     }
 

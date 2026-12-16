@@ -150,7 +150,8 @@ internal class OptunaObjective : BaseTuner
         {
             string path = BoosterPath(trial.Number);
             store.SaveBooster(booster, path);
-            Log.Info($"The booster of trial#{trial.Number} was saved as {path}.");
+            Log.Info(string.Create(CultureInfo.InvariantCulture,
+                $"The booster of trial#{trial.Number} was saved as {path}."));
         }
 
         if (CompareValidationMetrics(valScore, BestScoreValue))
@@ -258,7 +259,8 @@ internal sealed class OptunaObjectiveCV : OptunaObjective
         {
             string path = BoosterPath(trial.Number);
             store.SaveCvBooster(cvResults.CvBooster, path);
-            Log.Info($"The booster of trial#{trial.Number} was saved as {path}.");
+            Log.Info(string.Create(CultureInfo.InvariantCulture,
+                $"The booster of trial#{trial.Number} was saved as {path}."));
         }
 
         if (CompareValidationMetrics(valScore, BestScoreValue))

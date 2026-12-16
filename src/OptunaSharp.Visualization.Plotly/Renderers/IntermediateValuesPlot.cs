@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Linq;
 using OptunaSharp.Visualization.Plotly.Internal;
 using Plotly.NET;
@@ -39,7 +40,7 @@ internal static class IntermediateValuesPlot
                 ("y", tinfo.SortedIntermediateValues.Select(p => p.Value).ToArray()),
                 ("mode", "lines+markers"),
                 ("marker", marker),
-                ("name", $"Trial{tinfo.TrialNumber}")));
+                ("name", string.Create(CultureInfo.InvariantCulture, $"Trial{tinfo.TrialNumber}"))));
         }
 
         return Fig.Figure(traces, layout);

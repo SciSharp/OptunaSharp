@@ -61,8 +61,9 @@ internal static class PyLatin1
                     i += step;
                 }
                 string what = end - start == 1
-                    ? $"character '{(first > 0xFFFF ? "\\U" + first.ToString("x8", CultureInfo.InvariantCulture) : "\\u" + first.ToString("x4", CultureInfo.InvariantCulture))}' in position {start}"
-                    : $"characters in position {start}-{end - 1}";
+                    ? string.Create(CultureInfo.InvariantCulture,
+                        $"character '{(first > 0xFFFF ? "\\U" + first.ToString("x8", CultureInfo.InvariantCulture) : "\\u" + first.ToString("x4", CultureInfo.InvariantCulture))}' in position {start}")
+                    : string.Create(CultureInfo.InvariantCulture, $"characters in position {start}-{end - 1}");
                 throw new UnicodeEncodeError($"'latin-1' codec can't encode {what}: ordinal not in range(256)");
             }
             i += units;
@@ -158,6 +159,8 @@ internal static class PyUtf8
     /// <returns>The exception to throw.</returns>
     private static UnicodeDecodeError Error(byte[] bytes, int start, int end, string reason)
         => new(end - start == 1
-            ? $"'utf-8' codec can't decode byte 0x{bytes[start]:x2} in position {start}: {reason}"
-            : $"'utf-8' codec can't decode bytes in position {start}-{end - 1}: {reason}");
+            ? string.Create(CultureInfo.InvariantCulture,
+                $"'utf-8' codec can't decode byte 0x{bytes[start]:x2} in position {start}: {reason}")
+            : string.Create(CultureInfo.InvariantCulture,
+                $"'utf-8' codec can't decode bytes in position {start}-{end - 1}: {reason}"));
 }

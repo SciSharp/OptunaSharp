@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Linq;
 using System.Text;
 using NumSharp;
@@ -72,7 +73,8 @@ public class HyperbandPruner : BasePruner
         if (_bootstrapCount > 0 && _maxResourceIsAuto)
             throw new ValueError(
                 "bootstrap_count > 0 and max_resource == 'auto' " +
-                $"are mutually incompatible, bootstrap_count is {_bootstrapCount}");
+                string.Create(CultureInfo.InvariantCulture,
+                    $"are mutually incompatible, bootstrap_count is {_bootstrapCount}"));
     }
 
     /// <inheritdoc />
@@ -93,7 +95,7 @@ public class HyperbandPruner : BasePruner
         }
 
         int bracketId = GetBracketId(study, trial);
-        _logger.Debug($"{bracketId}th bracket is selected");
+        _logger.Debug(string.Create(CultureInfo.InvariantCulture, $"{bracketId}th bracket is selected"));
         // Compete only against this bracket's trials, whose minimum-resource schedules match.
         var bracketStudy = CreateBracketStudy(study, bracketId);
         return plan.Pruners[bracketId].Prune(bracketStudy, trial);
@@ -137,7 +139,7 @@ public class HyperbandPruner : BasePruner
                 Math.Log((double)_maxResource.Value / _minResource) / Math.Log(_reductionFactor)) + 1;
         }
 
-        _logger.Debug($"Hyperband has {_nBrackets} brackets");
+        _logger.Debug(string.Create(CultureInfo.InvariantCulture, $"Hyperband has {_nBrackets} brackets"));
 
         var budgets = new List<int>();
         var pruners = new List<SuccessiveHalvingPruner>();
@@ -184,7 +186,8 @@ public class HyperbandPruner : BasePruner
         if (plan is null)
             return 0;
 
-        long n = Crc32.Compute(Encoding.UTF8.GetBytes($"{study.StudyName}_{trial.Number}"))
+        long n = Crc32.Compute(Encoding.UTF8.GetBytes(string.Create(CultureInfo.InvariantCulture,
+            $"{study.StudyName}_{trial.Number}")))
             % plan.TotalBudget;
         for (int bracketId = 0; bracketId < plan.Budgets.Length; bracketId++)
         {

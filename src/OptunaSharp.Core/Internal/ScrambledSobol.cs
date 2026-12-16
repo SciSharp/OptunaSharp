@@ -1,4 +1,5 @@
 using System;
+using System.Globalization;
 using NumSharp;
 
 namespace OptunaSharp.Internal;
@@ -141,7 +142,8 @@ internal static class ScrambledSobol
         {
             // The stepping form would index past the direction numbers here; scipy refuses to draw past 2^bits too.
             if (index >= 1UL << _bits)
-                throw new ValueError($"The Sobol' sequence has only 2**{_bits} points; index {index} is past its end.");
+                throw new ValueError(string.Create(CultureInfo.InvariantCulture,
+                    $"The Sobol' sequence has only 2**{_bits} points; index {index} is past its end."));
             ulong gray = index ^ (index >> 1);
             int d = Dim;
             var point = new double[d];

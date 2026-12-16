@@ -203,7 +203,7 @@ public abstract class BaseTuner
         else if (ValidSets is { Count: 1 })
             validName = "valid_0";
         else if (ValidSets is { Count: > 0 })
-            validName = $"valid_{ValidSets.Count - 1}";
+            validName = string.Create(CultureInfo.InvariantCulture, $"valid_{ValidSets.Count - 1}");
         else
             throw new NotImplementedException();
 
@@ -217,6 +217,6 @@ public abstract class BaseTuner
         int n = ValidSets?.Count ?? 0;
         if (ValidNames is not null)
             return ValidNames;
-        return Enumerable.Range(0, n).Select(i => $"valid_{i}").ToList();
+        return Enumerable.Range(0, n).Select(i => string.Create(CultureInfo.InvariantCulture, $"valid_{i}")).ToList();
     }
 }

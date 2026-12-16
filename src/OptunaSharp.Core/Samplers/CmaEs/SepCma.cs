@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Linq;
 using NumSharp;
 using OptunaSharp.Internal;
@@ -92,7 +93,8 @@ internal class SepCma : ICmaOptimizer
         if (sigma <= 0) throw new ArgumentException("sigma must be non-zero positive value");
         foreach (double m in mean)
             if (!(Math.Abs(m) < MeanMax))
-                throw new ArgumentException($"Abs of all elements of mean vector must be less than {MeanMax}");
+                throw new ArgumentException(string.Create(CultureInfo.InvariantCulture,
+                    $"Abs of all elements of mean vector must be less than {PythonRepr.FloatRepr(MeanMax)}"));
 
         int nDim = mean.Length;
         if (nDim <= 1) throw new ArgumentException("The dimension of mean must be larger than 1");
@@ -313,7 +315,8 @@ internal class SepCma : ICmaOptimizer
         _nDim = CmaPickle.Int(s, "_n_dim");
         _popsize = CmaPickle.Int(s, "_popsize");
         if (_nDim <= 0 || _popsize <= 0)
-            throw new ValueError($"The pickled cmaes SepCMA has n_dim {_nDim} and popsize {_popsize}; both must be positive.");
+            throw new ValueError(string.Create(CultureInfo.InvariantCulture,
+                $"The pickled cmaes SepCMA has n_dim {_nDim} and popsize {_popsize}; both must be positive."));
         _mu = CmaPickle.Int(s, "_mu");
         _muEff = CmaPickle.Float(s, "_mu_eff");
         _cc = CmaPickle.Float(s, "_cc");
@@ -422,8 +425,8 @@ internal class SepCma : ICmaOptimizer
         foreach (var s in solutions)
             foreach (double v in s.X)
                 if (!(Math.Abs(v) < MeanMax))
-                    throw new ArgumentException(
-                        $"Abs of all param values must be less than {MeanMax} to avoid overflow errors");
+                    throw new ArgumentException(string.Create(CultureInfo.InvariantCulture,
+                        $"Abs of all param values must be less than {PythonRepr.FloatRepr(MeanMax)} to avoid overflow errors"));
         // SepCMA.tell builds x_k as CMA.tell does, so NumPy's shape errors apply alike; checked before any state changes.
         solutions = Cma.CheckTellShapes(solutions, _nDim);
 

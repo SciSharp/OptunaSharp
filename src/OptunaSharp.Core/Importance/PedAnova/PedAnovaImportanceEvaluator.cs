@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Linq;
 using NumSharp;
 using OptunaSharp.Collections;
@@ -308,9 +309,9 @@ public sealed class PedAnovaImportanceEvaluator : BaseImportanceEvaluator
         }
 
         if (regimeTrials.Any(r => r.Trials.Count < minNTrialsInRegime))
-            OptunaWarnings.Warn(
+            OptunaWarnings.Warn(string.Create(CultureInfo.InvariantCulture,
                 $"Some regimes for parameter `{paramName}` have less than " +
-                $"{minNTrialsInRegime} trials. The importance of the parameter may be inaccurate.");
+                $"{minNTrialsInRegime} trials. The importance of the parameter may be inaccurate."));
 
         return regimeTrials.Where(r => r.Trials.Count >= minNTrialsInRegime).ToList();
     }

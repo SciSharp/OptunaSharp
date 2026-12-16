@@ -411,7 +411,8 @@ internal static class PyJson
         var value = ParseValue(text, ref pos, depth: 0);
         SkipWhitespace(text, ref pos);
         if (pos != text.Length)
-            throw new ValueError($"Extra data: line 1 column {pos + 1} (char {pos})");
+            throw new ValueError(string.Create(CultureInfo.InvariantCulture,
+                $"Extra data: line 1 column {pos + 1} (char {pos})"));
         return value;
     }
 
@@ -480,7 +481,8 @@ internal static class PyJson
     private static void Expect(string s, ref int pos, string literal)
     {
         if (pos + literal.Length > s.Length || string.CompareOrdinal(s, pos, literal, 0, literal.Length) != 0)
-            throw new ValueError($"Expecting value: line 1 column {pos + 1} (char {pos})");
+            throw new ValueError(string.Create(CultureInfo.InvariantCulture,
+                $"Expecting value: line 1 column {pos + 1} (char {pos})"));
         pos += literal.Length;
     }
 
@@ -507,16 +509,19 @@ internal static class PyJson
         {
             SkipWhitespace(s, ref pos);
             if (pos >= s.Length || s[pos] != '"')
-                throw new ValueError($"Expecting property name enclosed in double quotes: line 1 column {pos + 1} (char {pos})");
+                throw new ValueError(string.Create(CultureInfo.InvariantCulture,
+                    $"Expecting property name enclosed in double quotes: line 1 column {pos + 1} (char {pos})"));
             string key = ParseString(s, ref pos);
             SkipWhitespace(s, ref pos);
             if (pos >= s.Length || s[pos] != ':')
-                throw new ValueError($"Expecting ':' delimiter: line 1 column {pos + 1} (char {pos})");
+                throw new ValueError(string.Create(CultureInfo.InvariantCulture,
+                    $"Expecting ':' delimiter: line 1 column {pos + 1} (char {pos})"));
             pos++;
             result[key] = ParseValue(s, ref pos, depth);  // Python keeps the LAST duplicate key.
             SkipWhitespace(s, ref pos);
             if (pos >= s.Length)
-                throw new ValueError($"Expecting ',' delimiter: line 1 column {pos + 1} (char {pos})");
+                throw new ValueError(string.Create(CultureInfo.InvariantCulture,
+                    $"Expecting ',' delimiter: line 1 column {pos + 1} (char {pos})"));
             if (s[pos] == ',')
             {
                 pos++;
@@ -527,7 +532,8 @@ internal static class PyJson
                 pos++;
                 return result;
             }
-            throw new ValueError($"Expecting ',' delimiter: line 1 column {pos + 1} (char {pos})");
+            throw new ValueError(string.Create(CultureInfo.InvariantCulture,
+                $"Expecting ',' delimiter: line 1 column {pos + 1} (char {pos})"));
         }
     }
 
@@ -555,7 +561,8 @@ internal static class PyJson
             result.Add(ParseValue(s, ref pos, depth));
             SkipWhitespace(s, ref pos);
             if (pos >= s.Length)
-                throw new ValueError($"Expecting ',' delimiter: line 1 column {pos + 1} (char {pos})");
+                throw new ValueError(string.Create(CultureInfo.InvariantCulture,
+                    $"Expecting ',' delimiter: line 1 column {pos + 1} (char {pos})"));
             if (s[pos] == ',')
             {
                 pos++;
@@ -566,7 +573,8 @@ internal static class PyJson
                 pos++;
                 return result;
             }
-            throw new ValueError($"Expecting ',' delimiter: line 1 column {pos + 1} (char {pos})");
+            throw new ValueError(string.Create(CultureInfo.InvariantCulture,
+                $"Expecting ',' delimiter: line 1 column {pos + 1} (char {pos})"));
         }
     }
 
@@ -582,14 +590,16 @@ internal static class PyJson
         while (true)
         {
             if (pos >= s.Length)
-                throw new ValueError($"Unterminated string starting at: line 1 column {pos} (char {pos - 1})");
+                throw new ValueError(string.Create(CultureInfo.InvariantCulture,
+                    $"Unterminated string starting at: line 1 column {pos} (char {pos - 1})"));
             char c = s[pos++];
             if (c == '"')
                 return sb.ToString();
             if (c == '\\')
             {
                 if (pos >= s.Length)
-                    throw new ValueError($"Unterminated string starting at: line 1 column {pos} (char {pos - 1})");
+                    throw new ValueError(string.Create(CultureInfo.InvariantCulture,
+                        $"Unterminated string starting at: line 1 column {pos} (char {pos - 1})"));
                 char esc = s[pos++];
                 switch (esc)
                 {
@@ -603,12 +613,14 @@ internal static class PyJson
                     case 't': sb.Append('\t'); break;
                     case 'u':
                         if (pos + 4 > s.Length)
-                            throw new ValueError($"Invalid \\uXXXX escape: line 1 column {pos} (char {pos - 1})");
+                            throw new ValueError(string.Create(CultureInfo.InvariantCulture,
+                                $"Invalid \\uXXXX escape: line 1 column {pos} (char {pos - 1})"));
                         sb.Append((char)ushort.Parse(s.Substring(pos, 4), NumberStyles.HexNumber, CultureInfo.InvariantCulture));
                         pos += 4;
                         break;
                     default:
-                        throw new ValueError($"Invalid \\escape: line 1 column {pos} (char {pos - 1})");
+                        throw new ValueError(string.Create(CultureInfo.InvariantCulture,
+                            $"Invalid \\escape: line 1 column {pos} (char {pos - 1})"));
                 }
             }
             else
@@ -648,7 +660,8 @@ internal static class PyJson
         }
         string token = s.Substring(start, pos - start);
         if (token.Length == 0 || token == "-")
-            throw new ValueError($"Expecting value: line 1 column {start + 1} (char {start})");
+            throw new ValueError(string.Create(CultureInfo.InvariantCulture,
+                $"Expecting value: line 1 column {start + 1} (char {start})"));
 
         if (!isDouble)
         {

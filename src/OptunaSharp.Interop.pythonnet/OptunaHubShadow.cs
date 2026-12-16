@@ -1,6 +1,7 @@
 using System;
 using System.Collections;
 using System.Collections.Generic;
+using System.Globalization;
 using Python.Runtime;
 using OptunaSharp;
 using OptunaSharp.Collections;
@@ -104,8 +105,8 @@ internal sealed class OptunaHubShadow : IDisposable
                 continue;
             }
             if (trial.Number != _mirrors.Count)
-                throw new OptunaHubInteropException(
-                    $"The OptunaHub shadow study expected trial number {_mirrors.Count} next but read {trial.Number}.");
+                throw new OptunaHubInteropException(string.Create(CultureInfo.InvariantCulture,
+                    $"The OptunaHub shadow study expected trial number {_mirrors.Count} next but read {trial.Number}."));
             _mirrors.Add(Add(trial));
         }
 
@@ -145,8 +146,8 @@ internal sealed class OptunaHubShadow : IDisposable
     internal Mirror MirrorOf(FrozenTrial trial)
     {
         if (trial.Number < 0 || trial.Number >= _mirrors.Count)
-            throw new OptunaHubInteropException(
-                $"Trial {trial.Number} is not mirrored in the OptunaHub shadow study ({_mirrors.Count} trials).");
+            throw new OptunaHubInteropException(string.Create(CultureInfo.InvariantCulture,
+                $"Trial {trial.Number} is not mirrored in the OptunaHub shadow study ({_mirrors.Count} trials)."));
         return _mirrors[trial.Number];
     }
 

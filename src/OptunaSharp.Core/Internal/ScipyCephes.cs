@@ -1,4 +1,5 @@
 using System;
+using System.Globalization;
 
 namespace OptunaSharp.Internal;
 
@@ -788,7 +789,7 @@ internal static class ScipyCephes
     private static void RequireSmallShape(double a)
     {
         if (!(a > 0 && a < 1))
-            throw new NotSupportedException(
-                $"ScipyCephes ports SciPy's incomplete gamma for 0 < a < 1 only (chi2 df=1 uses a = 0.5); got a = {a}.");
+            throw new NotSupportedException(string.Create(CultureInfo.InvariantCulture,
+                $"ScipyCephes ports SciPy's incomplete gamma for 0 < a < 1 only (chi2 df=1 uses a = 0.5); got a = {PythonRepr.FloatRepr(a)}."));
     }
 }

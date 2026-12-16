@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Linq;
 using OptunaSharp.Internal;
 using OptunaSharp.Visualization.Plotly.Internal;
@@ -112,13 +113,14 @@ internal static class RankPlot
     /// <returns>HTML line-break-separated hover text.</returns>
     private static string HoverText(FrozenTrial trial, double targetValue, string targetName, bool hasCustomTarget)
     {
-        var lines = new List<string> { $"Trial #{trial.Number}" };
+        var lines = new List<string> { string.Create(CultureInfo.InvariantCulture, $"Trial #{trial.Number}") };
         foreach (var kv in trial.Params)
             lines.Add($"{kv.Key}: {PythonRepr.Str(kv.Value)}");
         lines.Add($"<b>{targetName}: {PythonRepr.FloatRepr(targetValue)}</b>");
         if (hasCustomTarget && trial.Values is { } values)
             for (int i = 0; i < values.Count; i++)
-                lines.Add($"Objective #{i}: {PythonRepr.FloatRepr(values[i])}");
+                lines.Add(string.Create(CultureInfo.InvariantCulture,
+                    $"Objective #{i}: {PythonRepr.FloatRepr(values[i])}"));
         return string.Join("<br>", lines);
     }
 

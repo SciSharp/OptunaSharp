@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Linq;
 using NumSharp;
 using OptunaSharp.Collections;
@@ -501,10 +502,12 @@ public sealed class ConditionalParams
             if (present == active)
                 continue;
             yield return (name, present
-                ? $"The conditional parameter `{name}` is present in Trial#{trial.Number} although its rule " +
-                  $"({Describe(name)}) says it is inactive there"
-                : $"The conditional parameter `{name}` is absent from Trial#{trial.Number} although its rule " +
-                  $"({Describe(name)}) says it is active there");
+                ? string.Create(CultureInfo.InvariantCulture,
+                    $"The conditional parameter `{name}` is present in Trial#{trial.Number} although its rule " +
+                    $"({Describe(name)}) says it is inactive there")
+                : string.Create(CultureInfo.InvariantCulture,
+                    $"The conditional parameter `{name}` is absent from Trial#{trial.Number} although its rule " +
+                    $"({Describe(name)}) says it is active there"));
         }
     }
 

@@ -2,6 +2,7 @@ using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Data.Common;
+using System.Globalization;
 using System.Linq;
 using System.Text;
 using System.Threading;
@@ -1330,8 +1331,8 @@ public sealed class RDBStorage : BaseStorage, ICachedStorageBackend, IDisposable
             .Where(t => t.Number == trialNumber && t.StudyId == studyId)
             .Select(t => (int?)t.TrialId).FirstOrDefault();
         if (trialId is null)
-            throw new KeyError(
-                $"No trial with trial number {trialNumber} exists in study with study_id {studyId}.");
+            throw new KeyError(string.Create(CultureInfo.InvariantCulture,
+                $"No trial with trial number {trialNumber} exists in study with study_id {studyId}."));
         return trialId.Value;
     }
 
@@ -1788,8 +1789,8 @@ public sealed class RDBStorage : BaseStorage, ICachedStorageBackend, IDisposable
     private static void CheckTrialIsUpdatableOrRaise(TrialEntity trial)
     {
         if (RdbModels.StateFromDb(trial.State).IsFinished())
-            throw new UpdateFinishedTrialError(
-                $"Trial#{trial.Number} has already finished and can not be updated.");
+            throw new UpdateFinishedTrialError(string.Create(CultureInfo.InvariantCulture,
+                $"Trial#{trial.Number} has already finished and can not be updated."));
     }
 
     /// <summary>Recognizes provider-specific uniqueness failures so duplicate studies can be translated consistently.</summary>

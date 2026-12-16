@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Linq;
 using NumSharp;
 using Python.Runtime;
@@ -278,9 +279,9 @@ public sealed class PyCmaSampler : BaseSampler
     /// <param name="paramName">The case-sensitive name of the parameter sampled independently.</param>
     private void LogIndependentSampling(FrozenTrial trial, string paramName)
     {
-        Logger.Warning(
+        Logger.Warning(string.Create(CultureInfo.InvariantCulture,
             $"The parameter '{paramName}' in trial#{trial.Number} is sampled independently " +
-            $"by using `{_independentSampler.GetType().Name}` instead of `PyCmaSampler` " +
+            $"by using `{_independentSampler.GetType().Name}` instead of `PyCmaSampler` ") +
             "(optimization performance may be degraded). " +
             "`PyCmaSampler` does not support dynamic search space or `CategoricalDistribution`. " +
             "You can suppress this warning by setting `warn_independent_sampling` " +

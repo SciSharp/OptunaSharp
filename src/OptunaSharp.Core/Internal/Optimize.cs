@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
@@ -562,7 +563,8 @@ internal static class OptimizeLoop
         }
         else if (updatedState == TrialState.Pruned)
         {
-            _logger.Info($"Trial {trial.Number} pruned. {funcErr?.Message ?? string.Empty}");
+            _logger.Info(string.Create(CultureInfo.InvariantCulture,
+                $"Trial {trial.Number} pruned. {funcErr?.Message ?? string.Empty}"));
         }
         else if (updatedState == TrialState.Fail)
         {
@@ -600,12 +602,12 @@ internal static class OptimizeLoop
         Exception? excInfo = null,
         IReadOnlyList<double>? valueOrValues = null)
     {
-        _logger.Warning(
+        _logger.Warning(string.Create(CultureInfo.InvariantCulture,
             $"Trial {trialNumber} failed with parameters: {PythonRepr.DictRepr(new Collections.OrderedDict<string, object?>(trialParams))} " +
-            $"because of the following error: {message}.",
+            $"because of the following error: {message}."),
             excInfo);
 
-        _logger.Warning(
-            $"Trial {trialNumber} failed with value {(valueOrValues is null ? "None" : PythonRepr.ListRepr(valueOrValues))}.");
+        _logger.Warning(string.Create(CultureInfo.InvariantCulture,
+            $"Trial {trialNumber} failed with value {(valueOrValues is null ? "None" : PythonRepr.ListRepr(valueOrValues))}."));
     }
 }

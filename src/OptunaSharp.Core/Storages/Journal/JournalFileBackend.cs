@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.Text;
 using System.Threading;
@@ -421,9 +422,9 @@ public class JournalFileSymlinkLock : BaseJournalFileLock
                 // symlink privilege on Windows, a missing directory) is not caught and propagates, as in Python.
                 if ((Environment.TickCount64 - lastWarningTimestamp) / 1000.0 > warningInterval)
                 {
-                    _logger.Warning(
-                        $"It is taking longer than {warningInterval} seconds to acquire " +
-                        $"the lock file: {_lockFile} Retrying...");
+                    _logger.Warning(string.Create(CultureInfo.InvariantCulture,
+                        $"It is taking longer than {PythonRepr.FloatRepr(warningInterval)} seconds to acquire " +
+                        $"the lock file: {_lockFile} Retrying..."));
                     lastWarningTimestamp = Environment.TickCount64;
                 }
 
@@ -578,9 +579,9 @@ public class JournalFileOpenLock : BaseJournalFileLock
                 // for why the path is not re-checked. Other failures are not caught and propagate, as in Python.
                 if ((Environment.TickCount64 - lastWarningTimestamp) / 1000.0 > warningInterval)
                 {
-                    _logger.Warning(
-                        $"It is taking longer than {warningInterval} seconds to acquire " +
-                        $"the lock file: {_lockFile} Retrying...");
+                    _logger.Warning(string.Create(CultureInfo.InvariantCulture,
+                        $"It is taking longer than {PythonRepr.FloatRepr(warningInterval)} seconds to acquire " +
+                        $"the lock file: {_lockFile} Retrying..."));
                     lastWarningTimestamp = Environment.TickCount64;
                 }
 
