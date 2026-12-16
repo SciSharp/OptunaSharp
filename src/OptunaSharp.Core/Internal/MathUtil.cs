@@ -182,12 +182,12 @@ internal static class MathUtil
     ///     </para>
     ///     <list type="bullet">
     ///         <item><description>outside the band: Kahan 82.0% equal (worst 2 ulp); the model 100%;</description></item>
-    ///         <item><description><c>(-0.01, 0]</c>, <see cref="TruncNorm.NdtriExp" />'s flip branch: Kahan 62.4% (worst 3 ulp); the model 69.6% (worst 2);</description></item>
+    ///         <item><description><c>(-0.01, 0]</c>, <see cref="TruncNorm.NdtriExp(double[])" />'s flip branch: Kahan 62.4% (worst 3 ulp); the model 69.6% (worst 2);</description></item>
     ///         <item><description><c>[0.01, 5]</c>, its initial-guess branch: Kahan 84.3% (worst 3 ulp); the model 96.7% (worst 2);</description></item>
     ///         <item><description>the whole band: Kahan 50.9% (worst 4 ulp); the model 58.2% (worst 3).</description></item>
     ///     </list>
     ///     <para>
-    ///         <b>Consequence.</b> The switch moves TPE's truncated-normal quantiles (<see cref="TruncNorm.NdtriExp" />
+    ///         <b>Consequence.</b> The switch moves TPE's truncated-normal quantiles (<see cref="TruncNorm.NdtriExp(double[])" />
     ///         seeds its Newton iteration with this value) closer to NumPy's; it also changes their last bits relative
     ///         to OptunaSharp builds before the switch, so a seeded TPE study can differ from an earlier release in the
     ///         low bits. TPE's live parity was already erf-tolerance parity (the documented <see cref="Erf" /> class), and
