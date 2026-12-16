@@ -1,8 +1,9 @@
 using System;
 using System.Collections;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Linq;
-using System.Runtime;
+using System.Reflection;
 using System.Runtime.CompilerServices;
 using System.Text;
 using System.Text.RegularExpressions;
@@ -931,29 +932,30 @@ public class CompactFinishedTrialsTests
     // ------------------------------------------------------------------ memory
 
     /// <summary>
-    ///     What the switch is for: a finished 40-parameter random-search study retains at most a quarter of the memory
-    ///     in the compact storage (measured on 2026-12-16 at 1,000 trials on Linux x64 and arm64, macOS arm64 and x64
-    ///     and Windows x64: 0.66 KB against 4.3 KB a trial; 1.1.0's plain record took 6.7 KB, before a new record was
+    ///     What the switch is for: a finished 40-parameter random-search study's compact storage keeps at most a quarter
+    ///     of the bytes the plain storage keeps (2026-12-16, 1,000 trials: 661 KB against 4,340 KB, 0.66 KB against
+    ///     4.3 KB a trial, the same on Linux, macOS and Windows; 1.1.0's plain record took 6.7 KB, before a new record was
     ///     sized like the study's latest one).
     /// </summary>
+    /// <remarks>
+    ///     [DoNotParallelize] because the test sets the process-wide log level, which tests beside it would read.
+    /// </remarks>
     [TestMethod]
     [DoNotParallelize]
     public void CompactStorage_RetainsAFractionOfTheMemory()
     {
         int verbosity = OptunaLogging.GetVerbosity();
-        // Each finished trial logs a line with all its parameters at INFO, and the test host keeps every line it
-        // captures: about 2.3 KB a trial, more than the compact record itself. RetainedBytes' difference leaves what the
-        // host keeps out, but the quiet level keeps 2,200 such lines out of the test's output and the host's memory.
+        // Each finished trial logs a line with all its parameters at INFO (about 2.3 KB, which the test host keeps). The
+        // census never reaches those lines; the quiet level keeps 2,000 of them out of the test's output.
         OptunaLogging.SetVerbosity(LogLevel.Warning);
         try
         {
-            // A first study pays for the statics and the JIT of both paths outside the measurements.
-            RetainedBytes(compact: true, trials: 200);
-            long plain = RetainedBytes(compact: false, trials: 1000);
-            long compact = RetainedBytes(compact: true, trials: 1000);
+            long plain = StorageBytes(compact: false, trials: 1000);
+            long compact = StorageBytes(compact: true, trials: 1000);
             // Written to the test's output (the TRX keeps it) on a pass as well: the numbers to compare across platforms.
-            Console.WriteLine(
-                $"Retained by a finished 1,000-trial study: plain {plain / 1000.0:F0} KB, compact {compact / 1000.0:F0} KB.");
+            Console.WriteLine(string.Create(CultureInfo.InvariantCulture,
+                $"Kept by a finished 1,000-trial study's storage: plain {plain / 1000.0:F0} KB, "
+                + $"compact {compact / 1000.0:F0} KB."));
             compact.Should().BeLessThan(plain / 4, $"compact {compact / 1000.0:F0} KB against {plain / 1000.0:F0} KB");
         }
         finally
@@ -963,79 +965,146 @@ public class CompactFinishedTrialsTests
     }
 
     /// <summary>
-    ///     The heap a finished 40-parameter random-search study keeps alive: the heap while the study and its storage are
-    ///     reachable, minus the heap once neither is, each as <see cref="HeapAfterFullCompaction" /> measures it.
+    ///     Runs a 40-parameter random-search study to the end and returns the bytes its storage keeps: every object
+    ///     reachable from the storage, at its exact size (<see cref="ObjectGraphBytes" />).
     /// </summary>
     /// <param name="compact">Whether the storage compacts finished trials.</param>
     /// <param name="trials">Number of trials to run.</param>
-    /// <returns>Bytes reachable only through the study and its storage.</returns>
+    /// <returns>The bytes of the storage's object graph once the study has finished.</returns>
     /// <remarks>
     ///     <para>
-    ///         The difference is taken across the release, not across the run. Whatever the process keeps for other
-    ///         reasons while the study runs (statics a first call initializes, the test host's captured output, objects a
-    ///         background thread of an earlier test holds) is still alive after the release, so it cancels out: on the
-    ///         macOS arm64 runner a difference across the run counted 2.8 MB more for the compact study.
+    ///         A census, not the GC's figures, because on macOS no GC figure measures this.
+    ///         <see cref="GC.GetTotalMemory(bool)" /> reported about twice the live bytes there (arm64 and Intel, .NET 8
+    ///         and 10: 8.7 MB for a plain study whose objects total 4.3 MB) and changed from one repetition to the next.
+    ///         In the CI test host on .NET 8,
+    ///         <see cref="GCMemoryInfo.HeapSizeBytes" /> after forced, blocking, compacting full collections stayed at one
+    ///         value through every collection (12,025 KB with the study alive and after its release, generation 0 alone
+    ///         reporting 9.4 MB once the study was gone), so the difference of two readings was 0 KB. Linux and Windows
+    ///         read the true 4.3 MB with either figure.
     ///     </para>
     ///     <para>
-    ///         The result is the same on every platform: plain 4,343-4,345 KB and compact 664-665 KB on Linux x64 and
-    ///         arm64, macOS arm64 and x64 and Windows x64, net8.0 and net10.0 (2026-12-16, branch ci/macos-memory-diag run
-    ///         49786021703), and a census of every object reachable from the storage gives 4,340 and 661 KB everywhere.
+    ///         The objects themselves are the same on every platform: this census gives 4,340 KB plain and 661 KB compact
+    ///         on Linux x64 and arm64 and macOS arm64 and x64, net8.0 and net10.0 (2026-12-16, throwaway branches
+    ///         ci/macos-memory-diag and ci/macos-memory-diag2, runs 49786021703 and 49792301658). It needs no collection,
+    ///         no finalizer and no quiet process: what other tests or the test host keep is not reachable from this
+    ///         storage, so it cannot count.
     ///     </para>
     /// </remarks>
-    /// <exception cref="AssertFailedException">The storage is still reachable after the study is released.</exception>
-    private static long RetainedBytes(bool compact, int trials)
-    {
-        long alive = HeapWithFinishedStudy(compact, trials, out WeakReference storage);
-        long released = HeapAfterFullCompaction();
-        // A storage something else still reaches is in both measurements, and the difference would leave it out.
-        storage.IsAlive.Should().BeFalse("only the study may keep its storage alive, or the difference misses it");
-        return alive - released;
-    }
-
-    /// <summary>
-    ///     The managed heap's size as the GC records it for a forced, blocking, compacting full collection: two such
-    ///     collections around the finalizers, then <see cref="GCMemoryInfo.HeapSizeBytes" /> of the last one.
-    /// </summary>
-    /// <returns>The heap size in bytes after the collections, live objects only (a compacted heap has no free gaps).</returns>
-    /// <remarks>
-    ///     Not <see cref="GC.GetTotalMemory(bool)" />: on macOS (arm64 and x64 alike, .NET 8 and 10) it reported about
-    ///     twice the live bytes, 8.7 MB for a plain study whose objects total 4.3 MB (11.5 MB in the CI test host), and a
-    ///     different figure from one repetition to the next, even right after the same compacting collections, while Linux
-    ///     and Windows read the objects' 4.3 MB. The GC's record of its compacting collection matches the object census
-    ///     to the KB on every platform. (The macOS runtime also leaves the survivors of a forced full collection in
-    ///     generation 0, where Linux promotes them to generation 2.) The large-object heap is compacted too, so its free
-    ///     space cannot count either.
-    /// </remarks>
-    private static long HeapAfterFullCompaction()
-    {
-        GCSettings.LargeObjectHeapCompactionMode = GCLargeObjectHeapCompactionMode.CompactOnce;
-        GC.Collect(2, GCCollectionMode.Forced, blocking: true, compacting: true);
-        // Finalizers can release more (and the second collection frees what they let go), as GetTotalMemory(true) does.
-        GC.WaitForPendingFinalizers();
-        GC.Collect(2, GCCollectionMode.Forced, blocking: true, compacting: true);
-        return GC.GetGCMemoryInfo(GCKind.FullBlocking).HeapSizeBytes;
-    }
-
-    /// <summary>
-    ///     Runs a 40-parameter random-search study to the end and measures the heap while the study and its storage are
-    ///     still reachable. Both become unreachable when this method returns: it must not be inlined into
-    ///     <see cref="RetainedBytes" />, whose locals could otherwise keep them alive for its second measurement.
-    /// </summary>
-    /// <param name="compact">Whether the storage compacts finished trials.</param>
-    /// <param name="trials">Number of trials to run.</param>
-    /// <param name="storageReference">A weak reference to the storage, to check that the release really frees it.</param>
-    /// <returns>The heap size in bytes (<see cref="HeapAfterFullCompaction" />), with the finished study alive.</returns>
-    [MethodImpl(MethodImplOptions.NoInlining)]
-    private static long HeapWithFinishedStudy(bool compact, int trials, out WeakReference storageReference)
+    /// <exception cref="AssertInconclusiveException">
+    ///     The runtime has no exact object size (see <see cref="ObjectGraphBytes" />).
+    /// </exception>
+    private static long StorageBytes(bool compact, int trials)
     {
         string[] names = Enumerable.Range(0, 40).Select(i => "x" + i).ToArray();
         var storage = new InMemoryStorage(compactFinishedTrials: compact);
         var study = Optuna.CreateStudy(storage: storage, sampler: new RandomSampler(seed: 0));
         study.Optimize(t => names.Sum(n => t.SuggestFloat(n, -10, 10)), nTrials: trials);
-        long alive = HeapAfterFullCompaction();
-        GC.KeepAlive(storage);
-        GC.KeepAlive(study);
-        storageReference = new WeakReference(storage);
-        return alive;
+        return ObjectGraphBytes(storage);
+    }
+
+    /// <summary>
+    ///     CoreCLR's internal <c>RuntimeHelpers.GetRawObjectDataSize</c> as a delegate, looked up once: an object's data
+    ///     bytes without its header and method-table words. <see langword="null" /> on a runtime without it.
+    /// </summary>
+    private static readonly Func<object, nuint>? RawObjectDataSize =
+        typeof(RuntimeHelpers).GetMethod("GetRawObjectDataSize", BindingFlags.NonPublic | BindingFlags.Static)
+            ?.CreateDelegate<Func<object, nuint>>();
+
+    /// <summary>
+    ///     The exact size of every object reachable from <paramref name="root" /> through instance fields and array
+    ///     elements, each object counted once: what the GC frees when nothing outside the graph refers into it.
+    /// </summary>
+    /// <param name="root">The object whose graph is measured.</param>
+    /// <returns>The summed object sizes in bytes, headers and padding included, as the GC lays objects out.</returns>
+    /// <remarks>
+    ///     Reflection metadata (types, members, assemblies, modules) belongs to the whole process and is not followed.
+    ///     A struct stored in an array or a field is part of the object holding it: it is only read through (its boxed
+    ///     copy is not counted), while a struct boxed into an <see cref="object" /> slot is a heap object of its own and is
+    ///     counted.
+    /// </remarks>
+    /// <exception cref="AssertInconclusiveException">The runtime has no <c>RuntimeHelpers.GetRawObjectDataSize</c>.</exception>
+    private static long ObjectGraphBytes(object root)
+    {
+        if (RawObjectDataSize is null)
+            Assert.Inconclusive(
+                "This runtime has no RuntimeHelpers.GetRawObjectDataSize, the exact object size the census needs.");
+        var seen = new HashSet<object>(ReferenceEqualityComparer.Instance) { root };
+        var pending = new Stack<object>();
+        pending.Push(root);
+        var fields = new Dictionary<Type, FieldInfo[]>();
+        long total = 0;
+        while (pending.Count > 0)
+        {
+            object current = pending.Pop();
+            Type type = current.GetType();
+            // Data bytes plus the header and method-table words, rounded to 8, never below the 24-byte minimum object.
+            long size = ((long)RawObjectDataSize!(current) + 2 * IntPtr.Size + 7) & ~7L;
+            total += Math.Max(size, 3 * IntPtr.Size);
+            if (type == typeof(string))
+                continue;
+            if (type.IsArray)
+            {
+                Type element = type.GetElementType()!;
+                if (element.IsPrimitive || element.IsPointer || element.IsEnum)
+                    continue;
+                foreach (object? item in (Array)current)
+                    Visit(item, element.IsValueType, seen, pending, fields, 0);
+                continue;
+            }
+            foreach (FieldInfo field in InstanceFields(type, fields))
+                Visit(field.GetValue(current), field.FieldType.IsValueType, seen, pending, fields, 0);
+        }
+        return total;
+    }
+
+    /// <summary>
+    ///     Queues a referenced object once, or reads through a struct value to the references it holds.
+    /// </summary>
+    /// <param name="value">The field's or element's value (a boxed copy when <paramref name="isStruct" /> holds).</param>
+    /// <param name="isStruct">Whether the slot's declared type is a struct, stored inline in its holder.</param>
+    /// <param name="seen">Every object queued so far.</param>
+    /// <param name="pending">The objects still to measure.</param>
+    /// <param name="fields">The per-type field cache.</param>
+    /// <param name="depth">How many structs deep this value sits, bounded so a pathological layout cannot recurse forever.</param>
+    private static void Visit(
+        object? value, bool isStruct, HashSet<object> seen, Stack<object> pending, Dictionary<Type, FieldInfo[]> fields,
+        int depth)
+    {
+        if (value is null)
+            return;
+        if (isStruct)
+        {
+            Type type = value.GetType();
+            if (type.IsPrimitive || type.IsEnum || depth > 8)
+                return;
+            foreach (FieldInfo field in InstanceFields(type, fields))
+                Visit(field.GetValue(value), field.FieldType.IsValueType, seen, pending, fields, depth + 1);
+            return;
+        }
+        if (value is MemberInfo or Assembly or Module or Pointer)
+            return;
+        if (seen.Add(value))
+            pending.Push(value);
+    }
+
+    /// <summary>The instance fields of a type and its base types that can hold a value to follow, cached per type.</summary>
+    /// <param name="type">The type to read.</param>
+    /// <param name="cache">The per-type field cache.</param>
+    /// <returns>Every instance field, public or not, except pointers and native-sized integers.</returns>
+    private static FieldInfo[] InstanceFields(Type type, Dictionary<Type, FieldInfo[]> cache)
+    {
+        if (cache.TryGetValue(type, out FieldInfo[]? known))
+            return known;
+        const BindingFlags declared =
+            BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly;
+        var list = new List<FieldInfo>();
+        // Each type's own fields, up to object: DeclaredOnly per level, because private base fields are not inherited.
+        for (Type? t = type; t is not null && t != typeof(object); t = t.BaseType)
+        {
+            foreach (FieldInfo f in t.GetFields(declared))
+                if (!f.FieldType.IsPointer && f.FieldType != typeof(IntPtr) && f.FieldType != typeof(UIntPtr))
+                    list.Add(f);
+        }
+        return cache[type] = list.ToArray();
     }
 }
