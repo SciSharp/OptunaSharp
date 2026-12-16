@@ -154,7 +154,7 @@ internal static class TruncNorm
 
     /// <summary>
     ///     <c>0.5·log(2π)</c> as a literal (0.918938533204672741780...), so the fast path's series does not depend on the
-    ///     platform's <see cref="Math.Log" />.
+    ///     platform's <see cref="Math.Log(double)" />.
     /// </summary>
     private const double HalfLogTwoPi = 0.918938533204672741780329736406;
 
@@ -232,7 +232,7 @@ internal static class TruncNorm
 
     /// <summary>
     ///     <see cref="LogNdtrSingle" />'s asymptotic series for <c>a ≤ -20</c> (and NaN), with
-    ///     <see cref="VectorMath.Log(double)" /> for <see cref="Math.Log" /> and <see cref="HalfLogTwoPi" /> for
+    ///     <see cref="VectorMath.Log(double)" /> for <see cref="Math.Log(double)" /> and <see cref="HalfLogTwoPi" /> for
     ///     <c>0.5·log(2π)</c>: the fast path's form, independent of the platform's C runtime.
     /// </summary>
     /// <param name="a">The argument, at most -20 or NaN.</param>

@@ -17,7 +17,7 @@ namespace OptunaSharp.Collections;
 ///     inheriting its entries-array + hash-bucket implementation. On net8.0 — where the in-box type
 ///     does not exist — <c>OrderedDict</c> is instead the vendored dotnet/runtime source of that same
 ///     type (see <c>OrderedDict.Net8.cs</c>), so the behavior is identical across target frameworks.
-///     The shared members (<see cref="GetValueOrDefault" />, <see cref="ShallowClone" />) live
+///     The shared members (<see cref="GetValueOrDefault" />, <see cref="ShallowClone()" />) live
 ///     alongside on both frameworks (see <c>OrderedDict.Custom.cs</c>).
 /// </summary>
 /// <typeparam name="TKey">The non-null key type compared by the dictionary comparer.</typeparam>

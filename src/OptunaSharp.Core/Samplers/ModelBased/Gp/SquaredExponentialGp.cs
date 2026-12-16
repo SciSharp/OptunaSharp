@@ -43,7 +43,7 @@ namespace OptunaSharp.Samplers.ModelBased.Gp;
 ///     <para><b>Numerics.</b> A small relative nugget stabilizes the correlation matrix (REMBO's objectives
 ///     are deterministic, so this is a jitter, not a modeled noise); <see cref="Fit" /> escalates the
 ///     jitter until the Cholesky succeeds. The posterior variance is clamped at zero. Because the
-///     factorization rides <see cref="LinAlg.Cholesky" /> (OpenBLAS), results are tolerance-reproducible on
+///     factorization rides <see cref="LinAlg.Cholesky(double[,])" /> (OpenBLAS), results are tolerance-reproducible on
 ///     a platform, not bit-exact against a foreign GP library — REMBO is a behavioral, convergence-validated
 ///     port with no upstream trajectory to match.</para>
 /// </summary>

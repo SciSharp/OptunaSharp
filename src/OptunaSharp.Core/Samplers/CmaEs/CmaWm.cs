@@ -22,7 +22,7 @@ namespace OptunaSharp.Samplers.CmaEs;
 ///     <see cref="ScipyCephes.Chi2PpfDf1" /> (<c>2 * gammaincinv(0.5, q)</c>, cephes <c>igami</c>):
 ///     line-for-line ports of SciPy 1.18.1's <c>xsf</c> over the C runtime's exp/log/pow, equal to SciPy
 ///     bit for bit. Until 2026-11-25 they were managed approximations (FreeBSD <c>s_erf</c>, and the
-///     identity <c>chi2.ppf(q, 1) = Φ⁻¹((1+q)/2)²</c> through <see cref="TruncNorm.NdtriExp" />) a few ULP
+///     identity <c>chi2.ppf(q, 1) = Φ⁻¹((1+q)/2)²</c> through <see cref="TruncNorm.NdtriExp(double[])" />) a few ULP
 ///     off. A post-correction mean that is a few ULP off reaches the continuous dimensions through the
 ///     covariance update, so a hybrid study parted from Optuna's at its second tell. Measured since then
 ///     against Optuna 5.0.0 + cmaes 0.13.1 + SciPy 1.18.1 (TraderLab's <c>research/hybrid_parity</c>):

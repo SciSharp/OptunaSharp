@@ -12,7 +12,7 @@ namespace OptunaSharp.Internal;
 ///     <c>eigh</c> values+vectors, and <c>solve</c> match numpy 2.4.2 bit-for-bit). This is what
 ///     keeps the linalg-backed samplers byte-exact rather than managed-tolerance: NSGA-III's
 ///     hyperplane <see cref="Solve" />/<see cref="MatrixRank" /> (2.14, now byte-exact), CMA-ES's
-///     <see cref="Eigh" /> (2.16), and the GP stack's <see cref="Cholesky" /> (3.2). The vector
+///     <see cref="Eigh" /> (2.16), and the GP stack's <see cref="Cholesky(double[,])" /> (3.2). The vector
 ///     products go the same way: Optuna's 1-D <c>@</c>/<c>np.dot</c> and <c>np.linalg.norm</c> are BLAS
 ///     <c>ddot</c> in NumPy, so <see cref="Dot(double[], double[])" /> and <see cref="Norm" /> serve the
 ///     hypervolume (2-D/3-D volumes and the subset selection on them), PED-ANOVA's moments and divergence, and
@@ -28,7 +28,7 @@ namespace OptunaSharp.Internal;
 ///     of the GP fit's documented tolerance sources (alongside the hand-derived MLL gradient and the
 ///     managed L-BFGS-B, both a different float-op sequence than torch/scipy), which is why the GP
 ///     oracle is tolerance-exact, not bit-exact — a boundary no linalg-backend switch can remove.
-///     By contrast CMA-ES's <see cref="Eigh" /> and the GP's <see cref="Cholesky" /> already route
+///     By contrast CMA-ES's <see cref="Eigh" /> and the GP's <see cref="Cholesky(double[,])" /> already route
 ///     through OpenBLAS and are byte-identical to NumPy (the "5.5 byte-exactness switch," folded into
 ///     Core when OpenBLAS became a Core dependency — verified bit-for-bit vs numpy 2.4.2 on NumSharp 0.80.0, and vs
 ///     numpy 2.5.4 on NumSharp 0.81.0, which bundles numpy 2.5.4's scipy-openblas 0.3.34.106.0). Footgun: the match

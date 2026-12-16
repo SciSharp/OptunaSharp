@@ -15,13 +15,13 @@ namespace OptunaSharp.Internal;
 ///         and the per-dimension scaling of every discrete dimension on every tell; through the covariance update a
 ///         one-ULP difference there reaches the continuous dimensions too, and a long study then parts from Optuna's.
 ///         The earlier managed approximations (<see cref="Erf" />'s FreeBSD <c>s_erf</c>, and
-///         <c>chi2.ppf(q, 1) = Φ⁻¹((1+q)/2)²</c> through <see cref="TruncNorm.NdtriExp" />) were within a few ULP,
+///         <c>chi2.ppf(q, 1) = Φ⁻¹((1+q)/2)²</c> through <see cref="TruncNorm.NdtriExp(double[])" />) were within a few ULP,
 ///         which is not the same study.
 ///     </para>
 ///     <para>
 ///         <b>What makes it exact.</b> Every operation is the C++ one in the same order (<c>polevl</c>'s Horner
 ///         steps, the series' and continued fraction's loop bodies, the same constants), and every elementary
-///         function is the C runtime's: <see cref="Math.Exp" />, <see cref="Math.Log" /> and <see cref="Math.Pow" />
+///         function is the C runtime's: <see cref="Math.Exp" />, <see cref="Math.Log(double)" /> and <see cref="Math.Pow" />
 ///         call the platform C runtime, as SciPy's compiled <c>std::exp/log/pow</c> do (on Windows both resolve to
 ///         the UCRT: 0 mismatches over 200,000 arguments each, measured 2026-11-25). <see cref="Math.Sqrt" /> is
 ///         correctly rounded everywhere. Measured against SciPy 1.18.1 on Windows: <c>ndtr</c> and

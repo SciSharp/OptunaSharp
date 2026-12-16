@@ -19,7 +19,7 @@ namespace OptunaSharp.Gp;
 ///     finite-difference self-check confirms correctness independently). See PORTING_PLAN §7.</para>
 ///
 ///     <para><b>Tolerance, not bit-exact (documented boundary).</b> The forward rides
-///     <see cref="LinAlg.Cholesky" /> (byte-identical to NumPy via OpenBLAS) and the managed
+///     <see cref="LinAlg.Cholesky(double[,])" /> (byte-identical to NumPy via OpenBLAS) and the managed
 ///     <see cref="LinAlg.SolveTriangular(double[,],double[],bool)" />; the gradient is a different
 ///     sequence of float ops than autograd's reverse pass, so loss and gradient agree with Python to
 ///     ~1e-11, not bit-for-bit — the managed-vs-LAPACK / autograd-order class the plan already

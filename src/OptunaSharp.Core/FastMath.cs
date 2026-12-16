@@ -43,7 +43,7 @@ namespace OptunaSharp;
 ///     </para>
 ///     <para>
 ///         <b>Accuracy.</b> The exponential and the logarithm are FreeBSD's fdlibm algorithms (error under one ulp), the
-///         same quality class as the platform's <see cref="Math.Exp" /> and <see cref="Math.Log" />; AS241's quantiles are
+///         same quality class as the platform's <see cref="Math.Exp" /> and <see cref="Math.Log(double)" />; AS241's quantiles are
 ///         accurate to about 1e-16 relative, what the Newton solve reaches (tested within 1e-12 of it), and below its
 ///         fitted range (probabilities under about 1e-300) the quantile is solved by Newton's method with a fast
 ///         <c>log Φ</c> within a few ulps of the default one. Their last bits can differ from the default's. Those

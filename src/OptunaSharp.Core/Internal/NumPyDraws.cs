@@ -14,7 +14,7 @@ namespace OptunaSharp.Internal;
 ///     turns almost every gen-0 collection into a gen-1 collection. Measured before plan 14 on 40-parameter studies: GC
 ///     pauses were 47 % of random search's time and 41 % of NSGA-II's, from exactly such per-parameter draws.</para>
 ///     <para><b>Two ways, one stream.</b> The uniform draws (<see cref="Rand(NumPyRandom)" />, <see cref="Rand(NumPyRandom, int)" />,
-///     <see cref="RandomSample" />, <see cref="Uniform" />) read the generator's bit generator directly, as NumSharp's own
+///     <see cref="RandomSample(NumPyRandom, long)" />, <see cref="Uniform" />) read the generator's bit generator directly, as NumSharp's own
 ///     scalar and fill paths do: one <see cref="BitGenerator.NextDouble" /> per value (NumPy's <c>next_double</c>, for
 ///     MT19937 the 27 + 26 bits of two consecutive words), under the bit generator's <see cref="BitGenerator.@lock" />, so
 ///     no array is created at all. The draws whose algorithm carries more state (<see cref="RandInt" />'s masked rejection,
