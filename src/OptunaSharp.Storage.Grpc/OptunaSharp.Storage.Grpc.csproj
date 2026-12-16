@@ -36,10 +36,10 @@
     <!-- Google.Protobuf: the runtime for the generated message types. Grpc.AspNetCore: the server
          (Kestrel HTTP/2 + gRPC service base). Grpc.Net.Client: the managed client channel/stub.
          Grpc.Tools: the build-time protoc/gRPC C# codegen (dev-only; PrivateAssets=all). -->
-    <PackageReference Include="Google.Protobuf" Version="3.36.1" />
-    <PackageReference Include="Grpc.AspNetCore" Version="2.83.0" />
-    <PackageReference Include="Grpc.Net.Client" Version="2.83.0" />
-    <PackageReference Include="Grpc.Tools" Version="2.83.0">
+    <PackageReference Include="Google.Protobuf" Version="3.37.0" />
+    <PackageReference Include="Grpc.AspNetCore" Version="2.85.0" />
+    <PackageReference Include="Grpc.Net.Client" Version="2.85.0" />
+    <PackageReference Include="Grpc.Tools" Version="2.86.0">
       <PrivateAssets>all</PrivateAssets>
       <IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>
     </PackageReference>

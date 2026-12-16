@@ -27,13 +27,13 @@
        it); this backend uses the plain IDatabase surface for GET/SET/INCR/EVAL. TFM-matched so net8.0
        does NOT pull the .NET 10-era Microsoft.Extensions graph: NRedisStack 1.6.0+ depends on the
        StackExchange.Redis 3.x line (-> Logging.Abstractions 10.0.5), so net8.0-clean requires 1.5.0 (the
-       latest NRedisStack on StackExchange.Redis 2.x). This is a downgrade on net8.0 ONLY — 1.7.4 stays on
+       latest NRedisStack on StackExchange.Redis 2.x). This is a downgrade on net8.0 ONLY — 1.9.0 stays on
        net10.0 — and the backend uses only the stable GetDatabase/IDatabase surface unchanged across both. -->
   <ItemGroup Condition="'$(TargetFramework)' == 'net8.0'">
     <PackageReference Include="NRedisStack" Version="1.5.0" />
   </ItemGroup>
   <ItemGroup Condition="'$(TargetFramework)' == 'net10.0'">
-    <PackageReference Include="NRedisStack" Version="1.7.4" />
+    <PackageReference Include="NRedisStack" Version="1.9.0" />
   </ItemGroup>
 
   <!-- Optional Microsoft.Extensions.DependencyInjection wire-up (OptunaSharp.Storages.Journal.Extensions).

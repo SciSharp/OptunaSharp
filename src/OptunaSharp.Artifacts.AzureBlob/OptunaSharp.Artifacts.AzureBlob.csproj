@@ -29,7 +29,7 @@
   </ItemGroup>
 
   <!-- TFM-matched Azure client versions so net8.0 does NOT pull the .NET 10-era Microsoft.Extensions
-       graph. The CURRENT Azure.Storage.Blobs 12.29.2 -> Azure.Core 1.55.0 -> Hosting.Abstractions 10.0.3
+       graph. The CURRENT Azure.Storage.Blobs 12.30.2 -> Azure.Core 1.60.0 -> Hosting.Abstractions 10.0.x
        drags DI abstractions to 10.0.x on net8.0; the net8.0 line below pins the latest Azure release whose
        Azure.Core (1.47.3) predates that dependency, keeping net8.0 on the 8.0.x DI line. The store uses
        only the stable BlobContainerClient/BlobServiceClient/DefaultAzureCredential surface, unchanged
@@ -39,7 +39,7 @@
     <PackageReference Include="Azure.Identity" Version="1.13.2" />
   </ItemGroup>
   <ItemGroup Condition="'$(TargetFramework)' == 'net10.0'">
-    <PackageReference Include="Azure.Storage.Blobs" Version="12.29.2" />
+    <PackageReference Include="Azure.Storage.Blobs" Version="12.30.2" />
     <PackageReference Include="Azure.Identity" Version="1.21.0" />
   </ItemGroup>
 
