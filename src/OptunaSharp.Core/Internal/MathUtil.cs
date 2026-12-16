@@ -234,8 +234,15 @@ internal static class MathUtil
     ///         distinct bit patterns compare equal), so any order of comparisons finds the same double; this keeps the
     ///         largest value seen per lane (<c>v &gt; m ? v : m</c>, two vector accumulators), then across lanes and the tail.
     ///         The two cases where the chain's answer depends on more than the largest value fall back to the chain itself:
-    ///         a NaN anywhere (Math.Max keeps the first NaN it meets, payload included) and a maximum of zero (Math.Max
-    ///         ranks +0.0 above -0.0, a comparison does not).
+    ///         a NaN anywhere (Math.Max returns a NaN operand with its payload) and a maximum of zero (Math.Max ranks +0.0
+    ///         above -0.0, a comparison does not).
+    ///     </para>
+    ///     <para>
+    ///         <b>Footgun: two NaNs.</b> When two NaNs with different payloads meet, which payload Math.Max keeps is not
+    ///         part of its contract and depends on how the JIT compiled it for the CPU: the same chain kept the first NaN on
+    ///         the owner's i9 and the second on GitHub's Windows and Ubuntu runners (2026-12-08, net10.0). Running the chain
+    ///         itself, this method inherits whichever the process gives. Seeded results never depend on it, since every
+    ///         operation on either NaN gives NaN; only a bit-for-bit comparison of payloads can see it.
     ///     </para>
     ///     <para>
     ///         Without vector hardware, or with fewer than two vectors of values, the chain runs as written.
