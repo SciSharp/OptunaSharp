@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Net;
@@ -235,15 +236,45 @@ public abstract class StorageConcurrencyTestsBase
 [TestClass]
 public sealed class SqliteStorageConcurrencyTests : StorageConcurrencyTestsBase
 {
+    /// <summary>
+    ///     How long each storage waits for SQLite's write lock, in seconds (the storage URL's <c>?timeout=</c>, which sets
+    ///     both <c>PRAGMA busy_timeout</c> and Microsoft.Data.Sqlite's busy retries): 120 instead of the storage's
+    ///     default 30.
+    /// </summary>
+    /// <remarks>
+    ///     <para>
+    ///         Eight connections write one file at once here, which Optuna itself advises against ("We would never
+    ///         recommend SQLite3 for parallel optimization"; its Python connections give up after <c>sqlite3</c>'s
+    ///         5-second default). SQLite's busy handler is not fair: a connection that has waited a while sleeps longer
+    ///         between attempts (up to 100 ms each) than one that was just blocked (a millisecond or two), so on a slow
+    ///         disk one writer can lose every race for the lock. On 2026-12-16 a windows-2025 runner took 44 s for
+    ///         <see cref="StorageConcurrencyTestsBase.EnqueuedTrials_PoppedBySeparateStorages_RunExactlyOnce" />'s 24
+    ///         trials, and one worker's <c>BEGIN IMMEDIATE</c> gave up with "SQLite Error 5: 'database is locked'" after
+    ///         the whole 30 s (PR #7's CI on c1cb658; that commit passed it in the release rehearsal, as did the runs
+    ///         before and after it).
+    ///     </para>
+    ///     <para>
+    ///         These tests judge how the storage orders concurrent writes, not how quickly SQLite hands its lock round, so
+    ///         they wait four times longer. A write that never gets the lock (a hang, a lock never released) still fails
+    ///         them, after 120 s instead of 30.
+    ///     </para>
+    /// </remarks>
+    private const int LockTimeoutSeconds = 120;
+
     private string _path = null!;
 
     /// <summary>Starts every test on a new database file.</summary>
     protected override void ResetDatabase()
         => _path = Path.Combine(Path.GetTempPath(), $"optunasharp-rdb-cc-{Guid.NewGuid():N}.db").Replace('\\', '/');
 
-    /// <summary>Opens a storage with its own connection to the test's file.</summary>
+    /// <summary>
+    ///     Opens a storage with its own connection to the test's file, waiting up to <see cref="LockTimeoutSeconds" />
+    ///     for its lock.
+    /// </summary>
     /// <returns>A new SQLite storage the caller disposes.</returns>
-    protected override BaseStorage OpenStorage() => new SqliteRdbStorage("sqlite:///" + _path);
+    protected override BaseStorage OpenStorage()
+        => new SqliteRdbStorage(
+            "sqlite:///" + _path + "?timeout=" + LockTimeoutSeconds.ToString(CultureInfo.InvariantCulture));
 
     /// <summary>Deletes the database file and SQLite's side files once every pooled connection is closed.</summary>
     [TestCleanup]
