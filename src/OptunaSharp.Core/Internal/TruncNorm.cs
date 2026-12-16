@@ -203,8 +203,11 @@ internal static class TruncNorm
         }
         // Above -20 every Φ(a) is a normal positive double (Φ(-20) is about 2.8e-89), so the logarithm's fast path applies.
         System.Numerics.Vector<double> logNdtr = VectorMath.Log(ndtr);
+        // -0.5·erfc(x) by a sign-bit flip, not the unary minus: from a ≈ 39.6 on, erfc underflows to +0.0 and the scalar
+        // twin returns -0.0, which .NET 8's vector minus does not give on arm64 (see VectorMath.Negate).
         return System.Numerics.Vector.ConditionalSelect(
-            System.Numerics.Vector.GreaterThan(a, new System.Numerics.Vector<double>(6.0)), -(half * erfc), logNdtr);
+            System.Numerics.Vector.GreaterThan(a, new System.Numerics.Vector<double>(6.0)),
+            VectorMath.Negate(half * erfc), logNdtr);
     }
 
     /// <summary>

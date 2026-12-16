@@ -503,4 +503,29 @@ internal static class VectorMath
         double withoutHfsq = dk * Ln2Hi - ((s * (f - r) - dk * Ln2Lo) - f);
         return ((hx - 0x6147A) | (0x6B851 - hx)) > 0 ? withHfsq : withoutHfsq;
     }
+
+    /// <summary>
+    ///     <c>-x</c> for every lane, made by flipping each lane's sign bit, so <c>-(+0.0)</c> is <c>-0.0</c> on every
+    ///     platform and runtime, as the scalar twins' <c>-x</c> gives. Use it in place of the unary minus wherever a lane can
+    ///     be zero and the sign of that zero reaches a result that must equal its scalar twin bit for bit.
+    /// </summary>
+    /// <param name="x">The values, one per lane.</param>
+    /// <returns>Each lane of <paramref name="x" /> with its sign bit flipped (a NaN lane stays NaN, its sign flipped).</returns>
+    /// <remarks>
+    ///     <para>
+    ///         <b>Why not the operator.</b> The unary minus on a floating-point <see cref="Vector{T}" /> is not a sign flip on
+    ///         every runtime: on the macOS arm64 runner (.NET 8, 2026-12-16) <c>-v</c> gave <c>+0.0</c> for a <c>+0.0</c>
+    ///         lane, which is <c>0 - v</c> (round-to-nearest makes <c>0.0 - 0.0</c> positive), while x64 and every scalar
+    ///         negation give <c>-0.0</c>. <c>TruncNorm.FastLogNdtr</c>'s lanes above <c>a ≈ 39.6</c>, where <c>erfc</c>
+    ///         underflows to zero, then differed from its scalar twin. An XOR of the bit patterns is exact everywhere.
+    ///     </para>
+    ///     <para>
+    ///         A nonzero operand negates exactly either way (<c>0 - x</c> is <c>-x</c> for every nonzero finite or infinite
+    ///         <c>x</c>), so the operator stays where the operand cannot be zero in the lanes a result keeps; only NaN's sign
+    ///         differs then, and NaN payloads are not reproducible across hardware in the first place.
+    ///     </para>
+    /// </remarks>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static Vector<double> Negate(Vector<double> x) =>
+        Vector.AsVectorDouble(Vector.AsVectorInt64(x) ^ new Vector<long>(long.MinValue));
 }
