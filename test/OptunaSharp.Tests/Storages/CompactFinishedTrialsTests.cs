@@ -931,8 +931,8 @@ public class CompactFinishedTrialsTests
 
     /// <summary>
     ///     What the switch is for: a finished 40-parameter random-search study retains at most a quarter of the memory
-    ///     in the compact storage (measured about 0.76 KB against 6.8 KB a trial at 1,000 trials, 0.65 KB against
-    ///     6.7 KB at 5,000).
+    ///     in the compact storage (measured on x64 on 2026-12-16 at 1,000 trials: about 0.66 KB against 4.3 KB a trial;
+    ///     1.1.0's plain record took 6.7 KB, before a new record was sized like the study's latest one).
     /// </summary>
     [TestMethod]
     [DoNotParallelize]
@@ -940,7 +940,8 @@ public class CompactFinishedTrialsTests
     {
         int verbosity = OptunaLogging.GetVerbosity();
         // Each finished trial logs a line with all its parameters at INFO, and the test host keeps every line it
-        // captures: about 2.3 KB a trial, more than the compact record itself, in both measurements.
+        // captures: about 2.3 KB a trial, more than the compact record itself. RetainedBytes' difference leaves what the
+        // host keeps out, but the quiet level keeps 2,200 such lines out of the test's output and the host's memory.
         OptunaLogging.SetVerbosity(LogLevel.Warning);
         try
         {
@@ -948,6 +949,9 @@ public class CompactFinishedTrialsTests
             RetainedBytes(compact: true, trials: 200);
             long plain = RetainedBytes(compact: false, trials: 1000);
             long compact = RetainedBytes(compact: true, trials: 1000);
+            // Written to the test's output (the TRX keeps it) on a pass as well: the numbers to compare across platforms.
+            Console.WriteLine(
+                $"Retained by a finished 1,000-trial study: plain {plain / 1000.0:F0} KB, compact {compact / 1000.0:F0} KB.");
             compact.Should().BeLessThan(plain / 4, $"compact {compact / 1000.0:F0} KB against {plain / 1000.0:F0} KB");
         }
         finally
@@ -956,21 +960,50 @@ public class CompactFinishedTrialsTests
         }
     }
 
-    /// <summary>The heap a finished 40-parameter random-search study keeps alive.</summary>
+    /// <summary>
+    ///     The heap a finished 40-parameter random-search study keeps alive: the heap while the study and its storage are
+    ///     reachable, minus the heap once neither is.
+    /// </summary>
     /// <param name="compact">Whether the storage compacts finished trials.</param>
     /// <param name="trials">Number of trials to run.</param>
-    /// <returns>Bytes retained by the storage and the study after a full collection.</returns>
-    [MethodImpl(MethodImplOptions.NoInlining)]
+    /// <returns>Bytes reachable only through the study and its storage, each side measured after a full collection.</returns>
+    /// <remarks>
+    ///     The difference is taken across the release, not across the run. Whatever the process keeps for other reasons
+    ///     while the study runs (statics a first call initializes, the test host's captured output, objects a background
+    ///     thread of an earlier test holds) is still alive after the release, so it cancels out. Taken across the run, the
+    ///     macOS arm64 runner (.NET 8, 2026-12-16) counted 11.5 MB plain and 4.1 MB compact where x64 counts 4.3 and 0.66,
+    ///     and the bound failed there; the records themselves have the same layout on every 64-bit platform.
+    /// </remarks>
+    /// <exception cref="AssertFailedException">The storage is still reachable after the study is released.</exception>
     private static long RetainedBytes(bool compact, int trials)
     {
+        long alive = HeapWithFinishedStudy(compact, trials, out WeakReference storage);
+        long released = GC.GetTotalMemory(forceFullCollection: true);
+        // A storage something else still reaches is in both measurements, and the difference would leave it out.
+        storage.IsAlive.Should().BeFalse("only the study may keep its storage alive, or the difference misses it");
+        return alive - released;
+    }
+
+    /// <summary>
+    ///     Runs a 40-parameter random-search study to the end and measures the heap while the study and its storage are
+    ///     still reachable. Both become unreachable when this method returns: it must not be inlined into
+    ///     <see cref="RetainedBytes" />, whose locals could otherwise keep them alive for its second measurement.
+    /// </summary>
+    /// <param name="compact">Whether the storage compacts finished trials.</param>
+    /// <param name="trials">Number of trials to run.</param>
+    /// <param name="storageReference">A weak reference to the storage, to check that the release really frees it.</param>
+    /// <returns>The heap size in bytes after a full collection, with the finished study alive.</returns>
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static long HeapWithFinishedStudy(bool compact, int trials, out WeakReference storageReference)
+    {
         string[] names = Enumerable.Range(0, 40).Select(i => "x" + i).ToArray();
-        long before = GC.GetTotalMemory(forceFullCollection: true);
         var storage = new InMemoryStorage(compactFinishedTrials: compact);
         var study = Optuna.CreateStudy(storage: storage, sampler: new RandomSampler(seed: 0));
         study.Optimize(t => names.Sum(n => t.SuggestFloat(n, -10, 10)), nTrials: trials);
-        long after = GC.GetTotalMemory(forceFullCollection: true);
+        long alive = GC.GetTotalMemory(forceFullCollection: true);
         GC.KeepAlive(storage);
         GC.KeepAlive(study);
-        return after - before;
+        storageReference = new WeakReference(storage);
+        return alive;
     }
 }

@@ -8,7 +8,9 @@ namespace OptunaSharp.Tests.Internal;
 ///     <see cref="MathUtil.PairwiseSum(double[], int, int)" /> runs NumPy's eight accumulators as two four-lane vectors when
 ///     the hardware has them (2026-12-07 perf pass). These tests compare it with NumPy's scalar statements written out here,
 ///     bit for bit, for every length up to well past the 128-element recursion threshold, several offsets, and values that
-///     make the order visible (mixed magnitudes, both zeros, infinities and NaN).
+///     make the order visible (mixed magnitudes, both zeros, infinities and NaN). A NaN sum is compared as NaN: which NaN
+///     an addition returns is the hardware's choice, not part of the order (see
+///     <see cref="SpecialValues_MatchTheScalarStatements_BitForBit" />).
 /// </summary>
 [TestClass]
 public class PairwiseSumVectorPathTests
@@ -28,7 +30,19 @@ public class PairwiseSumVectorPathTests
                     BitConverter.DoubleToInt64Bits(ScalarPairwise(values, offset, n)), $"offset {offset}, n {n}");
     }
 
-    /// <summary>Special values travel through each lane exactly as through its scalar accumulator.</summary>
+    /// <summary>
+    ///     Special values travel through each lane exactly as through its scalar accumulator: the same bits, both zeros'
+    ///     signs and overflow to an infinity included; a NaN sum is NaN on both sides.
+    /// </summary>
+    /// <remarks>
+    ///     A NaN sum's bits are not compared. IEEE 754 leaves the payload (sign included) of an operation on NaNs to the
+    ///     hardware, and the payload depends on operand order, which C# does not fix for a commutative addition: arm64 makes
+    ///     <c>∞ + -∞</c> the positive default NaN <c>0x7FF8000000000000</c> while <see cref="double.NaN" /> is
+    ///     <c>0xFFF8000000000000</c>, and its addition keeps the NaN of its first operand, so the sum's NaN followed the order
+    ///     in which the JIT emitted each addition (the macOS arm64 runner, .NET 8, 2026-12-16: the vector path returned
+    ///     <see cref="double.NaN" />'s bits, the statements here the default NaN). x64 gives every NaN here the bits
+    ///     <c>0xFFF8000000000000</c>, so it never shows. NumPy's own sum makes no payload promise either.
+    /// </remarks>
     [TestMethod]
     public void SpecialValues_MatchTheScalarStatements_BitForBit()
     {
@@ -40,8 +54,13 @@ public class PairwiseSumVectorPathTests
             var values = new double[n];
             for (int i = 0; i < n; i++)
                 values[i] = pool[rng.Next(pool.Length)];
-            BitConverter.DoubleToInt64Bits(MathUtil.PairwiseSum(values)).Should().Be(
-                BitConverter.DoubleToInt64Bits(ScalarPairwise(values, 0, n)), $"trial {trial}, n {n}");
+            double expected = ScalarPairwise(values, 0, n);
+            double actual = MathUtil.PairwiseSum(values);
+            if (double.IsNaN(expected))
+                double.IsNaN(actual).Should().BeTrue($"trial {trial}, n {n}: the statements' sum is NaN");
+            else
+                BitConverter.DoubleToInt64Bits(actual).Should().Be(
+                    BitConverter.DoubleToInt64Bits(expected), $"trial {trial}, n {n}");
         }
     }
 
