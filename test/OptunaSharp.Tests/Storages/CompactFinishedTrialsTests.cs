@@ -2,6 +2,7 @@ using System;
 using System.Collections;
 using System.Collections.Generic;
 using System.Linq;
+using System.Runtime;
 using System.Runtime.CompilerServices;
 using System.Text;
 using System.Text.RegularExpressions;
@@ -931,8 +932,9 @@ public class CompactFinishedTrialsTests
 
     /// <summary>
     ///     What the switch is for: a finished 40-parameter random-search study retains at most a quarter of the memory
-    ///     in the compact storage (measured on x64 on 2026-12-16 at 1,000 trials: about 0.66 KB against 4.3 KB a trial;
-    ///     1.1.0's plain record took 6.7 KB, before a new record was sized like the study's latest one).
+    ///     in the compact storage (measured on 2026-12-16 at 1,000 trials on Linux x64 and arm64, macOS arm64 and x64
+    ///     and Windows x64: 0.66 KB against 4.3 KB a trial; 1.1.0's plain record took 6.7 KB, before a new record was
+    ///     sized like the study's latest one).
     /// </summary>
     [TestMethod]
     [DoNotParallelize]
@@ -962,34 +964,56 @@ public class CompactFinishedTrialsTests
 
     /// <summary>
     ///     The heap a finished 40-parameter random-search study keeps alive: the heap while the study and its storage are
-    ///     reachable, minus the heap once neither is.
+    ///     reachable, minus the heap once neither is, each as <see cref="HeapAfterFullCompaction" /> measures it.
     /// </summary>
     /// <param name="compact">Whether the storage compacts finished trials.</param>
     /// <param name="trials">Number of trials to run.</param>
-    /// <returns>Bytes reachable only through the study and its storage, each side measured after a full collection.</returns>
+    /// <returns>Bytes reachable only through the study and its storage.</returns>
     /// <remarks>
     ///     <para>
     ///         The difference is taken across the release, not across the run. Whatever the process keeps for other
     ///         reasons while the study runs (statics a first call initializes, the test host's captured output, objects a
-    ///         background thread of an earlier test holds) is still alive after the release, so it cancels out.
+    ///         background thread of an earlier test holds) is still alive after the release, so it cancels out: on the
+    ///         macOS arm64 runner a difference across the run counted 2.8 MB more for the compact study.
     ///     </para>
     ///     <para>
-    ///         The numbers the test printed on 2026-12-16: x64 (Linux and Windows, both TFMs) 4.3 MB plain and 0.67 MB
-    ///         compact. On the macOS arm64 runner a difference across the run read 11.5 MB plain and 4.1 MB compact on
-    ///         .NET 8, and the bound failed; across the release it reads 11.5 MB plain on both TFMs and 1.3 MB compact on
-    ///         .NET 8, 0.67 MB (x64's figure) on .NET 10. About 2.8 MB of that compact figure was memory kept outside
-    ///         the study. The plain figure is the platform's own: <see cref="GC.GetTotalMemory(bool)" /> reports 2.6 times
-    ///         x64's bytes for the same plain records there by either method, for a reason not found yet.
+    ///         The result is the same on every platform: plain 4,343-4,345 KB and compact 664-665 KB on Linux x64 and
+    ///         arm64, macOS arm64 and x64 and Windows x64, net8.0 and net10.0 (2026-12-16, branch ci/macos-memory-diag run
+    ///         49786021703), and a census of every object reachable from the storage gives 4,340 and 661 KB everywhere.
     ///     </para>
     /// </remarks>
     /// <exception cref="AssertFailedException">The storage is still reachable after the study is released.</exception>
     private static long RetainedBytes(bool compact, int trials)
     {
         long alive = HeapWithFinishedStudy(compact, trials, out WeakReference storage);
-        long released = GC.GetTotalMemory(forceFullCollection: true);
+        long released = HeapAfterFullCompaction();
         // A storage something else still reaches is in both measurements, and the difference would leave it out.
         storage.IsAlive.Should().BeFalse("only the study may keep its storage alive, or the difference misses it");
         return alive - released;
+    }
+
+    /// <summary>
+    ///     The managed heap's size as the GC records it for a forced, blocking, compacting full collection: two such
+    ///     collections around the finalizers, then <see cref="GCMemoryInfo.HeapSizeBytes" /> of the last one.
+    /// </summary>
+    /// <returns>The heap size in bytes after the collections, live objects only (a compacted heap has no free gaps).</returns>
+    /// <remarks>
+    ///     Not <see cref="GC.GetTotalMemory(bool)" />: on macOS (arm64 and x64 alike, .NET 8 and 10) it reported about
+    ///     twice the live bytes, 8.7 MB for a plain study whose objects total 4.3 MB (11.5 MB in the CI test host), and a
+    ///     different figure from one repetition to the next, even right after the same compacting collections, while Linux
+    ///     and Windows read the objects' 4.3 MB. The GC's record of its compacting collection matches the object census
+    ///     to the KB on every platform. (The macOS runtime also leaves the survivors of a forced full collection in
+    ///     generation 0, where Linux promotes them to generation 2.) The large-object heap is compacted too, so its free
+    ///     space cannot count either.
+    /// </remarks>
+    private static long HeapAfterFullCompaction()
+    {
+        GCSettings.LargeObjectHeapCompactionMode = GCLargeObjectHeapCompactionMode.CompactOnce;
+        GC.Collect(2, GCCollectionMode.Forced, blocking: true, compacting: true);
+        // Finalizers can release more (and the second collection frees what they let go), as GetTotalMemory(true) does.
+        GC.WaitForPendingFinalizers();
+        GC.Collect(2, GCCollectionMode.Forced, blocking: true, compacting: true);
+        return GC.GetGCMemoryInfo(GCKind.FullBlocking).HeapSizeBytes;
     }
 
     /// <summary>
@@ -1000,7 +1024,7 @@ public class CompactFinishedTrialsTests
     /// <param name="compact">Whether the storage compacts finished trials.</param>
     /// <param name="trials">Number of trials to run.</param>
     /// <param name="storageReference">A weak reference to the storage, to check that the release really frees it.</param>
-    /// <returns>The heap size in bytes after a full collection, with the finished study alive.</returns>
+    /// <returns>The heap size in bytes (<see cref="HeapAfterFullCompaction" />), with the finished study alive.</returns>
     [MethodImpl(MethodImplOptions.NoInlining)]
     private static long HeapWithFinishedStudy(bool compact, int trials, out WeakReference storageReference)
     {
@@ -1008,7 +1032,7 @@ public class CompactFinishedTrialsTests
         var storage = new InMemoryStorage(compactFinishedTrials: compact);
         var study = Optuna.CreateStudy(storage: storage, sampler: new RandomSampler(seed: 0));
         study.Optimize(t => names.Sum(n => t.SuggestFloat(n, -10, 10)), nTrials: trials);
-        long alive = GC.GetTotalMemory(forceFullCollection: true);
+        long alive = HeapAfterFullCompaction();
         GC.KeepAlive(storage);
         GC.KeepAlive(study);
         storageReference = new WeakReference(storage);
