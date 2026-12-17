@@ -14,7 +14,7 @@ How to read a row:
   page; no change proposed).
 - Places in the paper are as the cited version prints them. Code places are `file:line` at the time of the audit.
 
-IDs run on across pages: the next free one is **PA-17**.
+IDs run on across pages: the next free one is **PA-21**.
 
 ## Natural Evolution Strategies — SNES and xNES
 
@@ -53,3 +53,19 @@ too. Page: [OpenAI-ES](../website-src/docs/methods/openai-es.md).
 | PA-14 | claim | §3.2: after duplicating a linear model's features (x′ = (x, x)) ES does "exactly the same thing ... as long as we divide the standard deviation of the noise by two, as well as the learning rate". | Not about OptunaSharp. By Algorithm 1's algebra the sum w = w₁ + w₂ moves as the original weights do only with σ′ = σ/√2 and α′ = α/2: the perturbation of w is σ′(a + b) with a, b independent standard normals, whose standard deviation is σ′√2. Halving σ explores at σ/√2. | paper p. 6 | noted (a slip in the paper; nothing to change) |
 | PA-15 | citation | The NES utilities are defined in §3.1 of Wierstra et al. (2014); Table 1 in §5.1 fixes them per population size. | `EsFitnessShaping.cs` cited "the CMA-derived choice under Algorithm 3" and "eq. after Algorithm 3". | NES paper pp. 10–11 (§3.1) | fixed with the OpenAI-ES page |
 | PA-16 | claim | — (an OptunaSharp claim, not the paper's). | `OpenAiEsSampler`'s summary calls OpenAI-ES "robust" and its slowly annealed σ "the natural regime for noisy, high-dimensional objectives"; the old page said "robust on noisy, high-dimensional objectives". On a noisy shifted sphere (d = 10, noise standard deviation 1, 10 seeds) the noise-free value of the trial a study reports is worse than SNES's and CMA-ES's from 1,000 trials on: 0.923 against 0.382 and 0.571 after 10,000. High dimensions were not tested. | `OpenAiEsSampler.cs` (class summary); `examples/methods/openai-es/OpenAiEsRuns.cs` | open (reword the summary; the page says what the runs show) |
+
+## A Fast and Elitist Multiobjective Genetic Algorithm — NSGA-II
+
+Paper: Deb, Pratap, Agarwal and Meyarivan, “A Fast and Elitist Multiobjective Genetic Algorithm: NSGA-II”, IEEE
+Transactions on Evolutionary Computation 6(2) (2002) 182–197 (paper-gateway conversion `fcb165df1a275f35`). Read
+whole on 2026-12-17: pages 1–16, with the algorithm boxes, Table I, Tables II–IV and the parameter text checked on
+the page images (pp. 5, 6, 8, 10), since the extraction drops most mathematical symbols. `NSGAIISampler` is Optuna's
+NSGA-II, so Optuna's sources (`refs/optuna/optuna/samplers/nsgaii/`) were read too. Page:
+[NSGA-II](../website-src/docs/methods/nsga-ii.md).
+
+| ID | Kind | The paper | OptunaSharp | Evidence | Status |
+|---|---|---|---|---|---|
+| PA-17 | behavior | §III-C: binary tournament selection on the crowded-comparison operator ≺n (rank, then crowding distance); a child that skips crossover is still a tournament winner. | As Optuna's `_select_parent`, the tournament compares dominance alone: the first candidate wins only if it dominates the second, and the second wins otherwise, including when neither dominates; Optuna's code carries `TODO(ohta): Consider crowding distance.` A child that skips crossover (probability 0.1) copies a uniformly random parent. | `refs/optuna/optuna/samplers/nsgaii/_crossover.py:141-155`, `_child_generation_strategy.py:98-101`, and their OptunaSharp ports | kept: Optuna's behavior, ported bit for bit; said on the page |
+| PA-18 | behavior | §IV-A: population 100, SBX with ηc = 20, polynomial mutation with ηm = 20, crossover probability 0.9, mutation probability 1/n. | The defaults are Optuna's: population 50, `UniformCrossover`, a mutated parameter redrawn by the independent sampler. Measured on ZDT1–6 (25,000 evaluations, ten runs): Υ 5 to 80 times larger than with the paper's settings and a worse Δ everywhere; ZDT6 is not reached (Υ = 1.57); population 100 with the default operators is no better. | `examples/methods/nsga-ii/NsgaiiRuns.cs` | kept: Optuna's defaults; the page shows the paper's settings and recommends them for continuous problems |
+| PA-19 | claim | Tables II–III, real-coded NSGA-II: Υ 0.0335–0.513 and Δ 0.39–0.739 on ZDT1–6; §IV-D: ηm = 10 gets ZDT4 to the global front (Υ 0.0295). | With the paper's settings `NSGAIISampler` reaches Υ 1.28e−3–0.0189 (10 to 200 times lower) and Δ 0.344–0.563. On ZDT4, ηm = 20 already reaches the global front (2.67e−3) and ηm = 10 ends farther from it (7.29e−3). The paper specifies its operators only through its reference [6], so the cause of the gap is unknown. | `examples/methods/nsga-ii/NsgaiiRuns.cs` | noted: the page gives both |
+| PA-20 | docs | — | The old page said `NSGAIISampler` "evolves it exactly as above" right after describing the paper's tournament on ≺n with SBX and polynomial mutation; called it "Optuna's default sampler for multi-objective studies" (Optuna 5 defaults to `TPESampler` for every study, `study.py:1209`); and described UNDX's basis as a managed QR (it is LAPACK's through OpenBLAS; the managed QR is only the fallback without the native library). | the old `nsga-ii.md`; `UNDXCrossover.cs` | fixed with the NSGA-II page |

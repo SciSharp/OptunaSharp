@@ -31,3 +31,6 @@ it does not run them.
 | [OpenAI-ES (2017)](https://scisharp.github.io/OptunaSharp/docs/methods/openai-es.html) | [`openai-es/OpenAiEsExample.cs`](openai-es/OpenAiEsExample.cs) | `dotnet run -c Release examples/methods/openai-es/OpenAiEsExample.cs` |
 | | [`openai-es/OpenAiEsRuns.cs`](openai-es/OpenAiEsRuns.cs) (1.5 million trials; `--from-csv` reprints the tables) | `dotnet run -c Release examples/methods/openai-es/OpenAiEsRuns.cs -- openai-es-runs.csv` (about 3 minutes) |
 | | [`openai-es/draw_openai_es.py`](openai-es/draw_openai_es.py) | `python -I examples/methods/openai-es/draw_openai_es.py openai-es-runs.csv` |
+| [NSGA-II (2002)](https://scisharp.github.io/OptunaSharp/docs/methods/nsga-ii.html) | [`nsga-ii/NsgaiiExample.cs`](nsga-ii/NsgaiiExample.cs) | `dotnet run -c Release examples/methods/nsga-ii/NsgaiiExample.cs` (seconds) |
+| | [`nsga-ii/NsgaiiRuns.cs`](nsga-ii/NsgaiiRuns.cs) (the paper's Tables II and III rerun: Υ and Δ on ZDT1–6) | `dotnet run -c Release examples/methods/nsga-ii/NsgaiiRuns.cs -- nsga-ii-runs.csv` (about a minute) |
+| | [`nsga-ii/draw_nsga_ii.py`](nsga-ii/draw_nsga_ii.py) | `python -I examples/methods/nsga-ii/draw_nsga_ii.py nsga-ii-runs.csv` |

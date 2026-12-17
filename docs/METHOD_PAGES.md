@@ -72,7 +72,9 @@ The parts below are required, in this order. Section names are fixed so readers 
    configuration of `evolution-strategies-starter`).
 10. **`## What our runs show`.** The measurement of section 1.4: what was run (problems, dimension, budget,
     seeds, samplers compared), the printed result, and for each claim whether the runs confirm it, confirm it in
-    part, or contradict it.
+    part, or contradict it. Results are medians with interquartile ranges, except when a run reproduces one of the
+    paper's tables: then it reports the paper's own statistics (NSGA-II's Tables II and III give the mean and the
+    variance of ten runs) and prints the paper's numbers beside ours, from constants in the kept code.
 11. **`## Differences from the paper`.** Every way the implementation departs from the paper: what the paper
     does (with its place), what OptunaSharp does, why, and the effect. Box clamping, integer snapping, a numerical
     floor, a missing restart or a skipped variant all count. "None" is allowed only when the audit found none.
@@ -191,7 +193,8 @@ The [Methods overview](website-src/docs/methods/index.md) has three parts:
 - [ ] The idea with display math and paper locations.
 - [ ] In OptunaSharp: class, loop, state, validation, example, its exact output.
 - [ ] Defaults: the paper and OptunaSharp.
-- [ ] What our runs show: ≥ 10 seeds, medians and IQR, budget and dimension, each claim judged.
+- [ ] What our runs show: ≥ 10 seeds, medians and IQR (or the paper's statistics beside its numbers when
+      reproducing its table), budget and dimension, each claim judged.
 - [ ] Differences from the paper.
 - [ ] Relationship to the lineage, See also, the credit quote last.
 - [ ] Every number and picture preceded by a `<!-- from: …; run: … -->` comment naming kept code.
