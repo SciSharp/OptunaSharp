@@ -121,3 +121,11 @@ of the window, so crop at the last content row, not the window's bottom.
   without a long rerun; the page then quotes the reprint, which a fresh run prints too.
 - Table labels with spaces ("MaF1, M = 3") break over two lines in the narrow first column: print them with no-break
   spaces (`(char)0xA0`, never a literal: it is invisible in the source).
+- While a long run of a file-based app is going, `dotnet run` of the same `.cs` fails (MSB3027: the running process
+  holds the DLLs of its runfile folder, `%TEMP%\dotnet\runfile\<name>-<hash>`). Editing the source is safe for the
+  running process, which was compiled at launch; test the edit on a scratch copy instead (an absolute `#:project`
+  path, and `SignAssembly` plus `AssemblyOriginatorKeyFile` for the friend assembly, since a copy outside the
+  repository does not inherit `Directory.Build.props`), then reprint the finished run's tables with `--from-csv`.
+- A paper's worked example can be reproduced digit for digit through the library's own kernels (friend assembly):
+  AGE-MOEA-2's §2.2 and §3.1.1 numbers come out to 15 digits, and doing so found that the two sections used two
+  different points A, one misprinted in Figure 1 (`examples/methods/age-moea-2/AgeMoea2Geometry.cs`).

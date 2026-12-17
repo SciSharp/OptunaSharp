@@ -18,8 +18,12 @@ namespace OptunaSharp.Samplers;
 ///     environmental selection (<see cref="AgeMoea2ElitePopulationSelectionStrategy" /> over
 ///     <see cref="AgeMoea.AgeMoea2Survival" />). Children are generated with SBX + polynomial mutation
 ///     over Optuna's transformed search space, so the sampler works across Optuna's full parameter
-///     space (float / int / categorical). For <i>conditional</i> (branch-defined) parameters use
-///     <see cref="NSGAIIICptSampler" /> (NSGA-III-CPT); this sampler has no such extension.
+///     space (float / int / categorical); their parents come from Optuna's binary tournament on
+///     domination alone, not from the paper's tournament on front rank and survival score, so the
+///     score decides who survives but not who mates. For <i>conditional</i> (branch-defined) parameters
+///     use <see cref="AgeMoea2CptSampler" /> (AGE-MOEA-2-CPT, this survival with NSGA-III-CPT's
+///     conditional child generation) or <see cref="NSGAIIICptSampler" />; this sampler has no such
+///     extension.
 ///
 ///     AGE-MOEA-2 (Panichella, GECCO 2022, doi:10.1145/3512290.3528732) is absent from Optuna core, so
 ///     — like LM-CMA and JANUS — this is a beyond-core sampler. <b>Scope of the parity guarantee:</b>
