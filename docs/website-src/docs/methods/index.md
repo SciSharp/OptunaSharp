@@ -17,6 +17,7 @@ rewritten to it.
 <li><a href="#card-xnes">xNES (2014)</a></li>
 <li><a href="#card-openai-es">OpenAI-ES (2017)</a></li>
 <li><a href="#card-nsga-ii">NSGA-II (2002)</a></li>
+<li><a href="#card-sms-emoa">SMS-EMOA (2007)</a></li>
 </ul>
 
 <div class="os-papers">
@@ -24,6 +25,7 @@ rewritten to it.
 <a class="os-card" id="card-xnes" href="xnes.md"><img class="os-card-pic" src="~/images/methods/cards/xnes.png" alt=""><span class="os-card-body"><span class="os-card-title">xNES (2014)</span><span class="os-card-sub">A full covariance adapted through a matrix exponential, invariant to rotations</span></span></a>
 <a class="os-card" id="card-openai-es" href="openai-es.md"><img class="os-card-pic" src="~/images/methods/cards/openai-es.png" alt=""><span class="os-card-body"><span class="os-card-title">OpenAI-ES (2017)</span><span class="os-card-sub">One mean and one noise scale, moved by a gradient from mirrored perturbations</span></span></a>
 <a class="os-card" id="card-nsga-ii" href="nsga-ii.md"><img class="os-card-pic" src="~/images/methods/cards/nsga-ii.png" alt=""><span class="os-card-body"><span class="os-card-title">NSGA-II (2002)</span><span class="os-card-sub">Nondominated sorting, a crowding distance and an elitist loop</span></span></a>
+<a class="os-card" id="card-sms-emoa" href="sms-emoa.md"><img class="os-card-pic" src="~/images/methods/cards/sms-emoa.png" alt=""><span class="os-card-body"><span class="os-card-title">SMS-EMOA (2007)</span><span class="os-card-sub">One offspring at a time, the least hypervolume contributor discarded</span></span></a>
 </div>
 
 ## Why "Methods" and not "Algorithms"

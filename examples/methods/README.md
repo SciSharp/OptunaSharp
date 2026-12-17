@@ -34,3 +34,7 @@ it does not run them.
 | [NSGA-II (2002)](https://scisharp.github.io/OptunaSharp/docs/methods/nsga-ii.html) | [`nsga-ii/NsgaiiExample.cs`](nsga-ii/NsgaiiExample.cs) | `dotnet run -c Release examples/methods/nsga-ii/NsgaiiExample.cs` (seconds) |
 | | [`nsga-ii/NsgaiiRuns.cs`](nsga-ii/NsgaiiRuns.cs) (the paper's Tables II and III rerun: Υ and Δ on ZDT1–6) | `dotnet run -c Release examples/methods/nsga-ii/NsgaiiRuns.cs -- nsga-ii-runs.csv` (about a minute) |
 | | [`nsga-ii/draw_nsga_ii.py`](nsga-ii/draw_nsga_ii.py) | `python -I examples/methods/nsga-ii/draw_nsga_ii.py nsga-ii-runs.csv` |
+| [SMS-EMOA (2007)](https://scisharp.github.io/OptunaSharp/docs/methods/sms-emoa.html) | [`sms-emoa/SmsEmoaExample.cs`](sms-emoa/SmsEmoaExample.cs) | `dotnet run -c Release examples/methods/sms-emoa/SmsEmoaExample.cs` (about 15 s) |
+| | [`sms-emoa/SmsEmoaRuns.cs`](sms-emoa/SmsEmoaRuns.cs) (the paper's Table 1 and §3.1 rerun; friend assembly; `--from-csv` reprints the tables) | `dotnet run -c Release examples/methods/sms-emoa/SmsEmoaRuns.cs -- sms-emoa-runs.csv` (about 7 minutes) |
+| | [`sms-emoa/draw_sms_emoa.py`](sms-emoa/draw_sms_emoa.py) | `python -I examples/methods/sms-emoa/draw_sms_emoa.py sms-emoa-runs.csv` |
+| | [`sms-emoa/SmsEmoaFailedTrial.cs`](sms-emoa/SmsEmoaFailedTrial.cs) (paper audit PA-23: one failed trial stops the population's replay) | `dotnet run -c Release examples/methods/sms-emoa/SmsEmoaFailedTrial.cs` (seconds) |
