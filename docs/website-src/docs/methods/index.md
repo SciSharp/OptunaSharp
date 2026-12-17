@@ -19,6 +19,7 @@ rewritten to it.
 <li><a href="#card-nsga-ii">NSGA-II (2002)</a></li>
 <li><a href="#card-sms-emoa">SMS-EMOA (2007)</a></li>
 <li><a href="#card-nsga-iii">NSGA-III (2014)</a></li>
+<li><a href="#card-age-moea">AGE-MOEA (2019)</a></li>
 </ul>
 
 <div class="os-papers">
@@ -28,6 +29,7 @@ rewritten to it.
 <a class="os-card" id="card-nsga-ii" href="nsga-ii.md"><img class="os-card-pic" src="~/images/methods/cards/nsga-ii.png" alt=""><span class="os-card-body"><span class="os-card-title">NSGA-II (2002)</span><span class="os-card-sub">Nondominated sorting, a crowding distance and an elitist loop</span></span></a>
 <a class="os-card" id="card-sms-emoa" href="sms-emoa.md"><img class="os-card-pic" src="~/images/methods/cards/sms-emoa.png" alt=""><span class="os-card-body"><span class="os-card-title">SMS-EMOA (2007)</span><span class="os-card-sub">One offspring at a time, the least hypervolume contributor discarded</span></span></a>
 <a class="os-card" id="card-nsga-iii" href="nsga-iii.md"><img class="os-card-pic" src="~/images/methods/cards/nsga-iii.png" alt=""><span class="os-card-body"><span class="os-card-title">NSGA-III (2014)</span><span class="os-card-sub">Niching around structured reference points, for many objectives</span></span></a>
+<a class="os-card" id="card-age-moea" href="age-moea.md"><img class="os-card-pic" src="~/images/methods/cards/age-moea.png" alt=""><span class="os-card-body"><span class="os-card-title">AGE-MOEA (2019)</span><span class="os-card-sub">A survival score measured in the norm that fits the front's estimated curvature</span></span></a>
 </div>
 
 ## Why "Methods" and not "Algorithms"

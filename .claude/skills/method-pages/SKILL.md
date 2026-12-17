@@ -104,3 +104,20 @@ of the window, so crop at the last content row, not the window's bottom.
 - When reference samplers converge to 1e-30 and the method under study does not, a shared log axis squeezes the
   method's variants into one line: fit each panel's axis to the method's curves and let the references leave it
   (`examples/methods/openai-es/draw_openai_es.py`, `zoom`).
+- A bit-exact port of a reference library inherits that library's own departures from the paper. AGE-MOEA's port is
+  pymoo's, and pymoo's is a translation of the author's PlatEMO code with two bugs (a `range(1, n)` one front short,
+  a `meshgrid` that reads the matrix transposed). When the paper's runs used a platform (PlatEMO, the authors'
+  repository), read the platform's code for the method and for its operators, and reproduce the paper's table with
+  both: the paper's numbers may come from the platform's operator (PlatEMO's original SBX, clipped) rather than the
+  bounded SBX the port uses (`examples/methods/age-moea/AgeMoeaRuns.cs`, paper audit PA-32, PA-33, PA-40).
+- To test a correction without touching `src/`, copy the internal loop and the function into the kept program
+  (friend assembly) with a switch, and make the program check the copy against the library bit for bit with the
+  switch off before it measures anything (`AgeMoeaRuns.cs`, its first printed line).
+- Many runs in `Parallel.ForEach` can still use only a few cores: LINQ and per-iteration arrays in hot loops keep
+  the workstation garbage collector stopping every thread (AGE-MOEA's runs used 3 of 32 cores). Use plain loops
+  there and `#:property ServerGarbageCollection=true`, and check the speed-up changed no number (a `--from-csv`
+  reprint of an earlier run, or a short run diffed against a reference).
+- A `--from-csv` mode that reprints the tables from the run's per-run CSV lets the tables be reformatted or extended
+  without a long rerun; the page then quotes the reprint, which a fresh run prints too.
+- Table labels with spaces ("MaF1, M = 3") break over two lines in the narrow first column: print them with no-break
+  spaces (`(char)0xA0`, never a literal: it is invisible in the source).
