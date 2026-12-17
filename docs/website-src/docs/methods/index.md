@@ -22,6 +22,7 @@ rewritten to it.
 <li><a href="#card-age-moea">AGE-MOEA (2019)</a></li>
 <li><a href="#card-age-moea-2">AGE-MOEA-2 (2022)</a></li>
 <li><a href="#card-turbo">TuRBO (2019)</a></li>
+<li><a href="#card-rembo">REMBO (2016)</a></li>
 </ul>
 
 <div class="os-papers">
@@ -34,6 +35,7 @@ rewritten to it.
 <a class="os-card" id="card-age-moea" href="age-moea.md"><img class="os-card-pic" src="~/images/methods/cards/age-moea.png" alt=""><span class="os-card-body"><span class="os-card-title">AGE-MOEA (2019)</span><span class="os-card-sub">A survival score measured in the norm that fits the front's estimated curvature</span></span></a>
 <a class="os-card" id="card-age-moea-2" href="age-moea-2.md"><img class="os-card-pic" src="~/images/methods/cards/age-moea-2.png" alt=""><span class="os-card-body"><span class="os-card-title">AGE-MOEA-2 (2022)</span><span class="os-card-sub">The front's curvature solved by Newton-Raphson, distances measured along the fitted surface</span></span></a>
 <a class="os-card" id="card-turbo" href="turbo.md"><img class="os-card-pic" src="~/images/methods/cards/turbo.png" alt=""><span class="os-card-body"><span class="os-card-title">TuRBO (2019)</span><span class="os-card-sub">A local Gaussian process in a trust region that grows, shrinks and restarts, sampled by Thompson sampling</span></span></a>
+<a class="os-card" id="card-rembo" href="rembo.md"><img class="os-card-pic" src="~/images/methods/cards/rembo.png" alt=""><span class="os-card-body"><span class="os-card-title">REMBO (2016)</span><span class="os-card-sub">Bayesian optimization over a few random latent coordinates, mapped onto all the parameters by a Gaussian matrix</span></span></a>
 </div>
 
 ## Why "Methods" and not "Algorithms"
@@ -123,7 +125,7 @@ isotropic to full-covariance.
 |---|---|---|
 | 🚧 | [SAASBO — Sparse Axis-Aligned Subspace Bayesian Optimization (2021)](saasbo.md) | [Eriksson & Jankowiak, UAI 2021 (arXiv:2103.00349)](https://arxiv.org/abs/2103.00349) |
 | ✅ | [TuRBO (2019)](turbo.md) | [Eriksson et al., NeurIPS 2019 (arXiv:1910.01739)](https://arxiv.org/abs/1910.01739) |
-| ✅ | [REMBO — Random-Embedding Bayesian Optimization (2016)](rembo.md) | [Wang et al., JAIR 55, 2016 (doi:10.1613/jair.4806)](https://doi.org/10.1613/jair.4806) |
+| ✅ | [REMBO (2016)](rembo.md) | [Wang et al., JAIR 55, 2016 (doi:10.1613/jair.4806)](https://doi.org/10.1613/jair.4806) |
 | 🚧 | [GP-BO — Gaussian-Process Bayesian Optimization (2012)](gp.md) | [Snoek et al., NeurIPS 2012 (arXiv:1206.2944)](https://arxiv.org/abs/1206.2944) |
 | 🚧 | [TPE — Tree-structured Parzen Estimator (2011)](tpe.md) | [Bergstra et al., NeurIPS 2011](https://papers.nips.cc/paper_files/paper/2011/hash/86e8f7ab32cfd12577bc2619bc635690-Abstract.html) |
 

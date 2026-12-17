@@ -135,3 +135,20 @@ of the window, so crop at the last content row, not the window's bottom.
 - A paper's worked example can be reproduced digit for digit through the library's own kernels (friend assembly):
   AGE-MOEA-2's §2.2 and §3.1.1 numbers come out to 15 digits, and doing so found that the two sections used two
   different points A, one misprinted in Figure 1 (`examples/methods/age-moea-2/AgeMoea2Geometry.cs`).
+- Read the authors' experiment driver (the demo or script that made the paper's table), not only their library: it
+  can set the problem up differently from the paper's text in a way that decides the result. REMBO's Branin demo
+  evaluates Branin at the unclipped `A y`, where a study must clip into the box, and only that reproduces Table 1
+  with `d = 4` (paper audit PA-54). To find such a cause, drive the library's own optimizer directly on both setups
+  (friend assembly), after checking that the direct driver reproduces the study's runs value for value
+  (`examples/methods/rembo/RemboProjection.cs`, `--check`), and add a third setup that changes one thing at a time.
+- An unclipped objective can have more optima than the clipped one (Branin's minimum recurs outside its box): when a
+  comparison changes the domain, check what else it changes before naming the cause.
+- Paste a program's printed tables into the page with a script (`--from-csv` to a file, then replace each block by
+  its heading), never by retyping: the no-break spaces and hyphens that keep table cells on one line are invisible in
+  the tool output and are lost when copied by hand.
+- Many allocation-heavy runs in one process can stall or swamp the machine: REMBO's Gaussian process allocates tens of
+  GB per run, and 20 workers under the server collector grew to 28 GB while the PC ran out of memory. Watch a long
+  run's working set and the free memory in its first minutes (`Get-Process`, `Win32_OperatingSystem`); run such work
+  as several single-worker processes (`RemboProjection.cs --shard`). A process started with `Start-Process` inherits
+  the shell's output pipe, so a Bash call that started it does not return: redirect the launcher's own output to a
+  file.

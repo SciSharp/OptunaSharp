@@ -31,17 +31,23 @@ public enum RandomEmbeddingKernel
     ///     The low-dimensional kernel: the inner sampler models the objective as a function of the latent
     ///     point <c>y</c> directly (a GP in <c>d</c> dimensions). Cheap and the paper's choice for very high
     ///     extrinsic dimension, but it can waste effort on the large part of the box <c>Y</c> that projects
-    ///     onto the boundary of the real box (two far-apart <c>y</c>'s can map to nearly the same point).
+    ///     onto the boundary of the real box (two far-apart <c>y</c>'s can map to nearly the same point). With
+    ///     <c>d</c> above the objective's effective dimension that waste decides the run: on Branin hidden among
+    ///     25 parameters, one embedding with <c>d = 4</c> or <c>6</c> spends over half of 500 evaluations where
+    ///     both of Branin's coordinates are clipped, on a corner of its box, and stalls (paper audit PA-54); keep
+    ///     <c>d</c> at the guessed effective dimension and raise the number of embeddings instead.
     /// </summary>
     LowDimensional = 0,
 
     /// <summary>
     ///     The high-dimensional kernel: the GP measures similarity in the projected real parameter space
-    ///     <c>p_X(A·y)</c>, so <c>y</c>'s that map to the same clipped point are treated as identical —
-    ///     removing the boundary over-exploration and making a single embedding far more reliable. It fits a
-    ///     GP in the real (embedded) parameter space and optimizes expected improvement over the reachable
-    ///     subspace, so it is best suited to moderate extrinsic dimension, and it also embeds categorical
-    ///     parameters (the §3.2 categorical/Hamming kernel).
+    ///     <c>p_X(A·y)</c>, so <c>y</c>'s that map to the same clipped point are treated as identical. The paper
+    ///     presents it as free of the low-dimensional kernel's waste, but the latent points that clip to one
+    ///     point of the important coordinates still differ in the unimportant ones, and its single length scale
+    ///     weighs those equally: on the same Branin problem it did no better than the low-dimensional kernel
+    ///     with <c>d = 4</c> or <c>6</c> (paper audit PA-56). It fits a GP in the real (embedded) parameter space
+    ///     and optimizes expected improvement over the reachable subspace, so it suits moderate extrinsic
+    ///     dimension, and it also embeds categorical parameters (the §3.2 categorical/Hamming kernel).
     /// </summary>
     HighDimensional = 1
 }
@@ -179,8 +185,8 @@ public sealed class RandomEmbeddingSampler : BaseSampler
     /// <param name="kernel">Which REMBO kernel (§3.2) the paper-faithful optimizer uses. The default
     ///     <see cref="RandomEmbeddingKernel.LowDimensional" /> models the objective over the latent <c>y</c>;
     ///     <see cref="RandomEmbeddingKernel.HighDimensional" /> fits the GP in the projected real parameter
-    ///     space (more reliable for a single embedding, and it also embeds categorical parameters). Applies
-    ///     only to the default optimizer, not to an overridden <paramref name="innerSampler" />.</param>
+    ///     space and also embeds categorical parameters (it is not more reliable with an oversized <c>d</c>: see
+    ///     the enum). Applies only to the default optimizer, not to an overridden <paramref name="innerSampler" />.</param>
     /// <param name="independentSampler">Sampler for parameters REMBO does not embed — single-valued, and
     ///     (under the low-dimensional kernel) categorical; <c>null</c> uses <see cref="RandomSampler" />.</param>
     /// <param name="warnIndependentSampling">Emit a warning when a parameter is sampled independently rather

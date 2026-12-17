@@ -97,8 +97,10 @@ internal sealed class RandomEmbeddingProjection
 
     /// <summary>
     ///     The latent search space the inner optimizer explores: <c>d</c> continuous coordinates, each on
-    ///     <c>[−√d, √d]</c> — the box <c>Y</c> the paper derives (Theorem 3, with the practical choice
-    ///     <c>ε = log(d)/√d</c>).
+    ///     <c>[−√d, √d]</c> — the box <c>Y</c> the paper sets on p. 9 from the simulation that follows Theorem 3
+    ///     (with <c>ε = log(d)/√d</c>), not from Theorem 3 itself, which the paper says "is not useful for this
+    ///     choice". The simulation's half-width <c>(1/ε)·max{log d, 1}</c> equals √d only from <c>d = 3</c> on; at
+    ///     <c>d = 2</c> it would be 2.04, and the paper, like this class, still uses √2.
     /// </summary>
     /// <returns>An ordered map of the <c>d</c> latent coordinate distributions in coordinate order.</returns>
     internal OrderedDict<string, BaseDistribution> LatentSearchSpace()
