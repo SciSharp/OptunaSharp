@@ -98,3 +98,9 @@ of the window, so crop at the last content row, not the window's bottom.
   stderr with one run per hardware thread on a 32-thread PC; cap `MaxDegreeOfParallelism` at 16 (paper audit PA-9).
 - Re-check the page's own citations against the paper's table of contents before committing: the NES paper's
   natural coordinates are §3.3.1 and its invariance claim is in §6, which a first draft got wrong.
+- The implementation may follow a later recipe rather than the paper (OpenAI-ES is estool's `OpenES`, with Adam
+  and an annealed σ, not the paper's Algorithm 1). Fetch and read that code too before writing "Differences", and
+  check every attribution: an old page credited Adam and the σ annealing to the paper's §2.1.
+- When reference samplers converge to 1e-30 and the method under study does not, a shared log axis squeezes the
+  method's variants into one line: fit each panel's axis to the method's curves and let the references leave it
+  (`examples/methods/openai-es/draw_openai_es.py`, `zoom`).

@@ -5,8 +5,8 @@
 //     "Evolution Strategies as a Scalable Alternative to Reinforcement Learning." arXiv:1703.03864 (2017).
 //     §2.1 "fitness shaping" — a rank transformation applied to the returns before the update.
 //   Daan Wierstra, Tom Schaul, Tobias Glasmachers, Yi Sun, Jan Peters, Jürgen Schmidhuber.
-//     "Natural Evolution Strategies." JMLR 15 (2014) 949–980. §3.1 fitness shaping + the utility
-//     function (eq. after Algorithm 3); Table 1 pins it as a function of the population size.
+//     "Natural Evolution Strategies." JMLR 15 (2014) 949–980. §3.1 fitness shaping and its utility
+//     function; Table 1 (§5.1) pins it as a function of the population size.
 //
 // Both families make the update invariant to order-preserving transformations of the objective by
 // replacing raw fitness with a rank-based surrogate. They use DIFFERENT surrogates: OpenAI-ES uses
@@ -82,7 +82,7 @@ internal static class EsFitnessShaping
     }
 
     /// <summary>
-    ///     NES utility weights (Wierstra 2014, the CMA-derived choice under Algorithm 3, pinned in Table 1):
+    ///     NES utility weights (Wierstra 2014, §3.1, the CMA-derived choice; Table 1 in §5.1 pins it):
     ///     <c>u_k = max(0, ln(λ/2 + 1) − ln k) / Σ_j max(0, ln(λ/2 + 1) − ln j) − 1/λ</c> for rank
     ///     <c>k = 1…λ</c> (rank 1 = best). The raw weights are normalized to sum to one, then shifted by
     ///     <c>−1/λ</c> so the utilities sum to <b>zero</b> — the fitness baseline that keeps the natural

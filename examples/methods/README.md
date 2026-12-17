@@ -28,3 +28,6 @@ it does not run them.
 | | [`xnes/draw_xnes.py`](xnes/draw_xnes.py) | `python -I examples/methods/xnes/draw_xnes.py xnes-box.csv` |
 | | [`xnes/XnesStallDiagnostic.cs`](xnes/XnesStallDiagnostic.cs) (paper audit PA-6: σ and the covariance in the box) | `dotnet run -c Release examples/methods/xnes/XnesStallDiagnostic.cs` |
 | | [`xnes/XnesConvergedWarnings.cs`](xnes/XnesConvergedWarnings.cs) (paper audit PA-7: the warning flood after convergence) | `dotnet run -c Release examples/methods/xnes/XnesConvergedWarnings.cs` |
+| [OpenAI-ES (2017)](https://scisharp.github.io/OptunaSharp/docs/methods/openai-es.html) | [`openai-es/OpenAiEsExample.cs`](openai-es/OpenAiEsExample.cs) | `dotnet run -c Release examples/methods/openai-es/OpenAiEsExample.cs` |
+| | [`openai-es/OpenAiEsRuns.cs`](openai-es/OpenAiEsRuns.cs) (1.5 million trials; `--from-csv` reprints the tables) | `dotnet run -c Release examples/methods/openai-es/OpenAiEsRuns.cs -- openai-es-runs.csv` (about 3 minutes) |
+| | [`openai-es/draw_openai_es.py`](openai-es/draw_openai_es.py) | `python -I examples/methods/openai-es/draw_openai_es.py openai-es-runs.csv` |

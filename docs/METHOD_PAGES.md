@@ -67,7 +67,9 @@ The parts below are required, in this order. Section names are fixed so readers 
    runnable example and, right after it, a `text` block with exactly what the example prints (section 3).
 9. **`## Defaults: the paper and OptunaSharp`.** A table with one row per parameter: the paper's value and where
    it is stated, OptunaSharp's default and its constructor argument, and a note where they differ or where the
-   paper gives none.
+   paper gives none. When the paper gives no values but its authors released code, the Note column may quote that
+   code's configuration, linked and named as the code's, not the paper's (OpenAI-ES quotes the Humanoid
+   configuration of `evolution-strategies-starter`).
 10. **`## What our runs show`.** The measurement of section 1.4: what was run (problems, dimension, budget,
     seeds, samplers compared), the printed result, and for each claim whether the runs confirm it, confirm it in
     part, or contradict it.
