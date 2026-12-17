@@ -1,0 +1,93 @@
+---
+name: method-pages
+description: Write, rewrite or expand an OptunaSharp paper page — a DocFX page under docs/website-src/docs/methods/ (a published method) or our-methods/ (an OptunaSharp original) — to the paper-page standard in docs/METHOD_PAGES.md. Covers the required order of work (fetch and read the WHOLE paper first, audit the code against it, record every mismatch and other problem in docs/qa/PAPER_AUDIT.md and show the owner), the page structure (NumSharp Articles form plus a source line, MathJax formulas, an example followed by its real output, Defaults paper-vs-code, What our runs show, Differences from the paper, a bottom credit quote), the kept code in examples/methods/<slug>/ linked from the page by <!-- from: … --> comments, the pictures and card stills, the Methods index cards and contents list, and the DocFX build and visual check. Use whenever a Methods or Our Methods page is written, rewritten, expanded or audited, or a method's paper is compared with its implementation.
+keywords: method page, paper page, methods docs, write method page, rewrite method page, docfx methods, our methods page, paper audit, retold paper, what our runs show
+keywords-sparse: how do I write a method page, document a sampler's paper, compare implementation with the paper, methods index card, paper defaults table
+---
+
+# method-pages — writing OptunaSharp paper pages
+
+The rules are in **[`docs/METHOD_PAGES.md`](../../../docs/METHOD_PAGES.md)** (the standard). Read it first; this
+skill is the procedure and the commands. The owner set the form on 2026-12-17: NumSharp's Articles form plus a
+source line, MathJax formulas, cards plus lineage tables on the index, every number linked to kept code, a
+defaults table (paper vs code), and **the whole paper read before any writing**.
+
+## 1. Get and read the paper (no shortcuts)
+
+```bash
+python -I docs/papers/paper-gateway/gateway.py fetch "<pdf-url-or-doi>" --convert \
+  --library docs/papers/paper-gateway/library --title "<title>" --author "<first author>" --year <yyyy> --json
+```
+
+Take `conversion.markdown_path` and read it end to end with `Read` (chunks of ~650 lines; the file can pass the
+25K-token limit). Open `pages/page-NNNN.png` for every algorithm box, equation, table and figure you will cite:
+the linear text does not establish formula semantics. Note the section, algorithm, equation and table numbers as
+the **cited version** prints them (journal and arXiv numbering differ; cite the version the page links).
+
+## 2. Audit the code against the paper
+
+- Find the implementation and its documentation: `grep -rn "<ClassName>\|<paper keyword>" src/`.
+- Compare, line by line: sampling, ranking/utilities, every update rule, defaults (population, learning rates,
+  initial scale), initialization, restarts/stopping, constraint and box handling, what the optimizer is told
+  (asked vs evaluated point), numerical guards.
+- Record each finding as a row in **[`docs/qa/PAPER_AUDIT.md`](../../../docs/qa/PAPER_AUDIT.md)**: the next free
+  `PA-n` id, the page, the kind (citation, behavior, claim, bug, docs), what the paper says (with its place),
+  what the code does (file:line), the evidence, and the status. Wrong citations in comments and pages are fixed
+  in the same commit as the page ("fixed"); behavior mismatches stay "open — owner decision".
+- Anything else noticed on the way (a bug, a misleading message, a broken link) is a row too.
+
+## 3. Measure the claims
+
+Copy the pattern of [`examples/methods/snes/SnesRuns.cs`](../../../examples/methods/snes/SnesRuns.cs):
+independent studies in `Parallel.ForEach` (each study sequential, so seeded runs replay), a best-so-far CSV,
+and a printed summary with medians and IQR at the budgets the page quotes. At least 10 seeds. Run it with
+`dotnet run -c Release <file>.cs` (`-c` on the command line: `#:property Configuration` is ignored). If K: is
+nearly full, add `--artifacts-path <scratchpad>/artifacts`. Say what the runs show, even when they contradict the
+paper or the current page.
+
+## 4. Pictures
+
+Copy [`examples/methods/snes/draw_snes.py`](../../../examples/methods/snes/draw_snes.py): it reads the CSV and
+writes the opening chart (1400 px wide, landscape, shows ≤ 560 px tall) and the 800 × 450 card still. Output to
+`docs/website-src/images/methods/<slug>/` and `docs/website-src/images/methods/cards/<slug>.png`. Look at every
+PNG with `Read` before using it.
+
+## 5. Write the page
+
+Start from the skeleton in section 9 of the standard. The example file is `examples/methods/<slug>/<Name>Example.cs`;
+the page shows it from the first `using` line, and the `text` block under it is pasted from a real run. Put a
+`<!-- from: <path>; run: <command> -->` comment directly above every output block, measured table or paragraph,
+and figure. Display math is `$$…$$`; inline math `$…$`.
+
+## 6. Build and look
+
+```bash
+docfx docs/website-src/docfx.json                                 # metadata + build, pinned DocFX 2.78.4
+python -I -m http.server 8765 --directory docs/website            # in the background
+"/c/Program Files/Google/Chrome/Application/chrome.exe" --headless=new --hide-scrollbars \
+  --window-size=1280,3600 --virtual-time-budget=12000 --screenshot=<scratchpad>/page.png \
+  http://127.0.0.1:8765/docs/methods/<slug>.html
+```
+
+A content-only build (copy `docs/website-src` to the scratchpad, drop the `metadata` section of `docfx.json`) is
+faster and enough to check a page; the API links then warn. Look at the screenshot: MathJax typeset (no raw `$$`),
+pictures under the cap, the output block, the source line, the credit quote. The DocFX footer sits at the bottom
+of the window, so crop at the last content row, not the window's bottom.
+
+## 7. Wire it up and finish
+
+- Index: a contents link (`<a href="#card-<slug>">`), a card (`id="card-<slug>"`) in the `os-papers` grid, and ✅ in
+  the lineage table. Menu: `docs/website-src/docs/toc.yml`.
+- `examples/methods/README.md`: the page's files and run lines.
+- Commit with explicit paths (parallel sessions share the index): page, images, examples, audit, README, code
+  doc fixes. Then a dated Changelog line in the catalog (`optunasharp/optunasharp.md`).
+- Show the owner the page's new audit rows.
+
+## Traps met so far
+
+- `string.Create(CultureInfo.InvariantCulture, $"…" + x)` fails with CS1620: `string.Create` takes one literal
+  interpolated string, not a concatenation.
+- An ES sampler's optimizer state is in the trials' system attrs (`<prefix>:optimizer:<chunk>`, a tag line then
+  JSON): read it to diagnose a stall instead of guessing.
+- Headless Chrome follows the OS theme; on this PC the screenshots come out dark. That is what most readers see.
+- Optuna-style per-trial INFO logging floods an example's output: set `OptunaLogging.SetVerbosity(LogLevel.Warning)`.
