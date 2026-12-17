@@ -37,18 +37,17 @@ Console.WriteLine(study.BestParams["x"]);
 
 <p>and run it with <code>dotnet run hello.cs</code>. OptunaSharp logs every trial, then the program prints the best <code>x</code> it found:</p>
 
+<div class="os-articles-out">
+
 ```text
-[I 2026-12-16 14:44:42,408] A new study created in memory with name:
-    no-name-932c98ea-189a-4693-9cf7-5c0d278e6bd8
-[I 2026-12-16 14:44:42,489] Trial 0 finished with value:
-    70.30456281905381 and parameters: {'x': -6.38478162023638}. Best
-    is trial 0 with value: 70.30456281905381.
+[I 2026-12-16 14:44:42,408] A new study created in memory with name: no-name-932c98ea-189a-4693-9cf7-5c0d278e6bd8
+[I 2026-12-16 14:44:42,489] Trial 0 finished with value: 70.30456281905381 and parameters: {'x': -6.38478162023638}. Best is trial 0 with value: 70.30456281905381.
 ...
-[I 2026-12-16 14:44:42,602] Trial 99 finished with value:
-    1.3815914823546713 and parameters: {'x': 3.175411197136845}.
-    Best is trial 91 with value: 4.0715969444246795e-05.
+[I 2026-12-16 14:44:42,602] Trial 99 finished with value: 1.3815914823546713 and parameters: {'x': 3.175411197136845}. Best is trial 91 with value: 4.0715969444246795e-05.
 1.993619093368161
 ```
+
+</div>
 
 <p>The first line pulls OptunaSharp from <a href="https://www.nuget.org/packages/OptunaSharp">NuGet</a>. Keep the second: single-file apps default to Native AOT settings, which cannot run code generated at run time, and <a href="https://github.com/SciSharp/NumSharp">NumSharp</a>, the numerical library under OptunaSharp, generates its fast kernels at run time.</p>
 
@@ -112,13 +111,16 @@ study.Optimize(Objective, nTrials: 100);
 ```csharp
 var bestParams = study.BestParams;
 var foundX = (double)bestParams["x"]!;
-Console.WriteLine(
-    $"Found x: {foundX}, (x - 2)^2: {Math.Pow(foundX - 2, 2)}");
+Console.WriteLine($"Found x: {foundX}, (x - 2)^2: {Math.Pow(foundX - 2, 2)}");
 ```
+
+<div class="os-articles-out">
 
 ```text
 Found x: 1.9694230676583666, (x - 2)^2: 0.000934948791424826
 ```
+
+</div>
 
 <p>We can see that the <code>x</code> value found by OptunaSharp is close to the optimal value of <code>2</code>.</p>
 
@@ -139,9 +141,13 @@ foreach (var (name, value) in study.BestParams)
     Console.WriteLine($"{name}: {value}");
 ```
 
+<div class="os-articles-out">
+
 ```text
 x: 1.9694230676583666
 ```
+
+</div>
 
 <p>To get the best observed value of the objective function:</p>
 
@@ -149,9 +155,13 @@ x: 1.9694230676583666
 Console.WriteLine(study.BestValue);
 ```
 
+<div class="os-articles-out">
+
 ```text
 0.000934948791424826
 ```
+
+</div>
 
 <p>To get the best trial:</p>
 
@@ -159,16 +169,13 @@ Console.WriteLine(study.BestValue);
 Console.WriteLine(study.BestTrial);
 ```
 
+<div class="os-articles-out">
+
 ```text
-FrozenTrial(number=83, state=TrialState.COMPLETE,
-    values=[0.000934948791424826], datetime_start='2026-12-16
-    14:44:43.144167', datetime_complete='2026-12-16
-    14:44:43.144336', params={'x': 1.9694230676583666},
-    user_attrs={}, system_attrs={'tpe:relative_params:0': '{"x":
-    1.9694230676583666}'}, intermediate_values={},
-    distributions={'x': FloatDistribution(high=10.0, log=False,
-    low=-10.0, step=None)}, trial_id=83, value=None)
+FrozenTrial(number=83, state=TrialState.COMPLETE, values=[0.000934948791424826], datetime_start='2026-12-16 14:44:43.144167', datetime_complete='2026-12-16 14:44:43.144336', params={'x': 1.9694230676583666}, user_attrs={}, system_attrs={'tpe:relative_params:0': '{"x": 1.9694230676583666}'}, intermediate_values={}, distributions={'x': FloatDistribution(high=10.0, log=False, low=-10.0, step=None)}, trial_id=83, value=None)
 ```
+
+</div>
 
 <p>To get all trials:</p>
 
@@ -178,22 +185,14 @@ foreach (var trial in trials.GetRange(0, 2))  // Show first two trials
     Console.WriteLine(trial);
 ```
 
+<div class="os-articles-out">
+
 ```text
-FrozenTrial(number=0, state=TrialState.COMPLETE,
-    values=[0.04051087073096954], datetime_start='2026-12-16
-    14:44:42.968112', datetime_complete='2026-12-16
-    14:44:43.032102', params={'x': 1.7987268752889012},
-    user_attrs={}, system_attrs={}, intermediate_values={},
-    distributions={'x': FloatDistribution(high=10.0, log=False,
-    low=-10.0, step=None)}, trial_id=0, value=None)
-FrozenTrial(number=1, state=TrialState.COMPLETE,
-    values=[96.33273299942793], datetime_start='2026-12-16
-    14:44:43.035841', datetime_complete='2026-12-16
-    14:44:43.037647', params={'x': -7.814923993563472},
-    user_attrs={}, system_attrs={}, intermediate_values={},
-    distributions={'x': FloatDistribution(high=10.0, log=False,
-    low=-10.0, step=None)}, trial_id=1, value=None)
+FrozenTrial(number=0, state=TrialState.COMPLETE, values=[0.04051087073096954], datetime_start='2026-12-16 14:44:42.968112', datetime_complete='2026-12-16 14:44:43.032102', params={'x': 1.7987268752889012}, user_attrs={}, system_attrs={}, intermediate_values={}, distributions={'x': FloatDistribution(high=10.0, log=False, low=-10.0, step=None)}, trial_id=0, value=None)
+FrozenTrial(number=1, state=TrialState.COMPLETE, values=[96.33273299942793], datetime_start='2026-12-16 14:44:43.035841', datetime_complete='2026-12-16 14:44:43.037647', params={'x': -7.814923993563472}, user_attrs={}, system_attrs={}, intermediate_values={}, distributions={'x': FloatDistribution(high=10.0, log=False, low=-10.0, step=None)}, trial_id=1, value=None)
 ```
+
+</div>
 
 <p>To get the number of trials:</p>
 
@@ -201,9 +200,13 @@ FrozenTrial(number=1, state=TrialState.COMPLETE,
 Console.WriteLine(study.Trials.Count);
 ```
 
+<div class="os-articles-out">
+
 ```text
 100
 ```
+
+</div>
 
 <p>By executing <code>Optimize</code> again, we can continue the optimization.</p>
 
@@ -217,22 +220,29 @@ study.Optimize(Objective, nTrials: 100);
 Console.WriteLine(study.Trials.Count);
 ```
 
+<div class="os-articles-out">
+
 ```text
 200
 ```
+
+</div>
 
 <p>As the objective function is so easy, the last 100 trials may not improve the result much. However, we can check the result again:</p>
 
 ```csharp
 bestParams = study.BestParams;
 foundX = (double)bestParams["x"]!;
-Console.WriteLine(
-    $"Found x: {foundX}, (x - 2)^2: {Math.Pow(foundX - 2, 2)}");
+Console.WriteLine($"Found x: {foundX}, (x - 2)^2: {Math.Pow(foundX - 2, 2)}");
 ```
+
+<div class="os-articles-out">
 
 ```text
 Found x: 2.000723543964708, (x - 2)^2: 5.235158688656542E-07
 ```
+
+</div>
 
 ## C# Search Space
 
@@ -248,23 +258,19 @@ using OptunaSharp;
 void Objective(Trial trial)
 {
     // Categorical parameter
-    var optimizer = trial.SuggestCategorical(
-        "optimizer", ["MomentumSGD", "Adam"]);
+    var optimizer = trial.SuggestCategorical("optimizer", ["MomentumSGD", "Adam"]);
     // Integer parameter
     var numLayers = trial.SuggestInt("num_layers", 1, 3);
     // Integer parameter (log)
-    var numChannels = trial.SuggestInt(
-        "num_channels", 32, 512, log: true);
+    var numChannels = trial.SuggestInt("num_channels", 32, 512, log: true);
     // Integer parameter (discretized)
     var numUnits = trial.SuggestInt("num_units", 10, 100, step: 5);
     // Floating point parameter
     var dropoutRate = trial.SuggestFloat("dropout_rate", 0.0, 1.0);
     // Floating point parameter (log)
-    var learningRate = trial.SuggestFloat(
-        "learning_rate", 1e-5, 1e-2, log: true);
+    var learningRate = trial.SuggestFloat("learning_rate", 1e-5, 1e-2, log: true);
     // Floating point parameter (discretized)
-    var dropPathRate = trial.SuggestFloat(
-        "drop_path_rate", 0.0, 1.0, step: 0.1);
+    var dropPathRate = trial.SuggestFloat("drop_path_rate", 0.0, 1.0, step: 0.1);
 }
 ```
 
@@ -285,21 +291,16 @@ using OptunaSharp;
 var trainers = new MLContext().BinaryClassification.Trainers;
 void Objective(Trial trial)
 {
-    var classifierName = trial.SuggestCategorical(
-        "classifier", ["SVM", "RandomForest"]);
+    var classifierName = trial.SuggestCategorical("classifier", ["SVM", "RandomForest"]);
     if (classifierName == "SVM")
     {
-        var svmLambda = trial.SuggestFloat(
-            "svm_lambda", 1e-10, 1e10, log: true);
-        var classifierObj = trainers.LinearSvm(
-            new() { Lambda = (float)svmLambda });
+        var svmLambda = trial.SuggestFloat("svm_lambda", 1e-10, 1e10, log: true);
+        var classifierObj = trainers.LinearSvm(new() { Lambda = (float)svmLambda });
     }
     else
     {
-        var rfNumLeaves = trial.SuggestInt(
-            "rf_num_leaves", 2, 32, log: true);
-        var classifierObj = trainers.FastForest(
-            numberOfLeaves: (int)rfNumLeaves);
+        var rfNumLeaves = trial.SuggestInt("rf_num_leaves", 2, 32, log: true);
+        var classifierObj = trainers.FastForest(numberOfLeaves: (int)rfNumLeaves);
     }
 }
 ```
@@ -317,8 +318,7 @@ nn.Module<Tensor, Tensor> CreateModel(Trial trial, long inSize)
     var layers = new List<nn.Module<Tensor, Tensor>>();
     for (var i = 0; i < nLayers; i++)
     {
-        var nUnits = trial.SuggestInt(
-            $"n_units_l{i}", 4, 128, log: true);
+        var nUnits = trial.SuggestInt($"n_units_l{i}", 4, 128, log: true);
         layers.Add(nn.Linear(inSize, nUnits));
         layers.Add(nn.ReLU());
         inSize = nUnits;
@@ -357,9 +357,13 @@ var study = Optuna.CreateStudy();
 Console.WriteLine($"Sampler is {study.Sampler.GetType().Name}");
 ```
 
+<div class="os-articles-out">
+
 ```text
 Sampler is TPESampler
 ```
+
+</div>
 
 <p>If you want to use different samplers for example <code><a href="https://scisharp.github.io/OptunaSharp/api/OptunaSharp.Samplers.RandomSampler.html">RandomSampler</a></code> and <code><a href="https://scisharp.github.io/OptunaSharp/api/OptunaSharp.Samplers.CmaEsSampler.html">CmaEsSampler</a></code>,</p>
 
@@ -372,10 +376,14 @@ study = Optuna.CreateStudy(sampler: new CmaEsSampler());
 Console.WriteLine($"Sampler is {study.Sampler.GetType().Name}");
 ```
 
+<div class="os-articles-out">
+
 ```text
 Sampler is RandomSampler
 Sampler is CmaEsSampler
 ```
+
+</div>
 
 ### Pruning Algorithms
 
@@ -398,8 +406,7 @@ Sampler is CmaEsSampler
 ```csharp
 using NumSharp;
 
-var url = "https://raw.githubusercontent.com/scikit-learn/" +
-          "scikit-learn/1.6.1/sklearn/datasets/data/iris.csv";
+var url = "https://raw.githubusercontent.com/scikit-learn/scikit-learn/1.6.1/sklearn/datasets/data/iris.csv";
 using var http = new HttpClient();
 var csv = await http.GetStringAsync(url);
 await File.WriteAllTextAsync("iris.csv", csv);
@@ -410,9 +417,7 @@ double Objective(Trial trial)
 {
     var iris = np.loadtxt("iris.csv", delimiter: ",", skiprows: 1);
     var classes = np.unique(iris[":, 4"]);
-    var (trainX, validX, trainY, validY) = TrainTestSplit(
-        iris[":, :4"], iris[":, 4"],
-        testSize: 0.25, randomState: 0);
+    var (trainX, validX, trainY, validY) = TrainTestSplit(iris[":, :4"], iris[":, 4"], testSize: 0.25, randomState: 0);
     var alpha = trial.SuggestFloat("alpha", 1e-5, 1e-1, log: true);
     var clf = new SGDClassifier(alpha: alpha);
     for (var step = 0; step < 100; step++)
@@ -441,33 +446,16 @@ study = Optuna.CreateStudy(pruner: new MedianPruner());
 study.Optimize(Objective, nTrials: 20);
 ```
 
+<div class="os-articles-out">
+
 ```text
-[I 2026-12-16 14:44:45,629] A new study created in memory with name:
-    no-name-40c65bb5-9c39-4fb2-869e-2da06755061b
-[I 2026-12-16 14:44:46,353] Trial 0 finished with value:
-    0.02631578947368418 and parameters: {'alpha':
-    0.01286679220566752}. Best is trial 0 with value:
-    0.02631578947368418.
-[I 2026-12-16 14:44:46,722] Trial 1 finished with value:
-    0.3157894736842105 and parameters: {'alpha':
-    0.0004321050089555774}. Best is trial 0 with value:
-    0.02631578947368418.
-[I 2026-12-16 14:44:46,997] Trial 2 finished with value:
-    0.1578947368421053 and parameters: {'alpha':
-    1.7513368150370195e-05}. Best is trial 0 with value:
-    0.02631578947368418.
-[I 2026-12-16 14:44:47,279] Trial 3 finished with value:
-    0.39473684210526316 and parameters: {'alpha':
-    5.34196604916325e-05}. Best is trial 0 with value:
-    0.02631578947368418.
-[I 2026-12-16 14:44:47,540] Trial 4 finished with value:
-    0.3157894736842105 and parameters: {'alpha':
-    6.254361295792616e-05}. Best is trial 0 with value:
-    0.02631578947368418.
-[I 2026-12-16 14:44:47,790] Trial 5 finished with value:
-    0.2894736842105263 and parameters: {'alpha':
-    0.05302249033471673}. Best is trial 0 with value:
-    0.02631578947368418.
+[I 2026-12-16 14:44:45,629] A new study created in memory with name: no-name-40c65bb5-9c39-4fb2-869e-2da06755061b
+[I 2026-12-16 14:44:46,353] Trial 0 finished with value: 0.02631578947368418 and parameters: {'alpha': 0.01286679220566752}. Best is trial 0 with value: 0.02631578947368418.
+[I 2026-12-16 14:44:46,722] Trial 1 finished with value: 0.3157894736842105 and parameters: {'alpha': 0.0004321050089555774}. Best is trial 0 with value: 0.02631578947368418.
+[I 2026-12-16 14:44:46,997] Trial 2 finished with value: 0.1578947368421053 and parameters: {'alpha': 1.7513368150370195e-05}. Best is trial 0 with value: 0.02631578947368418.
+[I 2026-12-16 14:44:47,279] Trial 3 finished with value: 0.39473684210526316 and parameters: {'alpha': 5.34196604916325e-05}. Best is trial 0 with value: 0.02631578947368418.
+[I 2026-12-16 14:44:47,540] Trial 4 finished with value: 0.3157894736842105 and parameters: {'alpha': 6.254361295792616e-05}. Best is trial 0 with value: 0.02631578947368418.
+[I 2026-12-16 14:44:47,790] Trial 5 finished with value: 0.2894736842105263 and parameters: {'alpha': 0.05302249033471673}. Best is trial 0 with value: 0.02631578947368418.
 [I 2026-12-16 14:44:47,792] Trial 6 pruned.
 [I 2026-12-16 14:44:47,794] Trial 7 pruned.
 [I 2026-12-16 14:44:47,795] Trial 8 pruned.
@@ -478,22 +466,20 @@ study.Optimize(Objective, nTrials: 20);
 [I 2026-12-16 14:44:47,850] Trial 13 pruned.
 [I 2026-12-16 14:44:47,852] Trial 14 pruned.
 [I 2026-12-16 14:44:47,853] Trial 15 pruned.
-[I 2026-12-16 14:44:48,091] Trial 16 finished with value:
-    0.2894736842105263 and parameters: {'alpha':
-    0.0144671057950725}. Best is trial 0 with value:
-    0.02631578947368418.
+[I 2026-12-16 14:44:48,091] Trial 16 finished with value: 0.2894736842105263 and parameters: {'alpha': 0.0144671057950725}. Best is trial 0 with value: 0.02631578947368418.
 [I 2026-12-16 14:44:48,093] Trial 17 pruned.
 [I 2026-12-16 14:44:48,094] Trial 18 pruned.
 [I 2026-12-16 14:44:48,096] Trial 19 pruned.
 ```
+
+</div>
 
 <p>As you can see, several trials were pruned (stopped) before they finished all of the iterations. The format of message is <code>"Trial &lt;Trial Number&gt; pruned."</code>.</p>
 
 <p><code>TrainTestSplit</code> and <code>SGDClassifier</code> are a few lines of NumSharp each, at the end of the file: the first holds out a random quarter of the rows, the second is a linear classifier learned by <a href="https://en.wikipedia.org/wiki/Stochastic_gradient_descent">stochastic gradient descent</a>, one pass over the data per call:</p>
 
 ```csharp
-(NDArray, NDArray, NDArray, NDArray) TrainTestSplit(
-    NDArray x, NDArray y, double testSize, int randomState)
+(NDArray, NDArray, NDArray, NDArray) TrainTestSplit(NDArray x, NDArray y, double testSize, int randomState)
 {
     var nTest = (int)Math.Ceiling(testSize * x.shape[0]);
     var random = np.random.RandomState(randomState);
@@ -610,33 +596,26 @@ double Objective(Trial trial)
     var x = trial.SuggestFloat("x", -10, 10);
     return Math.Pow(x - 2, 2);
 }
-var study = Optuna.CreateStudy(
-    storage: new JournalStorage(
-        new JournalFileBackend("./journal.log")));
+var study = Optuna.CreateStudy(storage: new JournalStorage(new JournalFileBackend("./journal.log")));
 study.Optimize(Objective, nTrials: 20, nJobs: 4);
 ```
 
+<div class="os-articles-out">
+
 ```text
-[I 2026-12-16 14:44:50,115] A new study created in Journal with
-    name: no-name-c4aac9b4-677f-4eeb-9399-474104d9738b
+[I 2026-12-16 14:44:50,115] A new study created in Journal with name: no-name-c4aac9b4-677f-4eeb-9399-474104d9738b
 Running trial trial.Number=1 in thread 4
 Running trial trial.Number=2 in thread 7
 Running trial trial.Number=3 in thread 5
 Running trial trial.Number=0 in thread 6
-[I 2026-12-16 14:44:50,263] Trial 3 finished with value:
-    17.041047863537113 and parameters: {'x': -2.1280804090445127}.
-    Best is trial 0 with value: 0.09570483709936006.
-[I 2026-12-16 14:44:50,263] Trial 2 finished with value:
-    33.50041676810521 and parameters: {'x': 7.787954454563824}. Best
-    is trial 0 with value: 0.09570483709936006.
-[I 2026-12-16 14:44:50,263] Trial 0 finished with value:
-    0.09570483709936006 and parameters: {'x': 1.6906380160728212}.
-    Best is trial 0 with value: 0.09570483709936006.
-[I 2026-12-16 14:44:50,263] Trial 1 finished with value:
-    48.440844779968266 and parameters: {'x': 8.959945745475913}.
-    Best is trial 0 with value: 0.09570483709936006.
+[I 2026-12-16 14:44:50,263] Trial 3 finished with value: 17.041047863537113 and parameters: {'x': -2.1280804090445127}. Best is trial 0 with value: 0.09570483709936006.
+[I 2026-12-16 14:44:50,263] Trial 2 finished with value: 33.50041676810521 and parameters: {'x': 7.787954454563824}. Best is trial 0 with value: 0.09570483709936006.
+[I 2026-12-16 14:44:50,263] Trial 0 finished with value: 0.09570483709936006 and parameters: {'x': 1.6906380160728212}. Best is trial 0 with value: 0.09570483709936006.
+[I 2026-12-16 14:44:50,263] Trial 1 finished with value: 48.440844779968266 and parameters: {'x': 8.959945745475913}. Best is trial 0 with value: 0.09570483709936006.
 ...
 ```
+
+</div>
 
 ### Multi-process Optimization with JournalStorage
 
@@ -653,8 +632,7 @@ using OptunaSharp.Storages.Journal;
 
 double Objective(Trial trial)
 {
-    Console.WriteLine($"Running trial trial.Number={trial.Number} " +
-        $"in process {Environment.ProcessId}");
+    Console.WriteLine($"Running trial trial.Number={trial.Number} " + $"in process {Environment.ProcessId}");
     var x = trial.SuggestFloat("x", -10, 10);
     return Math.Pow(x - 2, 2);
 }
@@ -662,8 +640,7 @@ void RunOptimization()
 {
     var study = Optuna.CreateStudy(
         studyName: "journal_storage_multiprocess",
-        storage: new JournalStorage(
-            new JournalFileBackend("./journal.log")),
+        storage: new JournalStorage(new JournalFileBackend("./journal.log")),
         // Useful for multi-process or multi-node optimization.
         loadIfExists: true);
     study.Optimize(Objective, nTrials: 3);
@@ -675,11 +652,12 @@ if (args.Length == 1)  // a task the pool below started
 }
 // The pool: 12 tasks, 4 processes at a time, each this program.
 var pool = new ParallelOptions { MaxDegreeOfParallelism = 4 };
-Parallel.For(0, 12, pool, _ =>
-    Process.Start(Environment.ProcessPath!, "task").WaitForExit());
+Parallel.For(0, 12, pool, _ => Process.Start(Environment.ProcessPath!, "task").WaitForExit());
 ```
 
 <p>Out:</p>
+
+<div class="os-articles-out">
 
 ```text
 $ dotnet run multiprocess_example.cs
@@ -693,6 +671,8 @@ Running trial trial.Number=114 in process 58764
 Running trial trial.Number=115 in process 82564
 ...
 ```
+
+</div>
 
 ### Multi-node Optimization with RDBStorage
 
@@ -719,8 +699,7 @@ double Objective(Trial trial)
 }
 var study = Optuna.CreateStudy(
     studyName: "distributed_test",
-    storage: new RDBStorage(
-        "mysql://username:password@127.0.0.1:3306/example"),
+    storage: new RDBStorage("mysql://username:password@127.0.0.1:3306/example"),
     loadIfExists: true);
 study.Optimize(Objective, nTrials: 100);
 ```
@@ -729,31 +708,29 @@ study.Optimize(Objective, nTrials: 100);
 
 <p>Machine 1:</p>
 
+<div class="os-articles-out">
+
 ```text
 $ dotnet run distributed_example.cs
-[I 2026-12-16 14:45:50,314] A new study created in RDB with name:
-    distributed_test
-[I 2026-12-16 14:45:50,687] Trial 0 finished with value:
-    52.97762604602659 and parameters: {'x': 9.278573077604332}. Best
-    is trial 0 with value: 52.97762604602659.
-[I 2026-12-16 14:45:50,770] Trial 1 finished with value:
-    9.339547313736404 and parameters: {'x': 5.056067295354669}. Best
-    is trial 1 with value: 9.339547313736404.
+[I 2026-12-16 14:45:50,314] A new study created in RDB with name: distributed_test
+[I 2026-12-16 14:45:50,687] Trial 0 finished with value: 52.97762604602659 and parameters: {'x': 9.278573077604332}. Best is trial 0 with value: 52.97762604602659.
+[I 2026-12-16 14:45:50,770] Trial 1 finished with value: 9.339547313736404 and parameters: {'x': 5.056067295354669}. Best is trial 1 with value: 9.339547313736404.
 ```
+
+</div>
 
 <p>Machine 2:</p>
 
+<div class="os-articles-out">
+
 ```text
 $ dotnet run distributed_example.cs
-[I 2026-12-16 14:45:54,018] Using an existing study with
-    `study_name='distributed_test'` instead of creating a new one.
-[I 2026-12-16 14:45:54,551] Trial 44 finished with value:
-    32.8506685213107 and parameters: {'x': 7.731550272073926}. Best
-    is trial 25 with value: 0.0015104157791195377.
-[I 2026-12-16 14:45:54,628] Trial 49 finished with value:
-    46.8394623595825 and parameters: {'x': -4.843936174423495}. Best
-    is trial 25 with value: 0.0015104157791195377.
+[I 2026-12-16 14:45:54,018] Using an existing study with `study_name='distributed_test'` instead of creating a new one.
+[I 2026-12-16 14:45:54,551] Trial 44 finished with value: 32.8506685213107 and parameters: {'x': 7.731550272073926}. Best is trial 25 with value: 0.0015104157791195377.
+[I 2026-12-16 14:45:54,628] Trial 49 finished with value: 46.8394623595825 and parameters: {'x': -4.843936174423495}. Best is trial 25 with value: 0.0015104157791195377.
 ```
+
+</div>
 
 ### Multi-node Optimization with GrpcStorageProxy
 
@@ -768,19 +745,21 @@ using OptunaSharp.Storages;
 using OptunaSharp.Storages.EFCore;
 using OptunaSharp.Storages.Grpc;
 
-var storage = StorageFunctions.GetStorage(new RDBStorage(
-    "mysql+pymysql://username:password@127.0.0.1:3306/example"));
-GrpcProxyServer.RunGrpcProxyServer(
-    storage, host: "localhost", port: 13000);
+var storage = StorageFunctions.GetStorage(new RDBStorage("mysql+pymysql://username:password@127.0.0.1:3306/example"));
+GrpcProxyServer.RunGrpcProxyServer(storage, host: "localhost", port: 13000);
 ```
 
 <p>Out:</p>
+
+<div class="os-articles-out">
 
 ```text
 $ dotnet run grpc_proxy_server.cs
 [I 2026-12-16 14:46:03,077] Server started at localhost:13000
 [I 2026-12-16 14:46:03,078] Listening...
 ```
+
+</div>
 
 <p>Then, on each machine, you can run the following code to connect to the gRPC proxy storage.</p>
 
@@ -794,10 +773,7 @@ double Objective(Trial trial)
     return Math.Pow(x - 2, 2);
 }
 var storage = new GrpcStorageProxy(host: "localhost", port: 13000);
-var study = Optuna.CreateStudy(
-    studyName: "grpc_proxy_multinode",
-    storage: storage,
-    loadIfExists: true);
+var study = Optuna.CreateStudy(studyName: "grpc_proxy_multinode", storage: storage, loadIfExists: true);
 study.Optimize(Objective, nTrials: 50);
 ```
 
@@ -865,8 +841,7 @@ nn.Module<Tensor, Tensor> DefineModel(Trial trial)
     return nn.Sequential(layers.ToArray());
 }
 // Defines training and evaluation.
-void TrainModel(nn.Module<Tensor, Tensor> model,
-    optim.Optimizer optimizer, DataLoader trainLoader)
+void TrainModel(nn.Module<Tensor, Tensor> model, optim.Optimizer optimizer, DataLoader trainLoader)
 {
     model.train();
     foreach (var batch in trainLoader)
@@ -878,8 +853,7 @@ void TrainModel(nn.Module<Tensor, Tensor> model,
         optimizer.step();
     }
 }
-double EvalModel(nn.Module<Tensor, Tensor> model,
-    DataLoader validLoader)
+double EvalModel(nn.Module<Tensor, Tensor> model, DataLoader validLoader)
 {
     model.eval();
     var correct = 0L;
@@ -900,19 +874,12 @@ double EvalModel(nn.Module<Tensor, Tensor> model,
 // Define the objective function.
 double Objective(Trial trial)
 {
-    var trainDataset = torchvision.datasets.FashionMNIST(
-        DIR, train: true, download: true);
-    var trainLoader = torch.utils.data.DataLoader(
-        new Subset(trainDataset, N_TRAIN_EXAMPLES),
-        BATCHSIZE, shuffle: true);
-    var valDataset = torchvision.datasets.FashionMNIST(
-        DIR, train: false);
-    var valLoader = torch.utils.data.DataLoader(
-        new Subset(valDataset, N_VALID_EXAMPLES),
-        BATCHSIZE, shuffle: true);
+    var trainDataset = torchvision.datasets.FashionMNIST(DIR, train: true, download: true);
+    var trainLoader = torch.utils.data.DataLoader(new Subset(trainDataset, N_TRAIN_EXAMPLES), BATCHSIZE, shuffle: true);
+    var valDataset = torchvision.datasets.FashionMNIST(DIR, train: false);
+    var valLoader = torch.utils.data.DataLoader(new Subset(valDataset, N_VALID_EXAMPLES), BATCHSIZE, shuffle: true);
     var model = DefineModel(trial).to(DEVICE);
-    var optimizer = torch.optim.Adam(model.parameters(),
-        trial.SuggestFloat("lr", 1e-5, 1e-1, log: true));
+    var optimizer = torch.optim.Adam(model.parameters(), trial.SuggestFloat("lr", 1e-5, 1e-1, log: true));
     var valAccuracy = 0.0;
     for (var epoch = 0; epoch < 10; epoch++)
     {
@@ -949,8 +916,7 @@ class Subset(torch.utils.data.Dataset dataset, long count)
     /// <summary>The item at a position.</summary>
     /// <param name="index">The position, 0 to count - 1.</param>
     /// <returns>The dataset's "data" and "label" tensors.</returns>
-    public override Dictionary<string, Tensor> GetTensor(
-        long index) => dataset.GetTensor(index);
+    public override Dictionary<string, Tensor> GetTensor(long index) => dataset.GetTensor(index);
 }
 ```
 
@@ -1031,9 +997,7 @@ PlotParamImportances(study).Show();
 <p>Learn which hyperparameters are affecting the trial duration with hyperparameter importance.</p>
 
 ```csharp
-PlotParamImportances(study,
-    target: t => t.Duration!.Value.TotalSeconds,
-    targetName: "duration").Show();
+PlotParamImportances(study, target: t => t.Duration!.Value.TotalSeconds, targetName: "duration").Show();
 ```
 
 <figure class="os-articles-figure"><a class="os-articles-full" href="~/images/articles/beginners-guide/29-importances-duration.png" title="Open the full-size picture"><img src="~/images/articles/beginners-guide/29-importances-duration.png" alt="29 importances duration"></a></figure>
@@ -1072,12 +1036,10 @@ xaxis.SetValue("title", "Epoch");
 var yaxis = new LinearAxis();
 yaxis.SetValue("title", "Validation Accuracy");
 var layout = new Layout();
-layout.SetValue("title",
-    "Hyperparameter optimization for FashionMNIST classification");
+layout.SetValue("title", "Hyperparameter optimization for FashionMNIST classification");
 layout.SetValue("xaxis", xaxis);
 layout.SetValue("yaxis", yaxis);
-var fig = PlotIntermediateValues(
-    study, new PlotlyChartCustomization { Layout = layout });
+var fig = PlotIntermediateValues(study, new PlotlyChartCustomization { Layout = layout });
 fig.Show();
 ```
 
@@ -1116,10 +1078,14 @@ print(study.best_params["x"])
 
 <p>print the same two numbers:</p>
 
+<div class="os-articles-out">
+
 ```text
 0.0004973004749973951
 2.0223002348641756
 ```
+
+</div>
 
 <p>The visualization study above did the same: with <code>seed: 13</code>, its first ten trials got exactly the hyperparameters Python’s tutorial study gets.</p>
 

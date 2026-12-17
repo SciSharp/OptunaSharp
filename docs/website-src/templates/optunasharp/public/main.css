@@ -121,6 +121,15 @@ figure.os-articles-figure figcaption {
   font-size: 0.875rem;
   color: var(--bs-secondary-color);
 }
+
+/* Program output keeps the lines the program printed (the Medium story wrapped them at 68-75 characters). A log line
+   or a FrozenTrial runs to 400 characters, so the page wraps it softly instead of scrolling: no break is added to the
+   text, and a copied line is the real line. Code is not soft-wrapped; its lines are joined up to 120 characters. */
+.os-articles-out pre,
+.os-articles-out pre code {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
 /* ---- end of Articles ---- */
 
 .ns-home {

@@ -161,11 +161,9 @@ using static OptunaSharp.Visualization.Plotly.PlotlyVisualization;
 <p>The <a href="https://archive.ics.uci.edu/dataset/80/optical+recognition+of+handwritten+digits">handwritten digits data set</a> ships with scikit-learn as a CSV file; we download it once:</p>
 
 ```csharp
-var url = "https://raw.githubusercontent.com/scikit-learn/" +
-          "scikit-learn/1.6.1/sklearn/datasets/data/digits.csv.gz";
+var url = "https://raw.githubusercontent.com/scikit-learn/scikit-learn/1.6.1/sklearn/datasets/data/digits.csv.gz";
 using (var http = new HttpClient())
-using (var gzip = new GZipStream(await http.GetStreamAsync(url),
-                                 CompressionMode.Decompress))
+using (var gzip = new GZipStream(await http.GetStreamAsync(url), CompressionMode.Decompress))
 using (var file = File.Create("digits.csv"))
     await gzip.CopyToAsync(file);
 ```
@@ -177,14 +175,12 @@ var ml = new MLContext(seed: 42);
 
 double Objective(Trial trial)
 {
-    var digits = ml.Data.LoadFromTextFile<Digit>(
-        "digits.csv", separatorChar: ',');
+    var digits = ml.Data.LoadFromTextFile<Digit>("digits.csv", separatorChar: ',');
 
     var leaves = trial.SuggestInt("rf_num_leaves", 2, 64, log: true);
     var maxSamples = trial.SuggestFloat("rf_max_samples", 0.2, 1);
 
-    var rfModel = ml.BinaryClassification.Trainers.FastForest(
-        new FastForestBinaryTrainer.Options
+    var rfModel = ml.BinaryClassification.Trainers.FastForest(new FastForestBinaryTrainer.Options
         {
             NumberOfLeaves = (int)leaves,
             BaggingExampleFraction = maxSamples,
@@ -192,10 +188,8 @@ double Objective(Trial trial)
         });
 
     var multiclass = ml.MulticlassClassification;
-    var pipeline = ml.Transforms.Conversion.MapValueToKey("Label")
-        .Append(multiclass.Trainers.OneVersusAll(rfModel));
-    var folds = multiclass.CrossValidate(
-        digits, pipeline, numberOfFolds: 3);
+    var pipeline = ml.Transforms.Conversion.MapValueToKey("Label").Append(multiclass.Trainers.OneVersusAll(rfModel));
+    var folds = multiclass.CrossValidate(digits, pipeline, numberOfFolds: 3);
     var score = folds.Average(f => f.Metrics.MicroAccuracy);
 
     return score;
@@ -238,12 +232,16 @@ foreach (var (key, value) in trial.Params)
     Console.WriteLine($"  {key}: {value}");
 ```
 
+<div class="os-articles-out">
+
 ```text
 Best Score:  0.95161045907827
 Best Params:
   rf_num_leaves: 30
   rf_max_samples: 0.9125391559010891
 ```
+
+</div>
 
 <p>After that, we can proceed to plot some visualizations in the OptunaSharp package to understand the relationship between the hyperparameters.</p>
 
@@ -256,8 +254,7 @@ PlotContour(study).Show();
 <p>We pass <code><a href="https://scisharp.github.io/OptunaSharp/api/OptunaSharp.Importance.FanovaImportanceEvaluator.html">fANOVA</a></code> as the importance evaluator: it fits a random forest to the finished trials and splits the variance of the score between the hyperparameters.</p>
 
 ```csharp
-PlotParamImportances(study,
-    evaluator: new FanovaImportanceEvaluator()).Show();
+PlotParamImportances(study, evaluator: new FanovaImportanceEvaluator()).Show();
 ```
 
 <figure class="os-articles-figure"><a class="os-articles-full" href="~/images/articles/state-of-the-art-hpo/51-importances-automargin.png" title="Open the full-size picture"><img src="~/images/articles/state-of-the-art-hpo/51-importances-automargin.png" alt="Hyperparameter importances plot by author"></a><figcaption>Hyperparameter importances plot by author</figcaption></figure>
@@ -284,8 +281,7 @@ using static OptunaSharp.Visualization.Plotly.PlotlyVisualization;
 <p>The iris data set comes from scikit-learn’s repository too:</p>
 
 ```csharp
-var url = "https://raw.githubusercontent.com/scikit-learn/" +
-          "scikit-learn/1.6.1/sklearn/datasets/data/iris.csv";
+var url = "https://raw.githubusercontent.com/scikit-learn/scikit-learn/1.6.1/sklearn/datasets/data/iris.csv";
 using var http = new HttpClient();
 var csv = await http.GetStringAsync(url);
 await File.WriteAllTextAsync("iris.csv", csv);
@@ -297,8 +293,7 @@ double Objective(Trial trial)
     // Loading the data set and splitting into train, test sets
     var iris = np.loadtxt("iris.csv", delimiter: ",", skiprows: 1);
     var classes = np.unique(iris[":, 4"]);
-    var (trainX, validX, trainY, validY) = TrainTestSplit(
-        iris[":, :4"], iris[":, 4"], testSize: 0.25);
+    var (trainX, validX, trainY, validY) = TrainTestSplit(iris[":, :4"], iris[":, 4"], testSize: 0.25);
 
     // Prompting OptunaSharp to suggest a hyperparameter value
     var alpha = trial.SuggestFloat("alpha", 1e-5, 1e-1, log: true);
@@ -350,6 +345,8 @@ foreach (var (key, value) in trial.Params)
     Console.WriteLine($"  {key}: {value}");
 ```
 
+<div class="os-articles-out">
+
 ```text
 # Pruned trials:  18
 # Complete trials:  2
@@ -357,6 +354,8 @@ Best Score:  0.8947368421052632
 Best Params:
   alpha: 0.000347546735251655
 ```
+
+</div>
 
 <p>We will be seeing another two plots that have been provided by OptunaSharp. These plots can help us check the optimization history and see which trials are pruned.</p>
 
@@ -377,13 +376,10 @@ PlotIntermediateValues(study).Show();
 <p>The objective uses two helpers that .NET does not have: <a href="https://github.com/SciSharp/NumSharp">NumSharp</a> versions of scikit-learn’s <code>train_test_split</code> and <code>SGDClassifier</code>, the same as in <a href="https://medium.com/@elibelash1/hyperparameter-optimization-in-c-with-optunasharp-475b82b0e957">the beginner’s guide</a>:</p>
 
 ```csharp
-(NDArray, NDArray, NDArray, NDArray) TrainTestSplit(
-    NDArray x, NDArray y, double testSize, int? randomState = null)
+(NDArray, NDArray, NDArray, NDArray) TrainTestSplit(NDArray x, NDArray y, double testSize, int? randomState = null)
 {
     var nTest = (int)Math.Ceiling(testSize * x.shape[0]);
-    var random = randomState is { } seed
-        ? np.random.RandomState(seed)
-        : np.random;
+    var random = randomState is { } seed ? np.random.RandomState(seed) : np.random;
     var permutation = random.permutation(x.shape[0]);
     var test = permutation[$":{nTest}"];
     var train = permutation[$"{nTest}:"];

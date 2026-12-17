@@ -43,8 +43,7 @@ var filename = "train.csv"; // train.csv from Kaggle (link above)
 var df = DataFrame.LoadCsv(filename);
 
 // Train - test split
-var (dfTrain, dfTest) = TrainTestSplit(df, testSize: 0.2,
-    stratify: df.Columns[^1], randomState: SEED);
+var (dfTrain, dfTest) = TrainTestSplit(df, testSize: 0.2, stratify: df.Columns[^1], randomState: SEED);
 
 // The last column is the target variable
 var target = df.Columns[^1].Name;
@@ -53,8 +52,7 @@ for (var i = 0; i < 20; i++)
     features[i] = df.Columns[i].Name;
 
 // Stratified kfold over the train set for cross validation
-var skf = new StratifiedKFold(nSplits: 5, shuffle: true,
-                              randomState: SEED);
+var skf = new StratifiedKFold(nSplits: 5, shuffle: true, randomState: SEED);
 var splits = skf.Split(dfTrain[target]);
 ```
 
@@ -70,13 +68,11 @@ var trainer = ml.MulticlassClassification.Trainers.LightGbm();
 
 // ML.NET reads the label as a key and the features as one vector
 IEstimator<ITransformer> Prepare(string[] columns) =>
-    ml.Transforms.Conversion.MapValueToKey("Label", target,
-            keyOrdinality: KeyOrdinality.ByValue)
+    ml.Transforms.Conversion.MapValueToKey("Label", target, keyOrdinality: KeyOrdinality.ByValue)
         .Append(ml.Transforms.Concatenate("Features", columns));
 
 // The model over the given features, as one pipeline
-IEstimator<ITransformer> Model(string[] columns) =>
-    Prepare(columns).Append(trainer);
+IEstimator<ITransformer> Model(string[] columns) => Prepare(columns).Append(trainer);
 
 // Trains on the train set and reports on the test set
 void Evaluate(string[] columns)
@@ -84,14 +80,15 @@ void Evaluate(string[] columns)
     var model = Model(columns).Fit(dfTrain);
     var preds = model.Transform(dfTest);
 
-    var cm = ml.MulticlassClassification.Evaluate(preds)
-        .ConfusionMatrix;
+    var cm = ml.MulticlassClassification.Evaluate(preds).ConfusionMatrix;
     Console.WriteLine(cm.GetFormattedConfusionTable());
     Console.WriteLine($"Global F1: {F1Score(cm)}");
 }
 
 Evaluate(features);
 ```
+
+<div class="os-articles-out">
 
 ```text
 Confusion table
@@ -107,6 +104,8 @@ Precision ||0.9109 |0.8155 |0.8350 |0.9677 |
 
 Global F1: 0.880735554977353
 ```
+
+</div>
 
 <p>The goal now is to improve these metrics by selecting a reduced feature set. We will first outline how our OptunaSharp-based approach works, and then test and compare it with other common feature selection strategies.</p>
 
@@ -160,8 +159,7 @@ class FeatureSelectionOptuna(
         // Select True / False for each feature
         var selectedFeatures = new bool[features.Length];
         for (var i = 0; i < features.Length; i++)
-            selectedFeatures[i] = trial.SuggestCategorical(
-                features[i], [true, false]);
+            selectedFeatures[i] = trial.SuggestCategorical(features[i], [true, false]);
 
         // List with names of selected features
         var selectedFeatureNames = new List<string>();
@@ -181,8 +179,7 @@ class FeatureSelectionOptuna(
             var xValid = X[validIdx];
 
             // Train model, get predictions and accumulate loss
-            var fitted = model([.. selectedFeatureNames])
-                .Fit(xTrain);
+            var fitted = model([.. selectedFeatureNames]).Fit(xTrain);
             var pred = fitted.Transform(xValid);
 
             loss += lossFn(pred);
@@ -209,15 +206,13 @@ class FeatureSelectionOptuna(
 // Returns the negative F1 score, to be treated as a loss function.
 double LossFn(IDataView predictions)
 {
-    var cm = ml.MulticlassClassification.Evaluate(predictions)
-        .ConfusionMatrix;
+    var cm = ml.MulticlassClassification.Evaluate(predictions).ConfusionMatrix;
     var res = -F1Score(cm);
     return res;
 }
 
 var sampler = new TPESampler(seed: SEED);
-var study = Optuna.CreateStudy(direction: StudyDirection.Minimize,
-                               sampler: sampler);
+var study = Optuna.CreateStudy(direction: StudyDirection.Minimize, sampler: sampler);
 
 // We first try the model using all features
 var defaultFeatures = new OrderedDict<string, object?>();
@@ -246,11 +241,14 @@ Console.WriteLine($"[{string.Join(", ", best)}]");
 Console.WriteLine($"Best value: {study.BestValue}");
 ```
 
+<div class="os-articles-out">
+
 ```text
-[battery_power, blue, fc, mobile_wt, pc, px_height, px_width, ram, three_g,
-    touch_screen, wifi]
+[battery_power, blue, fc, mobile_wt, pc, px_height, px_width, ram, three_g, touch_screen, wifi]
 Best value: -0.9182487494064787
 ```
+
+</div>
 
 <p>Notice that from the original 20 features, the search concluded with only 11 of them, which is a significant reduction. These features yielded a minimum validation loss of around -0.9182, which means they achieved an average F1 score of around 0.9193 across all folds (the loss negated, with the penalty term added back).</p>
 
@@ -259,6 +257,8 @@ Best value: -0.9182487494064787
 ```csharp
 Evaluate([.. best]);
 ```
+
+<div class="os-articles-out">
 
 ```text
 Confusion table
@@ -274,6 +274,8 @@ Precision ||0.9126 |0.8400 |0.8500 |0.9485 |
 
 Global F1: 0.8875296316671251
 ```
+
+</div>
 
 <p>By selecting the right features, we were able to reduce our feature set by almost half, while still achieving a higher F1 score than with the full set. Below we will discuss some pros and cons of using OptunaSharp for feature selection:</p>
 
@@ -303,6 +305,8 @@ var top = featureScores.OrderByDescending("score").Head(10);
 PrintTable(top);
 ```
 
+<div class="os-articles-out">
+
 ```text
       feature           score
           ram   750616.905156
@@ -317,6 +321,8 @@ battery_power    10905.619087
            pc       10.865630
 ```
 
+</div>
+
 <p>In our case, <em>ram</em> scored the highest by far in the chi-squared test, followed by <em>px_height</em> and <em>battery_power</em>. Notice that these features were also selected by our OptunaSharp method above, along with <em>px_width</em>, <em>mobile_wt</em> and <em>pc</em>. However, there are some new additions like <em>int_memory</em>, <em>sc_w</em>, <em>sc_h</em> and <em>talk_time</em> — these weren’t picked by the OptunaSharp study. After training the model with these 10 features and evaluating it on the test set, we achieved an F1 score slightly higher than our previous best, at approximately 0.890:</p>
 
 ```csharp
@@ -326,6 +332,8 @@ for (var i = 0; i < 10; i++)
 
 Evaluate(chi2Features);
 ```
+
+<div class="os-articles-out">
 
 ```text
 Confusion table
@@ -341,6 +349,8 @@ Precision ||0.9118 |0.8416 |0.8600 |0.9485 |
 
 Global F1: 0.890143343942698
 ```
+
+</div>
 
 <p><strong>Pros</strong>:</p>
 
@@ -366,16 +376,21 @@ Console.WriteLine($"[{string.Join(", ", selectedFeatures)}]");
 
 <p>This method ends up selecting the following features:</p>
 
+<div class="os-articles-out">
+
 ```text
-[battery_power, blue, fc, mobile_wt, px_height, px_width, ram, three_g,
-    touch_screen, wifi]
+[battery_power, blue, fc, mobile_wt, px_height, px_width, ram, three_g, touch_screen, wifi]
 ```
+
+</div>
 
 <p>This time every one of them was also picked by the OptunaSharp study (whose set adds <em>pc</em>), while <em>blue</em>, <em>fc</em>, <em>three_g</em>, <em>touch_screen</em> and <em>wifi</em> are not in the chi-squared top 10. Using these features, the model achieves a lower test F1 score, just above 0.88.</p>
 
 ```csharp
 Evaluate(selectedFeatures);
 ```
+
+<div class="os-articles-out">
 
 ```text
 Confusion table
@@ -391,6 +406,8 @@ Precision ||0.9118 |0.8155 |0.8469 |0.9485 |
 
 Global F1: 0.8801930691931438
 ```
+
+</div>
 
 <p><strong>Pros</strong></p>
 
@@ -413,8 +430,7 @@ foreach (var (trainIdx, validIdx) in splits)
 {
     var prep = Prepare(features).Fit(dfTrain[trainIdx]);
     var model = trainer.Fit(prep.Transform(dfTrain[trainIdx]));
-    var pfi = ml.MulticlassClassification
-        .PermutationFeatureImportance(model,
+    var pfi = ml.MulticlassClassification.PermutationFeatureImportance(model,
             prep.Transform(dfTrain[validIdx]),
             permutationCount: 10);
     for (var i = 0; i < features.Length; i++)
@@ -424,10 +440,11 @@ foreach (var (trainIdx, validIdx) in splits)
 var importance = new DataFrame(
     new StringDataFrameColumn("feature", features),
     new DoubleDataFrameColumn("importance", drops));
-var topImportance = importance
-    .OrderByDescending("importance").Head(10);
+var topImportance = importance.OrderByDescending("importance").Head(10);
 PrintTable(topImportance);
 ```
+
+<div class="os-articles-out">
 
 ```text
       feature      importance
@@ -443,6 +460,8 @@ battery_power        0.161875
       three_g        0.000187
 ```
 
+</div>
+
 <p>Notice how, once again, <em>ram</em> is ranked highest, far above the second most important feature. Training with these 10 features, we obtain a test F1 score of about 0.875, the lowest of the methods here but similar to the ones we’ve been seeing. Also, note how 8 of the 10 features selected through feature importance are among those selected using the chi-squared test, although they are ranked differently; <em>blue</em> and <em>three_g</em> take the place of <em>int_memory</em> and <em>sc_h</em>. This difference results in a slightly different outcome. Past the fifth feature every drop is under 0.002, less than one validation row out of 320 (one row is 0.003), so the last five picks are close to arbitrary.</p>
 
 ```csharp
@@ -452,6 +471,8 @@ for (var i = 0; i < 10; i++)
 
 Evaluate(importanceFeatures);
 ```
+
+<div class="os-articles-out">
 
 ```text
 Confusion table
@@ -467,6 +488,8 @@ Precision ||0.9109 |0.8039 |0.8384 |0.9490 |
 
 Global F1: 0.875217216839062
 ```
+
+</div>
 
 <p><strong>Pros</strong>:</p>
 
@@ -496,8 +519,7 @@ Global F1: 0.875217216839062
 /// shuffled once more. NumSharp's RandomState draws NumPy's
 /// numbers, so the rows are scikit-learn's.
 /// </summary>
-(DataFrame, DataFrame) TrainTestSplit(DataFrame data,
-    double testSize, DataFrameColumn stratify, int randomState)
+(DataFrame, DataFrame) TrainTestSplit(DataFrame data, double testSize, DataFrameColumn stratify, int randomState)
 {
     var rng = np.random.RandomState(randomState);
 
@@ -522,8 +544,7 @@ Global F1: 0.875217216839062
             throw new NotSupportedException("uneven classes");
         var perm = rng.permutation(rows.Count).ToArray<long>();
         for (var k = 0; k < rows.Count; k++)
-            (k < Math.Round(nTrain) ? train : test)
-                .Add(rows[(int)perm[k]]);
+            (k < Math.Round(nTrain) ? train : test).Add(rows[(int)perm[k]]);
     }
 
     return (data[Shuffle(train, rng)], data[Shuffle(test, rng)]);
@@ -619,8 +640,7 @@ double F1Score(ConfusionMatrix cm)
     {
         var precision = cm.PerClassPrecision[c];
         var recall = cm.PerClassRecall[c];
-        var f1 = precision + recall == 0 ? 0
-            : 2 * precision * recall / (precision + recall);
+        var f1 = precision + recall == 0 ? 0 : 2 * precision * recall / (precision + recall);
         var support = 0.0;
         foreach (var count in cm.Counts[c])
             support += count;
@@ -659,8 +679,7 @@ NDArray Chi2(DataFrame data, string[] features, string target)
     var Y = np.array(y);
     var observed = np.dot(Y.T, X);
     var expected = np.outer(Y.mean(axis: 0), X.sum(axis: 0));
-    return np.sum(np.power(observed - expected, 2) / expected,
-                  axis: 0);
+    return np.sum(np.power(observed - expected, 2) / expected, axis: 0);
 }
 ```
 
@@ -698,8 +717,7 @@ string[] SequentialFeatureSelector(
             {
                 var fitted = model([.. columns]).Fit(X[trainIdx]);
                 var preds = fitted.Transform(X[validIdx]);
-                score += ml.MulticlassClassification
-                    .Evaluate(preds).MicroAccuracy;
+                score += ml.MulticlassClassification.Evaluate(preds).MicroAccuracy;
             }
             score /= cv.Count;
 

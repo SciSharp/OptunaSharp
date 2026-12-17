@@ -7,6 +7,8 @@ description: "OptunaSharp, the C# port of Optuna, uses a multivariate TPE for si
 
 # Introduction to CMA-ES Based Sampler in C#
 
+<p><a class="os-articles-read" href="https://medium.com/@elibelash1/introduction-to-cma-es-based-sampler-in-c-7bf6432abe4b">Read it on Medium</a></p>
+
 <p><a href="https://github.com/SciSharp/OptunaSharp">OptunaSharp</a>, the C# port of <a href="https://optuna.org/">Optuna</a>, uses a multivariate <a href="https://scisharp.github.io/OptunaSharp/api/OptunaSharp.Samplers.TPESampler.html">TPE</a> for single objective optimization by default, but you can easily switch to other samplers.</p>
 
 <p>In this article, I introduce <em><a href="https://scisharp.github.io/OptunaSharp/api/OptunaSharp.Samplers.CmaEsSampler.html">CmaEsSampler</a></em>. It may perform better than OptunaSharp’s default sampler. After reading this article, you will know the followings:</p>
@@ -64,21 +66,18 @@ using Microsoft.ML.Trainers.LightGbm;
 using OptunaSharp;
 using OptunaSharp.Samplers;
 
-var url = "https://archive.ics.uci.edu/ml/machine-learning-databases/"
-    + "spambase/spambase.data";
+var url = "https://archive.ics.uci.edu/ml/machine-learning-databases/spambase/spambase.data";
 using var http = new HttpClient();
 File.WriteAllText("spambase.data", await http.GetStringAsync(url));
 
 var ml = new MLContext(seed: 42);
-var emails = ml.Data.LoadFromTextFile<Email>(
-    "spambase.data", separatorChar: ',');
+var emails = ml.Data.LoadFromTextFile<Email>("spambase.data", separatorChar: ',');
 
 // A quarter of the emails for validation; 10% of the rest is the
 // source task, all of the rest the target task.
 var split = ml.Data.TrainTestSplit(emails, testFraction: 0.25);
 var (targetDataset, valid) = (split.TrainSet, split.TestSet);
-var sourceDataset = ml.Data.TrainTestSplit(
-    targetDataset, testFraction: 0.9).TrainSet;
+var sourceDataset = ml.Data.TrainTestSplit(targetDataset, testFraction: 0.9).TrainSet;
 ```
 
 <p>The objective trains LightGBM with the six hyperparameters and returns 1 − <a href="https://en.wikipedia.org/wiki/Receiver_operating_characteristic#Area_under_the_curve">AUC</a> on the validation emails:</p>
@@ -106,10 +105,8 @@ double Objective(Trial trial, IDataView trainDataset)
             L2Regularization = l2,
         },
     };
-    var model = ml.BinaryClassification.Trainers.LightGbm(options)
-        .Fit(trainDataset);
-    var metrics = ml.BinaryClassification.Evaluate(
-        model.Transform(valid));
+    var model = ml.BinaryClassification.Trainers.LightGbm(options).Fit(trainDataset);
+    var metrics = ml.BinaryClassification.Evaluate(model.Transform(valid));
     var score = 1 - metrics.AreaUnderRocCurve;
     return score;
 }
@@ -123,8 +120,7 @@ var sourceStudy = Optuna.CreateStudy();
 sourceStudy.Optimize(t => Objective(t, sourceDataset), nTrials: 100);
 
 // WS-CMA-ES: Target task
-var sampler = new CmaEsSampler(
-    sourceTrials: sourceStudy.Trials  // See here!
+var sampler = new CmaEsSampler(sourceTrials: sourceStudy.Trials  // See here!
 );
 var study = Optuna.CreateStudy(sampler: sampler);
 study.Optimize(t => Objective(t, targetDataset), nTrials: 30);
@@ -175,8 +171,7 @@ double Objective(Trial trial)
 }
 
 using var module = OptunaHub.LoadModule("samplers/restart_cmaes");
-using var sampler = module.CreateSampler("RestartCmaEsSampler",
-    new()
+using var sampler = module.CreateSampler("RestartCmaEsSampler", new()
     {
         ["restart_strategy"] = "ipop",
         ["inc_popsize"] = 2,
@@ -206,9 +201,7 @@ double Objective(Trial trial)
     return x * x + y;
 }
 
-var sampler = new CmaEsSampler(
-    useSeparableCma: true
-);
+var sampler = new CmaEsSampler(useSeparableCma: true);
 var study = Optuna.CreateStudy(sampler: sampler);
 study.Optimize(Objective, nTrials: 200);
 ```

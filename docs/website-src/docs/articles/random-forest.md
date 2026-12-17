@@ -7,6 +7,8 @@ description: "In this project, I’ll leverage OptunaSharp, the C# port of Optun
 
 # Optimizing Random Forest Models: A Deep Dive into Hyperparameter Tuning in C#
 
+<p><a class="os-articles-read" href="https://medium.com/@elibelash1/optimizing-random-forest-models-a-deep-dive-into-hyperparameter-tuning-in-c-595e0a822ddd">Read it on Medium</a></p>
+
 <figure class="os-articles-figure"><a class="os-articles-full" href="~/images/articles/random-forest/00-header.png" title="Open the full-size picture"><img src="~/images/articles/random-forest/00-header.png" alt="00 header"></a></figure>
 
 <p>In this project, I’ll leverage <a href="https://github.com/SciSharp/OptunaSharp">OptunaSharp</a>, the C# port of <a href="https://optuna.org/">Optuna</a>, for hyperparameter tuning optimization. Utilizing <a href="https://github.com/mwaskom/seaborn-data">Seaborn’s life expectancy dataset</a>, I aim to guide you through every stage of the OptunaSharp model implementation. As we progress, I’ll explain each step to the best of my knowledge, ensuring a clear understanding of the optimization process.</p>
@@ -83,15 +85,12 @@ using static OptunaSharp.Visualization.Plotly.PlotlyVisualization;
 <p>Next, we download the Seaborn library’s life expectancy dataset into a DataFrame and assign it to the variable ‘df’:</p>
 
 ```csharp
-var url = "https://raw.githubusercontent.com/mwaskom/seaborn-data/" +
-          "master/healthexp.csv";
+var url = "https://raw.githubusercontent.com/mwaskom/seaborn-data/master/healthexp.csv";
 using var http = new HttpClient();
 File.WriteAllText("healthexp.csv", await http.GetStringAsync(url));
 
 // The column types pandas gives them: Year int64, the rest float64
-var df = DataFrame.LoadCsv("healthexp.csv",
-    dataTypes: [typeof(long), typeof(string),
-                typeof(double), typeof(double)]);
+var df = DataFrame.LoadCsv("healthexp.csv", dataTypes: [typeof(long), typeof(string), typeof(double), typeof(double)]);
 ```
 
 <p>To gain an initial understanding of our dataset, we utilize the <code>Head()</code> method of the DataFrame, displaying the top 5 rows:</p>
@@ -99,6 +98,8 @@ var df = DataFrame.LoadCsv("healthexp.csv",
 ```csharp
 Console.WriteLine(df.Head(5));
 ```
+
+<div class="os-articles-out">
 
 ```text
 Year            Country         Spending_USD    Life_Expectancy
@@ -109,15 +110,21 @@ Year            Country         Spending_USD    Life_Expectancy
 1970            USA             326.961         70.9
 ```
 
+</div>
+
 <p>Additionally, to provide a snapshot of the dataset’s dimensions, we print its row and column counts, as pandas’ <code>shape</code> does:</p>
 
 ```csharp
 Console.WriteLine((df.Rows.Count, df.Columns.Count));
 ```
 
+<div class="os-articles-out">
+
 ```text
 (274, 4)
 ```
+
+</div>
 
 <p>This combination of methods allows us to inspect the structure and size of the dataset efficiently.</p>
 
@@ -149,8 +156,7 @@ var y = df["Life_Expectancy"];
 <p>Subsequently, we proceed to split the data into training and test sets, adjusting the <strong>‘testSize’ </strong>parameter to 0.2, signifying that 20% of the entire dataset will be allocated to the test set. Additionally, we set<strong> ‘randomState’</strong> to 54 for reproducibility:</p>
 
 ```csharp
-var (xTrain, xTest, yTrain, yTest) =
-    TrainTestSplit(X, y, testSize: 0.2, randomState: 54);
+var (xTrain, xTest, yTrain, yTest) = TrainTestSplit(X, y, testSize: 0.2, randomState: 54);
 ```
 
 <p>In anticipation of running our models, a custom function named <strong>‘ModelResults’</strong> has been implemented. This function is designed to print out three crucial metrics:</p>
@@ -190,6 +196,8 @@ var yPredRfrFit = rfr.Predict(xTest);
 ModelResults(yPredRfrFit);
 ```
 
+<div class="os-articles-out">
+
 ```text
 Mean absolute error on model is 0.3097
 
@@ -197,6 +205,8 @@ Mean squared error on model is 0.1547
 
 The r2 score on model is 0.9837
 ```
+
+</div>
 
 <p>The generated predictions, denoted as<strong> ‘yPredRfrFit’,</strong> represent the model’s output on the test set. These results serve as our baseline for subsequent comparisons with OptunaSharp-tuned models.</p>
 
@@ -211,11 +221,9 @@ double Objective(Trial trial)
 {
     var nEstimators = trial.SuggestInt("n_estimators", 100, 1000);
     var maxDepth = trial.SuggestInt("max_depth", 10, 50);
-    var minSamplesSplit =
-        trial.SuggestInt("min_samples_split", 2, 32);
+    var minSamplesSplit = trial.SuggestInt("min_samples_split", 2, 32);
     var minSamplesLeaf = trial.SuggestInt("min_samples_leaf", 1, 32);
-    var maxFeatures = trial.SuggestCategorical("max_features",
-        ["sqrt", "log2"]);
+    var maxFeatures = trial.SuggestCategorical("max_features", ["sqrt", "log2"]);
 
     var model = new RandomForestRegressor(
         nEstimators: (int)nEstimators,
@@ -234,8 +242,7 @@ double Objective(Trial trial)
     return score;
 }
 
-var study = Optuna.CreateStudy(direction: StudyDirection.Minimize,
-    sampler: new RandomSampler(seed: 42));
+var study = Optuna.CreateStudy(direction: StudyDirection.Minimize, sampler: new RandomSampler(seed: 42));
 study.Optimize(Objective, nTrials: 200);
 
 // Print the best parameters found
@@ -278,8 +285,7 @@ var maxDepth = trial.SuggestInt("max_depth", 10, 50);
 <p>Suggests an integer value for the hyperparameter<strong> ‘max_depth’</strong> in the range from 10 to 50 (inclusive). This parameter represents the maximum depth of the individual trees in the Random Forest.</p>
 
 ```csharp
-var minSamplesSplit =
-    trial.SuggestInt("min_samples_split", 2, 32);
+var minSamplesSplit = trial.SuggestInt("min_samples_split", 2, 32);
 ```
 
 ### 4. Hyperparameter Suggestion — \`min\_samples\_split\`:
@@ -295,8 +301,7 @@ var minSamplesLeaf = trial.SuggestInt("min_samples_leaf", 1, 32);
 <p>Suggests an integer value for the hyperparameter <strong>‘min_samples_leaf’</strong> in the range from 1 to 32 (inclusive). It sets the minimum number of samples required to be at a leaf node.</p>
 
 ```csharp
-var maxFeatures = trial.SuggestCategorical("max_features",
-    ["sqrt", "log2"]);
+var maxFeatures = trial.SuggestCategorical("max_features", ["sqrt", "log2"]);
 ```
 
 ### 6. Hyperparameter Suggestion — \`max\_features\`:
@@ -344,8 +349,7 @@ return score;
 <p>Returns the calculated score, which OptunaSharp will attempt to minimize since the direction is set to <code><strong>StudyDirection.Minimize</strong></code>.</p>
 
 ```csharp
-var study = Optuna.CreateStudy(direction: StudyDirection.Minimize,
-    sampler: new RandomSampler(seed: 42));
+var study = Optuna.CreateStudy(direction: StudyDirection.Minimize, sampler: new RandomSampler(seed: 42));
 ```
 
 ### 11. Study Initialization:
@@ -382,6 +386,8 @@ foreach (var (key, value) in trial.Params)
 
 <p>Executing the OptunaSharp model with 200 trials is a computationally intensive operation. With a system configuration of an Intel Core i9-13900K and 64 GB RAM, the entire process took approximately 4 seconds to complete. The obtained results from this exhaustive hyperparameter tuning are as follows:</p>
 
+<div class="os-articles-out">
+
 ```text
 Best trial:
 Value: 0.2039
@@ -392,6 +398,8 @@ Params:
     min_samples_leaf: 2
     max_features: sqrt
 ```
+
+</div>
 
 <p>To ensure precision in parameter assignment for our next Random Forest model and to <strong>avoid the risk of inadvertent errors,</strong> we capture the best parameters determined by the OptunaSharp study in a variable named <strong>‘bestParams’</strong>:</p>
 
@@ -458,8 +466,7 @@ PlotSlice(study, @params: ["n_estimators",
 <p>We pass <code><a href="https://scisharp.github.io/OptunaSharp/api/OptunaSharp.Importance.FanovaImportanceEvaluator.html">FanovaImportanceEvaluator</a></code>, the evaluator Optuna used by default when this article was written: it fits a random forest to the finished trials and splits the variance of the score between the hyperparameters.</p>
 
 ```csharp
-PlotParamImportances(study,
-    evaluator: new FanovaImportanceEvaluator()).Show();
+PlotParamImportances(study, evaluator: new FanovaImportanceEvaluator()).Show();
 ```
 
 <figure class="os-articles-figure"><a class="os-articles-full" href="~/images/articles/random-forest/63-importances-automargin.png" title="Open the full-size picture"><img src="~/images/articles/random-forest/63-importances-automargin.png" alt="Source: Author"></a><figcaption>Source: Author</figcaption></figure>
@@ -496,6 +503,8 @@ var yPredRfrOptuna200Trials = bestModel.Predict(xTest);
 ModelResults(yPredRfrOptuna200Trials);
 ```
 
+<div class="os-articles-out">
+
 ```text
 Mean absolute error on model is 0.3591
 
@@ -504,11 +513,12 @@ Mean squared error on model is 0.2039
 The r2 score on model is 0.9785
 ```
 
+</div>
+
 <p>In order to make our comparison easier to analyze, we make a new table with the help of the following function and print out the results:</p>
 
 ```csharp
-Dictionary<string, object> ModelResultsTable(double[] predictions,
-                                             string modelName)
+Dictionary<string, object> ModelResultsTable(double[] predictions, string modelName)
 {
     var mae = MeanAbsoluteError(yTest, predictions);
     var mse = MeanSquaredError(yTest, predictions);
@@ -532,11 +542,12 @@ Dictionary<string, object> ModelResultsTable(double[] predictions,
 
 
 var resultsFit = ModelResultsTable(yPredRfrFit, "Random Forest Fit");
-var resultsOptuna200 = ModelResultsTable(yPredRfrOptuna200Trials,
-    "Random Forest Optuna (200 trials)");
+var resultsOptuna200 = ModelResultsTable(yPredRfrOptuna200Trials, "Random Forest Optuna (200 trials)");
 
 PrintTable(resultsFit, resultsOptuna200);
 ```
+
+<div class="os-articles-out">
 
 ```text
 Results for Random Forest Fit:
@@ -551,6 +562,8 @@ The r2 score on model is 0.9785
 0                 Random Forest Fit  0.309709  0.154689  0.983690
 1 Random Forest Optuna (200 trials)  0.359079  0.203904  0.978501
 ```
+
+</div>
 
 <p>while the differences in metrics are subtle, the baseline Random Forest Fit model exhibits slightly superior performance in terms of MAE, MSE, and R2 Score compared to the Random Forest Optuna model with 200 trials.</p>
 
@@ -573,8 +586,7 @@ study.Optimize(Objective, nTrials: 1000);
 ```csharp
 var nEstimators = trial.SuggestInt("n_estimators", 100, 1500);
 var maxDepth = trial.SuggestInt("max_depth", 5, 100);
-var minSamplesSplit =
-    trial.SuggestInt("min_samples_split", 2, 64);
+var minSamplesSplit = trial.SuggestInt("min_samples_split", 2, 64);
 var minSamplesLeaf = trial.SuggestInt("min_samples_leaf", 1, 64);
 ```
 
@@ -583,8 +595,7 @@ var minSamplesLeaf = trial.SuggestInt("min_samples_leaf", 1, 64);
 <blockquote><p>OptunaSharp provides different samplers and algorithms for exploring the hyperparameter space. Trying a different sampler or search algorithm might lead to better results. For example, <code><a href="https://scisharp.github.io/OptunaSharp/api/OptunaSharp.Samplers.TPESampler.html">TPESampler</a></code> is often a good starting point. It performs well in a variety of scenarios and is efficient for both discrete and continuous hyperparameter spaces.</p></blockquote>
 
 ```csharp
-study = Optuna.CreateStudy(direction: StudyDirection.Minimize,
-    sampler: new TPESampler(seed: 42));
+study = Optuna.CreateStudy(direction: StudyDirection.Minimize, sampler: new TPESampler(seed: 42));
 ```
 
 ### 4. Run Several Trials at Once:
@@ -604,8 +615,7 @@ study.Optimize(Objective, nTrials: 200, nJobs: 2);
 <p>The objective function is the same, so the code starts a new study with the same sampler and runs it for 1000 trials:</p>
 
 ```csharp
-study = Optuna.CreateStudy(direction: StudyDirection.Minimize,
-    sampler: new RandomSampler(seed: 42));
+study = Optuna.CreateStudy(direction: StudyDirection.Minimize, sampler: new RandomSampler(seed: 42));
 study.Optimize(Objective, nTrials: 1000);
 
 // Print the best parameters found
@@ -621,6 +631,8 @@ foreach (var (key, value) in trial.Params)
 
 <p>our study outputs the following:</p>
 
+<div class="os-articles-out">
+
 ```text
 Best trial:
 Value: 0.1229
@@ -631,6 +643,8 @@ Params:
     min_samples_leaf: 1
     max_features: sqrt
 ```
+
+</div>
 
 <p>Following the OptunaSharp study with 1000 trials, we proceed to assign the best parameters for our new Random Forest model, employing the same methodology as in the previous study. The optimized model’s predictions are then stored in the variable<strong> ‘yPredRfrOptuna1000Trials’.</strong> This enables us to evaluate and compare the model’s performance metrics against the baseline Random Forest Fit model.</p>
 
@@ -650,6 +664,8 @@ var yPredRfrOptuna1000Trials = bestModel.Predict(xTest);
 ModelResults(yPredRfrOptuna1000Trials);
 ```
 
+<div class="os-articles-out">
+
 ```text
 Mean absolute error on model is 0.2611
 
@@ -657,6 +673,8 @@ Mean squared error on model is 0.1229
 
 The r2 score on model is 0.9870
 ```
+
+</div>
 
 ## OptunaSharp Study with adjusted hyperparameter tuning
 
@@ -667,11 +685,9 @@ double ObjectiveAdjusted(Trial trial)
 {
     var nEstimators = trial.SuggestInt("n_estimators", 100, 1500);
     var maxDepth = trial.SuggestInt("max_depth", 5, 100);
-    var minSamplesSplit =
-        trial.SuggestInt("min_samples_split", 2, 64);
+    var minSamplesSplit = trial.SuggestInt("min_samples_split", 2, 64);
     var minSamplesLeaf = trial.SuggestInt("min_samples_leaf", 1, 64);
-    var maxFeatures = trial.SuggestCategorical("max_features",
-        ["sqrt", "log2"]);
+    var maxFeatures = trial.SuggestCategorical("max_features", ["sqrt", "log2"]);
 
     var model = new RandomForestRegressor(
         nEstimators: (int)nEstimators,
@@ -690,8 +706,7 @@ double ObjectiveAdjusted(Trial trial)
     return score;
 }
 
-study = Optuna.CreateStudy(direction: StudyDirection.Minimize,
-    sampler: new TPESampler(seed: 42));
+study = Optuna.CreateStudy(direction: StudyDirection.Minimize, sampler: new TPESampler(seed: 42));
 study.Optimize(ObjectiveAdjusted, nTrials: 1000, nJobs: 2); // 2 jobs
 
 // Print the best parameters found by OptunaSharp
@@ -723,6 +738,8 @@ var yPredRfrOptuna1000SuperTrials = bestModel.Predict(xTest);
 ModelResults(yPredRfrOptuna1000SuperTrials);
 ```
 
+<div class="os-articles-out">
+
 ```text
 Mean absolute error on model is 0.2575
 
@@ -731,18 +748,20 @@ Mean squared error on model is 0.1186
 The r2 score on model is 0.9875
 ```
 
+</div>
+
 <p>In the final step of our analysis, we utilize the <strong>‘ModelResultsTable’</strong> function to compare the performance metrics of all four models. This includes the baseline Random Forest Fit model, the OptunaSharp study with 200 trials, the OptunaSharp study with 1000 trials, and the OptunaSharp study with adjusted hyperparameter tuning. By integrating the results of these studies, we gain a comprehensive overview of each model’s performance across various hyperparameter configurations.</p>
 
 ```csharp
-var resultsOptuna1000 = ModelResultsTable(yPredRfrOptuna1000Trials,
-    "Random Forest Optuna (1000 trials)");
+var resultsOptuna1000 = ModelResultsTable(yPredRfrOptuna1000Trials, "Random Forest Optuna (1000 trials)");
 var resultsOptuna1000Super = ModelResultsTable(
     yPredRfrOptuna1000SuperTrials,
     "Random Forest Optuna adjusted (1000 trials)");
 
-PrintTable(resultsFit, resultsOptuna200,
-           resultsOptuna1000, resultsOptuna1000Super);
+PrintTable(resultsFit, resultsOptuna200, resultsOptuna1000, resultsOptuna1000Super);
 ```
+
+<div class="os-articles-out">
 
 ```text
 Results for Random Forest Optuna (1000 trials):
@@ -759,6 +778,8 @@ The r2 score on model is 0.9875
 2          Random Forest Optuna (1000 trials)  0.261120  0.122918  0.987040
 3 Random Forest Optuna adjusted (1000 trials)  0.257472  0.118593  0.987496
 ```
+
+</div>
 
 <p>The metrics provided <strong>(MAE, MSE, R2 Score)</strong> are commonly used to evaluate regression models. Let’s discuss each metric and provide insight into what they mean, along with considerations for what can be considered a good score.</p>
 
@@ -810,8 +831,7 @@ DataFrame GetDummies(DataFrame frame, string column)
     result.Columns.Remove(column);
     foreach (var name in names)
     {
-        var dummy = new BooleanDataFrameColumn(column + "_" + name,
-                                               values.Length);
+        var dummy = new BooleanDataFrameColumn(column + "_" + name, values.Length);
         for (long i = 0; i < values.Length; i++)
             dummy[i] = (string)values[i] == name;
         result.Columns.Add(dummy);
@@ -831,11 +851,9 @@ DataFrame GetDummies(DataFrame frame, string column)
     DataFrame x, DataFrameColumn y, double testSize, int randomState)
 {
     var nTest = (int)Math.Ceiling(testSize * x.Rows.Count);
-    var rows = np.random.RandomState(randomState)
-        .permutation((int)x.Rows.Count).ToArray<long>();
+    var rows = np.random.RandomState(randomState).permutation((int)x.Rows.Count).ToArray<long>();
     var (train, test) = (rows[nTest..], rows[..nTest]);
-    return (Matrix(x, train), Matrix(x, test),
-            Vector(y, train), Vector(y, test));
+    return (Matrix(x, train), Matrix(x, test), Vector(y, train), Vector(y, test));
 }
 
 /// <summary>The given rows of a DataFrame as a matrix.</summary>
@@ -860,17 +878,14 @@ double[] Vector(DataFrameColumn column, long[] rows)
 
 ```csharp
 /// <summary>scikit-learn's mean_absolute_error.</summary>
-double MeanAbsoluteError(double[] yTrue, double[] yPred) =>
-    (double)np.mean(np.abs(np.array(yTrue) - np.array(yPred)));
+double MeanAbsoluteError(double[] yTrue, double[] yPred) => (double)np.mean(np.abs(np.array(yTrue) - np.array(yPred)));
 
 /// <summary>scikit-learn's mean_squared_error.</summary>
 double MeanSquaredError(double[] yTrue, double[] yPred) =>
     (double)np.mean(np.power(np.array(yTrue) - np.array(yPred), 2));
 
 /// <summary>scikit-learn's r2_score: 1 - SSE / SST.</summary>
-double R2Score(double[] yTrue, double[] yPred) =>
-    1 - MeanSquaredError(yTrue, yPred)
-        / (double)np.var(np.array(yTrue));
+double R2Score(double[] yTrue, double[] yPred) => 1 - MeanSquaredError(yTrue, yPred) / (double)np.var(np.array(yTrue));
 ```
 
 ```csharp
@@ -881,11 +896,9 @@ double R2Score(double[] yTrue, double[] yPred) =>
 void PrintTable(params Dictionary<string, object>[] rows)
 {
     var width = rows.Max(r => ((string)r["Model"]).Length);
-    Console.WriteLine("  " + "Model".PadLeft(width) +
-                      $"{"MAE",10}{"MSE",10}{"R2 Score",10}");
+    Console.WriteLine("  " + "Model".PadLeft(width) + $"{"MAE",10}{"MSE",10}{"R2 Score",10}");
     for (var i = 0; i < rows.Length; i++)
-        Console.WriteLine($"{i,-2}" +
-            ((string)rows[i]["Model"]).PadLeft(width) +
+        Console.WriteLine($"{i,-2}" + ((string)rows[i]["Model"]).PadLeft(width) +
             $"{rows[i]["MAE"],10:F6}{rows[i]["MSE"],10:F6}" +
             $"{rows[i]["R2 Score"],10:F6}");
 }
