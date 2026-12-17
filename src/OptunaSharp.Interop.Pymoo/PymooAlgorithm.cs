@@ -112,8 +112,11 @@ public sealed class PymooAlgorithmOptions
     /// (20).</summary>
     public double? MutationEta { get; init; }
 
-    /// <summary>The per-variable mutation probability (PM <c>prob</c>). <c>null</c> ⇒ pymoo's default
-    /// (which is <c>1 / n_var</c> inside PM).</summary>
+    /// <summary>The probability that an offspring is mutated at all (PM <c>prob</c>, drawn once per
+    /// individual). <c>null</c> ⇒ pymoo's default (0.9). It is not the per-variable rate: inside a mutated
+    /// offspring each variable changes with probability <c>min(0.5, 1 / n_var)</c> (pymoo's
+    /// <c>prob_var</c>), which this option leaves alone, so a value of 0.1 mutates about one offspring in
+    /// ten.</summary>
     public double? MutationProbability { get; init; }
 
     /// <summary>Whether pymoo eliminates duplicate individuals during mating. Default <c>true</c> (pymoo's

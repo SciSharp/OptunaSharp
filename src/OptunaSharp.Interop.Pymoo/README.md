@@ -111,11 +111,15 @@ var sampler = new PymooSampler(
     seed: 0,
     options: new PymooAlgorithmOptions
     {
-        CrossoverEta = 30, CrossoverProbability = 0.9,   // SBX
-        MutationEta = 20,  MutationProbability = 0.1,    // PM
+        CrossoverEta = 30, CrossoverProbability = 0.9,   // SBX: applied to 90% of the matings
+        MutationEta = 20,  MutationProbability = 1.0,    // PM: every offspring, each variable with 1/n
         EliminateDuplicates = true,
     });
 ```
+
+`MutationProbability` is pymoo's PM `prob`, drawn once per offspring (default 0.9); the per-variable rate inside a
+mutated offspring stays at pymoo's `min(0.5, 1 / n_var)`. A small value such as 0.1 therefore mutates about one
+offspring in ten, not one variable in ten.
 
 Constrained optimization (pymoo's `G ≤ 0`, matching Optuna's constraint sign) — either call
 `Trial.SetConstraint(...)` in the objective, or pass a `constraintsFunc`:

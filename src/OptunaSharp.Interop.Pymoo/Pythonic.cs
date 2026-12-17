@@ -95,7 +95,8 @@ internal static class Python
         /// operator. A <c>null</c> argument is omitted so pymoo's own default fills in. Dispose the
         /// returned operator. Under the GIL.</summary>
         /// <param name="eta">The crossover or mutation distribution index, or null to retain pymoo's default.</param>
-        /// <param name="prob">The operator probability, or null to retain pymoo's default.</param>
+        /// <param name="prob">The probability that an individual is mutated at all (pymoo's per-individual gate, default
+        /// 0.9; the per-variable rate stays <c>min(0.5, 1 / n_var)</c>), or null to retain pymoo's default.</param>
         /// <returns>A new owned Python reference; dispose it while holding the GIL. Input handles remain owned by their callers.</returns>
         /// <exception cref="global::Python.Runtime.PythonException">The Python attribute lookup, constructor, or operation fails.</exception>
         internal static PyObject PM(double? eta, double? prob)
