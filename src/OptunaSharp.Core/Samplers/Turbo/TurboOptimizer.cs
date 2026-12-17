@@ -3,8 +3,10 @@
 // Reference:
 //   David Eriksson, Michael Pearce, Jacob Gardner, Ryan D. Turner, Matthias Poloczek.
 //     "Scalable Global Optimization via Local Bayesian Optimization." NeurIPS 2019 (arXiv:1910.01739), §2.
-//   Defaults pinned against the BoTorch TuRBO tutorial (the canonical reference implementation), except
-//   the success tolerance, which follows the paper supplement (τ_succ = 3).
+//   Defaults follow the paper's supplement (§D: τ_succ = 3, τ_fail = ⌈d/q⌉ = d for one trial at a time,
+//   L_init 0.8, L_min 2⁻⁷, L_max 1.6). The authors' reference implementation is uber-research/TuRBO (τ_succ = 3,
+//   τ_fail = ⌈max(4/q, d/q)⌉, a 1e-3 relative success margin); BoTorch's TuRBO tutorial, another implementation,
+//   uses τ_succ = 10 (paper audit PA-51).
 //
 // TuRBO abandons a single global GP surrogate — brittle in high dimension — for a LOCAL GP inside a
 // trust region (TR): a hyperrectangle centered on the incumbent whose per-dimension side lengths track

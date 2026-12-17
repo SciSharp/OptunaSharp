@@ -126,6 +126,12 @@ of the window, so crop at the last content row, not the window's bottom.
   running process, which was compiled at launch; test the edit on a scratch copy instead (an absolute `#:project`
   path, and `SignAssembly` plus `AssemblyOriginatorKeyFile` for the friend assembly, since a copy outside the
   repository does not inherit `Directory.Build.props`), then reprint the finished run's tables with `--from-csv`.
+- A Python script that pastes page text holding LaTeX must use raw strings: in a plain string `\tau`, `\text` and
+  `\times` become a tab and `\rceil` a carriage return, silently (the TuRBO page's first fill). Check a filled page
+  for control characters before building it.
+- A long measurement should print or write as it goes, or be cheap to resume: TuRBO's 840 runs took 3 h 15 min and
+  wrote nothing until the end. Launch such a run detached (`Start-Process`) and wait on its process with
+  `Wait-Process -Timeout`, not with sleeps.
 - A paper's worked example can be reproduced digit for digit through the library's own kernels (friend assembly):
   AGE-MOEA-2's §2.2 and §3.1.1 numbers come out to 15 digits, and doing so found that the two sections used two
   different points A, one misprinted in Figure 1 (`examples/methods/age-moea-2/AgeMoea2Geometry.cs`).
