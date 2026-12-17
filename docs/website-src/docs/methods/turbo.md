@@ -87,8 +87,9 @@ keeps no optimizer state: on every trial it replays the values of the finished t
 length, the two counters and where the current local run began (`TurboOptimizer.ReconstructState`), so a study
 resumed from storage continues and parallel workers agree without sharing an object. The first `nInit` trials of each
 local run (by default $2d$) are scrambled Sobol points of the unit box. After them, each trial fits the local Gaussian
-process to that run's points (`TurboGpFit`: [GP-BO](gp.md)'s Matérn-5/2 ARD regressor, fitted by a bound-constrained
-L-BFGS-B inside Appendix C's box), centres the box, draws the candidates and takes the best of one joint posterior
+process to that run's points (`TurboGpFit`: a copy of [GP-BO](gp.md)'s Matérn-5/2 ARD regressor, the beyond-core GP
+stack TuRBO shares with REMBO and SAASBO, fitted by a bound-constrained L-BFGS-B inside Appendix C's box), centres the
+box, draws the candidates and takes the best of one joint posterior
 sample at them, computed densely (a Cholesky factor of the $n \times n$ posterior covariance, $n = 1000$ at $d = 10$).
 Float and integer parameters live in the box; categorical ones go to the independent sampler, and so does a study's
 first trial, whose search space is not known yet. Single-objective only.
@@ -200,7 +201,7 @@ sampler.
 | $\tau_\text{fail}$ | $\lceil d/q \rceil$ (Appendix D) | `failureTolerance` = $d$ (one trial at a time) | the authors' code: $\max(4, d)$, for TuRBO-$m$ $\max(5, d)$ |
 | A success | a point that improves on $x^\star$ (§2) | `successMargin` = 0: any improvement | the authors' code and BoTorch's tutorial: by $10^{-3} \lvert f^\star \rvert$ |
 | Hyperparameter bounds | $\lambda$ in [0.005, 2], $s^2$ in [0.05, 20], $\sigma^2$ in [0.0005, 0.1] (Appendix C) | the same; `minimumNoise` = 0.0005 | the authors' code lets $\sigma^2$ reach 0.2 |
-| Hyperparameter fit | maximum marginal likelihood, a constant mean (Appendix C) | maximum a posteriori with Optuna's priors, zero mean on standardized values | GP-BO's regressor |
+| Hyperparameter fit | maximum marginal likelihood, a constant mean (Appendix C) | maximum a posteriori with Optuna's priors, zero mean on standardized values | a copy of GP-BO's regressor |
 | Centre | the best observation; with noise, the smallest posterior mean (§2) | `deterministicObjective` = false: the best posterior mean | `true` for the best observation |
 | Trust regions | TuRBO-1, or $m$ = 5 or 20 (§3) | `numTrustRegions` = 1 | |
 | Batch size $q$ | 10 to 100 (§3, Appendix A) | one trial per ask | parallel workers ask at once |
@@ -280,7 +281,7 @@ or more of its runs stopping about 0.12 above the minimum, where TuRBO's ranges 
   from 38.6 to 19.6 on Rastrigin, and ties on Levy and Hartmann. Pass `deterministicObjective: true` for a noise-free
   objective.
 - **The local model (PA-49).** The paper fits the hyperparameters by maximum marginal likelihood with a constant mean
-  (Appendix C); OptunaSharp reuses GP-BO's regressor, so the fit is a maximum a posteriori estimate under Optuna's
+  (Appendix C); OptunaSharp's regressor is a copy of GP-BO's, so the fit is a maximum a posteriori estimate under Optuna's
   priors, inside the paper's bounds, with a zero mean on values standardized by their mean. The Thompson draw is the
   latent function's joint posterior (the authors' code adds the observation noise). Effect: not separated.
 - **The initial points (PA-50).** Appendix A takes 20 points from a Latin hypercube; OptunaSharp draws `nInit`
@@ -297,9 +298,9 @@ or more of its runs stopping about 0.12 above the minimum, where TuRBO's ranges 
 
 ## Relationship to the lineage
 
-- **From [GP-BO (2012)](gp.md):** the Gaussian process, OptunaSharp's own (`GPRegressor`: the Matérn-5/2 ARD kernel,
-  its gradient, the managed L-BFGS-B), now fitted locally under the paper's bounds; the acquisition function becomes a
-  Thompson sample inside a trust region.
+- **From [GP-BO (2012)](gp.md):** the Gaussian process, a copy of GP-BO's (`GPRegressor`: the Matérn-5/2 ARD kernel,
+  its gradient, the managed L-BFGS-B) kept apart so GP-BO's parity with Optuna is untouched, now fitted locally under
+  the paper's bounds; the acquisition function becomes a Thompson sample inside a trust region.
 - **Beside [CMA-ES (2001)](cma-es.md):** another local search that adapts its scale (a step size and a covariance,
   where TuRBO adapts a box and a model) and the paper's strongest non-Bayesian baseline.
 - **Beside [REMBO (2016)](rembo.md) and [SAASBO (2021)](saasbo.md):** the other two answers to high-dimensional
