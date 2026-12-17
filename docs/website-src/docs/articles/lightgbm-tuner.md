@@ -24,38 +24,37 @@ var ml = new MLContext();
 
 double Objective(Trial trial)
 {
-    var (data, target) = LoadBreastCancer();
-    var (trainX, testX, trainY, testY) =
-        TrainTestSplit(data, target, testSize: 0.25);
-    var dtrain = ml.Data.LoadFromEnumerable(Rows(trainX, trainY));
+  var (data, target) = LoadBreastCancer();
+  var (trainX, testX, trainY, testY) =
+    TrainTestSplit(data, target, testSize: 0.25);
+  var dtrain = ml.Data.LoadFromEnumerable(Rows(trainX, trainY));
 
-    var param = new LightGbmBinaryTrainer.Options
+  var param = new LightGbmBinaryTrainer.Options
+  {
+    Booster = new GradientBooster.Options
     {
-        Booster = new GradientBooster.Options
-        {
-            L1Regularization = trial.SuggestFloat(
-                "lambda_l1", 1e-8, 10.0, log: true),
-            L2Regularization = trial.SuggestFloat(
-                "lambda_l2", 1e-8, 10.0, log: true),
-            FeatureFraction = trial.SuggestFloat(
-                "feature_fraction", 0.4, 1.0),
-            SubsampleFraction = trial.SuggestFloat(
-                "bagging_fraction", 0.4, 1.0),
-            SubsampleFrequency = (int)trial.SuggestInt(
-                "bagging_freq", 1, 7),
-        },
-        NumberOfLeaves = (int)trial.SuggestInt("num_leaves", 2, 256),
-        MinimumExampleCountPerLeaf = (int)trial.SuggestInt(
-            "min_child_samples", 5, 100),
-    };
+      L1Regularization = trial.SuggestFloat(
+        "lambda_l1", 1e-8, 10.0, log: true),
+      L2Regularization = trial.SuggestFloat(
+        "lambda_l2", 1e-8, 10.0, log: true),
+      FeatureFraction = trial.SuggestFloat(
+        "feature_fraction", 0.4, 1.0),
+      SubsampleFraction = trial.SuggestFloat(
+        "bagging_fraction", 0.4, 1.0),
+      SubsampleFrequency = (int)trial.SuggestInt(
+        "bagging_freq", 1, 7),
+    },
+    NumberOfLeaves = (int)trial.SuggestInt("num_leaves", 2, 256),
+    MinimumExampleCountPerLeaf = (int)trial.SuggestInt(
+      "min_child_samples", 5, 100),
+  };
 
-    var gbm = ml.BinaryClassification.Trainers.LightGbm(param)
-        .Fit(dtrain);
-    var preds = gbm.Transform(
-        ml.Data.LoadFromEnumerable(Rows(testX, testY)));
-    var accuracy = ml.BinaryClassification
-        .Evaluate(preds).Accuracy;
-    return accuracy;
+  var gbm = ml.BinaryClassification.Trainers.LightGbm(param)
+    .Fit(dtrain);
+  var preds = gbm.Transform(
+    ml.Data.LoadFromEnumerable(Rows(testX, testY)));
+  var accuracy = ml.BinaryClassification.Evaluate(preds).Accuracy;
+  return accuracy;
 }
 
 var study = Optuna.CreateStudy(direction: StudyDirection.Maximize);
@@ -63,7 +62,7 @@ study.Optimize(Objective, nTrials: 100);
 
 Console.WriteLine($"Number of finished trials: {study.Trials.Count}");
 Console.WriteLine("Best trial: " + string.Join(", ",
-    study.BestTrial.Params.Select(p => $"{p.Key}: {p.Value}")));
+  study.BestTrial.Params.Select(p => $"{p.Key}: {p.Value}")));
 ```
 
 <p>In this example, OptunaSharp tries to find the best combination of seven different hyperparameters, such as <code>feature_fraction</code>, <code>num_leaves</code>. The total number of combinations is a product of all the hyperparameter search spaces, resulting in a huge search space as depicted below.</p>
@@ -94,7 +93,7 @@ Console.WriteLine("Best trial: " + string.Join(", ",
 
 ```csharp
 var tuner = new LightGBMTuner(lgbmParams, dtrain,
-    validSets: [dval], numBoostRound: 100, optunaSeed: 0);
+  validSets: [dval], numBoostRound: 100, optunaSeed: 0);
 tuner.Run();
 
 var bestParams = tuner.BestParams;
@@ -102,8 +101,8 @@ var tuningHistory = tuner.Study.Trials;
 
 Console.WriteLine("Best Params: " + Show(bestParams));
 foreach (var trial in tuningHistory)
-    Console.WriteLine("Tuning history: " + Show(trial.Params) +
-                      " -> " + trial.Value);
+  Console.WriteLine("Tuning history: " + Show(trial.Params) +
+    " -> " + trial.Value);
 ```
 
 <p>Besides <code>LightGBMTuner</code>, OptunaSharp has <code>LightGBMTunerCV</code>, which scores each trial by cross-validation, as <code>lgb.cv()</code> does; the original’s “<code>lgb.train()</code> is the only supported LightGBM API” no longer holds.</p>
@@ -168,25 +167,24 @@ foreach (var trial in tuningHistory)
 /// </summary>
 (NDArray, NDArray) LoadBreastCancer()
 {
-    var url = "https://raw.githubusercontent.com/scikit-learn/" +
-              "scikit-learn/main/sklearn/datasets/data/" +
-              "breast_cancer.csv";
-    if (!File.Exists("breast_cancer.csv"))
-        File.WriteAllText("breast_cancer.csv",
-            new HttpClient().GetStringAsync(url).Result);
+  var url = "https://raw.githubusercontent.com/scikit-learn/" +
+    "scikit-learn/main/sklearn/datasets/data/breast_cancer.csv";
+  if (!File.Exists("breast_cancer.csv"))
+    File.WriteAllText("breast_cancer.csv",
+      new HttpClient().GetStringAsync(url).Result);
 
-    // The first line holds the counts and the class names
-    var lines = File.ReadAllLines("breast_cancer.csv")[1..];
-    var data = new double[lines.Length, 30];
-    var target = new double[lines.Length];
-    for (var i = 0; i < lines.Length; i++)
-    {
-        var cells = lines[i].Split(',');
-        for (var j = 0; j < 30; j++)
-            data[i, j] = double.Parse(cells[j]);
-        target[i] = double.Parse(cells[30]);
-    }
-    return (np.array(data), np.array(target));
+  // The first line holds the counts and the class names
+  var lines = File.ReadAllLines("breast_cancer.csv")[1..];
+  var data = new double[lines.Length, 30];
+  var target = new double[lines.Length];
+  for (var i = 0; i < lines.Length; i++)
+  {
+    var cells = lines[i].Split(',');
+    for (var j = 0; j < 30; j++)
+      data[i, j] = double.Parse(cells[j]);
+    target[i] = double.Parse(cells[30]);
+  }
+  return (np.array(data), np.array(target));
 }
 ```
 
@@ -197,14 +195,14 @@ foreach (var trial in tuningHistory)
 /// rows to the test set.
 /// </summary>
 (NDArray, NDArray, NDArray, NDArray) TrainTestSplit(NDArray x,
-    NDArray y, double testSize)
+  NDArray y, double testSize)
 {
-    var n = (int)y.size;
-    var nTest = (int)Math.Ceiling(testSize * n);
-    var rows = np.random.permutation(n);
-    var test = rows[$":{nTest}"];
-    var train = rows[$"{nTest}:"];
-    return (x[train], x[test], y[train], y[test]);
+  var n = (int)y.size;
+  var nTest = (int)Math.Ceiling(testSize * n);
+  var rows = np.random.permutation(n);
+  var test = rows[$":{nTest}"];
+  var train = rows[$"{nTest}:"];
+  return (x[train], x[test], y[train], y[test]);
 }
 ```
 
@@ -213,12 +211,12 @@ foreach (var trial in tuningHistory)
 /// </summary>
 IEnumerable<Row> Rows(NDArray x, NDArray y)
 {
-    for (var i = 0; i < (int)y.size; i++)
-        yield return new Row
-        {
-            Features = x[i].astype(np.float32).ToArray<float>(),
-            Label = (double)y[i] == 1.0,
-        };
+  for (var i = 0; i < (int)y.size; i++)
+    yield return new Row
+    {
+      Features = x[i].astype(np.float32).ToArray<float>(),
+      Label = (double)y[i] == 1.0,
+    };
 }
 ```
 
@@ -226,13 +224,12 @@ IEnumerable<Row> Rows(NDArray x, NDArray y)
 /// <summary>One tumour as ML.NET reads it.</summary>
 class Row
 {
-    /// <summary>The 30 measurements.</summary>
-    [VectorType(30)]
-    public float[] Features { get; set; } = [];
+  /// <summary>The 30 measurements.</summary>
+  [VectorType(30)]
+  public float[] Features { get; set; } = [];
 
-    /// <summary>True for a benign tumour (scikit-learn's 1).
-    /// </summary>
-    public bool Label { get; set; }
+  /// <summary>True for a benign tumour (scikit-learn's 1).</summary>
+  public bool Label { get; set; }
 }
 ```
 
@@ -242,10 +239,10 @@ class Row
 /// <summary>The tuner's rows: one float array per tumour.</summary>
 float[][] Rows(NDArray x)
 {
-    var rows = new float[(int)x.shape[0]][];
-    for (var i = 0; i < rows.Length; i++)
-        rows[i] = x[i].astype(np.float32).ToArray<float>();
-    return rows;
+  var rows = new float[(int)x.shape[0]][];
+  for (var i = 0; i < rows.Length; i++)
+    rows[i] = x[i].astype(np.float32).ToArray<float>();
+  return rows;
 }
 
 /// <summary>The labels as the tuner's doubles.</summary>
@@ -255,8 +252,8 @@ double[] Labels(NDArray y) => y.ToArray<double>();
 ```csharp
 /// <summary>Parameters as Python prints a dict.</summary>
 string Show(IEnumerable<KeyValuePair<string, object?>> ps) =>
-    "{" + string.Join(", ", ps.Select(p => $"'{p.Key}': {p.Value}"))
-        + "}";
+  "{" + string.Join(", ", ps.Select(p => $"'{p.Key}': {p.Value}"))
+    + "}";
 ```
 
 <blockquote><p>Adapted, with the author’s permission, from <a href="https://medium.com/@smly">Kohei Ozaki</a>’s “<a href="https://medium.com/optuna/lightgbm-tuner-new-optuna-integration-for-hyperparameter-optimization-8b7095e99258">LightGBM Tuner: New Optuna Integration for Hyperparameter Optimization</a>” (2020).</p></blockquote>
