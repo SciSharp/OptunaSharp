@@ -52,7 +52,10 @@ AGE-MOEA is validated internally as the **base** of the AGE-MOEA-2 port: `AgeMoe
 from `AgeMoeaSurvival` (the 2019 survival, with `FindCornerSolutions`, normalization, and the greedy
 `SurvivalScore`), and the byte-exact Layer-1 driver `AgeMoea2Optimizer` accepts either survival
 strategy. Passing the 2019 base recovers **AGE-MOEA-1 for free** — the reference implementation runs
-it by supplying the default geometry/distance kernels to the same code:
+it by supplying the default geometry/distance kernels to the same code. The call below is an internal
+illustration, not a runnable example: `AgeMoea2Optimizer` and `AgeMoeaSurvival` are internal types that
+only OptunaSharp's test assemblies can reach, and `problem`, `popSize`, `nGen` and `seed` stand for the
+harness's own values.
 
 ```csharp
 // (internal Layer-1 optimizer, used by the parity harness)
