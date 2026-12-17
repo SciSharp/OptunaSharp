@@ -22,4 +22,9 @@ it does not run them.
 | [SNES (2014)](https://scisharp.github.io/OptunaSharp/docs/methods/snes.html) | [`snes/SnesExample.cs`](snes/SnesExample.cs) | `dotnet run -c Release examples/methods/snes/SnesExample.cs` |
 | | [`snes/SnesRuns.cs`](snes/SnesRuns.cs) | `dotnet run -c Release examples/methods/snes/SnesRuns.cs -- snes-runs.csv` (about 2.4 million trials, minutes) |
 | | [`snes/draw_snes.py`](snes/draw_snes.py) | `python -I examples/methods/snes/draw_snes.py snes-runs.csv` (writes into `docs/website-src/images/methods/`) |
-| xNES (2014), paper audit PA-6 | [`xnes/XnesStallDiagnostic.cs`](xnes/XnesStallDiagnostic.cs) | `dotnet run -c Release examples/methods/xnes/XnesStallDiagnostic.cs` |
+| [xNES (2014)](https://scisharp.github.io/OptunaSharp/docs/methods/xnes.html) | [`xnes/XnesExample.cs`](xnes/XnesExample.cs) | `dotnet run -c Release examples/methods/xnes/XnesExample.cs` |
+| | [`xnes/XnesBoxCheck.cs`](xnes/XnesBoxCheck.cs) (the optimizer with and without the box; builds as the friend assembly) | `dotnet run -c Release examples/methods/xnes/XnesBoxCheck.cs -- xnes-box.csv` (seconds) |
+| | [`xnes/XnesStallRate.cs`](xnes/XnesStallRate.cs) (runs that stall without restarts, and which seeds; friend assembly) | `dotnet run -c Release examples/methods/xnes/XnesStallRate.cs` (about 20 s with its build) |
+| | [`xnes/draw_xnes.py`](xnes/draw_xnes.py) | `python -I examples/methods/xnes/draw_xnes.py xnes-box.csv` |
+| | [`xnes/XnesStallDiagnostic.cs`](xnes/XnesStallDiagnostic.cs) (paper audit PA-6: σ and the covariance in the box) | `dotnet run -c Release examples/methods/xnes/XnesStallDiagnostic.cs` |
+| | [`xnes/XnesConvergedWarnings.cs`](xnes/XnesConvergedWarnings.cs) (paper audit PA-7: the warning flood after convergence) | `dotnet run -c Release examples/methods/xnes/XnesConvergedWarnings.cs` |

@@ -33,7 +33,7 @@ u_k = \frac{\max\left(0,\ \ln\left(\frac{\lambda}{2} + 1\right) - \ln k\right)}
 $$
 
 Separable NES restricts the Gaussian to a diagonal one (§3.5): a mean $\mu \in \mathbb{R}^d$ and one scale per
-coordinate, $\sigma \in \mathbb{R}^d$. In the local coordinates of §3.3 the Fisher matrix of a Gaussian is the
+coordinate, $\sigma \in \mathbb{R}^d$. In the local coordinates of §3.3.1 the Fisher matrix of a Gaussian is the
 identity, so the plain gradient there already is the natural one, and one generation of Algorithm 6 is:
 
 $$

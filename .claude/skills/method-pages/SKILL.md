@@ -91,3 +91,10 @@ of the window, so crop at the last content row, not the window's bottom.
   JSON): read it to diagnose a stall instead of guessing.
 - Headless Chrome follows the OS theme; on this PC the screenshots come out dark. That is what most readers see.
 - Optuna-style per-trial INFO logging floods an example's output: set `OptunaLogging.SetVerbosity(LogLevel.Warning)`.
+- A number the program does not print (how many warnings, which seeds stalled) is not yet a number the page may
+  quote: make the kept code print it first. Warnings are counted with an `ILogHandler` registered through
+  `OptunaLogging.AddHandler` after `DisableDefaultHandler()` (`examples/methods/xnes/XnesBoxCheck.cs`, `DropCounter`).
+- Parallel runs that each call OpenBLAS (CMA-ES, xNES, the GP stack) print "precompiled NUM_THREADS exceeded" on
+  stderr with one run per hardware thread on a 32-thread PC; cap `MaxDegreeOfParallelism` at 16 (paper audit PA-9).
+- Re-check the page's own citations against the paper's table of contents before committing: the NES paper's
+  natural coordinates are §3.3.1 and its invariance claim is in §6, which a first draft got wrong.
