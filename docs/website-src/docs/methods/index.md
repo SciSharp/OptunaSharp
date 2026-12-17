@@ -1,9 +1,24 @@
 # Methods
 
-This section is the per-method deep-dive reference for OptunaSharp: one page per algorithm, each
-with its paper citation, the idea (with pseudocode), the OptunaSharp class and a runnable example,
-its lineage, and cross-links. It complements the [Guides](../samplers.md) (which explain *how to use*
-a family) by explaining *how each method works*.
+This section is the per-method reference for OptunaSharp: one page per method. A written page retells
+its paper in C#: the idea, the OptunaSharp class with code and the output it prints, the paper's
+defaults next to ours, what our own runs show, and where the implementation departs from the paper.
+It complements the [Guides](../samplers.md), which explain *how to use* a family, by explaining *how
+each method works*. Every page follows the
+[paper-page standard](https://github.com/SciSharp/OptunaSharp/blob/main/docs/METHOD_PAGES.md).
+
+## Written
+
+The pages in the paper-page form. The other written pages, marked ✅ in the tables below, are being
+rewritten to it.
+
+<ul class="os-papers-toc">
+<li><a href="#card-snes">SNES (2014)</a></li>
+</ul>
+
+<div class="os-papers">
+<a class="os-card" id="card-snes" href="snes.md"><img class="os-card-pic" src="~/images/methods/cards/snes.png" alt=""><span class="os-card-body"><span class="os-card-title">SNES (2014)</span><span class="os-card-sub">One mean and one step size per coordinate, adapted by natural-gradient steps</span></span></a>
+</div>
 
 ## Why "Methods" and not "Algorithms"
 
@@ -90,6 +105,7 @@ isotropic to full-covariance.
 
 | | Method | Paper |
 |---|---|---|
+| 🚧 | [SAASBO — Sparse Axis-Aligned Subspace Bayesian Optimization (2021)](saasbo.md) | [Eriksson & Jankowiak, UAI 2021 (arXiv:2103.00349)](https://arxiv.org/abs/2103.00349) |
 | ✅ | [TuRBO — Trust-Region Bayesian Optimization (2019)](turbo.md) | [Eriksson et al., NeurIPS 2019 (arXiv:1910.01739)](https://arxiv.org/abs/1910.01739) |
 | ✅ | [REMBO — Random-Embedding Bayesian Optimization (2016)](rembo.md) | [Wang et al., JAIR 55, 2016 (doi:10.1613/jair.4806)](https://doi.org/10.1613/jair.4806) |
 | 🚧 | [GP-BO — Gaussian-Process Bayesian Optimization (2012)](gp.md) | [Snoek et al., NeurIPS 2012 (arXiv:1206.2944)](https://arxiv.org/abs/1206.2944) |

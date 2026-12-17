@@ -6,9 +6,13 @@
 // stock `public/main.js` (which is `export default {}`) is the supported,
 // build-safe way to add site JavaScript without forking docfx.min.js.
 //
-// This override adds ONE behavior: it remembers which #toc sections the reader
-// expanded/collapsed and restores them on the next page, for a 48h window that
-// slides forward on every visit. See installTocStatePersistence below.
+// This override adds two behaviors:
+//   1. it remembers which #toc sections the reader expanded/collapsed and
+//      restores them on the next page, for a 48h window that slides forward on
+//      every visit (installTocStatePersistence);
+//   2. on the Methods overview, a link in the contents list above the paper
+//      cards scrolls to its card and highlights it for a few seconds
+//      (installPaperCardFlash; the owner's request of 2026-12-17).
 
 /**
  * How long a remembered TOC layout survives with no visits, in milliseconds
@@ -349,13 +353,103 @@ function installTocStatePersistence() {
   boot()
 }
 
+/**
+ * How long a Methods-index card stays highlighted after a contents link jumps
+ * to it, in milliseconds. It must equal the duration of the `os-flash`
+ * animation in main.css: the class is removed when the animation ends, so a
+ * shorter value would cut the fade short and a longer one would leave the class
+ * on a card that no longer shows it (harmless, but it would delay a restart).
+ * @type {number}
+ */
+const CARD_FLASH_MS = 3000
+
+/**
+ * On the Methods overview, make each link of the paper contents list
+ * (`.os-papers-toc`, the `#card-<slug>` links above the card grid) scroll to its
+ * card and highlight it for {@link CARD_FLASH_MS}; a page opened with a
+ * `#card-<slug>` hash highlights that card too.
+ *
+ * Why script and not only CSS `:target`: `:target` matches until the hash
+ * changes, so clicking the same link twice would not replay the highlight, and
+ * the browser's own jump puts the card under the sticky navbar. The script
+ * restarts the animation on every click (remove the class, force a reflow,
+ * add it back) and centers the card. The CSS `:target` rule in main.css stays
+ * as the no-script fallback.
+ *
+ * No-op on every page without the contents list, so it is safe to call
+ * unconditionally from the start hook.
+ *
+ * @returns {void}
+ */
+function installPaperCardFlash() {
+  const contents = document.querySelector('.os-papers-toc')
+  if (!contents) {
+    return
+  }
+
+  /** Pending un-highlight timer per card, so a repeat click restarts the clock. */
+  const timers = new WeakMap()
+
+  /**
+   * Replay the highlight on a card from its first frame.
+   * @param {Element} card the `a.os-card` element to highlight.
+   * @returns {void}
+   */
+  function flash(card) {
+    clearTimeout(timers.get(card))
+    card.classList.remove('os-flash')
+    // Reading offsetWidth forces a style flush, so re-adding the class below
+    // starts the animation again instead of being coalesced with the removal.
+    void card.offsetWidth
+    card.classList.add('os-flash')
+    timers.set(card, setTimeout(() => card.classList.remove('os-flash'), CARD_FLASH_MS))
+  }
+
+  /**
+   * The card a `#card-<slug>` fragment names, or null for any other fragment
+   * (so links to headings keep the browser's default behavior).
+   * @param {string|null} hash a location hash or href fragment, including the `#`.
+   * @returns {Element|null} the matching card element, or null.
+   */
+  function cardFor(hash) {
+    if (!hash || !hash.startsWith('#card-')) {
+      return null
+    }
+    return document.getElementById(decodeURIComponent(hash.slice(1)))
+  }
+
+  contents.addEventListener('click', event => {
+    const anchor = event.target instanceof Element ? event.target.closest('a[href^="#card-"]') : null
+    if (!anchor) {
+      return
+    }
+    const card = cardFor(anchor.getAttribute('href'))
+    if (!card) {
+      return
+    }
+    // Take over the jump: center the card below the sticky navbar, keep the
+    // hash shareable without adding a history entry per click, and flash it.
+    event.preventDefault()
+    card.scrollIntoView({ behavior: 'smooth', block: 'center' })
+    history.replaceState(null, '', anchor.getAttribute('href'))
+    flash(card)
+  })
+
+  const initial = cardFor(window.location.hash)
+  if (initial) {
+    flash(initial)
+  }
+}
+
 export default {
   /**
    * Modern-template startup hook, invoked once by docfx during page init
-   * (before the TOC is rendered). Kicks off TOC state persistence.
+   * (before the TOC is rendered). Kicks off TOC state persistence and, on the
+   * Methods overview, the contents-to-card highlight.
    * @returns {void}
    */
   start: () => {
     installTocStatePersistence()
+    installPaperCardFlash()
   }
 }

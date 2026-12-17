@@ -1,5 +1,5 @@
 // Sampler for Exponential Natural Evolution Strategies (xNES) — the full-covariance NES of Wierstra et al.
-// (JMLR 2014, Algorithm 4). Drives the `XnesOptimizer` through the Optuna study protocol via the shared
+// (JMLR 2014, §3.4, Algorithm 5). Drives the `XnesOptimizer` through the Optuna study protocol via the shared
 // `EvolutionStrategySampler` base. xNES is NOT part of the Optuna ecosystem, so — like
 // DifferentialEvolutionSampler / LmCmaSampler — this is a native implementation validated by convergence,
 // on NumSharp's NumPy-exact MT19937 (never System.Random) and OpenBLAS-backed linear algebra.

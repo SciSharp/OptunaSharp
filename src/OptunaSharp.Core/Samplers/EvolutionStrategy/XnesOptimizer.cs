@@ -2,7 +2,7 @@
 //
 // Reference:
 //   Daan Wierstra, Tom Schaul, Tobias Glasmachers, Yi Sun, Jan Peters, Jürgen Schmidhuber.
-//     "Natural Evolution Strategies." JMLR 15 (2014) 949–980. §4 Algorithm 4 (Exponential NES) + Table 1
+//     "Natural Evolution Strategies." JMLR 15 (2014) 949–980. §3.4 Algorithm 5 (Exponential NES) + Table 1 in §5.1
 //     (default learning rates and utility function as functions of the dimension d).
 //
 // xNES represents the search distribution with a full covariance factored as A = σ·B (a global step size σ
@@ -14,7 +14,7 @@
 // Optuna counterpart, so this is a native implementation validated by convergence, on NumSharp's
 // NumPy-exact MT19937 and OpenBLAS-backed linear algebra. xNES is UNBOUNDED; `XnesSampler` clamps.
 //
-// [Implementation note] The JMLR Algorithm-4 box writes the SAMPLE as z = µ + σ·Bᵀ·s but the MEAN UPDATE
+// [Implementation note] The JMLR Algorithm-5 box writes the SAMPLE as z = µ + σ·Bᵀ·s but the MEAN UPDATE
 // as µ + η·σB·∇δ; those agree only for symmetric B (a transpose slip in the linearized box). We use B
 // consistently in BOTH places — z = µ + σ·B·s and µ ← µ + η_µ·σ·B·∇δ — matching the reference pybrain /
 // evosax xNES implementations, so the sample map and the mean-gradient map are the same operator σB.
@@ -30,7 +30,7 @@ using OptunaSharp.Logging;
 namespace OptunaSharp.Samplers.EvolutionStrategy;
 
 /// <summary>
-///     An Exponential-NES optimizer (Wierstra 2014, Algorithm 4) with the per-generation ask/tell interface
+///     An Exponential-NES optimizer (Wierstra 2014, §3.4, Algorithm 5) with the per-generation ask/tell interface
 ///     the shared <see cref="EvolutionStrategySampler" /> drives. The search distribution is a full Gaussian
 ///     <c>N(µ, σ²·B·Bᵀ)</c>. Each <see cref="Ask" /> proposes <c>µ + σ·(B·s)</c> for <c>s ~ N(0, I)</c>;
 ///     <see cref="Tell" /> forms the rank utilities and takes natural-gradient steps:

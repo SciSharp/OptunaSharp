@@ -1,0 +1,25 @@
+# Code behind the Methods pages
+
+Every number and picture on a [Methods](https://scisharp.github.io/OptunaSharp/docs/methods/index.html) paper page
+comes from code kept here, one folder per page. The page names the file above each number in an HTML comment
+(`<!-- from: …; run: … -->`), so any number on the site can be re-run. The rules are in the
+[paper-page standard](../../docs/METHOD_PAGES.md), section 4.
+
+In each folder:
+
+- `<Name>Example.cs` — the example the page shows, from its first `using` line on; the page's output block is
+  what it prints.
+- `<Name>Runs.cs` — the measurement behind "What our runs show": it prints the summary the page quotes and writes
+  the curves to a CSV.
+- `draw_<slug>.py` — the page's pictures and its card still for the Methods index, drawn from that CSV with
+  matplotlib.
+
+CI compiles every `.cs` file here with the other examples ([`examples.yml`](../../.github/workflows/examples.yml));
+it does not run them.
+
+| Page | Files | Run |
+|---|---|---|
+| [SNES (2014)](https://scisharp.github.io/OptunaSharp/docs/methods/snes.html) | [`snes/SnesExample.cs`](snes/SnesExample.cs) | `dotnet run -c Release examples/methods/snes/SnesExample.cs` |
+| | [`snes/SnesRuns.cs`](snes/SnesRuns.cs) | `dotnet run -c Release examples/methods/snes/SnesRuns.cs -- snes-runs.csv` (about 2.4 million trials, minutes) |
+| | [`snes/draw_snes.py`](snes/draw_snes.py) | `python -I examples/methods/snes/draw_snes.py snes-runs.csv` (writes into `docs/website-src/images/methods/`) |
+| xNES (2014), paper audit PA-6 | [`xnes/XnesStallDiagnostic.cs`](xnes/XnesStallDiagnostic.cs) | `dotnet run -c Release examples/methods/xnes/XnesStallDiagnostic.cs` |

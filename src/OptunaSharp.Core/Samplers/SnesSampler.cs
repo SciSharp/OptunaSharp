@@ -1,5 +1,5 @@
 // Sampler for Separable Natural Evolution Strategies (SNES) — the O(d) diagonal NES of Wierstra et al.
-// (JMLR 2014, Algorithm 7). Drives the `SnesOptimizer` through the Optuna study protocol via the shared
+// (JMLR 2014, §3.5, Algorithm 6). Drives the `SnesOptimizer` through the Optuna study protocol via the shared
 // `EvolutionStrategySampler` base. SNES is NOT part of the Optuna ecosystem, so — like
 // DifferentialEvolutionSampler / LmCmaSampler — this is a native implementation validated by convergence,
 // on NumSharp's NumPy-exact MT19937 (never System.Random).

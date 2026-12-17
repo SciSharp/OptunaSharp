@@ -2,7 +2,7 @@
 //
 // Reference:
 //   Daan Wierstra, Tom Schaul, Tobias Glasmachers, Yi Sun, Jan Peters, Jürgen Schmidhuber.
-//     "Natural Evolution Strategies." JMLR 15 (2014) 949–980. §5.1 Algorithm 7 (Separable NES) + Table 1
+//     "Natural Evolution Strategies." JMLR 15 (2014) 949–980. §3.5 Algorithm 6 (Separable NES) + Table 1 in §5.1
 //     (default learning rates and utility function as functions of the dimension d).
 //
 // SNES restricts the NES search distribution to a Gaussian with DIAGONAL covariance — one mean and one
@@ -21,7 +21,7 @@ using NumSharp;
 namespace OptunaSharp.Samplers.EvolutionStrategy;
 
 /// <summary>
-///     A Separable-NES optimizer (Wierstra 2014, Algorithm 7) with the per-generation ask/tell interface
+///     A Separable-NES optimizer (Wierstra 2014, §3.5, Algorithm 6) with the per-generation ask/tell interface
 ///     the shared <see cref="EvolutionStrategySampler" /> drives. The search distribution is a diagonal
 ///     Gaussian: per-coordinate mean <c>μ</c> and scale <c>σ</c>. Each <see cref="Ask" /> proposes
 ///     <c>μ + σ ⊙ s</c> for <c>s ~ N(0, I)</c>; <see cref="Tell" /> sorts the population, forms the rank
