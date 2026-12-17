@@ -9,6 +9,8 @@ description: "OptunaSharp is an advanced hyperparameter optimization framework w
 
 <p class="os-articles-sub">OptunaSharp is an advanced hyperparameter optimization framework with visualizations for interpretability</p>
 
+<p><a class="os-articles-read" href="https://medium.com/@elibelash1/state-of-the-art-machine-learning-hyperparameter-optimization-in-c-5ba92106dca6">Read it on Medium</a></p>
+
 <figure class="os-articles-figure"><a class="os-articles-full" href="~/images/articles/state-of-the-art-hpo/photo-01.jpg" title="Open the full-size picture"><img src="~/images/articles/state-of-the-art-hpo/photo-01.jpg" alt="photo 01"></a></figure>
 
 ## Introduction
