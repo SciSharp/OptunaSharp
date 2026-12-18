@@ -7,6 +7,8 @@ description: "In this article, we will introduce the LightGBM Tuner in OptunaSha
 
 # LightGBM Tuner: New OptunaSharp Integration for Hyperparameter Optimization
 
+<p><a class="os-articles-read" href="https://medium.com/@elibelash1/lightgbm-tuner-new-optunasharp-integration-for-hyperparameter-optimization-cdc804ee6efa">Read it on Medium</a></p>
+
 <p>In this article, we will introduce the LightGBM Tuner in <a href="https://github.com/SciSharp/OptunaSharp">OptunaSharp</a>, a hyperparameter optimization framework for C#, ported from <a href="https://optuna.org/">Optuna</a>, particularly designed for machine learning.</p>
 
 <p>The LightGBM Tuner is one of OptunaSharp’s integration modules for optimizing hyperparameters of <a href="https://github.com/microsoft/LightGBM">LightGBM</a>. The usage of LightGBM Tuner is straightforward. You use LightGBM Tuner by changing one call in your C# code. Using expert heuristics, LightGBM Tuner enables you to tune hyperparameters in less time than before. In the second half of this article, we confirm this with benchmarks.</p>

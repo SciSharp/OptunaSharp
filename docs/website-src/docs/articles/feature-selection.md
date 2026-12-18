@@ -9,6 +9,8 @@ description: "A versatile and promising approach for the feature selection task"
 
 <p class="os-articles-sub">A versatile and promising approach for the feature selection task</p>
 
+<p><a class="os-articles-read" href="https://medium.com/@elibelash1/feature-selection-in-c-with-optunasharp-8c8ca79d6736">Read it on Medium</a></p>
+
 <figure class="os-articles-figure"><a class="os-articles-full" href="~/images/articles/feature-selection/00-header.jpg" title="Open the full-size picture"><img src="~/images/articles/feature-selection/00-header.jpg" alt="00 header"></a></figure>
 
 <p><a href="https://en.wikipedia.org/wiki/Feature_selection">Feature selection</a> is a critical step in many machine learning pipelines. In practice, we generally have a wide range of variables available as predictors for our models, but only a few of them are related to our target. Feature selection consists of finding a reduced set of these features, mainly for:</p>
