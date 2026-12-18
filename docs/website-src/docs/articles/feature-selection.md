@@ -623,7 +623,7 @@ class StratifiedKFold(int nSplits, bool shuffle, int randomState)
             var valid = new List<int>();
             for (var i = 0; i < y.Length; i++)
                 (testFold[i] == f ? valid : train).Add(i);
-            splits.Add(([.. train], [.. valid]));
+            splits.Add((trainIdx: [.. train], validIdx: [.. valid]));
         }
         return splits;
     }
