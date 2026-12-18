@@ -847,8 +847,8 @@ DataFrame GetDummies(DataFrame frame, string column)
 /// first testSize share of them in the test set. Returns the
 /// double[,] and double[] arrays the forest takes.
 /// </summary>
-(double[,], double[,], double[], double[]) TrainTestSplit(
-    DataFrame x, DataFrameColumn y, double testSize, int randomState)
+(double[,] xTrain, double[,] xTest, double[] yTrain, double[] yTest)
+TrainTestSplit(DataFrame x, DataFrameColumn y, double testSize, int randomState)
 {
     var nTest = (int)Math.Ceiling(testSize * x.Rows.Count);
     var rows = np.random.RandomState(randomState).permutation((int)x.Rows.Count).ToArray<long>();

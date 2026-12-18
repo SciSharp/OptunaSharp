@@ -479,7 +479,8 @@ study.Optimize(Objective, nTrials: 20);
 <p><code>TrainTestSplit</code> and <code>SGDClassifier</code> are a few lines of NumSharp each, at the end of the file: the first holds out a random quarter of the rows, the second is a linear classifier learned by <a href="https://en.wikipedia.org/wiki/Stochastic_gradient_descent">stochastic gradient descent</a>, one pass over the data per call:</p>
 
 ```csharp
-(NDArray, NDArray, NDArray, NDArray) TrainTestSplit(NDArray x, NDArray y, double testSize, int randomState)
+(NDArray trainX, NDArray validX, NDArray trainY, NDArray validY)
+TrainTestSplit(NDArray x, NDArray y, double testSize, int randomState)
 {
     var nTest = (int)Math.Ceiling(testSize * x.shape[0]);
     var random = np.random.RandomState(randomState);

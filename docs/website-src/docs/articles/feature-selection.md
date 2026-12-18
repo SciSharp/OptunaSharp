@@ -152,7 +152,7 @@ class FeatureSelectionOptuna(
     Func<IDataView, double> lossFn,
     string[] features,
     DataFrame X,
-    List<(int[], int[])> splits,
+    List<(int[] trainIdx, int[] validIdx)> splits,
     double penalty = 0)
 {
     /// <summary>One trial: the loss of a feature subset.</summary>
@@ -521,7 +521,8 @@ Global F1: 0.875217216839062
 /// shuffled once more. NumSharp's RandomState draws NumPy's
 /// numbers, so the rows are scikit-learn's.
 /// </summary>
-(DataFrame, DataFrame) TrainTestSplit(DataFrame data, double testSize, DataFrameColumn stratify, int randomState)
+(DataFrame train, DataFrame test) TrainTestSplit(DataFrame data,
+    double testSize, DataFrameColumn stratify, int randomState)
 {
     var rng = np.random.RandomState(randomState);
 
@@ -575,7 +576,7 @@ class StratifiedKFold(int nSplits, bool shuffle, int randomState)
     /// <summary>
     /// The (train rows, validation rows) of each fold.
     /// </summary>
-    public List<(int[], int[])> Split(DataFrameColumn y)
+    public List<(int[] trainIdx, int[] validIdx)> Split(DataFrameColumn y)
     {
         var rng = np.random.RandomState(randomState);
 
@@ -615,7 +616,7 @@ class StratifiedKFold(int nSplits, bool shuffle, int randomState)
                     testFold[i] = dealt[next++];
         }
 
-        var splits = new List<(int[], int[])>();
+        var splits = new List<(int[] trainIdx, int[] validIdx)>();
         for (var f = 0; f < nSplits; f++)
         {
             var train = new List<int>();
@@ -694,7 +695,7 @@ NDArray Chi2(DataFrame data, string[] features, string target)
 /// </summary>
 string[] SequentialFeatureSelector(
     Func<string[], IEstimator<ITransformer>> model,
-    int nFeaturesToSelect, List<(int[], int[])> cv,
+    int nFeaturesToSelect, List<(int[] trainIdx, int[] validIdx)> cv,
     DataFrame X, string[] features)
 {
     var selected = new bool[features.Length];

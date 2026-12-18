@@ -155,7 +155,7 @@ foreach (var trial in tuningHistory)
 /// tumours, 30 measurements each, and 0 (malignant) or 1
 /// (benign), from the CSV file scikit-learn ships.
 /// </summary>
-(NDArray, NDArray) LoadBreastCancer()
+(NDArray data, NDArray target) LoadBreastCancer()
 {
   var url = "https://raw.githubusercontent.com/scikit-learn/" +
     "scikit-learn/main/sklearn/datasets/data/breast_cancer.csv";
@@ -183,7 +183,7 @@ foreach (var trial in tuningHistory)
 /// random shuffle on every call, the first testSize share of the
 /// rows to the test set.
 /// </summary>
-(NDArray, NDArray, NDArray, NDArray) TrainTestSplit(NDArray x, NDArray y, double testSize)
+(NDArray trainX, NDArray testX, NDArray trainY, NDArray testY) TrainTestSplit(NDArray x, NDArray y, double testSize)
 {
   var n = (int)y.size;
   var nTest = (int)Math.Ceiling(testSize * n);

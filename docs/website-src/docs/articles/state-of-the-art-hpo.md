@@ -376,7 +376,8 @@ PlotIntermediateValues(study).Show();
 <p>The objective uses two helpers that .NET does not have: <a href="https://github.com/SciSharp/NumSharp">NumSharp</a> versions of scikit-learn’s <code>train_test_split</code> and <code>SGDClassifier</code>, the same as in <a href="https://medium.com/@elibelash1/hyperparameter-optimization-in-c-with-optunasharp-475b82b0e957">the beginner’s guide</a>:</p>
 
 ```csharp
-(NDArray, NDArray, NDArray, NDArray) TrainTestSplit(NDArray x, NDArray y, double testSize, int? randomState = null)
+(NDArray trainX, NDArray validX, NDArray trainY, NDArray validY)
+TrainTestSplit(NDArray x, NDArray y, double testSize, int? randomState = null)
 {
     var nTest = (int)Math.Ceiling(testSize * x.shape[0]);
     var random = randomState is { } seed ? np.random.RandomState(seed) : np.random;
