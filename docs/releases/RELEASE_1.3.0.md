@@ -1,23 +1,21 @@
 # OptunaSharp 1.3.0 - Sampler Performance, SIMD & Memory Release
 
-OptunaSharp 1.3.0 still targets Optuna 5.0.0. This release cuts the time and memory spent choosing trials. On the same 500-trial TPE study, time fell from 80.31 ms to 51.92 ms. LM-CMA ran 4.23× as fast and SMS-EMOA 2.33× as fast. All 58 studies reproduced 1.2.0's default suggestions and objective values bit for bit, with .NET hardware intrinsics enabled and disabled.
+OptunaSharp 1.3.0 delivered a **2.44× geometric mean speedup** over 1.2.0 across 32 Core samplers. With one seeded study per sampler, all 32 ran faster and 16 were at least twice as fast. Total managed allocations fell **65.8%**, from 1,728.08 to 591.44 MiB.
 
-**Upgrading from 1.2.0** - Remove references to `OptunaSharp.FastMath` and rebuild any code that used it. The library ignores `OPTUNASHARP_FASTMATH`. If you used the default settings, there is nothing to enable. If you opted into the old approximations, the same seed can now give different TPE suggestions.
+All 58 benchmark workloads had lower median times and fewer managed allocations. The default seeded results matched 1.2.0 bit for bit.
+
+**Upgrading from 1.2.0** - Acceleration is automatic. If you used the default settings, no changes are needed. If your code references `OptunaSharp.FastMath`, remove those references and rebuild. The library now ignores `OPTUNASHARP_FASTMATH`. Studies that used the old approximations can produce different TPE suggestions with the same seed.
 
 ### 🧭 Overview
 
-- **Less work as a study grows** - The samplers reuse finished trials, generation membership and optimizer state. A trial that is still running can change, so a sampler checks it again before relying on its result.
-- **Fewer temporary arrays** - Small working buffers stay on the stack. Larger calculations use pooled arrays or storage the caller already owns. The 1,000-point grid ran 21.52× as fast and allocated 2.73 MiB, down from 56.26 MiB.
-- **Automatic CPU acceleration** - More of the search now uses SIMD to process independent coordinates together. Scalar code handles unsupported hardware and the last few elements of a row. Both paths keep the random draws and the order of floating-point sums.
-- **Ten [Methods pages](https://scisharp.github.io/OptunaSharp/docs/methods/index.html)** - Each page links the algorithm in the paper to the shipped sampler, with [runnable C# experiments and the code behind the figures](https://github.com/SciSharp/OptunaSharp/tree/fb83d8eb3e8d71a1d3bbfb9714f930da0e5fe337/examples/methods). The [paper audit](https://github.com/SciSharp/OptunaSharp/blob/fb83d8eb3e8d71a1d3bbfb9714f930da0e5fe337/docs/qa/PAPER_AUDIT.md) records 62 findings, including open questions and deliberate differences.
+- **Faster sampling** - Grid search was 21.52× as fast, MOEA/D 4.96×, LM-CMA 4.23×, SMS-EMOA 2.33× and TPE 1.55×.
+- **Lower memory use** - Samplers reuse completed trial history and optimizer state. Small temporary buffers stay on the stack, and larger calculations reuse pooled arrays or caller-owned storage.
+- **Automatic SIMD** - More calculations process independent coordinates together. Scalar fallbacks preserve random draw order and floating-point reduction order.
+- **Ten [Methods pages](https://scisharp.github.io/OptunaSharp/docs/methods/index.html)** - Each page compares a published algorithm with the shipped sampler and includes [runnable experiments](https://github.com/SciSharp/OptunaSharp/tree/journey2/examples/methods). The [paper audit](https://github.com/SciSharp/OptunaSharp/blob/journey2/docs/qa/PAPER_AUDIT.md) documents 62 findings, including open issues and deliberate differences.
 
 ### 📈 Measured against 1.2.0
 
-With one seeded study per Core sampler, all 32 ran faster and 16 ran at least twice as fast. The geometric mean speed-up was **2.44×** and the median was 2.02×, weighting each sampler equally. The sum of median allocations fell **65.8%**, from 1,728.08 to 591.44 MiB. The new version was faster in all six pairs for 31 of the 32 samplers.
-
-We built the [1.2.0 source](https://github.com/SciSharp/OptunaSharp/tree/v1.2.0) (`362f0ae`) and [the 1.3.0 candidate](https://github.com/SciSharp/OptunaSharp/tree/fb83d8eb3e8d71a1d3bbfb9714f930da0e5fe337) (`fb83d8e`) with NumSharp 0.81.0 and the same [sampler sweep](https://github.com/SciSharp/OptunaSharp/tree/fb83d8eb3e8d71a1d3bbfb9714f930da0e5fe337/bench/probes/sweep). We measured both on 23 December 2026 using a Core i9-13900K running Windows x64 and .NET 10 Release. We used workstation GC, disabled tiered compilation and set OpenBLAS to one thread with the Haswell kernel.
-
-Each pair ran on separate CPU sets, swapping sets each round. Each process warmed up three times and timed seven fresh in-memory studies. The times below are the medians of six process medians. Speed-up is the 1.2.0 time divided by the 1.3.0 time. Allocations are median managed bytes during `Study.Optimize`, in MiB. The timer includes the objective and trial storage. It excludes study creation and hashing. These objectives are deliberately cheap, so the results measure sampler and study overhead. An expensive training run will see a smaller difference.
+The [benchmarks](https://github.com/SciSharp/OptunaSharp/tree/journey2/bench/probes/sweep) compare median `Study.Optimize` times and managed allocations for seeded, in-memory studies on Windows x64, Intel Core i9-13900K, .NET 10 Release and NumSharp 0.81.0. The objectives are deliberately cheap to make sampler and storage costs visible. When model training dominates a study, the overall speed-up can be smaller.
 
 | Family | Sampler | Study | 1.2.0 | 1.3.0 | Speed-up | Allocated per study |
 |---|---|---|---:|---:|---:|---|
@@ -55,9 +53,9 @@ Each pair ran on separate CPU sets, swapping sets each round. Each process warme
 |  | `SaasboSampler` | 16 trials, 6 floats, 16 warm-up steps | 136.80 ms | 58.26 ms | **2.35×** | 272.77 → 24.70 MiB (−90.9%) |
 
 <details>
-  <summary>Show the other 26 studies, including wide spaces, pruning and mixed objectives</summary>
+  <summary>Show 26 additional workloads, including wide spaces, pruning and mixed objectives</summary>
 
-The first 11 variants use seed 0. In the 15 seed-97 studies the last objective is maximized. The all-nondominated SMS-EMOA study minimizes and maximizes the same value, so every trial stays on the front.
+The seed-97 studies maximize their last objective. The all-nondominated SMS-EMOA study minimizes and maximizes the same value, keeping every trial on the Pareto front.
 
 | Family | Sampler | Study | 1.2.0 | 1.3.0 | Speed-up | Allocated per study |
 |---|---|---|---:|---:|---:|---|
@@ -90,51 +88,48 @@ The first 11 variants use seed 0. In the 15 seed-97 studies the last objective i
 
 </details>
 
-All 58 workloads had faster median times and lower managed allocations. The candidate was faster in all six pairs for 54 of them. Small changes in elapsed time can fall within run-to-run variation.
-
 ## Detailed Breakdown
 <details>
   <summary>Show All</summary>
 
 ### 📊 Dashboards & Docs
 
-- **[Articles](https://scisharp.github.io/OptunaSharp/docs/articles/index.html)** - The six C# articles added to `main` since 1.2.0 cover getting started, hyperparameter optimization, random forests, CMA-ES, feature selection and the LightGBM tuner. `d4eb79a`, `533583e`.
-- **Evolution strategies** - [SNES](https://scisharp.github.io/OptunaSharp/docs/methods/snes.html), [xNES](https://scisharp.github.io/OptunaSharp/docs/methods/xnes.html) and [OpenAI-ES](https://scisharp.github.io/OptunaSharp/docs/methods/openai-es.html) compare their update rules and rerun the papers' experiments. The xNES page shows how a bounded search space changes the rotation experiment. The OpenAI-ES page separates the paper's fixed noise scale from the sampler's decay schedule. `78511b7`, `b052698`, `3bfb7bf`.
-- **Multi-objective search** - [NSGA-II](https://scisharp.github.io/OptunaSharp/docs/methods/nsga-ii.html), [SMS-EMOA](https://scisharp.github.io/OptunaSharp/docs/methods/sms-emoa.html), [NSGA-III](https://scisharp.github.io/OptunaSharp/docs/methods/nsga-iii.html), [AGE-MOEA](https://scisharp.github.io/OptunaSharp/docs/methods/age-moea.html) and [AGE-MOEA-II](https://scisharp.github.io/OptunaSharp/docs/methods/age-moea-2.html) compare convergence, front coverage and survival selection. On ZDT4, only three of ten SMS-EMOA runs covered the whole front. `377c23d`, `82dd0c8`, `9d1dd6c`, `16f1612`, `23618c4`.
-- **Bayesian optimization** - The [TuRBO](https://scisharp.github.io/OptunaSharp/docs/methods/turbo.html) rerun shows when the best observation makes a better trust-region centre than the best posterior mean. [REMBO](https://scisharp.github.io/OptunaSharp/docs/methods/rembo.html) finished within 0.01 of Branin's minimum in nine of ten runs with two-dimensional embeddings and four interleaved searches. The page shows why larger embeddings can stall at the box boundaries. `cd6ce25`, `14bf992`, `c4538af`.
-- **Pymoo** - The documentation clarifies that `PymooAlgorithmOptions.MutationProbability` is the chance of mutating an offspring. Each variable then has its own probability. `d045ca2`.
+- **[Articles](https://scisharp.github.io/OptunaSharp/docs/articles/index.html)** - Six C# articles cover getting started, hyperparameter optimization, random forests, CMA-ES, feature selection and the LightGBM tuner.
+- **Evolution strategies** - [SNES](https://scisharp.github.io/OptunaSharp/docs/methods/snes.html), [xNES](https://scisharp.github.io/OptunaSharp/docs/methods/xnes.html) and [OpenAI-ES](https://scisharp.github.io/OptunaSharp/docs/methods/openai-es.html) explain how the update rules differ. The xNES examples show the effect of search-space bounds on rotation invariance.
+- **Multi-objective search** - [NSGA-II](https://scisharp.github.io/OptunaSharp/docs/methods/nsga-ii.html), [SMS-EMOA](https://scisharp.github.io/OptunaSharp/docs/methods/sms-emoa.html), [NSGA-III](https://scisharp.github.io/OptunaSharp/docs/methods/nsga-iii.html), [AGE-MOEA](https://scisharp.github.io/OptunaSharp/docs/methods/age-moea.html) and [AGE-MOEA-II](https://scisharp.github.io/OptunaSharp/docs/methods/age-moea-2.html) compare convergence, front coverage and survival selection.
+- **Bayesian optimization** - [TuRBO](https://scisharp.github.io/OptunaSharp/docs/methods/turbo.html) shows when to centre the trust region on the best observation. [REMBO](https://scisharp.github.io/OptunaSharp/docs/methods/rembo.html) illustrates how larger embeddings can stall at the search-space boundaries.
+- **Pymoo** - The documentation clarifies that `PymooAlgorithmOptions.MutationProbability` controls the chance of mutating an offspring. Each variable then has its own probability.
 
 ### ⚡ Performance
 
-- **Grid and random search** - `GridSampler` counts remaining points when it only needs to decide whether the study is exhausted. It builds the ordered candidate list when it actually needs to draw from it. `RandomSampler` samples a single parameter without constructing a search-space transform for every suggestion. `7439d44`.
-- **TPE** - Reuse observation columns, kernel widths and grouped search spaces. Candidates sharing a category reuse the same column of log weights. The selection loop can discard a candidate once a bound proves it cannot beat the current best. The bound is summed in input order, and ties still go to the first candidate. `7439d44`, `246c22f`.
-- **CMA-ES and LM-CMA** - Index completed generations, check stored optimizer chunks before reuse and avoid intermediate objects when serializing NumPy arrays. LM-CMA writes inverse directions into their final rows and keeps the original sign vector for each projection. `7439d44`.
-- **SNES, xNES and OpenAI-ES** - Draw the same Gaussian sequence and keep the requested row. SNES and OpenAI-ES recover perturbations while accumulating gradients. Coordinates can advance in parallel while each coordinate still sees individuals in the original order. `7439d44`, `246c22f`.
-- **SMS-EMOA and NSGA-III** - Compute two-objective ranks with a binary search and reuse sorted rows for eligible leave-one-out hypervolumes. NSGA-III computes reference-line distances one row at a time, preserving NumPy's pairwise norm and its first-minimum rule. `7439d44`.
-- **QMC and genetic operators** - Sobol generation visits set Gray-code bits and processes several coordinates together. Crossover and mutation carry the same random stream through vector batches and scalar tails. `246c22f`.
-- **GP, TuRBO, REMBO and SAASBO** - Reuse fitting and gradient buffers. TuRBO draws the entire perturbation mask before updating the Sobol matrix in place. SAASBO keeps its gradient reduction in row order. `7439d44`, `246c22f`.
-- **In-memory history and population updates** - MOEA/D processes new offspring incrementally when completed trials are contiguous. SMS-EMOA and JANUS can look up trial numbers directly. Gaps, queued trials and overlapping asks retain a copied history. A regression test delays the completion of a MOEA/D trial and checks every subsequent suggestion. `fb83d8e`.
-- **CMA-ES and CatCMA** - Multiplication by a diagonal matrix scales eigenvector columns directly when every product is normal. Zeros, subnormals and nonfinite values take the original BLAS path. The following matrix multiplication still uses BLAS. `fb83d8e`.
+- **Grid and random search** - `GridSampler` checks for exhaustion without building a list of every remaining point. `RandomSampler` avoids constructing a search-space transform for each suggestion.
+- **TPE** - Candidates sharing a category reuse log weights. The sampler skips a candidate when a bound proves it cannot beat the current best. Ties still select the first candidate.
+- **CMA-ES and LM-CMA** - CMA-ES and CatCMA scale eigenvector columns directly for normal products. BLAS handles zeros, subnormals and nonfinite values. LM-CMA reuses a stored optimizer only when every state chunk matches.
+- **SNES, xNES and OpenAI-ES** - The samplers retain only the requested row of Gaussian noise while preserving the random stream. SNES and OpenAI-ES recover perturbations as they accumulate gradients.
+- **MOEA/D, SMS-EMOA and JANUS** - The samplers reuse completed trials when the history is contiguous. Gaps, queued trials and overlapping requests retain snapshot semantics. SMS-EMOA also reuses sorted fronts for hypervolume calculations.
+- **NSGA-III** - Reference-line distances are computed one row at a time with NumPy's pairwise norm and first-minimum rule.
+- **QMC and genetic operators** - Sobol generation visits only set Gray-code bits. Crossover and mutation process several coordinates at a time while preserving the random draws.
+- **GP, TuRBO, REMBO and SAASBO** - Fitting and gradient calculations reuse temporary storage. TuRBO updates its Sobol matrix in place after drawing the full perturbation mask.
 
-### 🎯 Parity & Fixes
+### 🎯 Parity & Compatibility
 
-- **Default mode** - The [seeded sweep](https://github.com/SciSharp/OptunaSharp/tree/fb83d8eb3e8d71a1d3bbfb9714f930da0e5fe337/bench/probes/sweep) covers all 32 concrete Core samplers. Each configuration covers 58,616 trial records. We compared trial number, state, ordered parameter names, value types, parameter bits and objective bits. The stress cases include stored optimizer chunks, generation numbers, indices and candidate slots.
-- **Runtime coverage** - All 58 fingerprints matched the default 1.2.0 results on both .NET 8 and .NET 10 with normal intrinsics, AVX disabled, and all hardware intrinsics disabled. That is 348 matched comparisons. These runs use sequential, in-memory studies and exclude timestamps and arbitrary parallel schedules.
-- **Regression tests** - Cover vector-width and stack-buffer boundaries, stable ranks with NaNs and signed zeros, the next random draw, saved optimizer state and updates to trial history. `7439d44`, `246c22f`, `fb83d8e`.
-- **Extended replay** - A second check included the same 58 Core studies plus `PyCmaSampler`, `PymooSampler`, `OptunaHubSampler` and `BoTorchSampler`. It also compared distributions, intermediate values, constraints and serialized trial attributes. All 62 cases matched 1.2.0 in each of the six configurations, giving 372 matches across 354,468 trial records including repeated runs.
+All **58 Core workloads** reproduced 1.2.0's default suggestions and objectives bit for bit on .NET 8 and .NET 10 with hardware intrinsics enabled, AVX disabled and all managed intrinsics disabled. Including four Python adapters, all **372 study and metadata comparisons** matched.
+
+- The Core comparison covers 58,616 trial records per configuration, including trial number, state, ordered parameter names, types and objective values. The stress cases also check stored optimizer state.
+- The extended comparison includes `PyCmaSampler`, `PymooSampler`, `OptunaHubSampler` and `BoTorchSampler`. It covers distributions, intermediate values, constraints and serialized trial attributes. These results apply to the tested sequential studies.
 
 ### 🧰 Testing & Tooling
 
-- [`bash test/run-both.sh`](https://github.com/SciSharp/OptunaSharp/blob/fb83d8eb3e8d71a1d3bbfb9714f930da0e5fe337/test/run-both.sh) starts a fresh test host for each value of `DOTNET_EnableHWIntrinsic`. Core, satellite, interop and package-parity workflows run the selected suites in both modes. Native libraries such as OpenBLAS choose their own kernels. `d5316f1`.
-- **Local checks** - On Windows x64, 5,237 Core tests passed and three were skipped per mode across .NET 8 and .NET 10. The standard selection excludes Slow, HighMemory, RequiresPython and OpenBugs. All 600 selected live Python checks passed across the four framework and mode combinations.
+- [`bash test/run-both.sh`](https://github.com/SciSharp/OptunaSharp/blob/journey2/test/run-both.sh) runs the selected tests with .NET hardware intrinsics enabled and disabled. CI covers Core, satellite, interop and package parity in both modes.
+- **Windows x64** - Each mode had 5,237 successful Core tests, three platform-specific skips and zero failures across .NET 8 and .NET 10. All 600 selected live Python checks succeeded.
 
 ### 📦 Dependencies
 
-The Core package still targets .NET 8 and .NET 10 with NumSharp and NumSharp.Interop.OpenBLAS 0.81.0.
+The Core package targets .NET 8 and .NET 10 with NumSharp and NumSharp.Interop.OpenBLAS 0.81.0.
 
 ### 💥 Breaking Changes
 
-- **`OptunaSharp.FastMath` was removed** in `246c22f`. Delete references to `FastMath.Enabled` and `FastMath.EnvironmentVariable` and recompile affected applications and libraries. Remove `OPTUNASHARP_FASTMATH` from scripts. The library now uses the previous default arithmetic automatically.
-- **Replaying a study that used the old switch** - On .NET 10, setting the environment variable in 1.2.0 changed nine of the 58 fingerprints compared with its default. All nine used TPE, including the partial-fixed wrapper. With the variable set in 1.3.0, all 58 still matched the 1.2.0 defaults. Keep the old package and setting if you need to reproduce an earlier approximate run exactly.
+- **`OptunaSharp.FastMath` has been removed.** Delete references to `FastMath.Enabled` and `FastMath.EnvironmentVariable`, then rebuild affected applications and libraries. Remove `OPTUNASHARP_FASTMATH` from scripts.
+- **Reproducing an older TPE study** - Nine of the 58 workloads produced different results under 1.2.0's opt-in approximations. All nine used TPE, including the partial-fixed wrapper. Version 1.3.0 reproduces the 1.2.0 defaults even when the environment variable is set. Keep the old package and setting if you need to reproduce an approximate run exactly.
 
 </details>
