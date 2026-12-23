@@ -284,7 +284,7 @@ public sealed class PsoSampler : BaseSampler
     /// <param name="direction">Whether objective values are minimized or maximized.</param>
     /// <returns>The initialized population optimizer, or null when compatible startup history is insufficient.</returns>
     private Pso? BuildInitialOptimizer(
-        List<FrozenTrial> allTrials, SearchSpaceTransform trans, int nDim, int popsize, StudyDirection direction)
+        IReadOnlyList<FrozenTrial> allTrials, SearchSpaceTransform trans, int nDim, int popsize, StudyDirection direction)
     {
         // The first NP completed trials (by number) that carry the full relative param set become the
         // initial swarm; their objective values (minimization) seed the personal/global bests.

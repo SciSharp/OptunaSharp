@@ -47,7 +47,7 @@ public class Study
         /// <summary>Whether this thread is currently executing an objective or its callbacks.</summary>
         internal bool InOptimizeLoop;
 
-        private List<FrozenTrial>? _cachedAllTrials;
+        private IReadOnlyList<FrozenTrial>? _cachedAllTrials;
 
         /// <summary>Trial-history snapshot reused within one trial; cleared when the next trial is asked.</summary>
         /// <remarks>
@@ -55,14 +55,13 @@ public class Study
         ///     from the snapshot being replaced, and a reset site (a tell, the end of an optimize worker) must not leave a
         ///     reused thread holding a finished study's trials through it either.
         /// </remarks>
-        internal List<FrozenTrial>? CachedAllTrials
+        internal IReadOnlyList<FrozenTrial>? CachedAllTrials
         {
             get => _cachedAllTrials;
             set
             {
                 _cachedAllTrials = value;
                 CachedFiltered = null;
-                CachedFilteredSource = null;
             }
         }
 
@@ -70,11 +69,17 @@ public class Study
         ///     The last list <see cref="GetTrialsCachedReadOnly" /> filtered, shared by every read-only read of the same
         ///     states until the snapshot changes (plan 15).
         /// </summary>
-        internal List<FrozenTrial>? CachedFiltered;
+        internal IReadOnlyList<FrozenTrial>? CachedFiltered;
 
-        /// <summary>The snapshot <see cref="CachedFiltered" /> was filtered from: the memo answers only while it is still <see cref="CachedAllTrials" />.</summary>
-        internal List<FrozenTrial>? CachedFilteredSource;
-
+        // List callers must see the same running record as earlier read-only
+        // callers. Materializing the same snapshot keeps the filtered memo valid.
+        internal List<FrozenTrial> AsList()
+        {
+            if (_cachedAllTrials is List<FrozenTrial> list) return list;
+            list = _cachedAllTrials!.ToList();
+            _cachedAllTrials = list;
+            return list;
+        }
         /// <summary>The state mask <see cref="CachedFiltered" /> was filtered with: bit <c>s</c> set for each kept state <c>s</c>.</summary>
         internal int CachedFilteredMask;
 
@@ -296,8 +301,9 @@ public class Study
         {
             // A sampler may request history repeatedly while suggesting one trial. Reuse a coherent
             // per-thread snapshot until Ask invalidates it for the next trial.
-            ThreadLocal.CachedAllTrials ??= Storage.GetAllTrials(StudyId, deepcopy: false);
-            var trials = ThreadLocal.CachedAllTrials;
+            var local = ThreadLocal;
+            local.CachedAllTrials ??= Storage.GetAllTrials(StudyId, deepcopy: false);
+            var trials = local.AsList();
             var filteredTrials = states is not null
                 ? FilterByState(trials, states)
                 : trials;
@@ -306,6 +312,13 @@ public class Study
 
         return Storage.GetAllTrials(StudyId, deepcopy: deepcopy, states: states);
     }
+
+    // Unlike the live prefix view this also pins unfinished records for the
+    // lifetime of the per-ask cache, including writes mirrored by Trial.
+    internal IReadOnlyList<FrozenTrial> GetSamplerHistory() =>
+        ThreadLocal.CachedAllTrials ??= Storage.GetType() == typeof(InMemoryStorage)
+            ? ((InMemoryStorage)Storage).ReadSamplerHistory(StudyId)
+            : Storage.GetAllTrials(StudyId, deepcopy: false);
 
     /// <summary>
     ///     <c>GetTrialsInternal(deepcopy: false, states, useCache: true)</c> for a caller that only reads the result: the
@@ -338,21 +351,20 @@ public class Study
     {
         ArgumentNullException.ThrowIfNull(states);
         ThreadLocalStudyAttribute local = ThreadLocal;
-        local.CachedAllTrials ??= Storage.GetAllTrials(StudyId, deepcopy: false);
-        List<FrozenTrial> all = local.CachedAllTrials;
-
         int mask = StateMask(states);
-        if (mask >= 0 && local.CachedFiltered is { } memo && ReferenceEquals(local.CachedFilteredSource, all)
-            && local.CachedFilteredMask == mask)
+        if (mask >= 0 && local.CachedFiltered is { } memo && local.CachedFilteredMask == mask)
             return memo;
 
-        List<FrozenTrial> filtered = FilterByState(all, states);
+        var all = local.CachedAllTrials ?? GetSamplerHistory();
+        IReadOnlyList<FrozenTrial> filtered = all is InMemoryStorage.SamplerHistory snapshot
+            && mask >= 0 && !InStateMask(TrialState.Running, mask) && (snapshot.FinishedStates & ~mask) == 0
+            ? snapshot.Finished()
+            : FilterByState(local.AsList(), states);
         // A set no mask can hold (a value outside the enum's small range) is filtered every time and never memoized, so
         // the memo's key always describes its list exactly.
         if (mask >= 0)
         {
             local.CachedFiltered = filtered;
-            local.CachedFilteredSource = all;
             local.CachedFilteredMask = mask;
         }
         return filtered;

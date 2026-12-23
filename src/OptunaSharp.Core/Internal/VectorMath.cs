@@ -1,6 +1,7 @@
 using System;
 using System.Numerics;
 using System.Runtime.InteropServices;
+using System.Runtime.Intrinsics;
 
 namespace OptunaSharp.Internal;
 
@@ -103,6 +104,19 @@ internal static class VectorMath
         for (; i < result.Length; i++) result[i] += weight * x[i];
     }
 
+    // Preserve scalar negation and Math.Exp, including signed zero and NaNs.
+    // Fixed lane indices avoid repeated spills when extracting each value.
+    internal static Vector<double> ExpOfNegatedLanes(Vector<double> u)
+    {
+        if (Vector256.IsHardwareAccelerated && Vector<double>.Count == 4)
+            return Vector256.Create(Math.Exp(-u[0]), Math.Exp(-u[1]), Math.Exp(-u[2]), Math.Exp(-u[3])).AsVector();
+        if (Vector128.IsHardwareAccelerated && Vector<double>.Count == 2)
+            return Vector128.Create(Math.Exp(-u[0]), Math.Exp(-u[1])).AsVector();
+        Span<double> result = stackalloc double[Vector<double>.Count];
+        for (int i = 0; i < result.Length; i++) result[i] = Math.Exp(-u[i]);
+        return new Vector<double>(result);
+    }
+
     // Below -746, Math.Exp is +0 even when subnormals are supported.
     internal const double ExpIsZeroBelow = -746.0;
 
@@ -183,18 +197,25 @@ internal static class VectorMath
                     Vector.StoreUnsafe(Vector<double>.Zero, ref MemoryMarshal.GetReference(terms), (nuint)k);
                     continue;
                 }
-                for (int lane = 0; lane < width; lane++)
+                // Constant indices avoid spilling and reloading the whole vector
+                // for every scalar exponential on 256-bit hosts.
+                if (Vector<double>.Count == 4)
                 {
-                    double value = z[lane];
-                    terms[k + lane] = value < ExpIsZeroBelow ? 0.0 : Math.Exp(value);
+                    terms[k] = ExpTerm(z[0]);
+                    terms[k + 1] = ExpTerm(z[1]);
+                    terms[k + 2] = ExpTerm(z[2]);
+                    terms[k + 3] = ExpTerm(z[3]);
+                }
+                else
+                {
+                    for (int lane = 0; lane < width; lane++)
+                        terms[k + lane] = ExpTerm(z[lane]);
                 }
             }
         }
-        for (; k < n; k++)
-        {
-            double z = row[k] - max;
-            terms[k] = z < ExpIsZeroBelow ? 0.0 : Math.Exp(z);
-        }
+        for (; k < n; k++) terms[k] = ExpTerm(row[k] - max);
         return Math.Log(MathUtil.PairwiseSum(scratch, n, n)) + max;
+
+        static double ExpTerm(double z) => z < ExpIsZeroBelow ? 0.0 : Math.Exp(z);
     }
 }

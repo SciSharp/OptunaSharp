@@ -188,7 +188,7 @@ public sealed class LmCmaSampler : BaseSampler
             return new OrderedDict<string, object?>();
         }
 
-        var solutionTrials = _history.SolutionTrials(optimizer.Generation);
+        var solutionTrials = _history.ReadGeneration(optimizer.Generation);
 
         if (solutionTrials.Count >= optimizer.PopulationSize)
         {

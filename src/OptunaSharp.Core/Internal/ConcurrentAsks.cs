@@ -360,7 +360,14 @@ internal sealed class HandedOutParams
             return candidate;
 
         object thisThread = AskingThread.Current;
-        List<OrderedDict<string, object?>> held = HeldByOtherThreadsRunningTrials(study, trial, thisThread);
+        var handedOut = Of(study);
+        if (handedOut.Count == 0)
+        {
+            handedOut[trial.Number] = new HeldChild(candidate, thisThread);
+            return candidate;
+        }
+
+        var held = HeldByOtherThreadsRunningTrials(study, trial, thisThread, handedOut);
         for (int redraws = 0; IsHeld(held, candidate); redraws++)
         {
             if (redraws == HandedOutPoints.MaxRedraws)
@@ -389,17 +396,13 @@ internal sealed class HandedOutParams
     ///     The asking thread's token (<see cref="AskingThread.Current" />). Children claimed on this thread are left out:
     ///     their trials belong to a batch this caller asked one after another, which Optuna does not redraw (QA-57).
     /// </param>
-    /// <returns>
-    ///     The held parameter sets; empty without a storage read when nothing is recorded (a sequential run).
-    /// </returns>
+    /// <param name="handedOut">The nonempty set of claimed children for this study.</param>
+    /// <returns>The parameter sets held by other workers.</returns>
     /// <exception cref="NumSharp.KeyError">The study no longer exists in storage.</exception>
-    private List<OrderedDict<string, object?>> HeldByOtherThreadsRunningTrials(
-        Study study, FrozenTrial current, object thisThread)
+    private static List<OrderedDict<string, object?>> HeldByOtherThreadsRunningTrials(
+        Study study, FrozenTrial current, object thisThread, Dictionary<int, HeldChild> handedOut)
     {
         var sets = new List<OrderedDict<string, object?>>();
-        Dictionary<int, HeldChild> handedOut = Of(study);
-        if (handedOut.Count == 0)
-            return sets;
 
         var running = new HashSet<int>();
         foreach (FrozenTrial other in ConcurrentAsks.OtherRunningTrials(study, current))

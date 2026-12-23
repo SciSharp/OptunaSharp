@@ -77,7 +77,8 @@ public partial class CmaEsSampler : BaseSampler
     private readonly bool _withMargin;
     private readonly bool _lrAdapt;
     private readonly List<FrozenTrial>? _sourceTrials;
-    private readonly string _attrPrefix;
+    private string AttrKeyGeneration { get; }
+    private string AttrKeyOptimizer { get; }
 
     /// <summary>
     ///     The history this sampler reads on every ask (Optuna's <c>_get_trials</c>, the latest stored state, a
@@ -224,7 +225,9 @@ public partial class CmaEsSampler : BaseSampler
         _learnCategoricals = learnCategoricals;
         _catCmaEverySpace = catCmaEverySpace;
 
-        _attrPrefix = useSeparableCma ? "sepcma:" : withMargin ? "cmawm:" : "cma:";
+        string prefix = useSeparableCma ? "sepcma:" : withMargin ? "cmawm:" : "cma:";
+        AttrKeyGeneration = prefix + "generation";
+        AttrKeyOptimizer = prefix + "optimizer";
         _history = new CmaTrialHistory(AttrKeyGeneration, AttrKeyOptimizer, _considerPrunedTrials);
         _catHistory = new CmaTrialHistory(CatAttrKeyGeneration, CatAttrKeyOptimizer, _considerPrunedTrials);
 
@@ -352,7 +355,8 @@ public partial class CmaEsSampler : BaseSampler
         _withMargin = prototype._withMargin;
         _lrAdapt = prototype._lrAdapt;
         _sourceTrials = prototype._sourceTrials;
-        _attrPrefix = prototype._attrPrefix;
+        AttrKeyGeneration = prototype.AttrKeyGeneration;
+        AttrKeyOptimizer = prototype.AttrKeyOptimizer;
         _reuseToldOptimizer = prototype._reuseToldOptimizer;
         _learnCategoricals = prototype._learnCategoricals;
         _catCmaEverySpace = prototype._catCmaEverySpace;
@@ -489,13 +493,14 @@ public partial class CmaEsSampler : BaseSampler
         }
 
         // Optuna's `_get_solution_trials(completed_trials, optimizer.generation)`, from the generation index.
-        var solutionTrials = _history.SolutionTrials(optimizer.Generation);
+        var solutionTrials = _history.ReadGeneration(optimizer.Generation);
 
         if (solutionTrials.Count >= optimizer.PopulationSize)
         {
-            var solutions = new List<(double[] X, double Value)>();
-            foreach (var t in solutionTrials.Take(optimizer.PopulationSize))
+            var solutions = new List<(double[] X, double Value)>(optimizer.PopulationSize);
+            for (int i = 0; i < optimizer.PopulationSize; i++)
             {
+                var t = solutionTrials[i];
                 // CMAwM updates its distribution from the RAW x it stashed as `x_for_tell`, not from
                 // the trial's (encoded, grid-snapped) params. Every other backend re-transforms params.
                 double[] x = optimizer is CmaWm
@@ -555,8 +560,6 @@ public partial class CmaEsSampler : BaseSampler
         return trans.UntransformValues(cmaParams);
     }
 
-    private string AttrKeyGeneration => _attrPrefix + "generation";
-    private string AttrKeyOptimizer => _attrPrefix + "optimizer";
 
     // The stored state is Optuna's: the hex of the optimizer's pickle, which names its own class, so restore builds
     // the right type regardless of the sampler's current config (a single-dimensional `use_separable_cma=True` study

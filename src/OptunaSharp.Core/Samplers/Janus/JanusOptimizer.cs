@@ -102,7 +102,7 @@ internal sealed class JanusOptimizer
     private double? _cmixWEff;
     private int _archiveCursor;   // round-robins the archive centers across generations (cmix_candidate_center="archive")
 
-    private List<FrozenTrial> _completedTrials;
+    private IReadOnlyList<FrozenTrial> _completedTrials;
 
     /// <summary>Connects JANUS local-model fitting and candidate injection to an evolutionary population host.</summary>
     /// <param name="trans">Search-space transform between external parameter values and the numerical box.</param>
@@ -128,7 +128,7 @@ internal sealed class JanusOptimizer
     /// <param name="cmixCandidateFrac">Fraction of host population slots reserved for curvature exploration.</param>
     /// <param name="cmixCandidateCenter">Whether exploration is centered on the host mean or archive points.</param>
     internal JanusOptimizer(
-        SearchSpaceTransform trans, IPopulationHost host, List<FrozenTrial> completedTrials, StudyDirection direction,
+        SearchSpaceTransform trans, IPopulationHost host, IReadOnlyList<FrozenTrial> completedTrials, StudyDirection direction,
         int cmixSeed,
         int fuseEvery, int? fuseStart, double kappa,
         int? gnWindow, double gnLambda, double gnRidge,
@@ -176,7 +176,7 @@ internal sealed class JanusOptimizer
 
     /// <summary>Replaces the history view used to harvest newly completed evaluations.</summary>
     /// <param name="completed">Completed trial snapshots available for harvesting.</param>
-    internal void SetCompletedTrials(List<FrozenTrial> completed) => _completedTrials = completed;
+    internal void SetCompletedTrials(IReadOnlyList<FrozenTrial> completed) => _completedTrials = completed;
 
     // ---- window harvesting -----------------------------------------------------------------------
 

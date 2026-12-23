@@ -890,7 +890,10 @@ public class Trial : BaseTrial
         // Clone each group once from its final source. Shared groups already
         // carry this write and every earlier one in the trial's private record.
         FrozenTrial copy = DetachedCopy(cached, _cachedFrozenTrial, shares);
-        cache[number] = copy;
+        if (cache is InMemoryStorage.SamplerHistory snapshot)
+            snapshot.MirrorRunning(copy);
+        else
+            ((List<FrozenTrial>)cache)[number] = copy;
         _mirrorCopy = copy;
         _mirrorShares = shares;
     }

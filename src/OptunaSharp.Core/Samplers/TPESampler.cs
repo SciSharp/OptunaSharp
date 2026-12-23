@@ -620,7 +620,8 @@ public class TPESampler : BaseSampler
                 ? TpeTrialSplit.DefaultGamma
                 : TpeTrialSplit.DefaultGammaMultiObjective;
 
-        int n = trials.Count(t => t.State != TrialState.Running);  // Ignore running trials.
+        // The cached read already excludes running trials.
+        int n = _constantLiar ? trials.Count(t => t.State != TrialState.Running) : trials.Count;
 
         // The same split as TpeTrialSplit.SplitTrials, reused while the same records are split again: every parameter
         // of an independent-TPE trial splits the same history (plan 13, item S5; see TpeSplitCache).

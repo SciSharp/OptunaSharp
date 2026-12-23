@@ -94,14 +94,17 @@ public abstract class BaseGASampler : BaseSampler
     protected BaseGASampler(int? populationSize)
     {
         _populationSize = populationSize;
+        string name = GetType().Name;
+        GenerationKey = name + ":generation";
+        ParentCacheKeyPrefix = name + ":parent:";
     }
 
     // Python __init_subclass__ sets these per subclass to f"{cls.__name__}:...". GetType().Name at
     // runtime is the concrete subclass name, so "NSGAIISampler:generation" etc. — byte-identical.
     /// <summary>Trial system-attribute key namespaced by the concrete sampler type.</summary>
-    internal string GenerationKey => $"{GetType().Name}:generation";
+    internal string GenerationKey { get; }
     /// <summary>Study system-attribute prefix used to cache parents by generation.</summary>
-    internal string ParentCacheKeyPrefix => $"{GetType().Name}:parent:";
+    internal string ParentCacheKeyPrefix { get; }
 
     /// <summary>Number of individuals (trials) in a generation.</summary>
     public int? PopulationSize

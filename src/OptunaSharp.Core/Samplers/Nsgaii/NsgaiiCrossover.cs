@@ -37,7 +37,10 @@ internal static class NsgaiiCrossover
         var (numericalSearchSpace, categoricalKeys) = SplitSearchSpace(searchSpace);
 
         SearchSpaceTransform? numericalTransform = null;
-        if (numericalSearchSpace.Count != 0)
+        // Uniform crossover only selects coordinates. The numerical bounds
+        // matrix is unused on its short-row path.
+        if (numericalSearchSpace.Count != 0 &&
+            (crossover.GetType() != typeof(UniformCrossover) || numericalSearchSpace.Count > 128))
             numericalTransform = new SearchSpaceTransform(numericalSearchSpace);
 
         while (true)  // Repeat while parameters lie outside search space boundaries.
@@ -75,25 +78,25 @@ internal static class NsgaiiCrossover
         var childParams = new OrderedDict<string, object?>(categoricalKeys.Length + numericalSearchSpace.Count);
         InheritCategoricals(parents, categoricalKeys, rng, swappingProb, childParams);
 
-        if (numericalTransform is null)
+        int n = numericalSearchSpace.Count;
+        if (n == 0)
             return childParams;
 
-        // The built-in uniform operator only needs the two transformed rows and
-        // a mask. Both rows must still be read before advancing the generator.
-        // Leave overrides on the public array-based API.
-        int n = numericalSearchSpace.Count;
-        if (crossover.GetType() == typeof(UniformCrossover) && n <= 128)
+        if (numericalTransform is null)
         {
             Span<double> first = stackalloc double[n];
             Span<double> second = stackalloc double[n];
             Span<double> child = stackalloc double[n];
-            numericalTransform.TransformInto(parents[0].Params, first);
-            numericalTransform.TransformInto(parents[1].Params, second);
+            // Both parents must be read in order before consuming the mask.
+            ReadNumericalRow(parents[0].Params, numericalSearchSpace, first);
+            ReadNumericalRow(parents[1].Params, numericalSearchSpace, second);
             ((UniformCrossover)crossover).Combine(first, second, rng, child);
-            numericalTransform.UntransformInto(child, childParams);
+            int column = 0;
+            foreach (var (name, distribution) in numericalSearchSpace)
+                childParams[name] = SearchSpaceTransform.UntransformNumericalParam(
+                    child[column++], distribution, transformLog: true);
             return childParams;
         }
-
         // The following is applied only for numerical parameters.
         // Optuna transforms each parent's numerical params ({p: parent.params[p] for p in numerical_search_space}). The
         // transform reads exactly those names from the parent's own params, so it is given them directly: no per-parent
@@ -109,6 +112,19 @@ internal static class NsgaiiCrossover
         numericalTransform.UntransformInto(childNumericalArray, childParams);
 
         return childParams;
+    }
+
+    private static void ReadNumericalRow(IReadOnlyDictionary<string, object?> parameters,
+        OrderedDict<string, BaseDistribution> space, Span<double> row)
+    {
+        int column = 0;
+        foreach (var (name, distribution) in space)
+        {
+            if (!parameters.TryGetValue(name, out var value))
+                throw new ArgumentException("Parameter configuration must contain all distributions.");
+            row[column++] = SearchSpaceTransform.TransformNumericalParam(
+                SearchSpaceTransform.PyFloatValue(value), distribution, transformLog: true);
+        }
     }
 
     /// <summary>Chooses the distinct parents required by the crossover using dominance tournaments.</summary>

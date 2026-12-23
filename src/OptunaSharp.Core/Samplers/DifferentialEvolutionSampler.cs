@@ -277,7 +277,7 @@ public sealed class DifferentialEvolutionSampler : BaseSampler
     /// <param name="direction">Whether objective values are minimized or maximized.</param>
     /// <returns>The initialized population optimizer, or null when compatible startup history is insufficient.</returns>
     private De? BuildInitialOptimizer(
-        List<FrozenTrial> allTrials, SearchSpaceTransform trans, int nDim, int popsize, StudyDirection direction)
+        IReadOnlyList<FrozenTrial> allTrials, SearchSpaceTransform trans, int nDim, int popsize, StudyDirection direction)
     {
         // The first NP completed trials (by number) that carry the full relative param set become the
         // initial population; their objective values (minimization) seed the greedy selection.

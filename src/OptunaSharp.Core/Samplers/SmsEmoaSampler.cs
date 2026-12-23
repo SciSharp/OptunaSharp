@@ -167,8 +167,7 @@ public class SmsEmoaSampler : BaseSampler
         if (searchSpace.Count == 0)
             return new OrderedDict<string, object?>();
 
-        var completed = study.GetTrialsInternal(
-            deepcopy: false, states: new[] { TrialState.Complete }, useCache: true);
+        var completed = study.GetTrialsCachedReadOnly(new[] { TrialState.Complete });
         if (completed.Count < _populationSize)
             return new OrderedDict<string, object?>();   // still filling the random initial population
 
@@ -218,7 +217,7 @@ public class SmsEmoaSampler : BaseSampler
     /// <param name="study">Study supplying trial history, objective directions, and storage.</param>
     /// <param name="completed">Completed trial snapshots available for harvesting, in ascending trial-number order.</param>
     /// <returns>The incumbent trial population reconstructed from persisted replacement history.</returns>
-    private List<FrozenTrial> ReconstructPopulation(Study study, List<FrozenTrial> completed)
+    private List<FrozenTrial> ReconstructPopulation(Study study, IReadOnlyList<FrozenTrial> completed)
     {
         // A completed trial never stops being completed, so a population whose anchor is gone belongs to a study
         // that was deleted and recreated under the same id: start this one from its own initial population.

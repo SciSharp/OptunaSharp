@@ -33,13 +33,13 @@ namespace OptunaSharp.Internal;
 /// </remarks>
 internal readonly struct TrialsByNumber
 {
-    private readonly List<FrozenTrial> _trials;
+    private readonly IReadOnlyList<FrozenTrial> _trials;
     private readonly Dictionary<int, FrozenTrial>? _outOfOrder;
 
     /// <summary>Wraps a list and, when it is out of order, the dictionary that answers for it instead.</summary>
     /// <param name="trials">The history.</param>
     /// <param name="outOfOrder">The dictionary over <paramref name="trials" /> when they are not in ascending number order; otherwise null.</param>
-    private TrialsByNumber(List<FrozenTrial> trials, Dictionary<int, FrozenTrial>? outOfOrder)
+    private TrialsByNumber(IReadOnlyList<FrozenTrial> trials, Dictionary<int, FrozenTrial>? outOfOrder)
     {
         _trials = trials;
         _outOfOrder = outOfOrder;
@@ -56,10 +56,14 @@ internal readonly struct TrialsByNumber
     /// <returns>The lookup.</returns>
     /// <exception cref="ArgumentNullException"><paramref name="trials" /> is null.</exception>
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-    internal static TrialsByNumber Over(List<FrozenTrial> trials)
+    internal static TrialsByNumber Over(IReadOnlyList<FrozenTrial> trials)
     {
         ArgumentNullException.ThrowIfNull(trials);
-        ReadOnlySpan<FrozenTrial> span = CollectionsMarshal.AsSpan(trials);
+        if (trials is Storages.InMemoryStorage.SamplerHistory)
+            return new TrialsByNumber(trials, null);
+
+        var list = trials as List<FrozenTrial> ?? new List<FrozenTrial>(trials);
+        ReadOnlySpan<FrozenTrial> span = CollectionsMarshal.AsSpan(list);
         for (int i = 1; i < span.Length; i++)
         {
             if (span[i - 1].Number >= span[i].Number)
@@ -69,10 +73,10 @@ internal readonly struct TrialsByNumber
                 var byNumber = new Dictionary<int, FrozenTrial>(trials.Count);
                 foreach (FrozenTrial t in trials)
                     byNumber[t.Number] = t;
-                return new TrialsByNumber(trials, byNumber);
+                return new TrialsByNumber(list, byNumber);
             }
         }
-        return new TrialsByNumber(trials, null);
+        return new TrialsByNumber(list, null);
     }
 
     /// <summary>Whether the history holds a trial with this number, and that trial.</summary>
@@ -86,7 +90,13 @@ internal readonly struct TrialsByNumber
         if (_outOfOrder is not null)
             return _outOfOrder.TryGetValue(number, out trial!);
 
-        ReadOnlySpan<FrozenTrial> span = CollectionsMarshal.AsSpan(_trials);
+        if (_trials is Storages.InMemoryStorage.SamplerHistory history)
+        {
+            bool present = (uint)number < (uint)history.Count;
+            trial = present ? history[number] : null!;
+            return present;
+        }
+        ReadOnlySpan<FrozenTrial> span = CollectionsMarshal.AsSpan((List<FrozenTrial>)_trials);
         // Sequential studies usually have no gaps. Check the number before using
         // the index since a running or failed trial can shift every later entry.
         if ((uint)number < (uint)span.Length && span[number].Number == number)

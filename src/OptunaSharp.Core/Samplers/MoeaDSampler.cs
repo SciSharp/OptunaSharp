@@ -156,6 +156,8 @@ public class MoeaDSampler : BaseSampler
 
         /// <summary>Trial numbers of offspring already folded into the population.</summary>
         public HashSet<int>? FoldedNumbers;
+        public int CountedPrefix;
+        public int StampsInPrefix;
 
         /// <summary>
         ///     The first member of the initial population: if the study now stored under this id no longer has
@@ -261,8 +263,7 @@ public class MoeaDSampler : BaseSampler
             return new OrderedDict<string, object?>();
         }
 
-        var completed = study.GetTrialsInternal(
-            deepcopy: false, states: new[] { TrialState.Complete }, useCache: true);
+        var completed = study.GetTrialsCachedReadOnly(new[] { TrialState.Complete });
         var directions = study.Directions;
         Span<double> signs = m <= 64 ? stackalloc double[m] : new double[m];
         for (int j = 0; j < m; j++)
@@ -432,10 +433,14 @@ public class MoeaDSampler : BaseSampler
     /// <exception cref="System.InvalidCastException">A stored subproblem stamp does not support integer conversion.</exception>
     /// <exception cref="System.OverflowException">A stored subproblem stamp exceeds Int32.</exception>
     private List<FrozenTrial> ReconstructPopulation(
-        StudyDecomposition decomposition, Study study, List<FrozenTrial> completed, ReadOnlySpan<double> signs,
+        StudyDecomposition decomposition, Study study, IReadOnlyList<FrozenTrial> completed, ReadOnlySpan<double> signs,
         out int offspringCompleted)
     {
-        offspringCompleted = 0;
+        // Only a contiguous finished prefix guarantees that no older trial
+        // can finish later. Histories with gaps still check every stamp.
+        bool contiguous = completed is Storages.InMemoryStorage.SamplerHistory;
+        int start = contiguous && decomposition.CountedPrefix <= completed.Count ? decomposition.CountedPrefix : 0;
+        offspringCompleted = start == 0 ? 0 : decomposition.StampsInPrefix;
         // Lookups by number: a binary search over the number-ordered history instead of a dictionary over every
         // completed trial rebuilt on each ask (plan 15: over a third of the sampler's allocations, O(n) per ask).
         var byNumber = TrialsByNumber.Over(completed);
@@ -470,13 +475,14 @@ public class MoeaDSampler : BaseSampler
         // Count all stamps (including stale ones) in the same pass that finds
         // the new offspring. The cycle index uses that count even for a resume.
         var newOffspring = new List<FrozenTrial>();
-        foreach (var t in completed)
-            if (t.SystemAttrs.ContainsKey(AttrKeySubproblem))
-            {
-                offspringCompleted++;
-                if (!decomposition.FoldedNumbers!.Contains(t.Number))
-                    newOffspring.Add(t);
-            }
+        for (int i = start; i < completed.Count; i++)
+        {
+            var t = completed[i];
+            if (!t.SystemAttrs.ContainsKey(AttrKeySubproblem)) continue;
+            offspringCompleted++;
+            if (!decomposition.FoldedNumbers!.Contains(t.Number))
+                newOffspring.Add(t);
+        }
         // LINQ's stable OrderBy(t => t.Number) leaves a list already in strictly ascending number order as it is, so it
         // runs only when the history came out of order (plan 15: its buffers were 13% of the allocations).
         if (!byNumber.IsAscending)
@@ -512,6 +518,13 @@ public class MoeaDSampler : BaseSampler
                 }
             }
             decomposition.FoldedNumbers!.Add(off.Number);
+        }
+
+        // Publish the cursor only after all replacements succeeded.
+        if (contiguous)
+        {
+            decomposition.CountedPrefix = completed.Count;
+            decomposition.StampsInPrefix = offspringCompleted;
         }
 
         var members = new List<FrozenTrial>(decomposition.PopulationNumbers.Count);

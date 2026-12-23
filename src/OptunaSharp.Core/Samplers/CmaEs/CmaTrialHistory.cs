@@ -100,9 +100,9 @@ internal sealed class CmaTrialHistory
     ///     Refresh from the same per-ask snapshot that population samplers use for startup.
     ///     Keep this separate from the live read of concurrently held indices.
     /// </summary>
-    internal List<FrozenTrial> RefreshFromCache(Study study)
+    internal IReadOnlyList<FrozenTrial> RefreshFromCache(Study study)
     {
-        var trials = study.GetTrialsInternal(deepcopy: false, states: null, useCache: true);
+        var trials = study.GetSamplerHistory();
         Refresh(trials, study.Storage, study.StudyId);
         return trials;
     }
@@ -232,6 +232,15 @@ internal sealed class CmaTrialHistory
             if (GenerationOf(trial) == generation)
                 result.Add(trial);
         return result;
+    }
+
+    // Only for immediate indexed reads while holding the sampler lock.
+    // A late completion outside the folded prefix still needs the merged list.
+    internal IReadOnlyList<FrozenTrial> ReadGeneration(int generation)
+    {
+        if (_tail.Count != 0) return SolutionTrials(generation);
+        return _foldedByGeneration.TryGetValue(generation, out var folded)
+            ? folded : Array.Empty<FrozenTrial>();
     }
 
     /// <summary>DE and PSO pair candidates by target index, with trial order breaking ties.</summary>

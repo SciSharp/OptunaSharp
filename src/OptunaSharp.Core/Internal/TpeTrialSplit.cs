@@ -72,7 +72,8 @@ internal static class TpeTrialSplit
         // A sampler snapshot is usually entirely feasible and complete. Its
         // completed prefix can be read directly until another state occurs.
         var snapshot = trials as List<FrozenTrial>;
-        List<FrozenTrial>? complete = snapshot is null ? new(trials.Count) : null;
+        List<FrozenTrial>? complete = snapshot is null && trials is not Storages.InMemoryStorage.SamplerHistory
+            ? new(trials.Count) : null;
         List<FrozenTrial>? pruned = null, running = null, infeasible = null;
         int index = 0;
         foreach (var trial in trials)
@@ -91,7 +92,16 @@ internal static class TpeTrialSplit
                 (pruned ??= new()).Add(trial);
             else
                 System.Diagnostics.Debug.Assert(false, "Unexpected trial state in _split_trials.");
-            complete ??= snapshot!.GetRange(0, index);
+            if (complete is null)
+            {
+                if (snapshot is not null)
+                    complete = snapshot.GetRange(0, index);
+                else
+                {
+                    complete = new List<FrozenTrial>(trials.Count);
+                    for (int i = 0; i < index; i++) complete.Add(trials[i]);
+                }
+            }
             index++;
         }
 
@@ -563,6 +573,7 @@ internal sealed class TpeSplitCache
     // across misses (2026-12-07 perf pass): a multivariate TPE ask misses on every new trial, and a new history-sized
     // copy per ask was the sampler's largest per-ask reference array. Slots past the count hold no record.
     private FrozenTrial[] _trials = Array.Empty<FrozenTrial>();
+    private Storages.InMemoryStorage.SamplerHistory? _finishedPrefix;
     private int _trialCount;
     private List<FrozenTrial> _below = new();
     private List<FrozenTrial> _above = new();
@@ -632,6 +643,7 @@ internal sealed class TpeSplitCache
             var (below, above) = TpeTrialSplit.SplitTrials(study, trials, nBelow);
             // Stored only after the split succeeded, so a throwing split leaves the previous entry consistent.
             StoreKey(trials);
+            _finishedPrefix = trials as Storages.InMemoryStorage.SamplerHistory;
             _storage = study.Storage;
             _studyId = study.StudyId;
             _nBelow = nBelow;
@@ -671,6 +683,10 @@ internal sealed class TpeSplitCache
         if (_storage is null || !ReferenceEquals(_storage, study.Storage) || _studyId != study.StudyId
             || _nBelow != nBelow || _trialCount != trials.Count)
             return false;
+        // Each parameter of independent TPE sees the same immutable prefix.
+        // Other callers can supply a mutable list, which must still be checked.
+        if (_finishedPrefix is { Running: null } && ReferenceEquals(_finishedPrefix, trials))
+            return true;
         for (int i = 0; i < _trialCount; i++)
         {
             if (!ReferenceEquals(_trials[i], trials[i]))

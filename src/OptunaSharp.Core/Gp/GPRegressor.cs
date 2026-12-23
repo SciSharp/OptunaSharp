@@ -217,7 +217,7 @@ internal sealed class GPRegressor
     ///         same double <see cref="Math.Sqrt" /> returns.
     ///     </para>
     ///     <para>
-    ///         Only <c>e^{-u}</c> stays per lane (<see cref="ExpOfNegatedLanes" />), from the same <see cref="Math.Exp" />
+    ///         Only <c>e^{-u}</c> stays per lane (<see cref="VectorMath.ExpOfNegatedLanes" />), from the same <see cref="Math.Exp" />
     ///         the scalar function calls: a vector exponential rounds differently, so it would change the bits.
     ///     </para>
     ///     <para>
@@ -239,30 +239,12 @@ internal sealed class GPRegressor
         System.Numerics.Vector<double> t)
     {
         System.Numerics.Vector<double> u = System.Numerics.Vector.SquareRoot(new System.Numerics.Vector<double>(5.0) * t);
-        System.Numerics.Vector<double> expPart = ExpOfNegatedLanes(u);
+        System.Numerics.Vector<double> expPart = VectorMath.ExpOfNegatedLanes(u);
         System.Numerics.Vector<double> value =
             expPart * (new System.Numerics.Vector<double>(5.0 / 3.0) * t + u + System.Numerics.Vector<double>.One);
         System.Numerics.Vector<double> deriv =
             new System.Numerics.Vector<double>(-5.0 / 6.0) * (u + System.Numerics.Vector<double>.One) * expPart;
         return (value, deriv);
-    }
-
-    /// <summary><c>Math.Exp(-u)</c> for every lane of <paramref name="u" />, written into one vector.</summary>
-    /// <param name="u">The lanes whose negation is exponentiated.</param>
-    /// <returns>A vector holding <c>e^{-u}</c> lane by lane.</returns>
-    /// <remarks>
-    ///     Each lane is negated and exponentiated by the scalar operations <see cref="Matern52(double)" /> uses
-    ///     (<c>-u</c> flips the sign bit, then <see cref="Math.Exp" />), so a lane gets exactly the scalar
-    ///     <c>expPart</c>, signed zeros and NaN payloads included; a vector negation could be lowered as <c>0 - u</c>,
-    ///     which turns <c>+0.0</c> into <c>+0.0</c> instead of <c>-0.0</c>.
-    /// </remarks>
-    private static System.Numerics.Vector<double> ExpOfNegatedLanes(System.Numerics.Vector<double> u)
-    {
-        System.Runtime.CompilerServices.Unsafe.SkipInit(out System.Numerics.Vector<double> result);
-        ref double lane0 = ref System.Runtime.CompilerServices.Unsafe.As<System.Numerics.Vector<double>, double>(ref result);
-        for (int lane = 0; lane < System.Numerics.Vector<double>.Count; lane++)
-            System.Runtime.CompilerServices.Unsafe.Add(ref lane0, lane) = Math.Exp(-u[lane]);
-        return result;
     }
 
     /// <summary>A vector whose first lane is <paramref name="first" /> and whose other lanes are <c>+0.0</c>.</summary>
@@ -419,10 +401,11 @@ internal sealed class GPRegressor
                     symmetric = false;
                     break;
                 }
-        if (symmetric && System.Numerics.Vector.IsHardwareAccelerated && b >= 32)
+        if (System.Numerics.Vector.IsHardwareAccelerated && b >= 32 && nn >= System.Numerics.Vector<double>.Count
+            && (symmetric || !ReferenceEquals(x1, x2)))
         {
-            // Reuse the posterior kernel's point-wise SIMD path on the upper
-            // triangle. Finite coordinates guarantee equal mirrored distances.
+            // A joint posterior also evaluates the rectangular candidate-by-training
+            // kernel. Only finite self-kernels can be mirrored across the diagonal.
             int length = checked(_nParams * nn);
             double[] transposed = System.Buffers.ArrayPool<double>.Shared.Rent(length);
             try
@@ -431,7 +414,8 @@ internal sealed class GPRegressor
                     for (int j = 0; j < nn; j++)
                         transposed[d * nn + j] = x2[j, d];
                 var output = System.Runtime.InteropServices.MemoryMarshal.CreateSpan(ref k[0, 0], k.Length);
-                KernelRows(x1, 0, b, x2, nn, w, scale, output, transposed.AsSpan(0, length), upperOnly: true);
+                KernelRows(x1, 0, b, x2, nn, w, scale, output, transposed.AsSpan(0, length), upperOnly: symmetric);
+                if (!symmetric) return k;
                 for (int i = 1; i < b; i++)
                     for (int j = 0; j < i; j++)
                         k[i, j] = k[j, i];

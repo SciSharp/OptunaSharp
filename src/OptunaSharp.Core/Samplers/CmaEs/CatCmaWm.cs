@@ -705,7 +705,9 @@ internal sealed partial class CatCmaWm
         var d = new double[_nmi];
         for (int i = 0; i < _nmi; i++)
             d[i] = Math.Sqrt(d2[i] < 0 ? Eps : d2[i]);
-        _c = LinAlg.Dot(LinAlg.Dot(b, Diag(d.Select(v => v * v).ToArray())), Transpose(b));
+        Span<double> squared = _nmi <= 128 ? stackalloc double[_nmi] : new double[_nmi];
+        for (int i = 0; i < _nmi; i++) squared[i] = d[i] * d[i];
+        _c = LinAlg.Dot(LinAlg.DotDiagonal(b, squared), Transpose(b));
         _b = b;
         _d = d;
         _bDiagD = null;
@@ -718,7 +720,7 @@ internal sealed partial class CatCmaWm
     {
         var (b, d) = EigenDecomposition();
         double[] xi = NumPyDraws.Randn(_rng, _nmi);
-        _bDiagD ??= LinAlg.Dot(b, Diag(d));
+        _bDiagD ??= LinAlg.DotDiagonal(b, d);
         double[] v = LinAlg.Dot(_bDiagD, xi);
         for (int i = 0; i < _nmi; i++)
             v[i] = _mean[i] + (_sigma * _a[i]) * v[i];  // (self._sigma * self._A) * y, then + mean
@@ -978,7 +980,9 @@ internal sealed partial class CatCmaWm
             _mean[i] += meanStep * yw[i];
 
         // Step-size control. C^(-1/2) = B D^(-1) B^T.
-        double[,] c2 = LinAlg.Dot(LinAlg.Dot(b, Diag(d.Select(v => 1 / v).ToArray())), Transpose(b));
+        Span<double> inverse = _nmi <= 128 ? stackalloc double[_nmi] : new double[_nmi];
+        for (int i = 0; i < _nmi; i++) inverse[i] = 1.0 / d[i];
+        double[,] c2 = LinAlg.Dot(LinAlg.DotDiagonal(b, inverse), Transpose(b));
         double[] c2yw = LinAlg.Dot(c2, yw);
         double psCoef = Math.Sqrt(_cSigma * (2 - _cSigma) * _muEff);
         var pSigma = new double[_nmi];
@@ -1363,17 +1367,6 @@ internal sealed partial class CatCmaWm
         var r = new double[idx.Length];
         for (int i = 0; i < idx.Length; i++) r[i] = m[row, idx[i]];
         return r;
-    }
-
-    /// <summary>A diagonal matrix of a vector.</summary>
-    /// <param name="v">The diagonal.</param>
-    /// <returns>The matrix.</returns>
-    private static double[,] Diag(double[] v)
-    {
-        int n = v.Length;
-        var m = new double[n, n];
-        for (int i = 0; i < n; i++) m[i, i] = v[i];
-        return m;
     }
 
     /// <summary>A matrix's transpose (a copy).</summary>

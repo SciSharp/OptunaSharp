@@ -299,8 +299,8 @@ public sealed class JanusSampler : BaseSampler
     /// <summary>Collects historical trials eligible for this sampler, applying its completed/pruned-trial policy.</summary>
     /// <param name="study">Study supplying trial history, objective directions, and storage.</param>
     /// <returns>Trial snapshots eligible for the sampler history.</returns>
-    private static List<FrozenTrial> GetTrials(Study study)
-        => study.GetTrialsInternal(deepcopy: false, states: new[] { TrialState.Complete }, useCache: true);
+    private static IReadOnlyList<FrozenTrial> GetTrials(Study study)
+        => study.GetTrialsCachedReadOnly(new[] { TrialState.Complete });
 
     /// <summary>Number of encoded (transformed) dimensions — Float/Int each encode to one column.</summary>
     /// <param name="searchSpace">Ordered parameter distributions defining the coordinates used by this operation.</param>

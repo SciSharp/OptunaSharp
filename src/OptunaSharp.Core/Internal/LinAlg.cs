@@ -70,6 +70,34 @@ internal static class LinAlg
         return To2D(product, a.GetLength(0), b.GetLength(1));
     }
 
+    // CMA eigenvectors times a diagonal matrix, optionally followed by Bᵀ.
+    // A normal product is the only nonzero term of its dot product. If any
+    // entry is zero, subnormal or non-finite, keep the original BLAS treatment
+    // of signed zeros, underflow and infinities multiplied by off-diagonal zeros.
+    internal static double[,] DotDiagonal(double[,] b, ReadOnlySpan<double> diagonal, double[,]? right = null)
+    {
+        int n = diagonal.Length;
+        if (b.GetLength(0) != n || b.GetLength(1) != n)
+            throw new ArgumentException("Expected a square eigenvector matrix.", nameof(b));
+
+        var scaled = new double[n, n];
+        for (int i = 0; i < n; i++)
+        {
+            for (int j = 0; j < n; j++)
+            {
+                double value = b[i, j] * diagonal[j];
+                if (!double.IsNormal(value))
+                {
+                    Array.Clear(scaled);
+                    for (int k = 0; k < n; k++) scaled[k, k] = diagonal[k];
+                    return right is null ? Dot(b, scaled) : DotChain(b, scaled, right);
+                }
+                scaled[i, j] = value;
+            }
+        }
+        return right is null ? scaled : Dot(scaled, right);
+    }
+
     /// <summary>Two consecutive matrix products, retaining the C-order intermediate in NumSharp.</summary>
     internal static double[,] DotChain(double[,] a, double[,] b, double[,] c)
     {
@@ -144,6 +172,7 @@ internal static class LinAlg
             // left-hand row. Only the current panel needs scratch space.
             int length = checked(n * block);
             Span<double> panel = length <= 512 ? stackalloc double[length] : new double[length];
+            var vectors = System.Runtime.InteropServices.MemoryMarshal.Cast<double, DoubleVector>(panel);
             for (; c <= columns - block; c += block)
             {
                 for (int j = 0; j < n; j++)
@@ -156,14 +185,15 @@ internal static class LinAlg
                     var s1 = s0;
                     var s2 = s0;
                     var s3 = s0;
+                    var factors = VectorMath.Row(left, a);
                     for (int j = 0; j < n; j++)
                     {
-                        int p = j * block;
-                        var factor = new DoubleVector(left[a, j]);
-                        s0 += factor * new DoubleVector(panel.Slice(p));
-                        s1 += factor * new DoubleVector(panel.Slice(p + width));
-                        s2 += factor * new DoubleVector(panel.Slice(p + 2 * width));
-                        s3 += factor * new DoubleVector(panel.Slice(p + 3 * width));
+                        int p = j * 4;
+                        var factor = new DoubleVector(factors[j]);
+                        s0 += factor * vectors[p];
+                        s1 += factor * vectors[p + 1];
+                        s2 += factor * vectors[p + 2];
+                        s3 += factor * vectors[p + 3];
                     }
                     var row = System.Runtime.InteropServices.MemoryMarshal.CreateSpan(ref covariance[a, c], block);
                     Subtract(row, s0);

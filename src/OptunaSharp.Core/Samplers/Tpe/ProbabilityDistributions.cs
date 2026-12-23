@@ -464,8 +464,6 @@ internal sealed class MixtureOfProductDistribution
                 var logWeights = new Span<double>(kernelRows, 0, nKernels);
                 for (int k = 0; k < nKernels; k++)
                     logWeights[k] = Math.Log(Weights[k]);
-                for (int s = 0; s < nSamples; s++)
-                    AccumulateLogRow(weightedLogPdf.AsSpan(s * nKernels, nKernels), logWeights);
 
                 // np.log(np.exp(weighted_log_pdf - max_[:, None]).sum(axis=1)) + max_, with -inf max_ -> 0.
                 int best = 0;
@@ -473,6 +471,7 @@ internal sealed class MixtureOfProductDistribution
                 for (int s = 0; s < nSamples; s++)
                 {
                     var row = weightedLogPdf.AsSpan(s * nKernels, nKernels);
+                    AccumulateLogRow(row, logWeights);
                     double max = MathUtil.MaxFromNegativeInfinity(row);
                     if (select && double.IsFinite(max) && double.IsFinite(values[s]))
                     {

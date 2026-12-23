@@ -52,11 +52,8 @@ internal class Cma : ICmaOptimizer
     private double[]? _d;
     private double[,]? _b;
 
-    // B @ np.diag(D) for the eigendecomposition held in the two fields below (2026-12-07 perf pass): SampleSolution used
-    // to rebuild it on every ask, an n x n diagonal matrix and a full BLAS gemm per candidate (n^3 multiply-adds and two
-    // large-object-heap matrices at n = 200). It is the same gemm on the same operands, so caching it keeps the bits; the
-    // key is the identity of the B and D arrays it was computed from, because every eigendecomposition and every restore
-    // creates new arrays and nothing writes into them afterwards. Not part of the pickled state.
+    // Cache B @ diag(D) by array identity. Every decomposition and restore
+    // creates new arrays. These derived values are never pickled.
     private double[,]? _bDiagD;
     private double[,]? _bDiagDOfB;
     private double[]? _bDiagDOfD;
@@ -581,9 +578,9 @@ internal class Cma : ICmaOptimizer
             d[i] = Math.Sqrt(d2[i] < 0 ? Eps : d2[i]);
 
         // _C = B @ diag(D**2) @ B.T
-        var diagD2 = new double[_nDim, _nDim];
-        for (int i = 0; i < _nDim; i++) diagD2[i, i] = d[i] * d[i];
-        _c = LinAlg.DotChain(b, diagD2, Transpose(b));
+        Span<double> squared = _nDim <= 128 ? stackalloc double[_nDim] : new double[_nDim];
+        for (int i = 0; i < _nDim; i++) squared[i] = d[i] * d[i];
+        _c = LinAlg.DotDiagonal(b, squared, Transpose(b));
         _b = b;
         _d = d;
         return (b, d);
@@ -591,9 +588,9 @@ internal class Cma : ICmaOptimizer
 
     private static double[,] InverseSquareRoot(double[,] b, double[] d)
     {
-        var inv = new double[d.Length, d.Length];
-        for (int i = 0; i < d.Length; i++) inv[i, i] = 1.0 / d[i];
-        return LinAlg.DotChain(b, inv, Transpose(b));
+        Span<double> inv = d.Length <= 128 ? stackalloc double[d.Length] : new double[d.Length];
+        for (int i = 0; i < d.Length; i++) inv[i] = 1.0 / d[i];
+        return LinAlg.DotDiagonal(b, inv, Transpose(b));
     }
 
     /// <summary>Python <c>CMA._sample_solution()</c> — one raw draw <c>~ N(m, σ² C)</c> (no bounds
@@ -611,21 +608,13 @@ internal class Cma : ICmaOptimizer
     }
 
     /// <summary>
-    ///     <c>B.dot(np.diag(D))</c> for the current eigendecomposition: computed by the same BLAS gemm as before, once per
-    ///     decomposition instead of once per sample (see <see cref="_bDiagD" />).
+    ///     <c>B.dot(np.diag(D))</c>, shared across all samples from this eigendecomposition.
     /// </summary>
-    /// <param name="b">The eigenvector matrix <see cref="EigenDecomposition" /> returned.</param>
-    /// <param name="d">The square roots of the eigenvalues it returned.</param>
-    /// <returns>The cached product, or a new one when <paramref name="b" /> or <paramref name="d" /> is not the pair it was computed from.</returns>
-    /// <remarks>
-    ///     Bit-identical by construction: a gemm is deterministic for the same operands and the same BLAS thread count, and
-    ///     the operands are the same arrays (reference identity), which nothing modifies after the decomposition writes them.
-    /// </remarks>
     private double[,] BDiagD(double[,] b, double[] d)
     {
         if (_bDiagD is null || !ReferenceEquals(_bDiagDOfB, b) || !ReferenceEquals(_bDiagDOfD, d))
         {
-            _bDiagD = LinAlg.Dot(b, Diag(d));
+            _bDiagD = LinAlg.DotDiagonal(b, d);
             _bDiagDOfB = b;
             _bDiagDOfD = d;
         }
@@ -1017,17 +1006,6 @@ internal class Cma : ICmaOptimizer
     {
         var m = new double[n, n];
         for (int i = 0; i < n; i++) m[i, i] = 1.0;
-        return m;
-    }
-
-    /// <summary>Allocates a diagonal matrix with the supplied vector on its diagonal.</summary>
-    /// <param name="v">Vector operand aligned with the matrix coordinates.</param>
-    /// <returns>A square matrix whose off-diagonal entries are zero.</returns>
-    private static double[,] Diag(double[] v)
-    {
-        int n = v.Length;
-        var m = new double[n, n];
-        for (int i = 0; i < n; i++) m[i, i] = v[i];
         return m;
     }
 

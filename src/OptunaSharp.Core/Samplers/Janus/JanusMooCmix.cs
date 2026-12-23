@@ -150,7 +150,7 @@ internal sealed class JanusMooCmix
 
         // Locate the window before filtering for parameter completeness. The
         // last 'take' completed trials, including unusable rows, define it.
-        var all = study.GetTrialsInternal(deepcopy: false, states: null, useCache: true);
+        var all = study.GetSamplerHistory();
         int take = Math.Max(4, _cmixWindow);
         int start = all.Count, count = 0;
         while (start > 0 && count < take)

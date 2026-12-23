@@ -168,7 +168,7 @@ public abstract class EvolutionStrategySampler : BaseSampler
 
         // Complete a generation once all `popsize` of its members have finished: reconstruct the population
         // from the stored (clamped, step-snapped) params, tell the optimizer, and re-serialize its state.
-        var solutionTrials = History.SolutionTrials(optimizer.Generation);
+        var solutionTrials = History.ReadGeneration(optimizer.Generation);
         if (solutionTrials.Count >= optimizer.PopulationSize)
         {
             var solutions = new List<(double[] X, double Value)>(optimizer.PopulationSize);
@@ -192,7 +192,7 @@ public abstract class EvolutionStrategySampler : BaseSampler
             snapshot = OptimizerSnapshot<IEvolutionStrategyOptimizer>.FromPersisted(optimizerStr, optimizer);
 
             // Refresh: the new generation has no stamped trials yet, so the next ask is its index 0.
-            solutionTrials = History.SolutionTrials(optimizer.Generation);
+            solutionTrials = History.ReadGeneration(optimizer.Generation);
         }
 
         // Position within the current generation (0-based): every candidate already handed out, finished or still
@@ -295,7 +295,7 @@ public abstract class EvolutionStrategySampler : BaseSampler
     private int CountRunningMembers(Study study, FrozenTrial trial, int generation, int finishedPrefix)
     {
         int running = 0;
-        var trials = study.GetTrialsInternal(deepcopy: false, states: null, useCache: true);
+        var trials = study.GetSamplerHistory();
         for (int i = finishedPrefix; i < trials.Count; i++)
         {
             var t = trials[i];

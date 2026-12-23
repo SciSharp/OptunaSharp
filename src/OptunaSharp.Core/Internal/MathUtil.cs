@@ -279,13 +279,15 @@ internal static class MathUtil
             {
                 var a = System.Numerics.Vector.LoadUnsafe(ref v0, (nuint)i);
                 var b = System.Numerics.Vector.LoadUnsafe(ref v0, (nuint)(i + width));
-                m0 = System.Numerics.Vector.ConditionalSelect(System.Numerics.Vector.GreaterThan(a, m0), a, m0);
-                m1 = System.Numerics.Vector.ConditionalSelect(System.Numerics.Vector.GreaterThan(b, m1), b, m1);
+                // The scalar pass below resolves NaN payloads and signed zero
+                // whenever they can affect the result.
+                m0 = Vector.Max(a, m0);
+                m1 = Vector.Max(b, m1);
                 // Equals(x, x) is false exactly on NaN lanes; OnesComplement turns that into a mask of them.
                 unordered |= System.Numerics.Vector.OnesComplement(System.Numerics.Vector.Equals(a, a))
                              | System.Numerics.Vector.OnesComplement(System.Numerics.Vector.Equals(b, b));
             }
-            m0 = System.Numerics.Vector.ConditionalSelect(System.Numerics.Vector.GreaterThan(m1, m0), m1, m0);
+            m0 = Vector.Max(m0, m1);
             double max = double.NegativeInfinity;
             bool nan = unordered != System.Numerics.Vector<long>.Zero;
             for (int lane = 0; lane < width; lane++)

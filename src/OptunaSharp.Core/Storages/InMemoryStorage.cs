@@ -917,6 +917,70 @@ public class InMemoryStorage : BaseStorage
     }
 
     /// <param name="studyId">Storage identifier of the study; distinct from its name.</param>
+    internal IReadOnlyList<FrozenTrial> ReadSamplerHistory(int studyId)
+    {
+        lock (_lock)
+        {
+            CheckStudyId(studyId);
+            var study = _studies[studyId];
+            var trials = study.Trials;
+            int finished = AdvanceFinishedPrefix(study);
+            // Only the last record can still change. Pin its identity under the
+            // same lock that hands it out, so subsequent writes copy first.
+            if (finished == trials.Count - 1 && trials[finished].State == TrialState.Running)
+                return new SamplerHistory(trials, finished, study.FinishedStates, HandOut(trials[finished]));
+
+            // Gaps, queued trials and overlapping asks need a complete snapshot.
+            return GetAllTrials(studyId, deepcopy: false);
+        }
+    }
+
+    private static int AdvanceFinishedPrefix(StudyInfo study)
+    {
+        int start = study.FinishedPrefixLength;
+        while (start < study.Trials.Count && study.Trials[start].State.IsFinished())
+        {
+            study.FinishedStates |= 1 << (int)study.Trials[start].State;
+            start++;
+        }
+        return study.FinishedPrefixLength = start;
+    }
+
+    // The study list only grows. Finished positions are never replaced.
+    // Both views are contiguous, so a trial number is also its index.
+    internal sealed class SamplerHistory(List<FrozenTrial> trials, int finished, int states, FrozenTrial? running)
+        : IReadOnlyList<FrozenTrial>
+    {
+        internal int FinishedStates => states;
+        internal FrozenTrial? Running { get; private set; } = running;
+        internal SamplerHistory Finished() => new(trials, finished, states, null);
+        public int Count { get; } = finished + (running is null ? 0 : 1);
+
+        internal void MirrorRunning(FrozenTrial copy)
+        {
+            if (copy.Number != finished || Running is null)
+                throw new InvalidOperationException("Only the running trial can be mirrored.");
+            Running = copy;
+        }
+
+        public FrozenTrial this[int index]
+        {
+            get
+            {
+                if ((uint)index >= (uint)Count) throw new ArgumentOutOfRangeException(nameof(index));
+                return index == finished ? Running! : trials[index];
+            }
+        }
+
+        public IEnumerator<FrozenTrial> GetEnumerator()
+        {
+            for (int i = 0; i < finished; i++) yield return trials[i];
+            if (Running is not null) yield return Running;
+        }
+
+        System.Collections.IEnumerator System.Collections.IEnumerable.GetEnumerator() => GetEnumerator();
+    }
+    /// <param name="studyId">Storage identifier of the study; distinct from its name.</param>
     /// <param name="deepcopy">Whether to copy trial records; treat records returned with false as read-only.</param>
     /// <param name="states">States to include; null includes every state.</param>
     /// <inheritdoc />
@@ -980,13 +1044,7 @@ public class InMemoryStorage : BaseStorage
                 // Filtered lists have different offsets and start from zero.
                 int start = 0;
                 if (states is null)
-                {
-                    var study = _studies[studyId];
-                    start = study.FinishedPrefixLength;
-                    while (start < trials.Count && trials[start].State.IsFinished())
-                        start++;
-                    study.FinishedPrefixLength = start;
-                }
+                    start = AdvanceFinishedPrefix(_studies[studyId]);
                 for (int i = start; i < trials.Count; i++)
                     if (!trials[i].State.IsFinished())
                         HandOut(trials[i]);
@@ -1034,6 +1092,7 @@ public class InMemoryStorage : BaseStorage
         internal List<FrozenTrial> Trials { get; } = new();
         /// <summary>Contiguous finished records seen by previous full snapshots, under the storage lock.</summary>
         internal int FinishedPrefixLength;
+        internal int FinishedStates;
         /// <summary>Canonical name string and most recently recorded distribution per parameter (plan 13, S7).</summary>
         internal Dictionary<string, (string Name, BaseDistribution Distribution)> Parameters { get; } = new();
         /// <summary>Copy-on-write user attributes for the study.</summary>
