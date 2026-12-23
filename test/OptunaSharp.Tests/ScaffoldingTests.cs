@@ -19,6 +19,22 @@ public class ScaffoldingTests
     private const string ExpectedPublicKeyToken = "cc7b13ffcd2ddd51";
 
     [TestMethod]
+    public void TestHost_UsesRequestedHardwareIntrinsics()
+    {
+        // The JIT reads this setting at process startup. Check the resulting
+        // capabilities in the actual test host, including the fixed-width path.
+        string? requested = Environment.GetEnvironmentVariable("DOTNET_EnableHWIntrinsic");
+        if (requested is not ("0" or "1"))
+            return;
+
+        bool enabled = requested == "1";
+        Assert.AreEqual(enabled, System.Numerics.Vector.IsHardwareAccelerated);
+        Assert.AreEqual(enabled, System.Runtime.Intrinsics.Vector128.IsHardwareAccelerated);
+        if (!enabled)
+            Assert.IsFalse(System.Runtime.Intrinsics.Vector256.IsHardwareAccelerated);
+    }
+
+    [TestMethod]
     public void Version_Metadata_IsPresent()
     {
         OptunaSharpVersion.Version.Should().NotBeNullOrWhiteSpace();

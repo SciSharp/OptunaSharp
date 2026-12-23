@@ -157,10 +157,14 @@ jobs:
   # ---------------------------------------------------------------------------------------------
   test:
     needs: setup
+    # Keep the existing required check names for the accelerated legs. Each
+    # scalar leg has its own runner, test host and result artifact.
+    name: test (${{ matrix.os }})${{ matrix.simd == '0' && ' (scalar)' || '' }}
     strategy:
       fail-fast: false
       matrix:
         os: ${{ fromJSON(needs.setup.outputs.oses) }}
+        simd: ['1', '0']
 
     runs-on: ${{ matrix.os }}
 
@@ -227,6 +231,7 @@ jobs:
           echo "::group::Unit tests ($TFM)"
           dotnet test test/OptunaSharp.Tests/OptunaSharp.Tests.csproj \
             --configuration Release --no-build --framework "$TFM" \
+            --environment DOTNET_EnableHWIntrinsic=${{ matrix.simd }} \
             --filter "$FILTER" --logger "trx" "${BLAME[@]}"
           echo "::endgroup::"
         done
@@ -250,6 +255,7 @@ jobs:
           echo "::group::Slow unit tests ($TFM)"
           dotnet test test/OptunaSharp.Tests/OptunaSharp.Tests.csproj \
             --configuration Release --no-build --framework "$TFM" \
+            --environment DOTNET_EnableHWIntrinsic=${{ matrix.simd }} \
             --filter "TestCategory=Slow&TestCategory!=OpenBugs&TestCategory!=HighMemory" --logger "trx"
           echo "::endgroup::"
         done
@@ -260,7 +266,7 @@ jobs:
       uses: actions/upload-artifact@v7
       if: always()
       with:
-        name: test-results-${{ matrix.os }}
+        name: test-results-${{ matrix.os }}-simd-${{ matrix.simd }}
         path: |
           ${{ github.workspace }}/**/TestResults/**/*.trx
           ${{ github.workspace }}/**/TestResults/**/*.dmp
@@ -292,10 +298,12 @@ jobs:
   # ---------------------------------------------------------------------------------------------
   satellite-tests:
     needs: setup
+    name: satellite-tests (${{ matrix.os }})${{ matrix.simd == '0' && ' (scalar)' || '' }}
     strategy:
       fail-fast: false
       matrix:
         os: [ ubuntu-24.04, windows-2025 ]
+        simd: ['1', '0']
 
     runs-on: ${{ matrix.os }}
 
@@ -394,6 +402,7 @@ jobs:
           for TFM in ${{ needs.setup.outputs.tfms_space }}; do
             echo "::group::$proj ($TFM)"
             if ! dotnet test "$proj" --configuration Release --no-build --framework "$TFM" \
+                   --environment DOTNET_EnableHWIntrinsic=${{ matrix.simd }} \
                    --filter "$FILTER" --logger "trx"; then
               failed+=("$proj ($TFM)")
             fi
@@ -416,7 +425,7 @@ jobs:
       uses: actions/upload-artifact@v7
       if: always()
       with:
-        name: satellite-test-results-${{ matrix.os }}
+        name: satellite-test-results-${{ matrix.os }}-simd-${{ matrix.simd }}
         path: ${{ github.workspace }}/**/TestResults/**/*.trx
         retention-days: 5
 
@@ -429,14 +438,15 @@ jobs:
     needs: setup
     # The main legs keep the `interop-test (<os>)` name they have always had, so required checks and history stay
     # keyed the same; the Slow BoTorch leg is `interop-test (ubuntu-24.04, slow)`.
-    name: ${{ matrix.part == 'slow' && format('interop-test ({0}, slow)', matrix.os) || format('interop-test ({0})', matrix.os) }}
+    name: interop-test (${{ matrix.suite.os }}${{ matrix.suite.part == 'slow' && ', slow' || '' }})${{ matrix.simd == '0' && ' (scalar)' || '' }}
     strategy:
       fail-fast: false
       matrix:
         # {os, part} legs from `setup`: "main" runs the live suite on each OS, "slow" the Slow category on ubuntu.
-        include: ${{ fromJSON(needs.setup.outputs.interop) }}
+        suite: ${{ fromJSON(needs.setup.outputs.interop) }}
+        simd: ['1', '0']
 
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ matrix.suite.os }}
 
     # This job installs Python + Optuna below, so the engine MUST start here. Requiring it turns a
     # discovery break red instead of green-by-skipping.
@@ -637,7 +647,7 @@ jobs:
     # suite uses. Linux only; Windows and macOS runners cannot run Linux containers. The slow leg runs only the
     # BoTorch cases, none of which touch Redis.
     - name: Start Redis (Linux)
-      if: runner.os == 'Linux' && matrix.part == 'main'
+      if: runner.os == 'Linux' && matrix.suite.part == 'main'
       run: docker compose -p optunasharp-redis -f test/OptunaSharp.Tests.Storage/docker-compose.yml up -d --wait
 
     # The live suite grew ~3x since 2026-09-12 (≈600 cases): ~9-15 min per TFM on a desktop, so both TFMs
@@ -645,7 +655,7 @@ jobs:
     # because botorch's fused qLogEHVI kernel falls back to pure Python without a C++ toolchain) is excluded
     # here and runs in "Test (slow)" below.
     - name: Test
-      if: matrix.part == 'main'
+      if: matrix.suite.part == 'main'
       timeout-minutes: 60
       shell: bash
       run: |
@@ -660,6 +670,7 @@ jobs:
           echo "::group::Interop tests ($TFM)"
           dotnet test test/OptunaSharp.Tests.Interop/OptunaSharp.Tests.Interop.csproj \
             --configuration Release --no-build --framework "$TFM" \
+            --environment DOTNET_EnableHWIntrinsic=${{ matrix.simd }} \
             --filter "TestCategory!=Slow" --logger "trx"
           echo "::endgroup::"
         done
@@ -669,7 +680,7 @@ jobs:
     # botorch, so a second TFM adds ~80 runner-minutes and no unique coverage. It runs on its own "slow" leg,
     # which `setup` adds only when Slow runs, so it no longer lengthens ubuntu's main leg.
     - name: Test (slow)
-      if: matrix.part == 'slow'
+      if: matrix.suite.part == 'slow'
       timeout-minutes: 240
       shell: bash
       run: |
@@ -682,10 +693,11 @@ jobs:
         source "$GITHUB_WORKSPACE/.github/scripts/openblas_coretype.sh"
         dotnet test test/OptunaSharp.Tests.Interop/OptunaSharp.Tests.Interop.csproj \
           --configuration Release --no-build --framework net10.0 \
+          --environment DOTNET_EnableHWIntrinsic=${{ matrix.simd }} \
           --filter "TestCategory=Slow" --logger "trx"
 
     - name: Stop Redis (Linux)
-      if: always() && runner.os == 'Linux' && matrix.part == 'main'
+      if: always() && runner.os == 'Linux' && matrix.suite.part == 'main'
       run: docker compose -p optunasharp-redis -f test/OptunaSharp.Tests.Storage/docker-compose.yml down -v || true
 
     - name: Upload Test Results
@@ -693,7 +705,7 @@ jobs:
       if: always()
       with:
         # Artifact names must be unique within a run, and ubuntu has two legs when Slow runs.
-        name: interop-test-results-${{ matrix.os }}${{ matrix.part == 'slow' && '-slow' || '' }}
+        name: interop-test-results-${{ matrix.suite.os }}-${{ matrix.suite.part }}-simd-${{ matrix.simd }}
         path: ${{ github.workspace }}/**/TestResults/**/*.trx
         retention-days: 5
 
