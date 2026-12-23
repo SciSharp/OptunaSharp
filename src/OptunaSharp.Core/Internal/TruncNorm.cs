@@ -50,72 +50,16 @@ internal static class TruncNorm
         return y;
     }
 
-    /// <summary>Python <c>_ndtr(a)</c> — the vectorized normal CDF (uses the <c>_erf.py</c> variant).</summary>
-    /// <param name="a">The first numerical operand; its dimensions must agree with the operation described in the summary.</param>
-    /// <returns>Elementwise standard-normal cumulative probabilities.</returns>
-    private static double[] Ndtr(double[] a)
-    {
-        var result = new double[a.Length];
-        Ndtr(a, result);
-        return result;
-    }
+    // The array CDF uses erf even in the tails, unlike NdtrSingle. Both erf paths
+    // return exactly -1 at x <= -6, including -infinity. The wider cutoff avoids
+    // doing the division just to test it. Keep log1p's sign for two zero tails.
+    private static readonly double FullLogMass = MathUtil.Log1p(-0.0);
 
-    /// <summary>
-    ///     <see cref="Ndtr(double[])" /> into a caller's buffer, with its two temporaries rented from the shared pool
-    ///     (Rustuna plan 13, item S6): the same per-element arithmetic, and the vectorized-<c>erf</c> switch still sees the
-    ///     logical length, because the rented buffers are passed on as spans of exactly <paramref name="a" />'s length.
-    /// </summary>
-    /// <param name="a">The standardized arguments.</param>
-    /// <param name="result">Receives one probability per element of <paramref name="a" />; at least as long.</param>
-    /// <exception cref="IndexOutOfRangeException"><paramref name="result" /> is shorter than <paramref name="a" />.</exception>
-    private static void Ndtr(ReadOnlySpan<double> a, Span<double> result)
+    private static double CentralLogMass(double a, double b)
     {
-        int n = a.Length;
-        double[] scaledBuffer = System.Buffers.ArrayPool<double>.Shared.Rent(n);
-        double[] erfBuffer = System.Buffers.ArrayPool<double>.Shared.Rent(n);
-        try
-        {
-            var scaled = new Span<double>(scaledBuffer, 0, n);
-            var erf = new Span<double>(erfBuffer, 0, n);
-            // Both elementwise loops run a vector at a time where the hardware has vectors (2026-12-08 perf pass): a
-            // lane-wise division by the same √2 and the same 0.5 + 0.5·erf, each IEEE operation rounding as the scalar one
-            // does, so every element keeps its bits; the elements after the last whole vector take the scalar loops.
-            int width = System.Numerics.Vector<double>.Count;
-            bool vectors = System.Numerics.Vector.IsHardwareAccelerated && n >= width;
-            if (result.Length < n)
-                throw new IndexOutOfRangeException("The ndtr result buffer is shorter than its input.");
-            int i = 0;
-            if (vectors)
-            {
-                ref double a0 = ref System.Runtime.InteropServices.MemoryMarshal.GetReference(a);
-                ref double s0 = ref System.Runtime.InteropServices.MemoryMarshal.GetReference(scaled);
-                var sqrt2 = new System.Numerics.Vector<double>(Sqrt2);
-                for (; i <= n - width; i += width)
-                    System.Numerics.Vector.StoreUnsafe(System.Numerics.Vector.LoadUnsafe(ref a0, (nuint)i) / sqrt2, ref s0, (nuint)i);
-            }
-            for (; i < n; i++)
-                scaled[i] = a[i] / Sqrt2;
-            Erf.ComputeArray(scaled, erf);
-            i = 0;
-            if (vectors)
-            {
-                ref double e0 = ref System.Runtime.InteropServices.MemoryMarshal.GetReference(erf);
-                ref double r0 = ref System.Runtime.InteropServices.MemoryMarshal.GetReference(result);
-                var half = new System.Numerics.Vector<double>(0.5);
-                for (; i <= n - width; i += width)
-                    System.Numerics.Vector.StoreUnsafe(
-                        half + half * System.Numerics.Vector.LoadUnsafe(ref e0, (nuint)i), ref r0, (nuint)i);
-            }
-            for (; i < n; i++)
-                result[i] = 0.5 + 0.5 * erf[i];
-        }
-        finally
-        {
-            // Returned on every path: a rented buffer that is never returned only costs the pool, but this keeps the
-            // pool's buckets warm for the next call of the same size.
-            System.Buffers.ArrayPool<double>.Shared.Return(scaledBuffer);
-            System.Buffers.ArrayPool<double>.Shared.Return(erfBuffer);
-        }
+        double left = a <= -9.0 ? 0.0 : 0.5 + 0.5 * Erf.Compute(a / Sqrt2);
+        double right = b >= 9.0 ? 0.0 : 0.5 + 0.5 * Erf.Compute(-b / Sqrt2);
+        return MathUtil.Log1p(-left - right);
     }
 
     /// <summary>Python <c>_log_ndtr_single(a)</c>.</summary>
@@ -682,58 +626,86 @@ internal static class TruncNorm
     /// <param name="result">Receives one log mass per interval; at least as long as <paramref name="a" />, every element written.</param>
     /// <exception cref="IndexOutOfRangeException"><paramref name="b" /> or <paramref name="result" /> is shorter than <paramref name="a" />.</exception>
     /// <remarks>
-    ///     Same values as the array version, element by element: the central elements are gathered in index order into
-    ///     buffers of exactly the central count, so <see cref="Erf.ComputeArray(ReadOnlySpan{double}, Span{double})" />
-    ///     picks its exact or vectorized path from the same count as before.
+    ///     The count of all central intervals selects the erf formula, even when both tails
+    ///     round to zero and the interval needs no evaluation. This is the count before compaction.
     /// </remarks>
     internal static void LogGaussMass(ReadOnlySpan<double> a, ReadOnlySpan<double> b, Span<double> result)
     {
         int n = a.Length;
+        if (n < Erf.VectorizedThreshold)
+        {
+            // At most n intervals are central. No gather, scatter or scratch is needed.
+            for (int i = 0; i < n; i++)
+            {
+                double lo = a[i], hi = b[i];
+                result[i] = lo > 0.0 ? LogDiff(LogNdtrSingle(-lo), LogNdtrSingle(-hi))
+                    : hi <= 0.0 ? LogDiff(LogNdtrSingle(hi), LogNdtrSingle(lo))
+                    : lo <= -9.0 && hi >= 9.0 ? FullLogMass : CentralLogMass(lo, hi);
+            }
+            return;
+        }
 
-        // case_left = b <= 0; case_right = a > 0; case_central = ~(left | right). NumPy assigns
-        // left, then right (overwriting), then central — so a > 0 wins the left/right overlap.
-        int[] centralBuffer = System.Buffers.ArrayPool<int>.Shared.Rent(Math.Max(n, 1));
-        double[] scratch = System.Buffers.ArrayPool<double>.Shared.Rent(Math.Max(4 * n, 1));
+        int[] indices = System.Buffers.ArrayPool<int>.Shared.Rent(n);
         try
         {
-            int central = 0;
+            int central = 0, active = 0;
             for (int i = 0; i < n; i++)
             {
-                if (!(a[i] > 0.0) && !(b[i] <= 0.0))
-                    centralBuffer[central++] = i;
-            }
-
-            if (central > 0)
-            {
-                // Four views of one rented buffer, each exactly the central count long.
-                var ac = new Span<double>(scratch, 0, central);
-                var negB = new Span<double>(scratch, central, central);
-                var ndtrAc = new Span<double>(scratch, 2 * central, central);
-                var ndtrNegB = new Span<double>(scratch, 3 * central, central);
-                for (int k = 0; k < central; k++)
+                double lo = a[i], hi = b[i];
+                // NumPy assigns the right tail last when both conditions hold.
+                if (lo > 0.0)
+                    result[i] = LogDiff(LogNdtrSingle(-lo), LogNdtrSingle(-hi));
+                else if (hi <= 0.0)
+                    result[i] = LogDiff(LogNdtrSingle(hi), LogNdtrSingle(lo));
+                else
                 {
-                    ac[k] = a[centralBuffer[k]];
-                    negB[k] = -b[centralBuffer[k]];
+                    central++;
+                    if (lo <= -9.0 && hi >= 9.0)
+                        result[i] = FullLogMass;
+                    else
+                        indices[active++] = i;
                 }
-                Ndtr(ac, ndtrAc);
-                Ndtr(negB, ndtrNegB);
-                for (int k = 0; k < central; k++)
-                    result[centralBuffer[k]] = MathUtil.Log1p(-ndtrAc[k] - ndtrNegB[k]);
             }
 
-            for (int i = 0; i < n; i++)
+            if (central < Erf.VectorizedThreshold)
             {
-                if (a[i] > 0.0)
-                    // mass_case_right(a, b) = mass_case_left(-b, -a).
-                    result[i] = LogDiff(LogNdtrSingle(-a[i]), LogNdtrSingle(-b[i]));
-                else if (b[i] <= 0.0)
-                    result[i] = LogDiff(LogNdtrSingle(b[i]), LogNdtrSingle(a[i]));
+                for (int k = 0; k < active; k++)
+                {
+                    int i = indices[k];
+                    result[i] = CentralLogMass(a[i], b[i]);
+                }
+            }
+            else if (active != 0)
+            {
+                // The formula is now fixed. Lay out the two CDF arguments together
+                // and reuse their storage for the elementwise erf results.
+                double[] scratch = System.Buffers.ArrayPool<double>.Shared.Rent(2 * active);
+                try
+                {
+                    var scaled = scratch.AsSpan(0, 2 * active);
+                    for (int k = 0; k < active; k++)
+                    {
+                        int i = indices[k];
+                        scaled[k] = a[i] / Sqrt2;
+                        scaled[active + k] = -b[i] / Sqrt2;
+                    }
+                    Erf.ComputeLargeArray(scaled, scaled);
+                    for (int k = 0; k < active; k++)
+                    {
+                        double left = 0.5 + 0.5 * scaled[k];
+                        double right = 0.5 + 0.5 * scaled[active + k];
+                        result[indices[k]] = MathUtil.Log1p(-left - right);
+                    }
+                }
+                finally
+                {
+                    System.Buffers.ArrayPool<double>.Shared.Return(scratch);
+                }
             }
         }
         finally
         {
-            System.Buffers.ArrayPool<int>.Shared.Return(centralBuffer);
-            System.Buffers.ArrayPool<double>.Shared.Return(scratch);
+            System.Buffers.ArrayPool<int>.Shared.Return(indices);
         }
     }
 

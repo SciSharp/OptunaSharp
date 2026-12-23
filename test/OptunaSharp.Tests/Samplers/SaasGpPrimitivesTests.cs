@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Linq;
 using AwesomeAssertions;
 using NumSharp;
+using OptunaSharp.Internal;
 using OptunaSharp.Samplers.ModelBased.Saas;
 
 namespace OptunaSharp.Tests.Samplers;
@@ -51,6 +52,107 @@ public class SaasGpPrimitivesTests
     }
 
     // ---- analytic gradients vs finite differences ------------------------------------------------
+
+    [TestMethod]
+    public void GradientDestination_OverwritesEveryEntryEvenAfterFailedFactorization()
+    {
+        var (x, y) = MakeData(91, 7, 3, row => row[0] - row[2]);
+        var gp = new SaasGaussianProcess(x, y, 1e-6);
+        double[] rho = { 0.7, 1.3, 0.25 };
+        Span<double> gradient = stackalloc double[3];
+        gradient.Fill(double.NaN);
+        var failed = gp.MarginalLogLikelihoodAndGrad(rho, -2.0, gradient);
+        failed.Mll.Should().Be(double.NegativeInfinity);
+        failed.DKernelVariance.Should().Be(0.0);
+        foreach (double value in gradient) BitConverter.DoubleToInt64Bits(value).Should().Be(0L);
+
+        gradient.Fill(double.NaN);
+        var actual = gp.MarginalLogLikelihoodAndGrad(rho, 2.0, gradient);
+        var expected = new SaasGaussianProcess(x, y, 1e-6)
+            .MarginalLogLikelihoodAndGrad(new SaasHyperparameters(rho, 2.0));
+        BitConverter.DoubleToInt64Bits(actual.Mll).Should().Be(BitConverter.DoubleToInt64Bits(expected.Mll));
+        BitConverter.DoubleToInt64Bits(actual.DKernelVariance).Should()
+            .Be(BitConverter.DoubleToInt64Bits(expected.DKernelVariance));
+        gradient.ToArray().Select(BitConverter.DoubleToInt64Bits).Should()
+            .Equal(expected.DRho.Select(BitConverter.DoubleToInt64Bits));
+    }
+
+    [TestMethod]
+    public void GradientWorkspace_ConcurrentCallsMatchFreshModelsBitForBit()
+    {
+        var (x, y) = MakeData(23, 13, 3, row => row[0] + row[1] - row[2]);
+        var shared = new SaasGaussianProcess(x, y, 1e-6);
+        var parameters = Enumerable.Range(1, 6)
+            .Select(i => new SaasHyperparameters(new[] { 0.2 * i, 0.1, 1.1 }, 3.0 / i)).ToArray();
+        var expected = parameters.Select(hp =>
+            new SaasGaussianProcess(x, y, 1e-6).MarginalLogLikelihoodAndGrad(hp)).ToArray();
+        var saved = shared.MarginalLogLikelihoodAndGrad(parameters[0]);
+        System.Threading.Tasks.Parallel.For(0, 36, i =>
+        {
+            int p = i % parameters.Length;
+            var actual = shared.MarginalLogLikelihoodAndGrad(parameters[p]);
+            Assert.AreEqual(BitConverter.DoubleToInt64Bits(expected[p].Mll), BitConverter.DoubleToInt64Bits(actual.Mll));
+            Assert.AreEqual(BitConverter.DoubleToInt64Bits(expected[p].DKernelVariance),
+                BitConverter.DoubleToInt64Bits(actual.DKernelVariance));
+            for (int d = 0; d < 3; d++)
+                Assert.AreEqual(BitConverter.DoubleToInt64Bits(expected[p].DRho[d]),
+                    BitConverter.DoubleToInt64Bits(actual.DRho[d]));
+        });
+        saved.DRho.Should().Equal(expected[0].DRho);
+    }
+
+    [TestMethod]
+    public void ReusedCovarianceAndGradientBuffers_MatchFullMatricesBitForBit()
+    {
+        // Evaluate the old full square with a separate identity and transpose. Check the
+        // row-major reduction order as well as the values of the individual kernel entries.
+        const int n = 17;
+        const double variance = 1.4, noise = 1e-6;
+        var (x, y) = MakeData(7, n, 3, row => row[0] - 0.5 * row[2]);
+        var rho = new[] { 0.7, 1.3, 0.2 };
+        var gp = new SaasGaussianProcess(x, y, noise);
+        var hp = new SaasHyperparameters(rho, variance);
+        var kernel = new double[n, n];
+        var covariance = new double[n, n];
+        var identity = new double[n, n];
+        for (int i = 0; i < n; i++)
+        {
+            identity[i, i] = 1.0;
+            for (int j = 0; j < n; j++)
+            {
+                double distance = 0.0;
+                for (int d = 0; d < rho.Length; d++)
+                    distance += gp.SquaredXDiff[i, j, d] * rho[d];
+                kernel[i, j] = Math.Exp(-0.5 * distance);
+                covariance[i, j] = variance * kernel[i, j] + (i == j ? noise : 0.0);
+            }
+        }
+        double[,] l = LinAlg.Cholesky(covariance);
+        var transpose = new double[n, n];
+        for (int i = 0; i < n; i++)
+            for (int j = 0; j < n; j++)
+                transpose[i, j] = l[j, i];
+        var invL = LinAlg.SolveTriangular(l, identity, upper: false);
+        var inverse = LinAlg.SolveTriangular(transpose, invL, upper: true);
+        var alpha = LinAlg.Dot(inverse, y);
+        var scaleTerms = new double[n * n];
+        var lengthTerms = new double[n * n];
+        var actual = gp.MarginalLogLikelihoodAndGrad(hp);
+        for (int d = 0; d < rho.Length; d++)
+        {
+            for (int i = 0; i < n; i++)
+                for (int j = 0; j < n; j++)
+                {
+                    double g = 0.5 * (alpha[i] * alpha[j] - inverse[i, j]);
+                    scaleTerms[i * n + j] = g * kernel[i, j];
+                    lengthTerms[i * n + j] = g * (-0.5 * kernel[i, j]) * gp.SquaredXDiff[i, j, d];
+                }
+            BitConverter.DoubleToInt64Bits(actual.DRho[d]).Should().Be(
+                BitConverter.DoubleToInt64Bits(variance * MathUtil.PairwiseSum(lengthTerms)));
+        }
+        BitConverter.DoubleToInt64Bits(actual.DKernelVariance).Should().Be(
+            BitConverter.DoubleToInt64Bits(MathUtil.PairwiseSum(scaleTerms)));
+    }
 
     [TestMethod]
     public void GpMarginalLogLikelihoodGradient_MatchesFiniteDifference()

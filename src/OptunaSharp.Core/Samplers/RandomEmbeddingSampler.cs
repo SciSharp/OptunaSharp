@@ -218,7 +218,7 @@ public sealed class RandomEmbeddingSampler : BaseSampler
         // Anchor the embedding matrix through a LazyRandomState so a null seed draws from OS entropy without
         // ever touching System.Random, and a fixed seed makes the matrix (and thus the whole run) reproducible.
         var seedRng = new LazyRandomState(seed);
-        _baseSeed = (uint)seedRng.Rng.randint(0, int.MaxValue);
+        _baseSeed = (uint)NumPyDraws.RandInt(seedRng.Rng, 0, int.MaxValue);
         _embedding = new RandomEmbeddingProjection(_baseSeed, nEmbeddingDims, nEmbeddings);
         _kernel = kernel;
         _searchSpace = new IntersectionSearchSpace();
@@ -449,8 +449,11 @@ public sealed class RandomEmbeddingSampler : BaseSampler
     /// <returns>The embedded distributions in intersection order; empty before any trial completes.</returns>
     private OrderedDict<string, BaseDistribution> EmbeddedSpace(Study study)
     {
-        var space = new OrderedDict<string, BaseDistribution>();
-        foreach (var (name, distribution) in _searchSpace.Calculate(study))
+        var calculated = _searchSpace.Calculate(study);
+        if (RelativeSearchSpaceFilter.IsAllNumericMultiValued(calculated))
+            return calculated;
+        var space = new OrderedDict<string, BaseDistribution>(calculated.Count);
+        foreach (var (name, distribution) in calculated)
             if (IsEmbedded(distribution))
                 space[name] = distribution;
         return space;

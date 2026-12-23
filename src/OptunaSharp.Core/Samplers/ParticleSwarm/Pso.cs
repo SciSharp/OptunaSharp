@@ -21,6 +21,7 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using NumSharp;
+using OptunaSharp.Internal;
 
 namespace OptunaSharp.Samplers.ParticleSwarm;
 
@@ -151,8 +152,10 @@ internal sealed class Pso
         if (target < 0 || target >= _popsize) throw new ArgumentOutOfRangeException(nameof(target));
 
         double w = InertiaWeight(_t);
-        double[] r1 = _rng.uniform(0.0, 1.0, new Shape(_nDim)).ToArray<double>();
-        double[] r2 = _rng.uniform(0.0, 1.0, new Shape(_nDim)).ToArray<double>();
+        Span<double> r1 = _nDim <= 128 ? stackalloc double[_nDim] : new double[_nDim];
+        Span<double> r2 = _nDim <= 128 ? stackalloc double[_nDim] : new double[_nDim];
+        NumPyDraws.RandomSample(_rng, r1);
+        NumPyDraws.RandomSample(_rng, r2);
 
         double[] x = _pos[target];
         double[] v = _vel[target];

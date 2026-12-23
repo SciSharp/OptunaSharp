@@ -26,6 +26,10 @@ public class InMemoryStorage : BaseStorage
     private static readonly Logger _logger = OptunaLogging.GetLogger("optuna.storages._in_memory");
 
     private readonly Dictionary<int, (int StudyId, int Number)> _trialIdToStudyIdAndNumber = new();
+
+    // Sequential suggestions repeatedly address the newest trial. Cache its
+    // location under the storage lock, never the replaceable trial record.
+    private (int Id, StudyInfo? Study, int Number) _latestLocation;
     private readonly Dictionary<string, int> _studyNameToId = new();
 
     // Python's `self._studies: dict[int, _StudyInfo]` lists studies in creation order across deletions: a dict appends a
@@ -122,6 +126,8 @@ public class InMemoryStorage : BaseStorage
         {
             CheckStudyId(studyId);
 
+            if (ReferenceEquals(_latestLocation.Study, _studies[studyId]))
+                _latestLocation = default;
             foreach (var trial in _studies[studyId].Trials)
                 _trialIdToStudyIdAndNumber.Remove(trial.TrialId);
             string studyName = _studies[studyId].Name;
@@ -159,9 +165,11 @@ public class InMemoryStorage : BaseStorage
         {
             CheckStudyId(studyId);
 
-            var systemAttrs = _studies[studyId].SystemAttrs.ShallowClone();
+            var study = _studies[studyId];
+            var systemAttrs = study.SystemAttrsShared ? study.SystemAttrs.ShallowClone() : study.SystemAttrs;
             systemAttrs[key] = value;
-            _studies[studyId].SystemAttrs = systemAttrs;
+            study.SystemAttrs = systemAttrs;
+            study.SystemAttrsShared = false;
         }
     }
 
@@ -259,7 +267,19 @@ public class InMemoryStorage : BaseStorage
         lock (_lock)
         {
             CheckStudyId(studyId);
-            return _studies[studyId].SystemAttrs;
+            var study = _studies[studyId];
+            study.SystemAttrsShared = true;
+            return study.SystemAttrs;
+        }
+    }
+
+    /// <summary>Read one attribute without handing out the dictionary that owns it.</summary>
+    internal object? ReadStudySystemAttr(int studyId, string key)
+    {
+        lock (_lock)
+        {
+            CheckStudyId(studyId);
+            return _studies[studyId].SystemAttrs.GetValueOrDefault(key);
         }
     }
 
@@ -278,6 +298,8 @@ public class InMemoryStorage : BaseStorage
     private FrozenStudy BuildFrozenStudy(int studyId)
     {
         var study = _studies[studyId];
+        // A nested value's deep copy can re-enter the storage while enumerating.
+        study.SystemAttrsShared = true;
         return new FrozenStudy(
             studyName: study.Name,
             direction: null,
@@ -317,8 +339,10 @@ public class InMemoryStorage : BaseStorage
             if (_compactFinishedTrials && trial.State.IsFinished())
                 trial.CompactFinished(SchemasOf(studyId));
             _trialIdToStudyIdAndNumber[trialId] = (studyId, trial.Number);
-            _studies[studyId].Trials.Add(trial);
-            UpdateCache(trialId, studyId);
+            var study = _studies[studyId];
+            study.Trials.Add(trial);
+            _latestLocation = (trialId, study, trial.Number);
+            UpdateCache(trialId, study, trial);
             return trialId;
         }
     }
@@ -395,33 +419,33 @@ public class InMemoryStorage : BaseStorage
     {
         lock (_lock)
         {
-            var trial = GetTrialUnlocked(trialId);
+            var (study, number) = GetTrialLocation(trialId);
+            CheckTrialIsUpdatable(trialId, study.Trials[number].State);
 
-            CheckTrialIsUpdatable(trialId, trial.State);
-
-            var study = _studies[_trialIdToStudyIdAndNumber[trialId].StudyId];
-            // Check param distribution compatibility with previous trial(s).
-            if (study.ParamDistribution.TryGetValue(paramName, out var existing))
+            // One lookup for both the canonical name string and the latest distribution. Most
+            // suggestions can reuse both without writing to the registry (plan 13, S7).
+            string name = paramName;
+            if (study.Parameters.TryGetValue(paramName, out var existing))
             {
-                Distribution.CheckDistributionCompatibility(existing, distribution);
-                // Share one instance per parameter across the study's trials when the new one is the same distribution
-                // to the bit (plan 13, item S7): memory only, the trial still holds a distribution identical in every
-                // field. Bitwise, so a -0.0 bound or a categorical with equal-but-different choices (1 vs 1.0, which
-                // Python calls equal) keeps the caller's own instance and prints as Optuna would.
-                if (Distribution.IsBitwiseIdentical(existing, distribution))
-                    distribution = existing;
+                name = existing.Name;
+                if (!ReferenceEquals(existing.Distribution, distribution) || distribution is CategoricalDistribution)
+                {
+                    Distribution.CheckDistributionCompatibility(existing.Distribution, distribution);
+                    // Equal bounds can differ in the sign of zero, and Python-equal categorical
+                    // choices can have different types. Only reuse an exact match.
+                    if (Distribution.IsBitwiseIdentical(existing.Distribution, distribution))
+                        distribution = existing.Distribution;
+                    else
+                        study.Parameters[name] = (name, distribution);
+                }
+            }
+            else
+            {
+                study.Parameters.Add(name, (name, distribution));
             }
 
-            // Set param distribution.
-            study.ParamDistribution[paramName] = distribution;
-            // One string instance per parameter name across the study (plan 13, S7): names built per call, such as
-            // $"x{i}", would otherwise keep a copy alive in every trial.
-            if (!study.ParamNames.TryGetValue(paramName, out string? name))
-                study.ParamNames[paramName] = name = paramName;
-
-            // Set param. In place while the storage alone holds the record; otherwise an own copy first, as Optuna's
-            // copy-on-write does (WritableTrialUnlocked).
-            trial = WritableTrialUnlocked(trialId, TrialRecordGroups.Params);
+            // Re-read the slot after the virtual checks in case a hook replaced the record.
+            var trial = WritableTrialUnlocked(trialId, TrialRecordGroups.Params, study.Trials[number]);
             // The caller's box when it has one: the same double ToExternalRepr would box (see the internal overload).
             trial.ParamsDict[name] = boxedExternal ?? distribution.ToExternalRepr(paramValueInternal);
             trial.DistributionsDict[name] = distribution;
@@ -455,6 +479,15 @@ public class InMemoryStorage : BaseStorage
     private FrozenTrial WritableTrialUnlocked(int trialId, TrialRecordGroups group)
     {
         var trial = GetTrialUnlocked(trialId);
+        CheckTrialIsUpdatable(trialId, trial.State);
+        // An override of the check can re-enter the storage and replace the trial.
+        if (GetType() != typeof(InMemoryStorage))
+            trial = GetTrialUnlocked(trialId);
+        return WritableTrialUnlocked(trialId, group, trial);
+    }
+
+    private FrozenTrial WritableTrialUnlocked(int trialId, TrialRecordGroups group, FrozenTrial trial)
+    {
         if (trial.StorageExclusive)
         {
             // Written in place: counted, so a trial that read this object before can tell it changed (StorageWriteVersion).
@@ -564,9 +597,7 @@ public class InMemoryStorage : BaseStorage
     {
         lock (_lock)
         {
-            CheckTrialId(trialId);
-
-            return _trialIdToStudyIdAndNumber[trialId].Number;
+            return GetTrialLocation(trialId).Number;
         }
     }
 
@@ -643,7 +674,7 @@ public class InMemoryStorage : BaseStorage
                 if (_compactFinishedTrials)
                     trial.CompactFinished(SchemasOf(studyId));
                 SetTrial(trialId, trial);
-                UpdateCache(trialId, studyId);
+                UpdateCache(trialId, _studies[studyId], trial);
             }
             else
             {
@@ -655,23 +686,22 @@ public class InMemoryStorage : BaseStorage
     }
 
     /// <param name="trialId">Storage identifier of the trial; distinct from its per-study trial number.</param>
-    /// <param name="studyId">Storage identifier of the study; distinct from its name.</param>
+    /// <param name="study">Study owning the trial.</param>
+    /// <param name="trial">The just-published record.</param>
     /// <summary>Updates the best-trial identifier after inserting or completing a trial; requires the storage lock.</summary>
-    private void UpdateCache(int trialId, int studyId)
+    private void UpdateCache(int trialId, StudyInfo study, FrozenTrial trial)
     {
-        var trial = GetTrialUnlocked(trialId);
-
         if (trial.State != TrialState.Complete)
             return;
 
-        int? bestTrialId = _studies[studyId].BestTrialId;
+        int? bestTrialId = study.BestTrialId;
         if (bestTrialId is null)
         {
-            _studies[studyId].BestTrialId = trialId;
+            study.BestTrialId = trialId;
             return;
         }
 
-        var directions = _studies[studyId].Directions;
+        var directions = study.Directions;
         if (directions.Count > 1)
             return;
         var direction = directions[0];
@@ -679,7 +709,7 @@ public class InMemoryStorage : BaseStorage
         var bestTrial = GetTrialUnlocked(bestTrialId.Value);
         if (bestTrial.Value is null)
         {
-            _studies[studyId].BestTrialId = trialId;
+            study.BestTrialId = trialId;
             return;
         }
         // Complete trials do not have `null` values.
@@ -690,12 +720,12 @@ public class InMemoryStorage : BaseStorage
         if (direction == StudyDirection.Maximize)
         {
             if (bestValue < newValue)
-                _studies[studyId].BestTrialId = trialId;
+                study.BestTrialId = trialId;
         }
         else
         {
             if (bestValue > newValue)
-                _studies[studyId].BestTrialId = trialId;
+                study.BestTrialId = trialId;
         }
     }
 
@@ -707,10 +737,6 @@ public class InMemoryStorage : BaseStorage
     {
         lock (_lock)
         {
-            var trial = GetTrialUnlocked(trialId);
-            CheckTrialIsUpdatable(trialId, trial.State);
-
-            // In place unless a reader may hold the record (WritableTrialUnlocked).
             WritableTrialUnlocked(trialId, TrialRecordGroups.IntermediateValues).IntermediateValues[step] = intermediateValue;
         }
     }
@@ -723,11 +749,6 @@ public class InMemoryStorage : BaseStorage
     {
         lock (_lock)
         {
-            CheckTrialId(trialId);
-            var trial = GetTrialUnlocked(trialId);
-            CheckTrialIsUpdatable(trialId, trial.State);
-
-            // In place unless a reader may hold the record (WritableTrialUnlocked).
             WritableTrialUnlocked(trialId, TrialRecordGroups.UserAttrs).UserAttrsDict[key] = value;
         }
     }
@@ -740,10 +761,6 @@ public class InMemoryStorage : BaseStorage
     {
         lock (_lock)
         {
-            var trial = GetTrialUnlocked(trialId);
-            CheckTrialIsUpdatable(trialId, trial.State);
-
-            // In place unless a reader may hold the record (WritableTrialUnlocked).
             WritableTrialUnlocked(trialId, TrialRecordGroups.SystemAttrs).SystemAttrsDict[key] = value;
         }
     }
@@ -762,9 +779,6 @@ public class InMemoryStorage : BaseStorage
             return;
         lock (_lock)
         {
-            var trial = GetTrialUnlocked(trialId);
-            CheckTrialIsUpdatable(trialId, trial.State);
-
             // One writable record for every entry: in place unless a reader may hold it (WritableTrialUnlocked).
             var userAttrs = WritableTrialUnlocked(trialId, TrialRecordGroups.UserAttrs).UserAttrsDict;
             foreach (var (key, value) in attrs)
@@ -783,9 +797,6 @@ public class InMemoryStorage : BaseStorage
             return;
         lock (_lock)
         {
-            var trial = GetTrialUnlocked(trialId);
-            CheckTrialIsUpdatable(trialId, trial.State);
-
             var systemAttrs = WritableTrialUnlocked(trialId, TrialRecordGroups.SystemAttrs).SystemAttrsDict;
             foreach (var (key, value) in attrs)
                 systemAttrs[key] = value;
@@ -809,9 +820,15 @@ public class InMemoryStorage : BaseStorage
     /// <exception cref="NumSharp.KeyError">The identifier does not exist.</exception>
     private FrozenTrial GetTrialUnlocked(int trialId)
     {
-        CheckTrialId(trialId);
-        var (studyId, trialNumber) = _trialIdToStudyIdAndNumber[trialId];
-        return _studies[studyId].Trials[trialNumber];
+        var (study, trialNumber) = GetTrialLocation(trialId);
+        return study.Trials[trialNumber];
+    }
+
+    /// <summary>Read a single stamp without exposing the running record or its dictionary.</summary>
+    internal bool TryReadTrialSystemAttr(int trialId, string key, out object? value)
+    {
+        lock (_lock)
+            return GetTrialUnlocked(trialId).SystemAttrs.TryGetValue(key, out value);
     }
 
     /// <param name="trialId">Storage identifier of the trial; distinct from its per-study trial number.</param>
@@ -873,6 +890,32 @@ public class InMemoryStorage : BaseStorage
     /// </remarks>
     internal override bool HasZeroCopyTrialsView => true;
 
+    /// <summary>
+    ///     Fresh snapshot for population slot checks. The caller has already indexed
+    ///     the finished prefix. Read the remaining complete and running records under
+    ///     one lock so a concurrent tell cannot fall between two separate reads.
+    /// </summary>
+    internal IReadOnlyList<FrozenTrial> OtherCompleteOrRunningSince(int studyId, int start, int currentId)
+    {
+        lock (_lock)
+        {
+            CheckStudyId(studyId);
+            var trials = _studies[studyId].Trials;
+            List<FrozenTrial>? others = null;
+            for (int i = start; i < trials.Count; i++)
+            {
+                var trial = trials[i];
+                if (trial.State is not (TrialState.Running or TrialState.Complete))
+                    continue;
+                if (trial.State == TrialState.Running)
+                    HandOut(trial);
+                if (trial.TrialId != currentId)
+                    (others ??= new List<FrozenTrial>()).Add(trial);
+            }
+            return others is null ? Array.Empty<FrozenTrial>() : others;
+        }
+    }
+
     /// <param name="studyId">Storage identifier of the study; distinct from its name.</param>
     /// <param name="deepcopy">Whether to copy trial records; treat records returned with false as read-only.</param>
     /// <param name="states">States to include; null includes every state.</param>
@@ -905,11 +948,25 @@ public class InMemoryStorage : BaseStorage
                 if (trials.Count == 0)
                     _prevWaitingTrialNumber[studyId] = _studies[studyId].Trials.Count;
             }
+            else if (states is null)
+            {
+                trials = new List<FrozenTrial>(_studies[studyId].Trials);
+            }
             else
             {
-                trials = states is null
-                    ? new List<FrozenTrial>(_studies[studyId].Trials)
-                    : _studies[studyId].Trials.Where(t => states.Contains(t.State)).ToList();
+                var studyTrials = _studies[studyId].Trials;
+                // Under the lock the list is stable for the same two passes as a study's
+                // cached snapshot. The mask is valid for arrays. Other collections can
+                // define their own membership semantics, so keep calling Contains on them.
+                if (states is TrialState[])
+                    trials = Study.FilterByState(studyTrials, states);
+                else
+                {
+                    trials = new List<FrozenTrial>();
+                    foreach (var t in studyTrials)
+                        if (states.Contains(t.State))
+                            trials.Add(t);
+                }
             }
 
             if (deepcopy)
@@ -918,12 +975,21 @@ public class InMemoryStorage : BaseStorage
             }
             else
             {
-                // The caller receives the stored records themselves. Finished ones are never written again; an
-                // unfinished one must be copied before its next write (WritableTrialUnlocked). Only those are marked,
-                // which keeps this pass to the few running and waiting trials' fields.
-                foreach (var trial in trials)
-                    if (!trial.State.IsFinished())
-                        HandOut(trial);
+                // Finished records are immutable. On full snapshots remember how
+                // far we can skip, stopping at the first running or waiting trial.
+                // Filtered lists have different offsets and start from zero.
+                int start = 0;
+                if (states is null)
+                {
+                    var study = _studies[studyId];
+                    start = study.FinishedPrefixLength;
+                    while (start < trials.Count && trials[start].State.IsFinished())
+                        start++;
+                    study.FinishedPrefixLength = start;
+                }
+                for (int i = start; i < trials.Count; i++)
+                    if (!trials[i].State.IsFinished())
+                        HandOut(trials[i]);
             }
 
             return trials;
@@ -943,11 +1009,14 @@ public class InMemoryStorage : BaseStorage
     /// <param name="trialId">Storage identifier of the trial; distinct from its per-study trial number.</param>
     /// <summary>Rejects identifiers that are absent from this storage instance.</summary>
     /// <exception cref="NumSharp.KeyError">The identifier does not exist.</exception>
-    private void CheckTrialId(int trialId)
+    private (StudyInfo Study, int Number) GetTrialLocation(int trialId)
     {
-        if (!_trialIdToStudyIdAndNumber.ContainsKey(trialId))
+        if (trialId == _latestLocation.Id && _latestLocation.Study is { } study)
+            return (study, _latestLocation.Number);
+        if (!_trialIdToStudyIdAndNumber.TryGetValue(trialId, out var location))
             throw new KeyError(string.Create(CultureInfo.InvariantCulture,
                 $"No trial with trial_id {trialId} exists."));
+        return (_studies[location.StudyId], location.Number);
     }
 
     private sealed class StudyInfo
@@ -963,17 +1032,15 @@ public class InMemoryStorage : BaseStorage
 
         /// <summary>Cached trials keyed by their per-study number.</summary>
         internal List<FrozenTrial> Trials { get; } = new();
-        /// <summary>Previously recorded distributions used to validate parameters across trials.</summary>
-        internal Dictionary<string, BaseDistribution> ParamDistribution { get; } = new();
-        /// <summary>
-        ///     The study's one string instance per parameter name, used as the key in every trial's dictionaries so
-        ///     names built per suggestion (<c>$"x{i}"</c>) do not keep a copy alive in each trial (plan 13, S7).
-        /// </summary>
-        internal Dictionary<string, string> ParamNames { get; } = new();
+        /// <summary>Contiguous finished records seen by previous full snapshots, under the storage lock.</summary>
+        internal int FinishedPrefixLength;
+        /// <summary>Canonical name string and most recently recorded distribution per parameter (plan 13, S7).</summary>
+        internal Dictionary<string, (string Name, BaseDistribution Distribution)> Parameters { get; } = new();
         /// <summary>Copy-on-write user attributes for the study.</summary>
         internal OrderedDict<string, object?> UserAttrs { get; set; } = new();
         /// <summary>Copy-on-write internal attributes for the study.</summary>
         internal OrderedDict<string, object?> SystemAttrs { get; set; } = new();
+        internal bool SystemAttrsShared;
         /// <summary>Registered study name.</summary>
         internal string Name { get; }
         /// <summary>Study directions in objective order.</summary>

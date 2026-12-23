@@ -1,9 +1,7 @@
 using System;
-using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
 using NumSharp;
-using OptunaSharp.Collections;
 using OptunaSharp.Distributions;
 using OptunaSharp.Internal;
 using OptunaSharp.Samplers;
@@ -65,18 +63,20 @@ internal sealed class ParzenEstimator
 {
     private const double Eps = 1e-12;
 
-    private readonly OrderedDict<string, BaseDistribution> _searchSpace;
-    private readonly MixtureOfProductDistribution _mixtureDistribution;
+    /// <summary>The mixture in the same coordinate order as the observation columns.</summary>
+    internal MixtureOfProductDistribution MixtureDistribution { get; }
 
     /// <summary>Builds a weighted mixture of product kernels from encoded historical observations.</summary>
-    /// <param name="observations">Encoded historical values indexed by parameter name, with aligned observation rows.</param>
-    /// <param name="searchSpace">Ordered parameter distributions defining the coordinates used by this operation.</param>
+    /// <param name="observations">
+    ///     One owned column per parameter, each with a final slot reserved for the prior. Numerical
+    ///     columns become the kernel centers, so the caller must not reuse these arrays.
+    /// </param>
+    /// <param name="searchSpace">Distributions in column order.</param>
     /// <param name="parameters">Kernel construction and observation-weight configuration.</param>
     /// <param name="predeterminedWeights">Optional precomputed observation weights replacing the configured callback.</param>
     /// <exception cref="NumSharp.ValueError">The prior weight is negative, or the configured weight callback returns negative, non-finite, or all-zero weights.</exception>
     internal ParzenEstimator(
-        IReadOnlyDictionary<string, double[]> observations,
-        OrderedDict<string, BaseDistribution> searchSpace,
+        double[][] observations, BaseDistribution[] searchSpace,
         ParzenEstimatorParameters parameters,
         double[]? predeterminedWeights = null)
     {
@@ -85,12 +85,7 @@ internal sealed class ParzenEstimator
                 "A non-negative value must be specified for prior_weight, " +
                 $"but got {PythonRepr.FloatRepr(parameters.PriorWeight)}.");
 
-        _searchSpace = searchSpace;
-
-        // transformed_observations = np.array([observations[p] for p in search_space]).T — its row
-        // count is the number of contributing trials (identical across params by construction).
-        int nObs = searchSpace.Count == 0 ? 0 : observations[searchSpace.Keys.First()].Length;
-
+        int nObs = observations.Length == 0 ? 0 : observations[0].Length - 1;
         System.Diagnostics.Debug.Assert(predeterminedWeights is null || nObs == predeterminedWeights.Length);
         double[] weights = predeterminedWeights ?? CallWeightsFunc(parameters.Weights, nObs);
 
@@ -109,85 +104,15 @@ internal sealed class ParzenEstimator
         for (int i = 0; i < weights.Length; i++)
             weights[i] /= sum;
 
-        var dists = new List<BatchedDistributions>(searchSpace.Count);
-        foreach (var (param, dist) in searchSpace)
-            dists.Add(CalculateDistributions(observations[param], dist, parameters));
-
-        _mixtureDistribution = new MixtureOfProductDistribution(weights, dists);
-    }
-
-    /// <summary>Exposed for differential tests (mirrors Optuna asserting on <c>_mixture_distribution</c>).</summary>
-    internal MixtureOfProductDistribution MixtureDistribution => _mixtureDistribution;
-
-    /// <summary>Python <c>_ParzenEstimator.sample(rng, size)</c>.</summary>
-    /// <param name="rng">Random stream whose draw order is shared with the reference algorithm.</param>
-    /// <param name="size">Number of candidate samples to draw.</param>
-    /// <returns>Sample arrays keyed by parameter name, with aligned candidate indices and original internal distribution scales.</returns>
-    internal OrderedDict<string, double[]> Sample(LazyRandomState rng, int size)
-    {
-        var sampled = _mixtureDistribution.Sample(rng, size);
-        return Untransform(sampled);
-    }
-
-    /// <summary>Python <c>_ParzenEstimator.log_pdf(samples_dict)</c>.</summary>
-    /// <param name="samplesDict">Candidate values indexed by parameter name, with aligned sample rows.</param>
-    /// <returns>One mixture log probability density per sample row.</returns>
-    internal double[] LogPdf(IReadOnlyDictionary<string, double[]> samplesDict)
-    {
-        var transformed = Transform(samplesDict);
-        return _mixtureDistribution.LogPdf(transformed);
-    }
-
-    /// <summary>Python <c>_transform</c>: stack each param's column into a <c>(n_samples, n_params)</c> array.</summary>
-    /// <param name="samplesDict">Candidate values indexed by parameter name, with aligned sample rows.</param>
-    /// <returns>A sample-by-parameter matrix with logarithms applied to log-scaled coordinates.</returns>
-    private double[,] Transform(IReadOnlyDictionary<string, double[]> samplesDict)
-    {
-        int nParams = _searchSpace.Count;
-        int nSamples = nParams == 0 ? 0 : samplesDict[_searchSpace.Keys.First()].Length;
-        var result = new double[nSamples, nParams];
-        int col = 0;
-        foreach (var param in _searchSpace.Keys)
+        var dists = new BatchedDistributions[searchSpace.Length];
+        for (int i = 0; i < dists.Length; i++)
         {
-            var arr = samplesDict[param];
-            for (int s = 0; s < nSamples; s++)
-                result[s, col] = arr[s];
-            col++;
+            System.Diagnostics.Debug.Assert(observations[i].Length == nObs + 1);
+            dists[i] = searchSpace[i] is CategoricalDistribution cat
+                ? CalculateCategoricalDistributions(observations[i].AsSpan(0, nObs), cat, parameters)
+                : CalculateNumericalDistributions(observations[i], searchSpace[i], parameters);
         }
-        return result;
-    }
-
-    /// <summary>Python <c>_untransform</c>: split a <c>(n_samples, n_params)</c> array back into a dict.</summary>
-    /// <param name="samplesArray">Candidate matrix with one sample per row and one parameter per column.</param>
-    /// <returns>Candidate coordinates restored from kernel space and keyed by parameter name.</returns>
-    private OrderedDict<string, double[]> Untransform(double[,] samplesArray)
-    {
-        int nSamples = samplesArray.GetLength(0);
-        var result = new OrderedDict<string, double[]>(_searchSpace.Count);
-        int col = 0;
-        foreach (var param in _searchSpace.Keys)
-        {
-            var arr = new double[nSamples];
-            for (int s = 0; s < nSamples; s++)
-                arr[s] = samplesArray[s, col];
-            result[param] = arr;
-            col++;
-        }
-        return result;
-    }
-
-    /// <summary>Python <c>_calculate_distributions</c>.</summary>
-    /// <param name="observations">Historical internal values for this single parameter.</param>
-    /// <param name="searchSpace">Distribution selecting the categorical or numerical kernel family.</param>
-    /// <param name="parameters">Kernel construction and observation-weight configuration.</param>
-    /// <returns>The batched kernel family appropriate to the parameter distribution.</returns>
-    /// <exception cref="System.ArgumentException">The distribution is neither categorical nor a supported float/integer distribution.</exception>
-    private static BatchedDistributions CalculateDistributions(
-        double[] observations, BaseDistribution searchSpace, ParzenEstimatorParameters parameters)
-    {
-        if (searchSpace is CategoricalDistribution cat)
-            return CalculateCategoricalDistributions(observations, cat, parameters);
-        return CalculateNumericalDistributions(observations, searchSpace, parameters);
+        MixtureDistribution = new MixtureOfProductDistribution(weights, dists);
     }
 
     /// <summary>Python <c>_calculate_categorical_distributions</c>.</summary>
@@ -196,7 +121,7 @@ internal sealed class ParzenEstimator
     /// <param name="parameters">Kernel construction and observation-weight configuration.</param>
     /// <returns>Categorical kernel probability rows for observed choices plus the prior.</returns>
     private static BatchedDistributions CalculateCategoricalDistributions(
-        double[] observations, CategoricalDistribution searchSpace, ParzenEstimatorParameters parameters)
+        ReadOnlySpan<double> observations, CategoricalDistribution searchSpace, ParzenEstimatorParameters parameters)
     {
         int nChoices = searchSpace.Choices.Count;
         if (observations.Length == 0)
@@ -209,23 +134,34 @@ internal sealed class ParzenEstimator
 
         int nKernels = observations.Length + 1;  // +1 for prior.
         var weights = new double[nKernels, nChoices];
+        // Identical choices yield identical rows. The location of the +1
+        // matters for pairwise rounding, so normalize once per choice, not
+        // once for the entire matrix. The final prior has no increment.
+        Span<int> first = nChoices <= 256 ? stackalloc int[nChoices] : new int[nChoices];
+        first.Fill(-1);
+        Span<double> row = nChoices <= 128 ? stackalloc double[nChoices] : new double[nChoices];
+        double prior = parameters.PriorWeight / nKernels;
         for (int k = 0; k < nKernels; k++)
         {
-            for (int c = 0; c < nChoices; c++)
-                weights[k, c] = parameters.PriorWeight / nKernels;
-        }
-        for (int j = 0; j < observations.Length; j++)
-            weights[j, (int)observations[j]] += 1;
-
-        var row = new double[nChoices];
-        for (int k = 0; k < nKernels; k++)
-        {
-            for (int c = 0; c < nChoices; c++)
-                row[c] = weights[k, c];
+            if (k < observations.Length)
+            {
+                int choice = (int)observations[k];
+                int source = first[choice];
+                if (source >= 0)
+                {
+                    Array.Copy(weights, source * nChoices, weights, k * nChoices, nChoices);
+                    continue;
+                }
+                first[choice] = k;
+                row.Fill(prior);
+                row[choice] += 1;
+            }
+            else
+                row.Fill(prior);
             double rowSum = MathUtil.PairwiseSum(row);
             double denom = rowSum == 0 ? 1 : rowSum;
             for (int c = 0; c < nChoices; c++)
-                weights[k, c] /= denom;
+                weights[k, c] = row[c] / denom;
         }
         return new BatchedCategoricalDistributions(weights);
     }
@@ -266,22 +202,16 @@ internal sealed class ParzenEstimator
             high += step.Value / 2.0;
         }
 
-        // mus = observations (or their logs), then np.append(mus, [0.5 * (low + high)]) and
-        // np.append(sigmas, [high - low]). Plan 15: the centers and the widths are written straight into the arrays that
-        // carry the prior's slot, instead of into arrays of their own copied over afterwards: the same values, two
-        // arrays per parameter fewer per estimator (three on the log kinds).
-        int n = observations.Length;
-        var musWithPrior = new double[n + 1];
+        // The observation cache already has its own copy of each untransformed value. Use
+        // the estimator's column in place, excluding the reserved prior from the width fit.
+        var musWithPrior = observations;
+        int n = musWithPrior.Length - 1;
         if (log)
         {
             for (int i = 0; i < n; i++)
-                musWithPrior[i] = Math.Log(observations[i]);
+                musWithPrior[i] = Math.Log(musWithPrior[i]);
             low = Math.Log(low);
             high = Math.Log(high);
-        }
-        else
-        {
-            Array.Copy(observations, musWithPrior, n);
         }
         ReadOnlySpan<double> mus = musWithPrior.AsSpan(0, n);
 
@@ -359,11 +289,13 @@ internal sealed class ParzenEstimator
             minsigma = Eps;
         }
 
-        // The binned path writes the widths only when it succeeds; otherwise the sort writes them.
-        if (!(parameters.ConsiderMagicClip
-              && BinnedRawSigmas(mus, low, high, minsigma, nBins, parameters.ConsiderEndpoints, sigmas)))
-            SortedRawSigmas(mus, low, high, parameters.ConsiderEndpoints, sigmas);
-
+        // A successful binning starts every width at minsigma and only raises
+        // it to a gap between two values in [low, high]. Those widths are already
+        // clipped, so only the sort fallback needs a separate clipping pass.
+        if (parameters.ConsiderMagicClip
+            && BinnedRawSigmas(mus, low, high, minsigma, nBins, parameters.ConsiderEndpoints, sigmas))
+            return;
+        SortedRawSigmas(mus, low, high, parameters.ConsiderEndpoints, sigmas);
         for (int t = 0; t < n; t++)
             sigmas[t] = MathUtil.Clip(sigmas[t], minsigma, maxsigma);
     }
@@ -406,26 +338,23 @@ internal sealed class ParzenEstimator
         var sortedIndices = StableArgsort(mus);
 
         // sorted_mus_with_endpoints = [low, *sorted_mus, high].
-        var swe = new double[n + 2];
+        Span<double> swe = n <= 128 ? stackalloc double[n + 2] : new double[n + 2];
         swe[0] = low;
         for (int t = 0; t < n; t++)
             swe[t + 1] = mus[sortedIndices[t]];
         swe[^1] = high;
 
         // sorted_sigmas = maximum(swe[1:-1] - swe[0:-2], swe[2:] - swe[1:-1]).
-        var sortedSigmas = new double[n];
+        // All centers are in swe, so write directly into the inverse
+        // permutation without allocating another vector of widths.
         for (int t = 0; t < n; t++)
-            sortedSigmas[t] = Math.Max(swe[t + 1] - swe[t], swe[t + 2] - swe[t + 1]);
-
-        if (!considerEndpoints && swe.Length >= 4)
         {
-            sortedSigmas[0] = swe[2] - swe[1];
-            sortedSigmas[^1] = swe[^2] - swe[^3];
+            double left = swe[t + 1] - swe[t];
+            double right = swe[t + 2] - swe[t + 1];
+            sigmas[sortedIndices[t]] = !considerEndpoints && n > 1 && t == 0 ? right
+                : !considerEndpoints && n > 1 && t == n - 1 ? left
+                : Math.Max(left, right);
         }
-
-        // sigmas = sorted_sigmas[np.argsort(sorted_indices)] — invert the (distinct) permutation.
-        for (int t = 0; t < n; t++)
-            sigmas[sortedIndices[t]] = sortedSigmas[t];
     }
 
     /// <summary>
@@ -556,37 +485,26 @@ internal sealed class ParzenEstimator
         // Every center not at its bin's extremes clips to minsigma; start everyone there and raise the extremes.
         sigmas.Slice(0, n).Fill(minsigma);
 
-        // Each bin's smallest center: its sorted predecessor is the previous non-empty bin's largest (or `low`).
-        bool firstBin = true;
-        double previousMax = 0.0;
+        // A gap between consecutive nonempty bins is shared by the previous
+        // bin's last maximum and this bin's first minimum. Apply it to both ends
+        // in one pass, keeping the same stable indices for duplicate centers.
+        int previousIndex = -1;
+        double previousMax = low;
         for (int b = 0; b < nBins; b++)
         {
             int i = binMinIndex[b];
             if (i < 0)
                 continue;
-            if (!firstBin)
-                sigmas[i] = Math.Max(sigmas[i], binMin[b] - previousMax);
-            else if (considerEndpoints)
-                sigmas[i] = Math.Max(sigmas[i], binMin[b] - low);
-            firstBin = false;
+            double gap = binMin[b] - previousMax;
+            if (previousIndex >= 0)
+                sigmas[previousIndex] = Math.Max(sigmas[previousIndex], gap);
+            if (previousIndex >= 0 || considerEndpoints)
+                sigmas[i] = Math.Max(sigmas[i], gap);
+            previousIndex = binMaxIndex[b];
             previousMax = binMax[b];
         }
-
-        // Each bin's largest center: its sorted successor is the next non-empty bin's smallest (or `high`).
-        bool lastBin = true;
-        double nextMin = 0.0;
-        for (int b = nBins - 1; b >= 0; b--)
-        {
-            int i = binMaxIndex[b];
-            if (i < 0)
-                continue;
-            if (!lastBin)
-                sigmas[i] = Math.Max(sigmas[i], nextMin - binMax[b]);
-            else if (considerEndpoints)
-                sigmas[i] = Math.Max(sigmas[i], high - binMax[b]);
-            lastBin = false;
-            nextMin = binMin[b];
-        }
+        if (considerEndpoints && previousIndex >= 0)
+            sigmas[previousIndex] = Math.Max(sigmas[previousIndex], high - previousMax);
         return true;
     }
 

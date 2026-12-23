@@ -1,8 +1,9 @@
 using System.Collections.Generic;
-using System.Linq;
 using NumSharp;
 using OptunaSharp.Collections;
 using OptunaSharp.Distributions;
+using OptunaSharp.Internal;
+using OptunaSharp.Storages;
 
 namespace OptunaSharp.SearchSpace;
 
@@ -21,46 +22,59 @@ internal sealed class SearchSpaceGroup
     /// </param>
     public void AddDistributions(IReadOnlyDictionary<string, BaseDistribution> distributions)
     {
+        // Fixed spaces never split after the first trial. Keep the first distribution
+        // object for each key even when a later trial uses a different distribution.
+        if (_searchSpaces.Count == 1 && _searchSpaces[0].Count == distributions.Count)
+        {
+            bool same = true;
+            foreach (var (name, _) in distributions)
+                if (!_searchSpaces[0].ContainsKey(name))
+                {
+                    same = false;
+                    break;
+                }
+            if (same)
+                return;
+        }
+
         var distKeys = new HashSet<string>(distributions.Keys);
-        var nextSearchSpaces = new List<OrderedDict<string, BaseDistribution>>();
+        var nextSearchSpaces = new List<OrderedDict<string, BaseDistribution>>(_searchSpaces.Count + 1);
 
         foreach (var searchSpace in _searchSpaces)
         {
-            var keys = new HashSet<string>(searchSpace.Keys);
-
             var intersection = new OrderedDict<string, BaseDistribution>();
             var difference = new OrderedDict<string, BaseDistribution>();
             foreach (var (name, dist) in searchSpace)
             {
-                if (distKeys.Contains(name))
+                if (distKeys.Remove(name))
                     intersection[name] = dist;
                 else
                     difference[name] = dist;
             }
-            nextSearchSpaces.Add(intersection);
-            nextSearchSpaces.Add(difference);
-
-            distKeys.ExceptWith(keys);
+            if (intersection.Count != 0)
+                nextSearchSpaces.Add(intersection);
+            if (difference.Count != 0)
+                nextSearchSpaces.Add(difference);
         }
 
-        var remainder = new OrderedDict<string, BaseDistribution>();
-        foreach (var (name, dist) in distributions)
+        if (distKeys.Count != 0)
         {
-            if (distKeys.Contains(name))
-                remainder[name] = dist;
+            var remainder = new OrderedDict<string, BaseDistribution>(distKeys.Count);
+            foreach (var (name, dist) in distributions)
+                if (distKeys.Contains(name))
+                    remainder[name] = dist;
+            nextSearchSpaces.Add(remainder);
         }
-        nextSearchSpaces.Add(remainder);
-
-        _searchSpaces = nextSearchSpaces.Where(searchSpace => searchSpace.Count > 0).ToList();
+        _searchSpaces = nextSearchSpaces;
     }
 
     /// <summary>Returns a new group containing independently copied distribution dictionaries.</summary>
     /// <returns>A new group containing independently copied distribution dictionaries.</returns>
-    internal SearchSpaceGroup DeepCopy()
+    internal SearchSpaceGroup DeepCopy(bool sortKeys = false)
     {
         var copy = new SearchSpaceGroup();
         foreach (var searchSpace in _searchSpaces)
-            copy._searchSpaces.Add(searchSpace.ShallowClone());
+            copy._searchSpaces.Add(sortKeys ? SearchSpaceFunctions.Sorted(searchSpace) : searchSpace.ShallowClone());
         return copy;
     }
 }
@@ -71,6 +85,9 @@ internal sealed class GroupDecomposedSearchSpace
     private readonly SearchSpaceGroup _searchSpace = new();
     private int? _studyId;
     private readonly bool _includePruned;
+    private BaseStorage? _storage;
+    private int _finishedPrefix;
+    private TrialAnchor _anchor;
 
     /// <summary>Creates an incremental co-occurrence decomposition for one study's parameter distributions.</summary>
     /// <param name="includePruned">Whether pruned trials contribute their recorded parameter distributions.</param>
@@ -84,7 +101,7 @@ internal sealed class GroupDecomposedSearchSpace
     /// <param name="useCache">Whether the study may reuse its cached trial snapshots for this calculation.</param>
     /// <returns>The cached decomposition of the study's observed parameter distributions.</returns>
     /// <exception cref="NumSharp.ValueError">This cache is reused with a different study identifier.</exception>
-    public SearchSpaceGroup Calculate(Study study, bool useCache = false)
+    public SearchSpaceGroup Calculate(Study study, bool useCache = false, bool sortKeys = false)
     {
         if (_studyId is null)
         {
@@ -98,18 +115,30 @@ internal sealed class GroupDecomposedSearchSpace
                 throw new ValueError("`_GroupDecomposedSearchSpace` cannot handle multiple studies.");
         }
 
-        var statesOfInterest = _includePruned
-            ? new[] { TrialState.Complete, TrialState.Pruned }
-            : new[] { TrialState.Complete };
-
-        // The same trials in the same (number) order as study._get_trials(deepcopy=False, states, use_cache), filtered
-        // here instead of in a copied list: on an in-memory storage the read is the zero-copy view (plan 13, item S3).
-        foreach (var trial in study.GetTrialsForSampler(useCache))
+        var trials = study.GetTrialsForSampler(useCache);
+        // Groups can only split. Reapplying an observed distribution set cannot
+        // split a group again, even after further refinements. Skip the immutable
+        // prefix and revisit the tail in order until the earliest gap finishes.
+        if (!ReferenceEquals(_storage, study.Storage) || trials.Count < _finishedPrefix
+            || (_finishedPrefix > 0 && !_anchor.Matches(trials[_finishedPrefix - 1])))
         {
-            if (System.Array.IndexOf(statesOfInterest, trial.State) >= 0)
+            // Replay the full list against the existing groups, as before, when
+            // a different history has the same study id.
+            _finishedPrefix = 0;
+            _storage = study.Storage;
+        }
+        for (int i = _finishedPrefix; i < trials.Count; i++)
+        {
+            var trial = trials[i];
+            if (trial.State == TrialState.Complete || (_includePruned && trial.State == TrialState.Pruned))
                 _searchSpace.AddDistributions(trial.Distributions);
+            if (i == _finishedPrefix && trial.State.IsFinished())
+            {
+                _anchor = TrialAnchor.Of(trial);
+                _finishedPrefix++;
+            }
         }
 
-        return _searchSpace.DeepCopy();
+        return _searchSpace.DeepCopy(sortKeys);
     }
 }

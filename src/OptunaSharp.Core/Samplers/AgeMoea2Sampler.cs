@@ -99,30 +99,13 @@ public class AgeMoea2Sampler : BaseGASampler
 
     /// <inheritdoc />
     public override OrderedDict<string, BaseDistribution> InferRelativeSearchSpace(Study study, FrozenTrial trial)
-    {
-        var calculated = _searchSpace.Calculate(study);
-        // Calculate returns a sorted dictionary of its own on every call. When none of its distributions is a single value
-        // (the usual case) it already is the result, entry for entry, and is handed out instead of copied, as NSGA-II does
-        // (2026-12-08 perf pass; nothing else holds it, see RelativeSearchSpaceFilter). Otherwise the copy is sized for the
-        // whole calculated space instead of growing from empty on every trial.
-        if (RelativeSearchSpaceFilter.HasNoSingleValue(calculated))
-            return calculated;
-
-        var searchSpace = new OrderedDict<string, BaseDistribution>(calculated.Count);
-        foreach (var (name, distribution) in calculated)
-        {
-            if (distribution.Single())
-                continue;
-            searchSpace[name] = distribution;
-        }
-        return searchSpace;
-    }
+        => RelativeSearchSpaceFilter.MultiValued(_searchSpace.Calculate(study));
 
     /// <inheritdoc />
     public override List<FrozenTrial> SelectParent(Study study, int generation)
     {
         var combined = GetPopulation(study, generation - 1);
-        combined.AddRange(GetParentPopulation(study, generation - 1));
+        combined.AddRange(ReadParents(study, generation - 1, copy: false));
         return _eliteStrategy.Select(study, combined);
     }
 
@@ -131,7 +114,7 @@ public class AgeMoea2Sampler : BaseGASampler
         Study study, FrozenTrial trial, OrderedDict<string, BaseDistribution> searchSpace)
     {
         int generation = GetTrialGeneration(study, trial);
-        var parentPopulation = GetParentPopulation(study, generation);
+        var parentPopulation = ReadParents(study, generation, copy: HasCustomChildGeneration);
         if (parentPopulation.Count == 0)
             return new OrderedDict<string, object?>();
         var child = _childGenerationStrategy(study, searchSpace, parentPopulation);

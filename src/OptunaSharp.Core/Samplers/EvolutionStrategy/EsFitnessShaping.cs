@@ -15,7 +15,6 @@
 // kept here so the three optimizers share one audited, byte-reproducible implementation.
 
 using System;
-using System.Linq;
 
 namespace OptunaSharp.Samplers.EvolutionStrategy;
 
@@ -39,15 +38,21 @@ internal static class EsFitnessShaping
     internal static int[] ComputeRanks(double[] scores)
     {
         int n = scores.Length;
-        // Stable ascending order of indices; NaN is coerced to −∞ so it always sorts to rank 0 (worst),
-        // never poisoning the comparison the way a raw NaN would (NaN compares false against everything).
-        int[] order = Enumerable.Range(0, n)
-            .OrderBy(i => double.IsNaN(scores[i]) ? double.NegativeInfinity : scores[i])
-            .ToArray();
         var ranks = new int[n];
-        for (int r = 0; r < n; r++)
-            ranks[order[r]] = r;
+        FillRanks(scores, ranks);
         return ranks;
+    }
+
+    private static void FillRanks(ReadOnlySpan<double> scores, Span<int> ranks)
+    {
+        int n = scores.Length;
+        Span<(double Score, int Index)> order = n <= 64
+            ? stackalloc (double, int)[n] : new (double, int)[n];
+        for (int i = 0; i < n; i++)
+            order[i] = (double.IsNaN(scores[i]) ? double.NegativeInfinity : scores[i], i);
+        order.Sort();
+        for (int i = 0; i < n; i++)
+            ranks[order[i].Index] = i;
     }
 
     /// <summary>
@@ -73,7 +78,8 @@ internal static class EsFitnessShaping
         // zero; emit the neutral, zero-sum weight 0.0 (the general formula is zero-sum for every n > 1).
         if (n == 1)
             return new[] { 0.0 };
-        int[] ranks = ComputeRanks(scores);
+        Span<int> ranks = n <= 256 ? stackalloc int[n] : new int[n];
+        FillRanks(scores, ranks);
         var y = new double[n];
         double denom = n - 1;
         for (int i = 0; i < n; i++)
@@ -106,10 +112,9 @@ internal static class EsFitnessShaping
             raw[k - 1] = w;
             sum += w;
         }
-        var u = new double[lambda];
         for (int i = 0; i < lambda; i++)
             // Normalize to a unit-sum distribution, then subtract 1/λ so the utilities sum to zero.
-            u[i] = raw[i] / sum - 1.0 / lambda;
-        return u;
+            raw[i] = raw[i] / sum - 1.0 / lambda;
+        return raw;
     }
 }

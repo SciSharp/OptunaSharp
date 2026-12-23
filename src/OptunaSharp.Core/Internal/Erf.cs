@@ -445,6 +445,9 @@ internal static class Erf
         return result;
     }
 
+    /// <summary>Optuna switches erf implementations at this many input values.</summary>
+    internal const int VectorizedThreshold = 2000;
+
     /// <summary>
     ///     <see cref="ComputeArray(double[])" /> into a caller's buffer, for callers that reuse scratch memory (Rustuna
     ///     plan 13, item S6). The path is chosen by <paramref name="x" />'s length exactly as the array overload chooses
@@ -460,13 +463,22 @@ internal static class Erf
     /// </remarks>
     internal static void ComputeArray(ReadOnlySpan<double> x, Span<double> result)
     {
-        if (x.Length < 2000)
+        if (x.Length < VectorizedThreshold)
         {
             for (int i = 0; i < x.Length; i++)
                 result[i] = Compute(x[i]);
             return;
         }
 
+        ComputeLargeArray(x, result);
+    }
+
+    /// <summary>
+    ///     Apply the large-array formula even if a caller has already handled some entries.
+    ///     Each vector or scalar is loaded before its store, so the input can also be the destination.
+    /// </summary>
+    internal static void ComputeLargeArray(ReadOnlySpan<double> x, Span<double> result)
+    {
         int start = 0;
         if (System.Numerics.Vector.IsHardwareAccelerated && x.Length >= System.Numerics.Vector<double>.Count)
         {

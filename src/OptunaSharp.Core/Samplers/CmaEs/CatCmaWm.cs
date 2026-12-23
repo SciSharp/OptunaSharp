@@ -128,6 +128,9 @@ internal sealed partial class CatCmaWm
     private double[,] _c = new double[0, 0];
     private double[]? _d;
     private double[,]? _b;
+    // The operands are immutable until the next decomposition. This derived
+    // matrix is local to the optimizer and is never part of the stored state.
+    private double[,]? _bDiagD;
     private readonly double _cm;
     private readonly double _cSigma;
     private readonly double _dSigma;
@@ -705,6 +708,7 @@ internal sealed partial class CatCmaWm
         _c = LinAlg.Dot(LinAlg.Dot(b, Diag(d.Select(v => v * v).ToArray())), Transpose(b));
         _b = b;
         _d = d;
+        _bDiagD = null;
         return (b, d);
     }
 
@@ -714,10 +718,10 @@ internal sealed partial class CatCmaWm
     {
         var (b, d) = EigenDecomposition();
         double[] xi = NumPyDraws.Randn(_rng, _nmi);
-        double[] y = LinAlg.Dot(LinAlg.Dot(b, Diag(d)), xi);
-        var v = new double[_nmi];
+        _bDiagD ??= LinAlg.Dot(b, Diag(d));
+        double[] v = LinAlg.Dot(_bDiagD, xi);
         for (int i = 0; i < _nmi; i++)
-            v[i] = _mean[i] + (_sigma * _a[i]) * y[i];  // (self._sigma * self._A) * y, then + mean
+            v[i] = _mean[i] + (_sigma * _a[i]) * v[i];  // (self._sigma * self._A) * y, then + mean
         return v;
     }
 
@@ -1027,34 +1031,28 @@ internal sealed partial class CatCmaWm
         if (!(deltaHSigma <= 1))
             throw new InvalidOperationException("delta_h_sigma must be at most 1.");
 
-        double[,] rankOne = LinAlg.Outer(_pc, _pc);
-        // rank_mu = np.sum([w * np.outer(y, y) for ...], axis=0): the outer product first, then the weight. The sum runs
-        // over the stack's outer axis, in order, while N_mi >= 2; at N_mi = 1 the (popsize, 1, 1) stack is contiguous
-        // along k and numpy sums it pairwise.
-        var rankMu = new double[_nmi, _nmi];
+        double cCoef = 1 + _c1 * deltaHSigma - _c1 - _cmu * MathUtil.PairwiseSum(_weights);
+        var cNew = new double[_nmi, _nmi];
         if (_nmi == 1)
         {
+            // A (popsize, 1, 1) stack is contiguous along k. NumPy sums it
+            // pairwise, unlike the strided multi-dimensional reduction below.
             var terms = new double[_popsize];
             for (int k = 0; k < _popsize; k++)
                 terms[k] = wio[k] * (yk[k, 0] * yk[k, 0]);
-            rankMu[0, 0] = MathUtil.PairwiseSum(terms);
+            cNew[0, 0] = cCoef * _c[0, 0] + _c1 * (_pc[0] * _pc[0]) + _cmu * MathUtil.PairwiseSum(terms);
         }
         else
         {
             for (int i = 0; i < _nmi; i++)
                 for (int j = 0; j < _nmi; j++)
                 {
-                    double s = 0;
+                    double rankMu = 0.0;
                     for (int k = 0; k < _popsize; k++)
-                        s += wio[k] * (yk[k, i] * yk[k, j]);
-                    rankMu[i, j] = s;
+                        rankMu += wio[k] * (yk[k, i] * yk[k, j]);
+                    cNew[i, j] = cCoef * _c[i, j] + _c1 * (_pc[i] * _pc[j]) + _cmu * rankMu;
                 }
         }
-        double cCoef = 1 + _c1 * deltaHSigma - _c1 - _cmu * MathUtil.PairwiseSum(_weights);
-        var cNew = new double[_nmi, _nmi];
-        for (int i = 0; i < _nmi; i++)
-            for (int j = 0; j < _nmi; j++)
-                cNew[i, j] = cCoef * _c[i, j] + _c1 * rankOne[i, j] + _cmu * rankMu[i, j];
         _c = cNew;
 
         // post-processing to prevent the minimum eigenvalue from becoming too small

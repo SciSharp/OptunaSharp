@@ -140,13 +140,19 @@ internal static class ScrambledSobol
         /// <exception cref="NumSharp.ValueError">The index is past the last point of a <c>bits</c>-bit sequence.</exception>
         internal double[] Point(ulong index)
         {
+            var point = new double[Dim];
+            FillPoint(index, point);
+            return point;
+        }
+
+        internal void FillPoint(ulong index, Span<double> point)
+        {
             // The stepping form would index past the direction numbers here; scipy refuses to draw past 2^bits too.
             if (index >= 1UL << _bits)
                 throw new ValueError(string.Create(CultureInfo.InvariantCulture,
                     $"The Sobol' sequence has only 2**{_bits} points; index {index} is past its end."));
             ulong gray = index ^ (index >> 1);
             int d = Dim;
-            var point = new double[d];
             for (int j = 0; j < d; j++)
             {
                 uint quasi = _shift[j];
@@ -157,7 +163,6 @@ internal static class ScrambledSobol
                         quasi ^= svj[b];
                 point[j] = quasi * _scale;
             }
-            return point;
         }
     }
 

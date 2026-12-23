@@ -38,7 +38,7 @@ internal static class JanusMooMetric
     internal static (double[,] Z, double[] Sd) Standardize(double[,] x)
     {
         int n = x.GetLength(0), d = x.GetLength(1);
-        var mu = new double[d];
+        Span<double> mu = d <= 128 ? stackalloc double[d] : new double[d];
         var sd = new double[d];
         for (int j = 0; j < d; j++) { double s = 0; for (int i = 0; i < n; i++) s += x[i, j]; mu[j] = s / n; }
         for (int j = 0; j < d; j++)
@@ -130,10 +130,9 @@ internal static class JanusMooMetric
         double[] coef;
         try { coef = LinAlg.Solve(gram, rhs); }
         catch (Exception) { return null; }
-        var hdiag = new double[d];
-        for (int j = 0; j < d; j++) hdiag[j] = Math.Max(Math.Abs(coef[1 + d + j]), Eps) / (sd[j] * sd[j]);
         var metric = new double[d, d];
-        for (int j = 0; j < d; j++) metric[j, j] = hdiag[j];
+        for (int j = 0; j < d; j++)
+            metric[j, j] = Math.Max(Math.Abs(coef[1 + d + j]), Eps) / (sd[j] * sd[j]);
         return metric;
     }
 
@@ -166,8 +165,8 @@ internal static class JanusMooMetric
         int k = finiteIdx.Count, m = values[finiteIdx[0]].Length;
         var vals = new double[k][];
         for (int r = 0; r < k; r++) vals[r] = values[finiteIdx[r]];
-        var keep = new bool[k];
-        for (int r = 0; r < k; r++) keep[r] = true;
+        Span<bool> keep = k <= 256 ? stackalloc bool[k] : new bool[k];
+        keep.Fill(true);
         for (int i = 0; i < k; i++)
         {
             if (!keep[i]) continue;

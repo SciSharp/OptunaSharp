@@ -39,6 +39,25 @@ internal static class Direct
     // recommended by Jones et al. and used by the standard DIRECT implementations.
     private const double Eps = 1e-4;
 
+    private readonly record struct Split(int Dimension, double[] Plus, double[] Minus,
+        double PlusValue, double MinusValue, double Score);
+
+    // A division finishes before the next one starts. Only its centers escape
+    // into the partition. Keep the score and order buffers for the entire run.
+    private sealed class SplitBuffer
+    {
+        internal readonly Split[] Cuts;
+        internal readonly int[] Order;
+        internal readonly Comparison<int> ByScore;
+
+        internal SplitBuffer(int dimensions)
+        {
+            Cuts = new Split[dimensions];
+            Order = new int[dimensions];
+            ByScore = (i, j) => Cuts[i].Score.CompareTo(Cuts[j].Score);
+        }
+    }
+
     /// <summary>One hyperrectangle of the DIRECT partition, in unit-cube coordinates.</summary>
     private sealed class Rect
     {
@@ -50,6 +69,22 @@ internal static class Direct
         internal double F;
         /// <summary>The half-diagonal size measure <c>½·√Σ 3^(−2·Level[d])</c> (Jones' rectangle "size").</summary>
         internal double Size;
+        internal required SizeGroup Group;
+    }
+
+    // A rectangle changes size only when divided. Resolve its rounded dictionary key
+    // then, keeping the unrounded size on the rectangle for the slope comparisons.
+    private sealed class SizeGroup
+    {
+        internal int Slot = -1;
+
+        internal static SizeGroup For(Dictionary<double, SizeGroup> groups, double size)
+        {
+            double key = Math.Round(size, 10);
+            if (!groups.TryGetValue(key, out var group))
+                groups.Add(key, group = new SizeGroup());
+            return group;
+        }
     }
 
     /// <summary>
@@ -84,31 +119,38 @@ internal static class Direct
         }
 
         var rects = new List<Rect>();
+        var groups = new Dictionary<double, SizeGroup>();
+        var representatives = new List<int>();
+        var splits = new SplitBuffer(k);
+        Func<double[], double> evaluate = Eval;
         var center0 = new double[k];
         for (int d = 0; d < k; d++) center0[d] = 0.5;
-        var first = new Rect { Center = center0, Level = new int[k], F = Eval(center0) };
-        first.Size = SizeOf(first.Level);
+        var level = new int[k];
+        double size = SizeOf(level);
+        var first = new Rect { Center = center0, Level = level, F = Eval(center0), Size = size, Group = SizeGroup.For(groups, size) };
         rects.Add(first);
         int evals = 1;
 
         int bestIdx = 0;
         for (int iter = 0; iter < maxIters && evals < maxEvals; iter++)
         {
-            List<int> po = PotentiallyOptimal(rects, rects[bestIdx].F);
+            List<int> po = PotentiallyOptimal(rects, rects[bestIdx].F, representatives);
             if (po.Count == 0)
                 break;
 
             // Divide each potentially-optimal rectangle. New rectangles are appended; the divided rectangle
             // shrinks in place to become the center sub-rectangle. Snapshot the count so a rectangle created
             // this iteration is not itself divided until the next.
+            int previousCount = rects.Count;
             foreach (int idx in po)
             {
                 if (evals >= maxEvals) break;
-                evals += Divide(rects, idx, Eval);
+                evals += Divide(rects, idx, evaluate, groups, splits);
             }
 
-            // Refresh the incumbent over all rectangles (centers are the only sampled points).
-            for (int i = 0; i < rects.Count; i++)
+            // All earlier centers keep their objective values, including the divided ones.
+            // Strict comparison in append order preserves the first winner on a tie.
+            for (int i = previousCount; i < rects.Count; i++)
                 if (rects[i].F < rects[bestIdx].F) bestIdx = i;
         }
 
@@ -130,21 +172,27 @@ internal static class Direct
     /// </summary>
     /// <param name="rects">The current partition.</param>
     /// <param name="fMin">The incumbent (best center value) used by the ε rule.</param>
+    /// <param name="reps">Scratch list of the best rectangle index per active size.</param>
     /// <returns>The indices into <paramref name="rects" /> of the potentially-optimal rectangles.</returns>
-    private static List<int> PotentiallyOptimal(List<Rect> rects, double fMin)
+    private static List<int> PotentiallyOptimal(List<Rect> rects, double fMin, List<int> reps)
     {
-        // Per distinct size, keep the index of the lowest-value rectangle. Sizes are keyed by a rounded
-        // value so rectangles with the same level multiset group together despite float noise.
-        var bestPerSize = new Dictionary<double, int>();
+        reps.Clear();
         for (int i = 0; i < rects.Count; i++)
         {
-            double key = Math.Round(rects[i].Size, 10);
-            if (!bestPerSize.TryGetValue(key, out int cur) || rects[i].F < rects[cur].F)
-                bestPerSize[key] = i;
+            Rect rect = rects[i];
+            int slot = rect.Group.Slot;
+            if (slot < 0)
+            {
+                rect.Group.Slot = reps.Count;
+                reps.Add(i);
+            }
+            else if (rect.F < rects[reps[slot]].F)
+                reps[slot] = i;
         }
 
-        // Group representatives sorted by size ascending.
-        var reps = new List<int>(bestPerSize.Values);
+        // Reset just the active groups. Their representatives can change after a split.
+        foreach (int i in reps)
+            rects[i].Group.Slot = -1;
         reps.Sort((a, b) => rects[a].Size.CompareTo(rects[b].Size));
         int m = reps.Count;
 
@@ -197,8 +245,10 @@ internal static class Direct
     /// <param name="rects">The partition; new rectangles are appended and <paramref name="idx" /> is updated in place.</param>
     /// <param name="idx">The index of the rectangle to divide.</param>
     /// <param name="eval">The unit-cube objective evaluator (returns the value at a unit-cube center).</param>
+    /// <param name="groups">The size groups for this minimization.</param>
     /// <returns>The number of objective evaluations performed (two per long dimension).</returns>
-    private static int Divide(List<Rect> rects, int idx, Func<double[], double> eval)
+    private static int Divide(List<Rect> rects, int idx, Func<double[], double> eval,
+        Dictionary<double, SizeGroup> groups, SplitBuffer buffer)
     {
         Rect rect = rects[idx];
         int k = rect.Center.Length;
@@ -206,51 +256,42 @@ internal static class Direct
         int minLevel = int.MaxValue;
         for (int d = 0; d < k; d++) minLevel = Math.Min(minLevel, rect.Level[d]);
 
-        var longDims = new List<int>();
+        double delta = Math.Pow(3.0, -(minLevel + 1));
+        var cuts = buffer.Cuts;
+        int count = 0;
         for (int d = 0; d < k; d++)
-            if (rect.Level[d] == minLevel) longDims.Add(d);
-
-        double delta = Math.Pow(3.0, -(minLevel + 1));   // ⅓ of the current longest side
-
-        // Sample the two outer-third centers per long dimension and score each dimension by min(f+, f−).
-        var plusF = new double[longDims.Count];
-        var minusF = new double[longDims.Count];
-        var plusC = new double[longDims.Count][];
-        var minusC = new double[longDims.Count][];
-        var w = new double[longDims.Count];
-        int evals = 0;
-        for (int t = 0; t < longDims.Count; t++)
         {
-            int d = longDims[t];
+            if (rect.Level[d] != minLevel)
+                continue;
             double[] cp = (double[])rect.Center.Clone(); cp[d] += delta;
             double[] cm = (double[])rect.Center.Clone(); cm[d] -= delta;
-            plusF[t] = eval(cp); minusF[t] = eval(cm);
-            plusC[t] = cp; minusC[t] = cm;
-            w[t] = Math.Min(plusF[t], minusF[t]);
-            evals += 2;
+            double plus = eval(cp), minus = eval(cm);
+            cuts[count] = new Split(d, cp, cm, plus, minus, Math.Min(plus, minus));
+            buffer.Order[count] = count;
+            count++;
         }
 
-        // Split in ascending order of w: the best direction is divided first and, because the level of a
-        // dimension is only incremented once it is processed, its two outer thirds inherit the fewest
-        // subdivisions (largest sub-rectangles) — Jones' rule that gives promising directions more room.
-        var order = new int[longDims.Count];
-        for (int t = 0; t < order.Length; t++) order[t] = t;
-        Array.Sort(order, (x, y) => w[x].CompareTo(w[y]));
-
-        var level = (int[])rect.Level.Clone();
+        // Sort the same zero-based indices as Array.Sort did, by score alone.
+        // The best direction is split first and inherits the largest outer thirds.
+        Span<int> order = buffer.Order.AsSpan(0, count);
+        order.Sort(buffer.ByScore);
         foreach (int t in order)
         {
-            int d = longDims[t];
-            level[d] += 1;                       // cumulative: dims split earlier stay incremented
-            var lvlCopy = (int[])level.Clone();
-            rects.Add(new Rect { Center = plusC[t], Level = (int[])lvlCopy.Clone(), F = plusF[t], Size = SizeOf(lvlCopy) });
-            rects.Add(new Rect { Center = minusC[t], Level = (int[])lvlCopy.Clone(), F = minusF[t], Size = SizeOf(lvlCopy) });
+            var cut = cuts[t];
+            int d = cut.Dimension;
+            // The three thirds share the new levels. A subsequent cut always copies
+            // before incrementing, so the outer thirds keep their original sizes.
+            var level = (int[])rect.Level.Clone();
+            level[d]++;
+            double size = SizeOf(level);
+            var group = SizeGroup.For(groups, size);
+            rect.Level = level;
+            rect.Size = size;
+            rect.Group = group;
+            rects.Add(new Rect { Center = cut.Plus, Level = level, F = cut.PlusValue, Size = size, Group = group });
+            rects.Add(new Rect { Center = cut.Minus, Level = level, F = cut.MinusValue, Size = size, Group = group });
         }
-
-        // The original center rectangle is now subdivided along every long dimension.
-        rect.Level = level;
-        rect.Size = SizeOf(level);
-        return evals;
+        return 2 * count;
     }
 
     /// <summary>The Jones half-diagonal size of a rectangle with the given per-dimension trisection depths.</summary>

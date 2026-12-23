@@ -22,10 +22,8 @@ namespace OptunaSharp.Samplers.Nsgaiii;
 ///     <para><b>Bit-exact.</b> The whole pipeline matches Optuna bit-for-bit: <c>_filter_inf</c>,
 ///     the ideal-point subtraction, the ASF <c>einsum</c>/argmin extreme-point pick, the
 ///     reference-point association (numpy's 4-operand <c>einsum</c> replicated term-by-term, verified
-///     bit-identical over 2000 cases; its two <c>np.linalg.norm(axis=...)</c> calls and the axis
-///     <c>argmin</c>/<c>min</c> run through NumSharp, so the row sums take NumPy's pairwise order from
-///     eight objectives on — before 2026-11-11 they were left-to-right sums, exact only up to seven
-///     objectives), the niching, and — since 2.15 — the hyperplane fit itself: the
+///     bit-identical over 2000 cases, with pairwise row norms from eight objectives on and
+///     first-NaN selection), the niching, and the hyperplane fit itself. The
 ///     degeneracy <see cref="LinAlg.MatrixRank" /> branch and the <see cref="LinAlg.Solve" /> route
 ///     through NumSharp's <c>np.linalg.matrix_rank</c>/<c>solve</c> over the OpenBLAS LAPACK backend,
 ///     which is byte-identical to NumPy (the earlier managed reciprocal-multiplier LU drifted ~1 ULP
@@ -181,8 +179,8 @@ public class NSGAIIIElitePopulationSelectionStrategy
         int m = population[0].Values!.Count;
 
         // np.nanmax / np.nanmin over the finite entries of each column (inf -> nan first).
-        var maxObjectives = new double[m];
-        var minObjectives = new double[m];
+        Span<double> maxObjectives = m <= 128 ? stackalloc double[m] : new double[m];
+        Span<double> minObjectives = m <= 128 ? stackalloc double[m] : new double[m];
         for (int j = 0; j < m; j++)
         {
             double cmax = double.NegativeInfinity, cmin = double.PositiveInfinity;
@@ -235,12 +233,7 @@ public class NSGAIIIElitePopulationSelectionStrategy
                 a[i, j] -= cmin;
         }
 
-        // weights = np.eye(m); weights[weights == 0] = 1e6.
-        var weights = new double[m, m];
-        for (int d = 0; d < m; d++)
-            for (int j = 0; j < m; j++)
-                weights[d, j] = d == j ? 1.0 : 1e6;
-
+        // The weight matrix is 1 on the diagonal and 1e6 elsewhere.
         // asf[d, n] = max_j a[n, j] * weights[d, j]; extreme_points[d] = a[argmin_n asf[d, n]].
         // (einsum("nm,dm->dnm") is an elementwise product; max over m then argmin over n.)
         var extremePoints = new double[m, m];
@@ -255,7 +248,7 @@ public class NSGAIIIElitePopulationSelectionStrategy
                 bool firstM = true;
                 for (int j = 0; j < m; j++)
                 {
-                    double val = a[n, j] * weights[d, j];
+                    double val = a[n, j] * (d == j ? 1.0 : 1e6);
                     if (firstM || val > mx) { mx = val; firstM = false; }
                 }
                 if (first || mx < bestAsf) { bestAsf = mx; bestN = n; first = false; }
@@ -265,7 +258,7 @@ public class NSGAIIIElitePopulationSelectionStrategy
         }
 
         // Normalize with extreme points, or fall back to per-axis max when they are degenerate.
-        var interceptsInv = new double[m];
+        scoped Span<double> interceptsInv;
         bool allFinite = true;
         for (int d = 0; d < m && allFinite; d++)
             for (int j = 0; j < m; j++)
@@ -279,6 +272,7 @@ public class NSGAIIIElitePopulationSelectionStrategy
         }
         else
         {
+            interceptsInv = m <= 128 ? stackalloc double[m] : new double[m];
             for (int j = 0; j < m; j++)
             {
                 double intercept = a[0, j];
@@ -311,21 +305,16 @@ public class NSGAIIIElitePopulationSelectionStrategy
     /// </returns>
     /// <remarks>
     ///     <para>
-    ///         Same statements as Optuna's, so the bits follow NumPy at every objective count. The two norms and the
-    ///         axis-1 <c>argmin</c> / <c>min</c> are NumSharp's: a row norm over the last axis sums the squares in
-    ///         NumPy's pairwise order, which from eight objectives on is not a left-to-right sum (the former loop
-    ///         matched NumPy up to seven objectives and missed every distance from eight on, measured 2026-11-11
-    ///         over 54 random cases), and the axis argmin / min let a NaN distance win the row as in NumPy, where a
-    ///         strict <c>&lt;</c> loop skipped it. A 10-objective NSGA-III run (population 20, seed 0) left
-    ///         Optuna's trajectory at trial 100 before this.
+    ///         Sum each row's squares in NumPy's pairwise order. A left-to-right sum can change the
+    ///         closest distance from eight objectives on. For empty or nonfinite inputs the NumSharp
+    ///         path preserves the original exception and NaN handling.
     ///     </para>
     ///     <para>
     ///         The 4-operand <c>einsum("ni,pi,p,pm->npm")</c> stays a hand port: NumPy's default <c>c_einsum</c>
     ///         accumulates <c>((a·b)·c)·d</c> over <c>i</c> term by term, which the loop reproduces bit for bit,
     ///         where NumSharp's <c>np.einsum</c> folds the operands pairwise through matrix products (the
-    ///         <c>optimize=</c> path) and matched NumPy in none of the 54 cases. Cost: one (individuals × reference
-    ///         points × objectives) tensor per generation, as in Optuna (about 15 ms at 200 individuals, 220
-    ///         reference points and 10 objectives).
+    ///         <c>optimize=</c> path) and matched NumPy in none of the 54 cases. The first three
+    ///         factors are independent of the output coordinate, so each row can reuse them.
     ///     </para>
     ///     <para>
     ///         The caller (<see cref="Select" />) has already checked that the reference points have one column per
@@ -333,6 +322,60 @@ public class NSGAIIIElitePopulationSelectionStrategy
     ///     </para>
     /// </remarks>
     private static (int[] Closest, double[] Distance) AssociateIndividualsWithReferencePoints(
+        double[,] objectiveMatrix, double[,] referencePoints)
+    {
+        int p = objectiveMatrix.GetLength(0);
+        int m = objectiveMatrix.GetLength(1);
+        int r = referencePoints.GetLength(0);
+
+        // Keep NumSharp's reduction for empty axes, large dimensions and nonfinite distances.
+        if (p == 0 || r == 0 || m is 0 or > 128)
+            return AssociateWithNumSharp(objectiveMatrix, referencePoints);
+
+        Span<double> squares = stackalloc double[m];
+        Span<double> products = stackalloc double[m];
+        Span<double> inverse = r <= 128 ? stackalloc double[r] : new double[r];
+        for (int q = 0; q < r; q++)
+        {
+            for (int i = 0; i < m; i++)
+                squares[i] = referencePoints[q, i] * referencePoints[q, i];
+            // NumPy rounds the norm before squaring it.
+            double norm = Math.Sqrt(MathUtil.PairwiseSum(squares));
+            inverse[q] = 1.0 / (norm * norm);
+        }
+
+        var closest = new int[p];
+        var distances = new double[p];
+        for (int n = 0; n < p; n++)
+        {
+            double best = double.PositiveInfinity;
+            for (int q = 0; q < r; q++)
+            {
+                for (int i = 0; i < m; i++)
+                    products[i] = objectiveMatrix[n, i] * referencePoints[q, i] * inverse[q];
+                for (int k = 0; k < m; k++)
+                {
+                    double perpendicular = 0.0;
+                    for (int i = 0; i < m; i++)
+                        perpendicular += products[i] * referencePoints[q, k];
+                    double diff = objectiveMatrix[n, k] - perpendicular;
+                    squares[k] = diff * diff;
+                }
+                double distance = Math.Sqrt(MathUtil.PairwiseSum(squares));
+                if (!double.IsFinite(distance))
+                    return AssociateWithNumSharp(objectiveMatrix, referencePoints);
+                if (distance < best)
+                {
+                    best = distance;
+                    closest[n] = q;
+                }
+            }
+            distances[n] = best;
+        }
+        return (closest, distances);
+    }
+
+    private static (int[] Closest, double[] Distance) AssociateWithNumSharp(
         double[,] objectiveMatrix, double[,] referencePoints)
     {
         int p = objectiveMatrix.GetLength(0);

@@ -23,6 +23,14 @@ internal sealed class AgeMoea2Survival : AgeMoeaSurvival
     /// <returns>The point scaled onto the positive-coordinate unit p-norm manifold.</returns>
     internal static double[] ProjectOnManifold(double[] point, double p)
     {
+        var result = new double[point.Length];
+        ProjectInto(point, p, result);
+        return result;
+    }
+
+    // The midpoint can be scaled in place once its norm has been accumulated.
+    private static void ProjectInto(ReadOnlySpan<double> point, double p, Span<double> result)
+    {
         double acc = 0.0;
         foreach (double v in point)
             if (v > 0.0)
@@ -30,10 +38,8 @@ internal sealed class AgeMoea2Survival : AgeMoeaSurvival
         double dist = Math.Pow(acc, 1.0 / p);
 
         double inv = 1.0 / dist;
-        var result = new double[point.Length];
         for (int k = 0; k < point.Length; k++)
             result[k] = point[k] * inv;
-        return result;
     }
 
     /// <summary>
@@ -54,23 +60,25 @@ internal sealed class AgeMoea2Survival : AgeMoeaSurvival
         double x = 1.0;
         double pastValue = x; // NB: pymoo never updates this (typo 'paste_value = x') — do not "fix" it.
 
+        Span<double> logs = n <= 128 ? stackalloc double[n] : new double[n];
+        for (int obj = 0; obj < n; obj++)
+            if (point[obj] > 0.0)
+                logs[obj] = Math.Log(point[obj]);
+
         for (int i = 0; i < 100; i++)
         {
-            double f = 0.0;
-            for (int obj = 0; obj < n; obj++)
-                if (point[obj] > 0.0)
-                    f += Math.Pow(point[obj], x);
-            f = Math.Log(f);
-
+            // The sum inside log and the derivative's denominator have the
+            // same terms in the same order. Evaluate each power just once.
             double numerator = 0.0;
             double denominator = 0.0;
             for (int obj = 0; obj < n; obj++)
                 if (point[obj] > 0.0)
                 {
-                    numerator += Math.Pow(point[obj], x) * Math.Log(point[obj]);
-                    denominator += Math.Pow(point[obj], x);
+                    double power = Math.Pow(point[obj], x);
+                    numerator += power * logs[obj];
+                    denominator += power;
                 }
-
+            double f = Math.Log(denominator);
             if (denominator == 0.0)
                 return 1.0;
 
@@ -94,7 +102,7 @@ internal sealed class AgeMoea2Survival : AgeMoeaSurvival
     internal override double ComputeGeometry(double[][] front, int[] extreme, int n)
     {
         int m = front.Length;
-        var d = new double[m];
+        Span<double> d = m <= 128 ? stackalloc double[m] : new double[m];
         for (int i = 0; i < m; i++)
         {
             double s = 0.0;
@@ -135,6 +143,8 @@ internal sealed class AgeMoea2Survival : AgeMoeaSurvival
         for (int i = 0; i < m; i++) upper[i] = new double[m];
 
         bool euclidean = 0.95 < p && p < 1.05;
+        int width = euclidean ? 0 : n;
+        Span<double> mid = width <= 128 ? stackalloc double[width] : new double[width];
         for (int row = 0; row < m - 1; row++)
             for (int col = row + 1; col < m; col++)
             {
@@ -150,10 +160,9 @@ internal sealed class AgeMoea2Survival : AgeMoeaSurvival
                 }
                 else
                 {
-                    var mid = new double[n];
                     for (int k = 0; k < n; k++)
                         mid[k] = projected[row][k] * 0.5 + projected[col][k] * 0.5;
-                    mid = ProjectOnManifold(mid, p);
+                    ProjectInto(mid, p, mid);
 
                     double s1 = 0.0, s2 = 0.0;
                     for (int k = 0; k < n; k++)
@@ -167,14 +176,13 @@ internal sealed class AgeMoea2Survival : AgeMoeaSurvival
                 }
             }
 
-        // distances + distances.T
-        var sym = new double[m][];
+        // Mirror the upper triangle in place, including the original +0.
         for (int i = 0; i < m; i++)
-        {
-            sym[i] = new double[m];
-            for (int j = 0; j < m; j++)
-                sym[i][j] = upper[i][j] + upper[j][i];
-        }
-        return sym;
+            for (int j = i + 1; j < m; j++)
+            {
+                upper[j][i] = 0.0 + upper[i][j];
+                upper[i][j] += 0.0;
+            }
+        return upper;
     }
 }

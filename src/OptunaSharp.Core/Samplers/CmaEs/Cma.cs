@@ -138,13 +138,14 @@ internal class Cma : ICmaOptimizer
         int mu = popsize / 2;
 
         // (eq.49)
-        var weightsPrime = new double[popsize];
+        Span<double> weightsPrime = popsize <= 128 ? stackalloc double[popsize] : new double[popsize];
+        Span<double> work = popsize <= 128 ? stackalloc double[popsize] : new double[popsize];
         for (int i = 0; i < popsize; i++)
             weightsPrime[i] = Math.Log((popsize + 1) / 2.0) - Math.Log(i + 1);
 
-        double muEff = Square(PairwiseSum(weightsPrime, 0, mu)) / PairwiseSum(Squared(weightsPrime, 0, mu));
-        double muEffMinus = Square(PairwiseSum(weightsPrime, mu, popsize - mu))
-                            / PairwiseSum(Squared(weightsPrime, mu, popsize - mu));
+        for (int i = 0; i < popsize; i++) work[i] = weightsPrime[i] * weightsPrime[i];
+        double muEff = Square(MathUtil.PairwiseSum(weightsPrime[..mu])) / MathUtil.PairwiseSum(work[..mu]);
+        double muEffMinus = Square(MathUtil.PairwiseSum(weightsPrime[mu..])) / MathUtil.PairwiseSum(work[mu..]);
 
         const double alphaCov = 2;
         double c1 = alphaCov / (Square(nDim + 1.3) + muEff);
@@ -166,8 +167,16 @@ internal class Cma : ICmaOptimizer
 
         // (eq.53) — match numpy's `np.where(wp>=0, 1/positive_sum * wp, min_alpha/negative_sum * wp)`:
         // the scalar coefficient is formed FIRST (reciprocal, then multiply), not a direct divide.
-        double positiveSum = PairwiseSum(weightsPrime.Where(w => w > 0).ToArray());
-        double negativeSum = PairwiseSum(weightsPrime.Where(w => w < 0).Select(Math.Abs).ToArray());
+        // Pack each sign separately, excluding exact zeros before the
+        // pairwise reduction so the grouping stays identical.
+        int count = 0;
+        foreach (double w in weightsPrime)
+            if (w > 0) work[count++] = w;
+        double positiveSum = MathUtil.PairwiseSum(work[..count]);
+        count = 0;
+        foreach (double w in weightsPrime)
+            if (w < 0) work[count++] = Math.Abs(w);
+        double negativeSum = MathUtil.PairwiseSum(work[..count]);
         double posScale = 1 / positiveSum;
         double negScale = minAlpha / negativeSum;
         var weights = new double[popsize];
@@ -571,12 +580,19 @@ internal class Cma : ICmaOptimizer
             d[i] = Math.Sqrt(d2[i] < 0 ? Eps : d2[i]);
 
         // _C = B @ diag(D**2) @ B.T
-        var diagD2 = Diag(d.Select(v => v * v).ToArray());
-        _c = LinAlg.Dot(LinAlg.Dot(b, diagD2), Transpose(b));
-
+        var diagD2 = new double[_nDim, _nDim];
+        for (int i = 0; i < _nDim; i++) diagD2[i, i] = d[i] * d[i];
+        _c = LinAlg.DotChain(b, diagD2, Transpose(b));
         _b = b;
         _d = d;
         return (b, d);
+    }
+
+    private static double[,] InverseSquareRoot(double[,] b, double[] d)
+    {
+        var inv = new double[d.Length, d.Length];
+        for (int i = 0; i < d.Length; i++) inv[i, i] = 1.0 / d[i];
+        return LinAlg.DotChain(b, inv, Transpose(b));
     }
 
     /// <summary>Python <c>CMA._sample_solution()</c> — one raw draw <c>~ N(m, σ² C)</c> (no bounds
@@ -587,10 +603,9 @@ internal class Cma : ICmaOptimizer
     {
         var (b, d) = EigenDecomposition();
         double[] z = NumPyDraws.Randn(_rng, _nDim);  // ~ N(0, I)
-        double[] y = LinAlg.Dot(BDiagD(b, d), z);  // ~ N(0, C): B.dot(np.diag(D)).dot(z)
-        var x = new double[_nDim];
+        double[] x = LinAlg.Dot(BDiagD(b, d), z);  // ~ N(0, C): B.dot(np.diag(D)).dot(z)
         for (int i = 0; i < _nDim; i++)
-            x[i] = _mean[i] + _sigma * y[i];  // ~ N(m, σ² C)
+            x[i] = _mean[i] + _sigma * x[i];  // ~ N(m, σ² C)
         return x;
     }
 
@@ -662,12 +677,14 @@ internal class Cma : ICmaOptimizer
         solutions = CheckTellShapes(solutions, _nDim);
 
         _g += 1;
-        // Python's list.sort is stable; OrderBy is a stable sort.
-        var sorted = solutions.OrderBy(s => s.Value).ToList();
+        Span<(double Value, int Index)> order = _popsize <= 64
+            ? stackalloc (double, int)[_popsize]
+            : new (double, int)[_popsize];
+        MathUtil.OrderByFitness(solutions, order);
 
         int funhistIdx = 2 * (Generation % _funhistTerm);
-        _funhistValues[funhistIdx] = sorted[0].Value;
-        _funhistValues[funhistIdx + 1] = sorted[^1].Value;
+        _funhistValues[funhistIdx] = order[0].Value;
+        _funhistValues[funhistIdx + 1] = order[^1].Value;
 
         var (b, d) = EigenDecomposition();
         _b = null;
@@ -682,14 +699,17 @@ internal class Cma : ICmaOptimizer
             oldMean = (double[])_mean.Clone();
             oldSigma = _sigma;
             oldSigmaMat = Scale(_c, Math.Pow(_sigma, 2));  // Python scalar sigma**2 (not sigma*sigma)
-            oldInvSqrtC = LinAlg.Dot(LinAlg.Dot(b, Diag(d.Select(v => 1 / v).ToArray())), Transpose(b));
+            oldInvSqrtC = InverseSquareRoot(b, d);
         }
 
         // x_k ~ N(m, σ² C); y_k = (x_k - m) / σ ~ N(0, C).
         var yk = new double[_popsize, _nDim];
         for (int k = 0; k < _popsize; k++)
+        {
+            double[] parent = solutions[order[k].Index].X;
             for (int i = 0; i < _nDim; i++)
-                yk[k, i] = (sorted[k].X[i] - _mean[i]) / _sigma;
+                yk[k, i] = (parent[i] - _mean[i]) / _sigma;
+        }
 
         // y_w = np.sum(y_k[:μ].T * weights[:μ], axis=1)  (eq.41). `y_k[:μ].T` is an F-contiguous
         // view, so the broadcast product stays F-contiguous and the axis=1 reduction is STRIDED →
@@ -708,7 +728,9 @@ internal class Cma : ICmaOptimizer
             _mean[i] += _cm * _sigma * yw[i];
 
         // C^(-1/2) = B D^(-1) B^T.
-        double[,] c2 = LinAlg.Dot(LinAlg.Dot(b, Diag(d.Select(v => 1 / v).ToArray())), Transpose(b));
+        // Learning-rate adaptation already formed this matrix from the same
+        // eigenvectors and eigenvalues. Both consumers only read it.
+        double[,] c2 = oldInvSqrtC ?? InverseSquareRoot(b, d);
 
         // Step-size control.
         double[] c2yw = LinAlg.Dot(c2, yw);
@@ -739,7 +761,7 @@ internal class Cma : ICmaOptimizer
         // outer `** 2` squares that result back — so it is (√(Σᵢ colᵢ²))², NOT Σ colᵢ² (the
         // sqrt→square round-trip is not the identity in float64). Both are reproduced verbatim.
         double[,] c2ykT = LinAlg.Dot(c2, Transpose(yk));  // (n × popsize)
-        var wio = new double[_popsize];
+        Span<double> wio = _popsize <= 128 ? stackalloc double[_popsize] : new double[_popsize];
         for (int k = 0; k < _popsize; k++)
         {
             double factor;
@@ -757,28 +779,20 @@ internal class Cma : ICmaOptimizer
 
         double deltaHSigma = (1 - hSigma) * _cc * (2 - _cc);  // (p.28)
 
-        // (eq.47)
-        double[,] rankOne = LinAlg.Outer(_pc, _pc);
-        // rank_mu = np.sum(w_io.reshape(-1,1,1) * einsum("...i,...j->...ij", y_k, y_k), axis=0).
-        // The einsum forms the outer product yₖᵢ·yₖⱼ FIRST, then the broadcast multiplies by w_io[k];
-        // so each term is w_io[k]·(yₖᵢ·yₖⱼ), NOT (w_io[k]·yₖᵢ)·yₖⱼ (a different float rounding). The
-        // sum is over axis 0 (popsize) of a (popsize,n,n) array — the strided outer axis → sequential.
-        var rankMu = new double[_nDim, _nDim];
-        for (int i = 0; i < _nDim; i++)
-            for (int j = 0; j < _nDim; j++)
-            {
-                double s = 0;
-                for (int k = 0; k < _popsize; k++)
-                    s += wio[k] * (yk[k, i] * yk[k, j]);
-                rankMu[i, j] = s;
-            }
-
+        // (eq.47) Neither rank update depends on another entry of C. Form the
+        // two outer products before weighting, and sum over k in the original
+        // order. Writing directly saves two full matrices per generation.
         double sumWeights = MathUtil.PairwiseSum(_weights);
         double cCoef = 1 + _c1 * deltaHSigma - _c1 - _cmu * sumWeights;
         for (int i = 0; i < _nDim; i++)
             for (int j = 0; j < _nDim; j++)
-                _c[i, j] = cCoef * _c[i, j] + _c1 * rankOne[i, j] + _cmu * rankMu[i, j];
-
+            {
+                double rankMu = 0.0;
+                for (int k = 0; k < _popsize; k++)
+                    rankMu += wio[k] * (yk[k, i] * yk[k, j]);
+                double rankOne = _pc[i] * _pc[j];
+                _c[i, j] = cCoef * _c[i, j] + _c1 * rankOne + _cmu * rankMu;
+            }
         if (_lrAdapt)
             LrAdaptation(oldMean!, oldSigma, oldSigmaMat!, oldInvSqrtC!);
     }
@@ -979,32 +993,10 @@ internal class Cma : ICmaOptimizer
             $"operands could not be broadcast together with shapes ({solutions.Count},{length}) ({nDim},) "));
     }
 
-    /// <summary>Accumulates a vector using the NumPy-compatible pairwise reduction order.</summary>
-    /// <param name="a">First numerical array operand.</param>
-    /// <returns>The accumulated value using the reference pairwise reduction order.</returns>
-    private static double PairwiseSum(double[] a) => MathUtil.PairwiseSum(a);
-    /// <summary>Accumulates a vector using the NumPy-compatible pairwise reduction order.</summary>
-    /// <param name="a">First numerical array operand.</param>
-    /// <param name="offset">Zero-based start of the active vector slice.</param>
-    /// <param name="n">Number of entries in the active vector slice.</param>
-    /// <returns>The accumulated value using the reference pairwise reduction order.</returns>
-    private static double PairwiseSum(double[] a, int offset, int n) => MathUtil.PairwiseSum(a, offset, n);
     /// <summary>Computes the scalar second power used by adaptation equations.</summary>
     /// <param name="x">Scalar operand used in the comparison or numerical transformation.</param>
     /// <returns>The product of the scalar with itself.</returns>
     private static double Square(double x) => x * x;
-
-    /// <summary>Copies a vector slice while squaring each entry.</summary>
-    /// <param name="a">First numerical array operand.</param>
-    /// <param name="offset">Zero-based start of the active vector slice.</param>
-    /// <param name="n">Number of entries in the active vector slice.</param>
-    /// <returns>A newly allocated vector of squared slice entries.</returns>
-    private static double[] Squared(double[] a, int offset, int n)
-    {
-        var r = new double[n];
-        for (int i = 0; i < n; i++) r[i] = a[offset + i] * a[offset + i];
-        return r;
-    }
 
     /// <summary>Allocates a square identity matrix.</summary>
     /// <param name="n">Number of numerical coordinates.</param>

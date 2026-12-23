@@ -51,91 +51,88 @@ internal static class PythonRepr
         if (double.IsNegativeInfinity(value))
             return "-inf";
 
-        // .NET "R" yields the shortest round-trip decimal, e.g. "1", "-0", "1.5", "1E-05", "1.234E+16".
-        string s = value.ToString("R", CultureInfo.InvariantCulture);
+        Span<char> text = stackalloc char[FloatBufferLength];
+        int length = FormatFinite(value, text);
+        return new string(text[..length]);
+    }
 
-        bool negative = s[0] == '-';
-        if (negative)
-            s = s.Substring(1);
+    // A round-trip double has at most 17 significant digits. Both invariant
+    // "R" and Python's signed, padded exponent fit in 32 characters.
+    internal const int FloatBufferLength = 32;
 
-        // Split into digit string and decimal exponent (decpt = position of the decimal point
-        // relative to the start of the digit string).
-        string digits;
-        int decpt;
-        int e = s.IndexOfAny(new[] { 'E', 'e' });
-        string mantissa = e >= 0 ? s.Substring(0, e) : s;
-        int exp = e >= 0 ? int.Parse(s.Substring(e + 1), CultureInfo.InvariantCulture) : 0;
-        int dot = mantissa.IndexOf('.');
+    /// <summary>Write a finite double using Python's repr cutoffs, including signed zero.</summary>
+    internal static int FormatFinite(double value, Span<char> text)
+    {
+        Span<char> scratch = stackalloc char[FloatBufferLength];
+        if (!value.TryFormat(scratch, out int written, "R", CultureInfo.InvariantCulture))
+            throw new InvalidOperationException("Round-trip double did not fit the formatting buffer.");
+
+        int pos = 0;
+        if (scratch[0] == '-')
+            text[pos++] = '-';
+        Span<char> digits = scratch[pos..written];
+        int e = digits.IndexOfAny('E', 'e');
+        int exponent = 0;
+        if (e >= 0)
+        {
+            exponent = int.Parse(digits[(e + 1)..], CultureInfo.InvariantCulture);
+            digits = digits[..e];
+        }
+        int dot = digits.IndexOf('.');
+        int decpt = (dot < 0 ? digits.Length : dot) + exponent;
         if (dot >= 0)
         {
-            digits = mantissa.Remove(dot, 1);
-            decpt = dot + exp;
+            digits[(dot + 1)..].CopyTo(digits[dot..]);
+            digits = digits[..^1];
         }
-        else
+        while (digits.Length > 1 && digits[0] == '0')
         {
-            digits = mantissa;
-            decpt = mantissa.Length + exp;
-        }
-
-        // Strip leading zeros (keep at least one digit), adjusting decpt.
-        int lead = 0;
-        while (lead < digits.Length - 1 && digits[lead] == '0')
-        {
-            lead++;
+            digits = digits[1..];
             decpt--;
         }
-        digits = digits.Substring(lead);
-        // Strip trailing zeros (they carry no round-trip information).
-        digits = digits.TrimEnd('0');
-        if (digits.Length == 0)
-        {
-            digits = "0";
-            decpt = 1;
-        }
-
-        var sb = new StringBuilder();
-        if (negative)
-            sb.Append('-');
+        while (digits.Length > 1 && digits[^1] == '0')
+            digits = digits[..^1];
+        if (digits[0] == '0') decpt = 1;
 
         if (decpt <= -4 || decpt > 16)
         {
-            // Scientific: d[.ddd]e±XX with a sign and at least two exponent digits.
-            sb.Append(digits[0]);
+            text[pos++] = digits[0];
             if (digits.Length > 1)
             {
-                sb.Append('.');
-                sb.Append(digits, 1, digits.Length - 1);
+                text[pos++] = '.';
+                digits[1..].CopyTo(text[pos..]);
+                pos += digits.Length - 1;
             }
             int sciExp = decpt - 1;
-            sb.Append('e');
-            sb.Append(sciExp < 0 ? '-' : '+');
-            int absExp = Math.Abs(sciExp);
-            if (absExp < 10)
-                sb.Append('0');
-            sb.Append(absExp.ToString(CultureInfo.InvariantCulture));
+            text[pos++] = 'e';
+            text[pos++] = sciExp < 0 ? '-' : '+';
+            if (!Math.Abs(sciExp).TryFormat(text[pos..], out int count, "D2", CultureInfo.InvariantCulture))
+                throw new ArgumentException("The destination is too short.", nameof(text));
+            return pos + count;
         }
-        else if (decpt <= 0)
+        if (decpt <= 0)
         {
-            // 0.00ddd
-            sb.Append("0.");
-            sb.Append('0', -decpt);
-            sb.Append(digits);
+            text[pos++] = '0';
+            text[pos++] = '.';
+            text.Slice(pos, -decpt).Fill('0');
+            pos -= decpt;
+            digits.CopyTo(text[pos..]);
+            return pos + digits.Length;
         }
-        else if (decpt >= digits.Length)
+        if (decpt >= digits.Length)
         {
-            // ddd00.0 (ADD_DOT_0: always show a fractional part in fixed notation).
-            sb.Append(digits);
-            sb.Append('0', decpt - digits.Length);
-            sb.Append(".0");
-        }
-        else
-        {
-            sb.Append(digits, 0, decpt);
-            sb.Append('.');
-            sb.Append(digits, decpt, digits.Length - decpt);
+            digits.CopyTo(text[pos..]);
+            text.Slice(pos + digits.Length, decpt - digits.Length).Fill('0');
+            pos += decpt;
+            text[pos++] = '.';
+            text[pos++] = '0';
+            return pos;
         }
 
-        return sb.ToString();
+        digits[..decpt].CopyTo(text[pos..]);
+        text[pos + decpt] = '.';
+        digits[decpt..].CopyTo(text[(pos + decpt + 1)..]);
+        return pos + digits.Length + 1;
     }
 
     /// <summary>

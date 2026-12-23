@@ -1,6 +1,5 @@
 using System;
 using System.Collections.Generic;
-using System.Linq;
 using NumSharp;
 using OptunaSharp.Collections;
 using OptunaSharp.Distributions;
@@ -35,22 +34,7 @@ internal static class NsgaiiCrossover
         double swappingProb,
         Func<FrozenTrial, FrozenTrial, IReadOnlyList<StudyDirection>, bool> dominates)
     {
-        // Each part sized for its entries (2026-12-07 perf pass: both grew from empty on every trial). Same entries, same order.
-        int numericalCount = 0;
-        foreach (var (_, value) in searchSpace)
-        {
-            if (value is FloatDistribution or IntDistribution)
-                numericalCount++;
-        }
-        var numericalSearchSpace = new OrderedDict<string, BaseDistribution>(numericalCount);
-        var categoricalSearchSpace = new OrderedDict<string, BaseDistribution>(searchSpace.Count - numericalCount);
-        foreach (var (key, value) in searchSpace)
-        {
-            if (value is FloatDistribution or IntDistribution)
-                numericalSearchSpace[key] = value;
-            else
-                categoricalSearchSpace[key] = value;
-        }
+        var (numericalSearchSpace, categoricalKeys) = SplitSearchSpace(searchSpace);
 
         SearchSpaceTransform? numericalTransform = null;
         if (numericalSearchSpace.Count != 0)
@@ -61,7 +45,7 @@ internal static class NsgaiiCrossover
             var parents = SelectParents(crossover, study, parentPopulation, rng, dominates);
             var childParams = TryCrossover(
                 parents, crossover, study, rng, swappingProb,
-                categoricalSearchSpace, numericalSearchSpace, numericalTransform);
+                categoricalKeys, numericalSearchSpace, numericalTransform);
 
             if (IsContained(childParams, searchSpace))
                 return childParams;
@@ -74,7 +58,7 @@ internal static class NsgaiiCrossover
     /// <param name="study">Study supplying trial history, objective directions, and storage.</param>
     /// <param name="rng">Random stream whose draw order is shared with the reference algorithm.</param>
     /// <param name="swappingProb">Probability of taking a coordinate from the alternate parent.</param>
-    /// <param name="categoricalSearchSpace">Categorical coordinates handled by uniform parent-value inheritance.</param>
+    /// <param name="categoricalKeys">Categorical coordinates handled by uniform parent-value inheritance.</param>
     /// <param name="numericalSearchSpace">Numerical coordinates handled by the configured crossover.</param>
     /// <param name="numericalTransform">Transform for numerical parent vectors, or null when no numerical coordinates exist.</param>
     /// <returns>One candidate child in external parameter representation.</returns>
@@ -84,27 +68,31 @@ internal static class NsgaiiCrossover
         Study study,
         NumPyRandom rng,
         double swappingProb,
-        OrderedDict<string, BaseDistribution> categoricalSearchSpace,
+        string[] categoricalKeys,
         OrderedDict<string, BaseDistribution> numericalSearchSpace,
         SearchSpaceTransform? numericalTransform)
     {
-        var childParams = new OrderedDict<string, object?>(categoricalSearchSpace.Count + numericalSearchSpace.Count);
-
-        if (categoricalSearchSpace.Count > 0)
-        {
-            var catKeys = categoricalSearchSpace.Keys.ToList();
-            // parents_categorical_params = [[parents[0][p]...], [parents[-1][p]...]]  (2 rows).
-            var parent0Cat = catKeys.Select(p => parents[0].Params[p]).ToArray();
-            var parentLastCat = catKeys.Select(p => parents[^1].Params[p]).ToArray();
-
-            var childCategorical = InlinedCategoricalUniformCrossover(
-                parent0Cat, parentLastCat, rng, swappingProb, catKeys.Count);
-            for (int j = 0; j < catKeys.Count; j++)
-                childParams[catKeys[j]] = childCategorical[j];
-        }
+        var childParams = new OrderedDict<string, object?>(categoricalKeys.Length + numericalSearchSpace.Count);
+        InheritCategoricals(parents, categoricalKeys, rng, swappingProb, childParams);
 
         if (numericalTransform is null)
             return childParams;
+
+        // The built-in uniform operator only needs the two transformed rows and
+        // a mask. Both rows must still be read before advancing the generator.
+        // Leave overrides on the public array-based API.
+        int n = numericalSearchSpace.Count;
+        if (crossover.GetType() == typeof(UniformCrossover) && n <= 128)
+        {
+            Span<double> first = stackalloc double[n];
+            Span<double> second = stackalloc double[n];
+            Span<double> child = stackalloc double[n];
+            numericalTransform.TransformInto(parents[0].Params, first);
+            numericalTransform.TransformInto(parents[1].Params, second);
+            ((UniformCrossover)crossover).Combine(first, second, rng, child);
+            numericalTransform.UntransformInto(child, childParams);
+            return childParams;
+        }
 
         // The following is applied only for numerical parameters.
         // Optuna transforms each parent's numerical params ({p: parent.params[p] for p in numerical_search_space}). The
@@ -118,9 +106,7 @@ internal static class NsgaiiCrossover
             parentsNumerical, rng, study, numericalTransform.RawBounds);
         // Read the crossover child as it is: the untransform Optuna applies, without wrapping the managed child in a
         // NumSharp array first.
-        var childNumericalParams = numericalTransform.UntransformValues(childNumericalArray);
-        foreach (var (k, v) in childNumericalParams)
-            childParams[k] = v;
+        numericalTransform.UntransformInto(childNumericalArray, childParams);
 
         return childParams;
     }
@@ -140,59 +126,32 @@ internal static class NsgaiiCrossover
         Func<FrozenTrial, FrozenTrial, IReadOnlyList<StudyDirection>, bool> dominates)
     {
         var parents = new List<FrozenTrial>(crossover.NParents);
-        var selectedIds = new HashSet<int>();
+        int count = parentPopulation.Count;
+        Span<int> indices = count <= 256 ? stackalloc int[count] : new int[count];
         for (int i = 0; i < crossover.NParents; i++)
         {
-            // Optuna's `[t for t in parent_population if t._trial_id not in parent_ids]`. Before the first pick nothing is
-            // excluded, so that list is the population itself, in its order: it is used as it is instead of being copied.
-            IReadOnlyList<FrozenTrial> remaining = selectedIds.Count == 0
-                ? parentPopulation
-                : WithoutSelected(parentPopulation, selectedIds);
-            var parent = SelectParent(study, remaining, rng, dominates);
+            // The first tournament indexes the population itself. Later ones index its
+            // surviving positions in the same order as Optuna's filtered list.
+            int first = (int)NumPyDraws.RandInt(rng, 0, count);
+            int second = (int)NumPyDraws.RandInt(rng, 0, count);
+            var a = parentPopulation[i == 0 ? first : indices[first]];
+            var b = parentPopulation[i == 0 ? second : indices[second]];
+            var parent = dominates(a, b, study.Directions) ? a : b;
             parents.Add(parent);
-            selectedIds.Add(parent.TrialId);
+
+            if (i + 1 < crossover.NParents)
+            {
+                int kept = 0;
+                for (int j = 0; j < count; j++)
+                {
+                    int position = i == 0 ? j : indices[j];
+                    if (parentPopulation[position].TrialId != parent.TrialId)
+                        indices[kept++] = position;
+                }
+                count = kept;
+            }
         }
         return parents;
-    }
-
-    /// <summary>
-    ///     Optuna's <c>[t for t in parent_population if t._trial_id not in parent_ids]</c>: the population's trials not yet
-    ///     selected, in population order.
-    /// </summary>
-    /// <param name="parentPopulation">Eligible parent trials from the current generation.</param>
-    /// <param name="selectedIds">Storage ids of the parents already selected.</param>
-    /// <returns>A new list of the remaining trials.</returns>
-    /// <remarks>A loop instead of <c>Where(...).ToList()</c> (2026-12-07 perf pass): no closure, delegate or iterator per trial.</remarks>
-    private static List<FrozenTrial> WithoutSelected(IReadOnlyList<FrozenTrial> parentPopulation, HashSet<int> selectedIds)
-    {
-        var remaining = new List<FrozenTrial>(parentPopulation.Count);
-        for (int j = 0; j < parentPopulation.Count; j++)
-        {
-            FrozenTrial t = parentPopulation[j];
-            if (!selectedIds.Contains(t.TrialId))
-                remaining.Add(t);
-        }
-        return remaining;
-    }
-
-    /// <summary>Chooses a parent using a two-trial dominance tournament.</summary>
-    /// <param name="study">Study supplying trial history, objective directions, and storage.</param>
-    /// <param name="parentPopulation">Eligible parent trials from the current generation.</param>
-    /// <param name="rng">Random stream whose draw order is shared with the reference algorithm.</param>
-    /// <param name="dominates">Direction-aware dominance predicate used by parent selection.</param>
-    /// <returns>The tournament-winning trial.</returns>
-    private static FrozenTrial SelectParent(
-        Study study,
-        IReadOnlyList<FrozenTrial> parentPopulation,
-        NumPyRandom rng,
-        Func<FrozenTrial, FrozenTrial, IReadOnlyList<StudyDirection>, bool> dominates)
-    {
-        int populationSize = parentPopulation.Count;
-        var candidate0 = parentPopulation[(int)NumPyDraws.RandInt(rng, 0, populationSize)];
-        var candidate1 = parentPopulation[(int)NumPyDraws.RandInt(rng, 0, populationSize)];
-
-        // TODO(ohta): Consider crowding distance.
-        return dominates(candidate0, candidate1, study.Directions) ? candidate0 : candidate1;
     }
 
     /// <summary>Checks whether every proposed external value belongs to its declared distribution.</summary>
@@ -210,25 +169,50 @@ internal static class NsgaiiCrossover
         return true;
     }
 
-    /// <summary>
-    ///     Python <c>_inlined_categorical_uniform_crossover</c>. Categorical params are passed
-    ///     untransformed, so uniform crossover is done here directly against the two parents'
-    ///     external values.
-    /// </summary>
-    /// <param name="parent0">First parent trial supplying inherited categorical coordinates.</param>
-    /// <param name="parentLast">Last selected parent used by the crossover.</param>
-    /// <param name="rng">Random stream whose draw order is shared with the reference algorithm.</param>
-    /// <param name="swappingProb">Probability of taking a coordinate from the alternate parent.</param>
-    /// <param name="nCategorical">Number of categorical coordinates inherited from the parent arrays.</param>
-    /// <returns>Inherited categorical values in search-space order.</returns>
-    private static object?[] InlinedCategoricalUniformCrossover(
-        object?[] parent0, object?[] parentLast, NumPyRandom rng, double swappingProb, int nCategorical)
+    /// <summary>Keep numerical coordinates and categorical names in their respective search-space orders.</summary>
+    internal static (OrderedDict<string, BaseDistribution> Numerical, string[] Categorical) SplitSearchSpace(
+        OrderedDict<string, BaseDistribution> searchSpace)
     {
-        // masks = (rng.rand(n) >= swapping_prob).astype(int); child = parent_params[masks, range(n)].
-        var r = NumPyDraws.Rand(rng, nCategorical);
-        var child = new object?[nCategorical];
-        for (int j = 0; j < nCategorical; j++)
-            child[j] = r[j] >= swappingProb ? parentLast[j] : parent0[j];
-        return child;
+        int n = 0;
+        foreach (var (_, dist) in searchSpace)
+            if (dist is FloatDistribution or IntDistribution)
+                n++;
+
+        // The transform only reads the space. An all-numerical study needs no second dictionary.
+        if (n == searchSpace.Count)
+            return (searchSpace, Array.Empty<string>());
+
+        var numerical = new OrderedDict<string, BaseDistribution>(n);
+        var categorical = new string[searchSpace.Count - n];
+        int i = 0;
+        foreach (var (key, dist) in searchSpace)
+        {
+            if (dist is FloatDistribution or IntDistribution)
+                numerical[key] = dist;
+            else
+                categorical[i++] = key;
+        }
+        return (numerical, categorical);
+    }
+
+    /// <summary>Optuna's uniform categorical crossover between the first and last parents.</summary>
+    internal static void InheritCategoricals(List<FrozenTrial> parents, string[] keys, NumPyRandom rng,
+        double swappingProb, OrderedDict<string, object?> child)
+    {
+        if (keys.Length == 0)
+            return;
+
+        // Read both parent rows before drawing, including the values the mask will discard.
+        // A missing value must still fail before the generator advances.
+        var first = parents[0].Params;
+        var last = parents[^1].Params;
+        foreach (string key in keys)
+            child[key] = first[key];
+        var alternate = new object?[keys.Length];
+        for (int i = 0; i < keys.Length; i++)
+            alternate[i] = last[keys[i]];
+        for (int i = 0; i < keys.Length; i++)
+            if (NumPyDraws.Rand(rng) >= swappingProb)
+                child[keys[i]] = alternate[i];
     }
 }

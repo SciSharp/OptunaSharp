@@ -284,7 +284,11 @@ internal static class PyJson
         else if (double.IsNegativeInfinity(d))
             sb.Append("-Infinity");
         else
-            sb.Append(PythonRepr.FloatRepr(d));
+        {
+            Span<char> text = stackalloc char[PythonRepr.FloatBufferLength];
+            int length = PythonRepr.FormatFinite(d, text);
+            sb.Append(text[..length]);
+        }
     }
 
     /// <summary>Appends a quoted JSON string with the required control-character and Unicode escapes.</summary>

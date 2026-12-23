@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
@@ -63,7 +64,6 @@ public class GridSampler : BaseSampler
     // only computes the same verdict twice.
     private int _ownAttrVerdict;
 
-    private readonly string[] _paramNames;
     private readonly int _nMinTrials;
     private readonly LazyRandomState _rng;
 
@@ -88,7 +88,6 @@ public class GridSampler : BaseSampler
             _searchSpace[paramName] = searchSpace[paramName].ToList();
 
         var originalGrids = CartesianProduct(_searchSpace.Values.ToList());
-        _paramNames = _searchSpace.Keys.ToArray();  // == sorted(search_space.keys())
         _nMinTrials = originalGrids.Count;
         // Python: LazyRandomState(seed or 0) — a None/0 seed both mean 0.
         _rng = new LazyRandomState(seed ?? 0);
@@ -127,7 +126,6 @@ public class GridSampler : BaseSampler
         _searchSpace = prototype._searchSpace;
         _searchSpaceAttr = prototype._searchSpaceAttr;
         _allGrids = prototype._allGrids;
-        _paramNames = prototype._paramNames;
         _nMinTrials = prototype._nMinTrials;
         // The executor reseeds it from OS entropy before each trial, as a worker reseeds the shared one.
         _rng = new LazyRandomState(0);
@@ -214,14 +212,20 @@ public class GridSampler : BaseSampler
     public override object? SampleIndependent(
         Study study, FrozenTrial trial, string paramName, BaseDistribution paramDistribution)
     {
-        if (!trial.SystemAttrs.ContainsKey("grid_id"))
-            throw new ValueError("All parameters must be specified when using GridSampler with enqueue_trial.");
+        bool found = trial.SystemAttrs.TryGetValue("grid_id", out var stamped);
+        return SampleGridValue(paramName, paramDistribution, found, stamped);
+    }
 
-        if (!_searchSpace.ContainsKey(paramName))
+    internal object? SampleGridValue(string paramName, BaseDistribution paramDistribution, bool found, object? stamped)
+    {
+        if (!found)
+            throw new ValueError("All parameters must be specified when using GridSampler with enqueue_trial.");
+        int column = _searchSpace.IndexOf(paramName);
+        if (column < 0)
             throw new ValueError($"The parameter name, {paramName}, is not found in the given grid.");
 
-        int gridId = Convert.ToInt32(trial.SystemAttrs["grid_id"], CultureInfo.InvariantCulture);
-        var paramValue = _allGrids[gridId][Array.IndexOf(_paramNames, paramName)];
+        int gridId = Convert.ToInt32(stamped, CultureInfo.InvariantCulture);
+        var paramValue = _allGrids[gridId][column];
         bool contains = paramDistribution.Contains(paramDistribution.ToInternalRepr(paramValue.Value));
         if (!contains)
         {
@@ -238,22 +242,89 @@ public class GridSampler : BaseSampler
     /// <exception cref="NumSharp.KeyError">One unvisited grid is left and the finished trial carries no <c>grid_id</c> (an enqueued trial), as in Optuna.</exception>
     public override void AfterTrial(Study study, FrozenTrial trial, TrialState state, IReadOnlyList<double>? values)
     {
-        var targetGrids = GetUnvisitedGridIds(study);
+        // One trial can account for at most one grid point. Even counting waiting
+        // trials, neither stopping condition can hold before the penultimate point.
+        // Only use the O(1) count where this adds no database read.
+        if (study.Storage.GetType() == typeof(Storages.InMemoryStorage)
+            && study.GetTrialsView().Count < _nMinTrials - 1)
+            return;
 
-        if (targetGrids.Count == 0)
+        var (remaining, last) = CountUnvisitedGrids(study);
+
+        if (remaining == 0)
         {
             study.Stop();
         }
-        else if (targetGrids.Count == 1)
+        else if (remaining == 1)
         {
             // Python's `get_trial_system_attrs(...)["grid_id"]`: an enqueued trial carries no grid id, and Optuna raises
             // KeyError('grid_id') here, not .NET's KeyNotFoundException (QA-66, found by the batched fuzz E61).
             if (!study.Storage.GetTrialSystemAttrs(trial.TrialId).TryGetValue("grid_id", out object? stamped))
                 throw new KeyError("grid_id");
             int gridId = Convert.ToInt32(stamped, CultureInfo.InvariantCulture);
-            if (gridId == targetGrids[0])
+            if (gridId == last)
                 study.Stop();
         }
+    }
+
+    // BeforeTrial indexes CPython's set order. The stopping checks only need the size and,
+    // for a singleton, its one member. Mark each grid id once even if several trials share it.
+    private (int Count, int Last) CountUnvisitedGrids(Study study)
+    {
+        byte[]? rented = null;
+        Span<byte> status = _nMinTrials <= 512
+            ? stackalloc byte[_nMinTrials]
+            : (rented = ArrayPool<byte>.Shared.Rent(_nMinTrials)).AsSpan(0, _nMinTrials);
+        try
+        {
+            status.Clear();
+            const byte running = 1, finished = 2;
+            foreach (var t in study.Storage.GetAllTrials(study.StudyId, deepcopy: false))
+            {
+                if (!TryGetGridId(t, out int id) || (uint)id >= (uint)status.Length)
+                    continue;
+                if (t.State.IsFinished())
+                    status[id] = finished;
+                else if (t.State == TrialState.Running && status[id] != finished)
+                    status[id] = running;
+            }
+
+            int free = 0, lastFree = -1, busy = 0, lastBusy = -1;
+            for (int i = 0; i < status.Length; i++)
+            {
+                if (status[i] == 0)
+                {
+                    free++;
+                    lastFree = i;
+                }
+                else if (status[i] == running)
+                {
+                    busy++;
+                    lastBusy = i;
+                }
+            }
+            // When every unfinished point is running, Optuna puts those points back in the set.
+            return free == 0 ? (busy, lastBusy) : (free, lastFree);
+        }
+        finally
+        {
+            if (rented is not null)
+                ArrayPool<byte>.Shared.Return(rented);
+        }
+    }
+
+    private bool TryGetGridId(FrozenTrial trial, out int id)
+    {
+        var attrs = trial.SystemAttrs;
+        if (attrs.TryGetValue("grid_id", out var value)
+            && attrs.TryGetValue("search_space", out var space)
+            && SameSearchSpace(space))
+        {
+            id = Convert.ToInt32(value, CultureInfo.InvariantCulture);
+            return true;
+        }
+        id = default;
+        return false;
     }
 
     /// <summary>Finds unfinished grids, preferring those not currently assigned to running trials.</summary>
@@ -274,11 +345,8 @@ public class GridSampler : BaseSampler
 
         foreach (var t in trials)
         {
-            if (t.SystemAttrs.TryGetValue("grid_id", out var gridIdValue)
-                && t.SystemAttrs.TryGetValue("search_space", out var searchSpaceValue)
-                && SameSearchSpace(searchSpaceValue))
+            if (TryGetGridId(t, out int gridId))
             {
-                int gridId = Convert.ToInt32(gridIdValue, CultureInfo.InvariantCulture);
                 if (t.State.IsFinished())
                     visitedGrids.Add(gridId);
                 else if (t.State == TrialState.Running)
@@ -364,7 +432,7 @@ public class GridSampler : BaseSampler
     /// <summary>Return <c>true</c> if all the possible params are evaluated, otherwise <c>false</c>.</summary>
     /// <param name="study">Study supplying trial history, objective directions, and storage.</param>
     /// <returns>True if every grid configuration has a finished evaluation.</returns>
-    public bool IsExhausted(Study study) => GetUnvisitedGridIds(study).Count == 0;
+    public bool IsExhausted(Study study) => CountUnvisitedGrids(study).Count == 0;
 
     /// <summary>Port of <c>itertools.product(*axes)</c> — the last axis varies fastest.</summary>
     /// <param name="axes">Candidate lists in parameter order.</param>

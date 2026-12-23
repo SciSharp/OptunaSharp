@@ -38,6 +38,12 @@ public class Study
     /// <summary>Per-thread optimization-loop state and cached trial history.</summary>
     internal sealed class ThreadLocalStudyAttribute
     {
+        // One entry per worker for repeated numerical domains. Only unstepped
+        // floats and unit-step integers qualify, so constructing them never
+        // adjusts an endpoint or raises a warning. No trial or name is retained.
+        internal FloatDistribution? LastContinuous;
+        internal IntDistribution? LastUnitStepInteger;
+
         /// <summary>Whether this thread is currently executing an objective or its callbacks.</summary>
         internal bool InOptimizeLoop;
 
@@ -387,13 +393,21 @@ public class Study
         // The snapshot's items as a span: two plain indexed passes, no enumerator calls (the list is this thread's own
         // snapshot, so nothing changes it while it is read).
         ReadOnlySpan<FrozenTrial> span = CollectionsMarshal.AsSpan(trials);
-        int count = 0;
-        for (int i = 0; i < span.Length; i++)
-        {
+        // A sequential history typically consists of a completed prefix and a
+        // single running trial. Copy any contiguous match with one array copy.
+        int first = 0;
+        while (first < span.Length && !InStateMask(span[first].State, mask))
+            first++;
+        int end = first;
+        while (end < span.Length && InStateMask(span[end].State, mask))
+            end++;
+        int count = end - first;
+        for (int i = end + 1; i < span.Length; i++)
             if (InStateMask(span[i].State, mask))
                 count++;
-        }
 
+        if (count == end - first)
+            return trials.GetRange(first, count);
         var result = new List<FrozenTrial>(count);
         for (int i = 0; i < span.Length; i++)
         {

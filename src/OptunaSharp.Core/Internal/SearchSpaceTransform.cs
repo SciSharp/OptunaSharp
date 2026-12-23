@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Threading;
 using NumSharp;
 using OptunaSharp.Collections;
 using OptunaSharp.Distributions;
@@ -25,8 +26,9 @@ namespace OptunaSharp.Internal;
 internal sealed class SearchSpaceTransform
 {
     private readonly double[,] _rawBounds;
-    private readonly List<long[]> _columnToEncodedColumns;
-    private readonly long[] _encodedColumnToColumn;
+    private readonly int[]? _widths;
+    private long[][]? _columnToEncodedColumns;
+    private long[]? _encodedColumnToColumn;
     private readonly OrderedDict<string, BaseDistribution> _searchSpace;
     private readonly bool _transformLog;
     private readonly bool _transform01;
@@ -42,44 +44,83 @@ internal sealed class SearchSpaceTransform
         bool transformStep = true,
         bool transform01 = false)
     {
-        (_rawBounds, _columnToEncodedColumns, _encodedColumnToColumn) =
-            TransformSearchSpace(searchSpace, transformLog, transformStep);
+        (_rawBounds, _widths) = TransformSearchSpace(searchSpace, transformLog, transformStep);
         _searchSpace = searchSpace;
         _transformLog = transformLog;
         _transform01 = transform01;
     }
 
     /// <summary>Constructed bounds from the given search space, shape <c>(n_bounds, 2)</c>, float64.</summary>
-    public NDArray Bounds
+    public NDArray Bounds => np.array(BoundsValues());
+
+    /// <summary>Fresh managed bounds for optimizers that retain their own box.</summary>
+    internal double[,] BoundsValues()
     {
-        get
-        {
-            int n = _rawBounds.GetLength(0);
-            var bounds = new double[n, 2];
-            if (_transform01)
-            {
-                for (int i = 0; i < n; i++)
-                {
-                    bounds[i, 0] = 0.0;
-                    bounds[i, 1] = 1.0;
-                }
-            }
-            else
-            {
-                Array.Copy(_rawBounds, bounds, _rawBounds.Length);
-            }
-            return np.array(bounds);
-        }
+        if (!_transform01)
+            return (double[,])_rawBounds.Clone();
+
+        int n = _rawBounds.GetLength(0);
+        var bounds = new double[n, 2];
+        for (int i = 0; i < n; i++)
+            bounds[i, 1] = 1.0;
+        return bounds;
     }
 
+    /// <summary>Coordinate-wise bounds for optimizers that clamp their own candidates.</summary>
+    internal (double[] Lower, double[] Upper) BoundsVectors()
+    {
+        int n = _rawBounds.GetLength(0);
+        var lower = new double[n];
+        var upper = new double[n];
+        if (_transform01)
+            Array.Fill(upper, 1.0);
+        else
+            for (int i = 0; i < n; i++)
+            {
+                lower[i] = _rawBounds[i, 0];
+                upper[i] = _rawBounds[i, 1];
+            }
+        return (lower, upper);
+    }
     /// <summary>Raw (untransformed-to-unit-cube) bounds, shape <c>(n_bounds, 2)</c>.</summary>
     internal double[,] RawBounds => _rawBounds;
 
+    // Samplers walk consecutive encoded columns directly. Importance evaluators ask for one
+    // of these maps. Build only the map requested, from the layout at construction time.
     /// <summary>Mapping from original parameter column index to encoded column indices.</summary>
-    public IReadOnlyList<long[]> ColumnToEncodedColumns => _columnToEncodedColumns;
+    public IReadOnlyList<long[]> ColumnToEncodedColumns =>
+        LazyInitializer.EnsureInitialized(ref _columnToEncodedColumns, BuildColumnGroups);
 
     /// <summary>Mapping from encoded column index to original parameter column index.</summary>
-    public long[] EncodedColumnToColumn => _encodedColumnToColumn;
+    public long[] EncodedColumnToColumn =>
+        LazyInitializer.EnsureInitialized(ref _encodedColumnToColumn, BuildColumnIndices);
+
+    private long[][] BuildColumnGroups()
+    {
+        var groups = new long[_widths?.Length ?? _rawBounds.GetLength(0)][];
+        int index = 0;
+        for (int column = 0; column < groups.Length; column++)
+        {
+            var group = new long[_widths?[column] ?? 1];
+            for (int i = 0; i < group.Length; i++)
+                group[i] = index++;
+            groups[column] = group;
+        }
+        return groups;
+    }
+
+    private long[] BuildColumnIndices()
+    {
+        var indices = new long[_rawBounds.GetLength(0)];
+        int index = 0;
+        for (int column = 0; index < indices.Length; column++)
+        {
+            int width = _widths?[column] ?? 1;
+            for (int i = 0; i < width; i++)
+                indices[index++] = column;
+        }
+        return indices;
+    }
 
     /// <summary>
     ///     Transform a parameter configuration from actual values to continuous space.
@@ -109,8 +150,18 @@ internal sealed class SearchSpaceTransform
     /// </exception>
     internal double[] TransformValues(IReadOnlyDictionary<string, object?> parameters)
     {
+        var transParams = new double[_rawBounds.GetLength(0)];
+        TransformInto(parameters, transParams);
+        return transParams;
+    }
+
+    /// <summary>Fill a row of encoded coordinates in the same order as <see cref="TransformValues"/>.</summary>
+    internal void TransformInto(IReadOnlyDictionary<string, object?> parameters, Span<double> transParams)
+    {
         int n = _rawBounds.GetLength(0);
-        var transParams = new double[n];
+        System.Diagnostics.Debug.Assert(transParams.Length == n);
+        if (_widths is not null)
+            transParams.Clear();
 
         int boundIdx = 0;
         foreach (var (name, distribution) in _searchSpace)
@@ -146,7 +197,6 @@ internal sealed class SearchSpaceTransform
             }
         }
 
-        return transParams;
     }
 
     /// <summary>
@@ -180,127 +230,81 @@ internal sealed class SearchSpaceTransform
     /// <exception cref="System.InvalidOperationException">A distribution of the search space is not supported (cannot happen for a transform this class built).</exception>
     internal OrderedDict<string, object?> UntransformValues(ReadOnlySpan<double> transParams)
     {
-        int n = _rawBounds.GetLength(0);
-        System.Diagnostics.Debug.Assert(transParams.Length == n);
-
-        ReadOnlySpan<double> values = transParams;
-        if (_transform01)
-        {
-            var scaled = new double[n];
-            for (int i = 0; i < n; i++)
-                scaled[i] = _rawBounds[i, 0] + values[i] * (_rawBounds[i, 1] - _rawBounds[i, 0]);
-            values = scaled;
-        }
-
-        // Sized for the search space up front: the result is built on every untransform (per trial and per independent
-        // draw), and growing an OrderedDictionary from empty reallocates several times for a few dozen parameters.
         var parameters = new OrderedDict<string, object?>(_searchSpace.Count);
-
-        int column = 0;
-        foreach (var (name, distribution) in _searchSpace)
-        {
-            var encodedColumns = _columnToEncodedColumns[column];
-            column++;
-
-            object? param;
-            if (distribution is CategoricalDistribution categorical)
-            {
-                // Select the highest rated one-hot encoding (np.argmax: first max wins).
-                int argmax = 0;
-                double best = values[(int)encodedColumns[0]];
-                for (int i = 1; i < encodedColumns.Length; i++)
-                {
-                    double v = values[(int)encodedColumns[i]];
-                    if (v > best)
-                    {
-                        best = v;
-                        argmax = i;
-                    }
-                }
-                param = categorical.ToExternalRepr(argmax);
-            }
-            else
-            {
-                param = UntransformNumericalParam(values[(int)encodedColumns[0]], distribution, _transformLog);
-            }
-
-            parameters[name] = param;
-        }
-
+        UntransformInto(transParams, parameters);
         return parameters;
     }
 
-    /// <summary>Python <c>_transform_search_space</c>.</summary>
-    /// <param name="searchSpace">The parameter distributions in the column order used by the transform or model.</param>
-    /// <param name="transformLog">Whether logarithmic distributions are mapped through their natural logarithm.</param>
-    /// <param name="transformStep">Whether discrete bounds are expanded by half a step before normalization.</param>
-    /// <returns>The transformed bounds, original-to-encoded column groups, and encoded-to-original column indices.</returns>
-    /// <exception cref="System.InvalidOperationException">A distribution type other than the supported float, integer, or categorical distributions is encountered.</exception>
-    private static (double[,], List<long[]>, long[]) TransformSearchSpace(
+    /// <summary>Append the decoded columns to a child that may already hold its categorical parameters.</summary>
+    internal void UntransformInto(ReadOnlySpan<double> transParams, OrderedDict<string, object?> parameters)
+    {
+        System.Diagnostics.Debug.Assert(transParams.Length == _rawBounds.GetLength(0));
+        int index = 0;
+        foreach (var (name, distribution) in _searchSpace)
+        {
+            // Strict comparison keeps the first maximum of each one-hot group. Scale
+            // each coordinate only when read, in the same order as the old scaled array.
+            double value = Unscale(transParams[index], index);
+            if (distribution is CategoricalDistribution categorical)
+            {
+                int width = categorical.Choices.Count;
+                int argmax = 0;
+                for (int i = 1; i < width; i++)
+                {
+                    double candidate = Unscale(transParams[index + i], index + i);
+                    if (candidate > value)
+                    {
+                        value = candidate;
+                        argmax = i;
+                    }
+                }
+                parameters[name] = categorical.ToExternalRepr(argmax);
+                index += width;
+            }
+            else
+            {
+                parameters[name] = UntransformNumericalParam(value, distribution, _transformLog);
+                index++;
+            }
+        }
+    }
+
+    private double Unscale(double value, int index) => _transform01
+        ? _rawBounds[index, 0] + value * (_rawBounds[index, 1] - _rawBounds[index, 0])
+        : value;
+
+    /// <summary>Python <c>_transform_search_space</c>. All widths are one unless a categorical expands.</summary>
+    private static (double[,] Bounds, int[]? Widths) TransformSearchSpace(
         OrderedDict<string, BaseDistribution> searchSpace, bool transformLog, bool transformStep)
     {
         System.Diagnostics.Debug.Assert(searchSpace.Count > 0, "Cannot transform if no distributions are given.");
 
         int nBounds = 0;
-        foreach (var d in searchSpace.Values)
+        foreach (var (_, d) in searchSpace)
             nBounds += d is CategoricalDistribution c ? c.Choices.Count : 1;
 
         var bounds = new double[nBounds, 2];
-        // One column group per distribution, so the list is sized for them all (2026-12-08 perf pass): samplers build a
-        // transform per trial (the NSGA crossovers one per child), and growing the list from empty reallocated its array
-        // several times for a few dozen parameters. The groups and their order are unchanged.
-        var columnToEncodedColumns = new List<long[]>(searchSpace.Count);
-        var encodedColumnToColumn = new long[nBounds];
-
-        int boundIdx = 0;
-        foreach (var distribution in searchSpace.Values)
+        int[]? widths = nBounds == searchSpace.Count ? null : new int[searchSpace.Count];
+        int index = 0, column = 0;
+        foreach (var (_, distribution) in searchSpace)
         {
-            switch (distribution)
+            int width = 1;
+            if (distribution is CategoricalDistribution categorical)
             {
-                case CategoricalDistribution categorical:
-                {
-                    int nChoices = categorical.Choices.Count;
-                    var encodedColumns = new long[nChoices];
-                    for (int i = 0; i < nChoices; i++)
-                    {
-                        bounds[boundIdx + i, 0] = 0;
-                        bounds[boundIdx + i, 1] = 1;
-                        encodedColumns[i] = boundIdx + i;
-                        encodedColumnToColumn[boundIdx + i] = columnToEncodedColumns.Count;
-                    }
-                    columnToEncodedColumns.Add(encodedColumns);
-                    boundIdx += nChoices;
-                    break;
-                }
-                case FloatDistribution floatDist:
-                {
-                    // One row, from the helper RandomSampler shares, so both compute the same bounds by construction.
-                    var (bdLow, bdHigh) = NumericalBounds(floatDist, transformLog, transformStep);
-                    bounds[boundIdx, 0] = bdLow;
-                    bounds[boundIdx, 1] = bdHigh;
-                    encodedColumnToColumn[boundIdx] = columnToEncodedColumns.Count;
-                    columnToEncodedColumns.Add(new long[] { boundIdx });
-                    boundIdx += 1;
-                    break;
-                }
-                case IntDistribution intDist:
-                {
-                    var (bdLow, bdHigh) = NumericalBounds(intDist, transformLog, transformStep);
-                    bounds[boundIdx, 0] = bdLow;
-                    bounds[boundIdx, 1] = bdHigh;
-                    encodedColumnToColumn[boundIdx] = columnToEncodedColumns.Count;
-                    columnToEncodedColumns.Add(new long[] { boundIdx });
-                    boundIdx += 1;
-                    break;
-                }
-                default:
-                    throw new InvalidOperationException("Should not reach. Unexpected distribution.");
+                width = categorical.Choices.Count;
+                for (int i = 0; i < width; i++)
+                    bounds[index + i, 1] = 1;
             }
+            else
+            {
+                (bounds[index, 0], bounds[index, 1]) = NumericalBounds(distribution, transformLog, transformStep);
+            }
+            if (widths is not null)
+                widths[column] = width;
+            index += width;
+            column++;
         }
-
-        System.Diagnostics.Debug.Assert(boundIdx == nBounds);
-
-        return (bounds, columnToEncodedColumns, encodedColumnToColumn);
+        return (bounds, widths);
     }
 
     /// <summary>
@@ -407,7 +411,8 @@ internal sealed class SearchSpaceTransform
                 }
                 else
                 {
-                    param = f.Single()
+                    // Avoid computing the predecessor for interior values.
+                    param = f.Single() || transParam < f.High
                         ? transParam
                         : Math.Min(transParam, MathUtil.NextAfter(f.High, f.High - 1));
                 }
@@ -447,7 +452,7 @@ internal sealed class SearchSpaceTransform
     /// <param name="param">The parameter name to look up in trial data.</param>
     /// <returns>The Python-compatible floating-point conversion of the external scalar.</returns>
     /// <exception cref="NumSharp.TypeError">The external parameter cannot be converted with Python-compatible floating-point semantics.</exception>
-    private static double PyFloatValue(object? param)
+    internal static double PyFloatValue(object? param)
     {
         if (!PyFloat.TryConvert(param, out double value))
             throw new NumSharp.TypeError($"must be real number, not {(param is null ? "NoneType" : param.GetType().Name)}");

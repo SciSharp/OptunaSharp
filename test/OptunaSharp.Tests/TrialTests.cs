@@ -24,6 +24,53 @@ public class TrialTests
         => Optuna.CreateStudy(sampler: new RandomSampler(seed), pruner: pruner);
 
     [TestMethod]
+    public void RepeatedDomains_PreserveZeroSignsLogFlagsAndInvalidInputErrors()
+    {
+        var study = NewStudy();
+        var trial = study.Ask();
+        trial.SuggestFloat("a", -0.0, 2.0);
+        trial.SuggestFloat("b", 0.0, 2.0);
+        trial.SuggestFloat("c", 1.0, 2.0);
+        trial.SuggestFloat("d", 1.0, 2.0, log: true);
+        trial.SuggestInt("e", 1, 5);
+        trial.SuggestInt("f", 1, 5, log: true);
+        var domains = trial.Distributions;
+        Assert.AreEqual(long.MinValue, BitConverter.DoubleToInt64Bits(((FloatDistribution)domains["a"]).Low));
+        Assert.AreEqual(0L, BitConverter.DoubleToInt64Bits(((FloatDistribution)domains["b"]).Low));
+        Assert.IsFalse(((FloatDistribution)domains["c"]).Log);
+        Assert.IsTrue(((FloatDistribution)domains["d"]).Log);
+        Assert.IsFalse(((IntDistribution)domains["e"]).Log);
+        Assert.IsTrue(((IntDistribution)domains["f"]).Log);
+        Action invalidFloat = () => trial.SuggestFloat("g", 1, 2, log: true, step: 1);
+        Action invalidInt = () => trial.SuggestInt("h", 1, 5, log: true, step: 2);
+        invalidFloat.Should().Throw<ValueError>();
+        invalidInt.Should().Throw<ValueError>();
+    }
+
+    [TestMethod]
+    public void AdjustedStep_StillWarnsOnEverySuggestion()
+    {
+        int count = 0;
+        void Capture(string message, WarningCategory category)
+        {
+            if (message.Contains("[1, 12]") && message.Contains("step=3"))
+                count++;
+        }
+        var trial = NewStudy().Ask();
+        OptunaWarnings.WarningRaised += Capture;
+        try
+        {
+            trial.SuggestInt("a", 1, 12, step: 3);
+            trial.SuggestInt("b", 1, 12, step: 3);
+        }
+        finally
+        {
+            OptunaWarnings.WarningRaised -= Capture;
+        }
+        Assert.AreEqual(2, count);
+    }
+
+    [TestMethod]
     public void Suggest_Same_Name_Returns_Cached_Value()
     {
         var study = NewStudy();
@@ -173,6 +220,23 @@ public class TrialTests
         }
         decisions.Should().Equal(false, false, false, false);
         study.Tell(probe, 1.0);
+    }
+
+    [TestMethod]
+    public void ReadingOneDictionary_StillReturnsAnIndependentSnapshot()
+    {
+        var trial = NewStudy().Ask();
+        trial.SuggestFloat("x", 0, 1);
+        trial.SetUserAttr("history", new List<object?> { 1L });
+        var parameters = trial.Params;
+        var attrs = trial.UserAttrs;
+        ((List<object?>)attrs["history"]!).Add(2L);
+        trial.SuggestFloat("y", 0, 1);
+        trial.SetUserAttr("next", 3L);
+
+        parameters.Keys.Should().Equal("x");
+        attrs.Keys.Should().Equal("history");
+        ((List<object?>)trial.UserAttrs["history"]!).Should().Equal(1L);
     }
 
     [TestMethod]

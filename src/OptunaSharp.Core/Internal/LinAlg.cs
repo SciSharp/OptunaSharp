@@ -1,5 +1,6 @@
 using System;
 using NumSharp;
+using DoubleVector = System.Numerics.Vector<double>;
 
 namespace OptunaSharp.Internal;
 
@@ -69,6 +70,19 @@ internal static class LinAlg
         return To2D(product, a.GetLength(0), b.GetLength(1));
     }
 
+    /// <summary>Two consecutive matrix products, retaining the C-order intermediate in NumSharp.</summary>
+    internal static double[,] DotChain(double[,] a, double[,] b, double[,] c)
+    {
+        using var left = np.array(a, copy: false);
+        using var middle = np.array(b, copy: false);
+        using var ab = np.dot(left, middle);
+        if (ab.typecode != NPTypeCode.Double || !ab.Shape.IsContiguous || ab.Shape.Offset != 0)
+            return Dot(To2D(ab, a.GetLength(0), b.GetLength(1)), c);
+        using var right = np.array(c, copy: false);
+        using var product = np.dot(ab, right);
+        return To2D(product, a.GetLength(0), c.GetLength(1));
+    }
+
     /// <summary>Matrix-vector product <c>a · b</c> — <c>np.dot</c> (byte-identical to NumPy).</summary>
     /// <param name="a">The first numerical operand; its dimensions must agree with the operation described in the summary.</param>
     /// <param name="b">The second numerical operand; its dimensions must agree with the first operand.</param>
@@ -109,6 +123,84 @@ internal static class LinAlg
         using NDArray nb = np.array(b, copy: false);
         using NDArray product = np.dot(na, nb);
         return (double)product;
+    }
+
+    /// <summary>
+    ///     Subtract the dot product of every pair of rows from a joint GP covariance.
+    ///     Each dot accumulates in ascending column order. Independent results can
+    ///     occupy SIMD lanes, but reducing a single dot across lanes would change bits.
+    /// </summary>
+    internal static void SubtractRowProducts(double[,] covariance, double[,] left, double[,] right)
+    {
+        int rows = left.GetLength(0), n = left.GetLength(1), columns = right.GetLength(0);
+        if (covariance.GetLength(0) != rows || covariance.GetLength(1) != columns || right.GetLength(1) != n)
+            throw new ArgumentException("Incompatible shapes for a row product.");
+
+        int width = DoubleVector.Count, block = 4 * width;
+        int c = 0;
+        if (System.Numerics.Vector.IsHardwareAccelerated && columns >= block)
+        {
+            // Transpose just one block of right-hand rows for reuse across every
+            // left-hand row. Only the current panel needs scratch space.
+            int length = checked(n * block);
+            Span<double> panel = length <= 512 ? stackalloc double[length] : new double[length];
+            for (; c <= columns - block; c += block)
+            {
+                for (int j = 0; j < n; j++)
+                    for (int k = 0; k < block; k++)
+                        panel[j * block + k] = right[c + k, j];
+
+                for (int a = 0; a < rows; a++)
+                {
+                    var s0 = DoubleVector.Zero;
+                    var s1 = s0;
+                    var s2 = s0;
+                    var s3 = s0;
+                    for (int j = 0; j < n; j++)
+                    {
+                        int p = j * block;
+                        var factor = new DoubleVector(left[a, j]);
+                        s0 += factor * new DoubleVector(panel.Slice(p));
+                        s1 += factor * new DoubleVector(panel.Slice(p + width));
+                        s2 += factor * new DoubleVector(panel.Slice(p + 2 * width));
+                        s3 += factor * new DoubleVector(panel.Slice(p + 3 * width));
+                    }
+                    var row = System.Runtime.InteropServices.MemoryMarshal.CreateSpan(ref covariance[a, c], block);
+                    Subtract(row, s0);
+                    Subtract(row.Slice(width), s1);
+                    Subtract(row.Slice(2 * width), s2);
+                    Subtract(row.Slice(3 * width), s3);
+                }
+            }
+        }
+
+        // The remainder, or all columns on a scalar runtime.
+        for (int a = 0; a < rows; a++)
+        {
+            int i = c;
+            for (; i + 1 < columns; i += 2)
+            {
+                double s0 = 0.0, s1 = 0.0;
+                for (int j = 0; j < n; j++)
+                {
+                    double factor = left[a, j];
+                    s0 += factor * right[i, j];
+                    s1 += factor * right[i + 1, j];
+                }
+                covariance[a, i] -= s0;
+                covariance[a, i + 1] -= s1;
+            }
+            if (i < columns)
+            {
+                double sum = 0.0;
+                for (int j = 0; j < n; j++)
+                    sum += left[a, j] * right[i, j];
+                covariance[a, i] -= sum;
+            }
+        }
+
+        static void Subtract(Span<double> row, DoubleVector sum)
+            => (new DoubleVector(row) - sum).CopyTo(row);
     }
 
     /// <summary>Outer product <c>a ⊗ b</c> — <c>np.outer</c> (an elementwise product, exact).</summary>
@@ -176,6 +268,23 @@ internal static class LinAlg
     }
 
     /// <summary>
+    ///     Multiply a lower Cholesky factor by a vector using the same NumSharp
+    ///     calls as Cholesky followed by Dot. A contiguous factor is already in
+    ///     the required layout, so it need not cross into a managed matrix.
+    /// </summary>
+    internal static double[] CholeskyMultiply(double[,] a, double[] z)
+    {
+        using NDArray input = np.array(a, copy: false);
+        using NDArray factor = np.linalg.cholesky(input);
+        if (factor.typecode != NPTypeCode.Double || !factor.Shape.IsContiguous || factor.Shape.Offset != 0)
+            return Dot(To2D(factor, a.GetLength(0), a.GetLength(1)), z);
+
+        using NDArray vector = np.array(z, copy: false);
+        using NDArray product = np.dot(factor, vector);
+        return product.ToArray<double>();
+    }
+
+    /// <summary>
     ///     <see cref="Cholesky(double[,])" /> into a caller's n × n buffer: the same LAPACK factorization, its factor copied
     ///     into <paramref name="destination" /> instead of a new matrix (2026-12-07 perf pass: the GP fit factors an n × n
     ///     covariance on every loss evaluation, and a 100-point fit allocated one 80 KB factor per evaluation).
@@ -194,6 +303,48 @@ internal static class LinAlg
         using NDArray factor = np.linalg.cholesky(na);
         To2DInto(factor, destination, n, n);
         return destination;
+    }
+
+    /// <summary>
+    ///     NumSharp views for the duration of a GP fit. Each gradient fills the same matrix
+    ///     with the covariance, factors it and overwrites it with the inverse before GEMV.
+    ///     Views are owned by one fit and released even when optimization fails.
+    /// </summary>
+    internal sealed class CovarianceViews : IDisposable
+    {
+        internal readonly double[,] Matrix;
+        private readonly NDArray _matrix;
+        private readonly NDArray _targets;
+
+        internal CovarianceViews(double[,] matrix, double[] targets)
+        {
+            Matrix = matrix;
+            _matrix = np.array(matrix, copy: false);
+            try { _targets = np.array(targets, copy: false); }
+            catch { _matrix.Dispose(); throw; }
+        }
+
+        internal double[,] Factor(double[,] destination)
+        {
+            int n = Matrix.GetLength(0);
+            if (destination.GetLength(0) != n || destination.GetLength(1) != n)
+                throw new ArgumentException("The destination must be n x n.", nameof(destination));
+            using var factor = np.linalg.cholesky(_matrix);
+            To2DInto(factor, destination, n, n);
+            return destination;
+        }
+
+        internal double[] MultiplyTargets()
+        {
+            using var product = np.dot(_matrix, _targets);
+            return product.ToArray<double>();
+        }
+
+        public void Dispose()
+        {
+            _targets.Dispose();
+            _matrix.Dispose();
+        }
     }
 
     /// <summary>
@@ -252,7 +403,7 @@ internal static class LinAlg
     /// <param name="upper">Whether the supplied coefficient matrix is upper triangular.</param>
     /// <returns>The solution of the requested left- or right-sided triangular system.</returns>
     internal static double[] SolveTriangular(double[,] a, double[] b, bool upper)
-        => TriSolveVec(a, b, upper, transpose: false);
+        => SolveTriangular(a, b, upper, transposeA: false);
 
     /// <summary>
     ///     Triangular solve with a vector right-hand side against <paramref name="a" />'s transpose, read in place:
@@ -273,7 +424,18 @@ internal static class LinAlg
     ///     <paramref name="transposeA" />, so the operations and their order are unchanged.
     /// </remarks>
     internal static double[] SolveTriangular(double[,] a, double[] b, bool upper, bool transposeA)
-        => TriSolveVec(a, b, upper, transposeA);
+    {
+        var result = new double[b.Length];
+        TriSolveVec(a, b, result, upper, transposeA);
+        return result;
+    }
+
+    /// <summary>
+    ///     Solve in the caller's vector. Each row reads its right-hand side before storing its
+    ///     solution, then reads only solved entries. This also holds for the paired forward rows.
+    /// </summary>
+    internal static void SolveTriangularInPlace(double[,] a, Span<double> values, bool upper, bool transposeA = false)
+        => TriSolveVec(a, values, values, upper, transposeA);
 
     /// <summary>
     ///     Triangular solve with a matrix right-hand side — torch's
@@ -783,13 +945,12 @@ internal static class LinAlg
     /// </summary>
     /// <param name="a">The triangular coefficient matrix in its stored orientation.</param>
     /// <param name="b">The right-hand-side vector; its length determines the system size.</param>
+    /// <param name="x">Destination of the same length, either disjoint from or identical to the right-hand side.</param>
     /// <param name="upper">Whether the supplied coefficient matrix is upper triangular.</param>
     /// <param name="transpose">Whether to solve using the transposed coefficient matrix.</param>
-    /// <returns>The vector solving the triangular system in the requested orientation.</returns>
-    private static double[] TriSolveVec(double[,] a, double[] b, bool upper, bool transpose)
+    private static void TriSolveVec(double[,] a, ReadOnlySpan<double> b, Span<double> x, bool upper, bool transpose)
     {
         int n = b.Length;
-        var x = new double[n];
         // Transposition reverses which triangle contains the dependency graph; XOR chooses the
         // substitution direction without materializing a transposed coefficient matrix.
         bool effectiveUpper = upper ^ transpose;
@@ -838,7 +999,6 @@ internal static class LinAlg
                 x[i] = s / Get(i, i);
             }
         }
-        return x;
     }
 
     /// <summary>Reshape a row-major flattened <c>NDArray</c> back into a <c>double[rows, cols]</c>.</summary>

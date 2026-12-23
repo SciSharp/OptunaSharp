@@ -145,60 +145,18 @@ internal sealed class OpenEsOptimizer : IEvolutionStrategyOptimizer
     {
         if (index < 0) throw new ArgumentOutOfRangeException(nameof(index));
 
-        double[] e = index < _popsize ? SampleEpsilon()[index] : SampleExtraEpsilon(index);
-        var x = new double[_nDim];
+        _rng.seed(EsSampling.Combine(_seed, _generation));
+        int memberRows = _mirrored ? _popsize / 2 : _popsize;
+        // Mirrored members negate a row of the first half. Extra asks
+        // continue after the independent rows, with no antithetic partner.
+        bool negate = index >= memberRows && index < _popsize;
+        int row = index >= _popsize ? memberRows + (index - _popsize)
+            : negate ? index - memberRows : index;
+        double[] x = EsSampling.StandardNormalRow(_rng, Math.Max(memberRows, row + 1), _nDim, row);
         for (int j = 0; j < _nDim; j++)
-            x[j] = _mean[j] + _sigma * e[j];   // candidate = mean + σ·ε
+            x[j] = _mean[j] + _sigma * (negate ? -x[j] : x[j]);
         return x;
     }
-
-    /// <summary>
-    ///     Re-derives the whole generation's perturbation matrix deterministically from
-    ///     <c>(_seed, _generation)</c>. With antithetic sampling the first half is drawn and the second
-    ///     half is its negation (<c>ε, −ε</c> pairs); otherwise all rows are independent draws. The layout
-    ///     matches the <c>estool</c> <c>ask()</c> exactly, so it is byte-reproducible against numpy.
-    /// </summary>
-    /// <returns>The <c>popsize × dim</c> perturbation matrix for the current generation.</returns>
-    private double[][] SampleEpsilon()
-    {
-        // A fresh reseed makes the draw a pure function of (seed, generation): every trial of a generation
-        // reconstructs the identical matrix and simply indexes its own row.
-        _rng.seed(EsSampling.Combine(_seed, _generation));
-
-        if (!_mirrored)
-            return EsSampling.StandardNormalMatrix(_rng, _popsize, _nDim);
-
-        int half = _popsize / 2;
-        double[][] h = EsSampling.StandardNormalMatrix(_rng, half, _nDim);
-        var epsilon = new double[_popsize][];
-        for (int i = 0; i < half; i++)
-        {
-            epsilon[i] = h[i];
-            // Mirror: the paired row is the exact negation, halving the estimator's variance.
-            var neg = new double[_nDim];
-            for (int j = 0; j < _nDim; j++) neg[j] = -h[i][j];
-            epsilon[half + i] = neg;
-        }
-        return epsilon;
-    }
-
-    /// <summary>
-    ///     The perturbation of an extra candidate, past the generation's members (see
-    ///     <see cref="IEvolutionStrategyOptimizer.Ask" />): an independent row of the same <c>(seed, generation)</c>
-    ///     stream, drawn after the rows the members use. Unmirrored, so it has no antithetic partner; the update does
-    ///     not pair candidates, it recovers each one's noise from its evaluated vector.
-    /// </summary>
-    /// <param name="index">The candidate's index; at least the population size.</param>
-    /// <returns>The candidate's perturbation, of length <c>dim</c>.</returns>
-    private double[] SampleExtraEpsilon(int index)
-    {
-        _rng.seed(EsSampling.Combine(_seed, _generation));
-        // The members draw `half` rows when mirrored (their negations need no draws), else all `_popsize` rows.
-        int memberRows = _mirrored ? _popsize / 2 : _popsize;
-        int row = memberRows + (index - _popsize);
-        return EsSampling.StandardNormalMatrix(_rng, row + 1, _nDim)[row];
-    }
-
     /// <inheritdoc />
     /// <exception cref="System.ArgumentException">The number of solutions differs from the population size.</exception>
     public void Tell(IReadOnlyList<(double[] X, double Value)> solutions)
@@ -209,14 +167,14 @@ internal sealed class OpenEsOptimizer : IEvolutionStrategyOptimizer
 
         // Reconstruct each perturbation from the actually-evaluated candidate using the CURRENT σ (the σ
         // that produced this generation — annealing happens only at the end of this method).
-        var epsilon = new double[_popsize][];
+        int entries = checked(_popsize * _nDim);
+        Span<double> epsilon = entries <= 256 ? stackalloc double[entries] : new double[entries];
         var rawReward = new double[_popsize];
         for (int i = 0; i < _popsize; i++)
         {
-            var e = new double[_nDim];
+            var candidate = solutions[i].X;
             for (int j = 0; j < _nDim; j++)
-                e[j] = (solutions[i].X[j] - _mean[j]) / _sigma;
-            epsilon[i] = e;
+                epsilon[i * _nDim + j] = (candidate[j] - _mean[j]) / _sigma;
 
             double value = solutions[i].Value;
             // Minimization → maximization: reward = −value, so the best (lowest) value earns the highest
@@ -252,28 +210,22 @@ internal sealed class OpenEsOptimizer : IEvolutionStrategyOptimizer
         variance /= _popsize;
         double std = Math.Sqrt(variance);
 
-        var normalized = new double[_popsize];
         if (std > StdEps)
-            for (int i = 0; i < _popsize; i++) normalized[i] = (reward[i] - rewardMean) / std;
-        // else: a degenerate (all-equal) generation carries no directional signal — leave the gradient at
-        // zero so the mean does not drift on numerical noise.
+            for (int i = 0; i < _popsize; i++) reward[i] = (reward[i] - rewardMean) / std;
+        else
+            Array.Clear(reward);
 
-        // Estimated gradient of the mean: g = 1/(popsize·σ) · Σᵢ normalizedᵢ · εᵢ.
-        var changeMu = new double[_nDim];
+        // Accumulate each coordinate in population order. Adam takes the
+        // negated reward gradient, after the original scale multiplication.
+        Span<double> gradient = _nDim <= 128 ? stackalloc double[_nDim] : new double[_nDim];
         double scale = 1.0 / (_popsize * _sigma);
         for (int j = 0; j < _nDim; j++)
         {
             double acc = 0;
-            for (int i = 0; i < _popsize; i++) acc += normalized[i] * epsilon[i][j];
-            changeMu[j] = scale * acc;
+            for (int i = 0; i < _popsize; i++) acc += reward[i] * epsilon[i * _nDim + j];
+            gradient[j] = -(scale * acc);
         }
-
-        // Adam minimizes, so ascending the reward means stepping on the negated gradient (estool passes
-        // `-change_mu`). Uses the current learning rate; the rate is annealed only afterward.
-        var globalGradient = new double[_nDim];
-        for (int j = 0; j < _nDim; j++) globalGradient[j] = -changeMu[j];
-        AdamStep(globalGradient);
-
+        AdamStep(gradient);
         // Anneal σ and the learning rate toward their floors (estool). With the defaults these shrink the
         // exploration radius as the search settles.
         if (_sigma > _sigmaLimit) _sigma *= _sigmaDecay;
@@ -288,7 +240,7 @@ internal sealed class OpenEsOptimizer : IEvolutionStrategyOptimizer
     ///     <c>−a·m̂/(√v̂ + ε)</c> added to the mean.
     /// </summary>
     /// <param name="globalGradient">The gradient to descend (the negated reward-gradient), length <see cref="Dim" />.</param>
-    private void AdamStep(double[] globalGradient)
+    private void AdamStep(ReadOnlySpan<double> globalGradient)
     {
         _adamT++;
         // Bias-corrected effective step size a = α·√(1−β2ᵗ)/(1−β1ᵗ).

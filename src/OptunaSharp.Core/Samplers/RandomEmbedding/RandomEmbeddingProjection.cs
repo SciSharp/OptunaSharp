@@ -131,14 +131,14 @@ internal sealed class RandomEmbeddingProjection
     /// <param name="name">The real parameter's name; its hash anchors this row's random stream.</param>
     /// <returns>The cached <c>d</c>-vector row; callers must not mutate it (the cache shares the instance).</returns>
     internal double[] ProjectionRow(int run, string name)
-        => _rows.GetOrAdd((run, name), key =>
+        => _rows.GetOrAdd((run, name), static (key, self) =>
         {
             // A fresh MT19937 seeded from (baseSeed, run, name) makes this row a pure, reproducible
             // function of its identity — independent of when or on which worker it is first requested.
             var rng = np.random.RandomState();
-            rng.seed(RowSeed(key.Run, key.Name));
-            return NumPyDraws.Randn(rng, _dim);
-        });
+            rng.seed(self.RowSeed(key.Run, key.Name));
+            return NumPyDraws.Randn(rng, self._dim);
+        }, this);
 
     /// <summary>
     ///     Maps a latent point to one real parameter's external value: the paper's
@@ -172,10 +172,8 @@ internal sealed class RandomEmbeddingProjection
 
         // Numeric: reuse Optuna's canonical [0,1] → external de-normalization so log/step/int semantics
         // match the rest of the library exactly (this is what RandomSampler/CMA-ES use).
-        var oneParam = new OrderedDict<string, BaseDistribution> { [name] = distribution };
-        var transform = new SearchSpaceTransform(oneParam, transform01: true);
-        var external = transform.Untransform(np.array(new[] { unit }));
-        return external[name];
+        var (low, high) = SearchSpaceTransform.NumericalBounds(distribution, transformLog: true, transformStep: true);
+        return SearchSpaceTransform.UntransformNumericalParam(low + unit * (high - low), distribution, transformLog: true);
     }
 
     /// <summary>

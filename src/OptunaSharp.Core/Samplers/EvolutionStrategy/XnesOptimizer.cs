@@ -22,7 +22,6 @@
 using System;
 using System.Collections.Generic;
 using System.Globalization;
-using System.Linq;
 using NumSharp;
 using OptunaSharp.Internal;
 using OptunaSharp.Logging;
@@ -117,10 +116,8 @@ internal sealed class XnesOptimizer : IEvolutionStrategyOptimizer
         // An extra candidate (index >= popsize) draws the (seed, generation) stream further; the members' rows
         // are its prefix, so they are unchanged.
         _rng.seed(EsSampling.Combine(_seed, _generation));
-        double[][] s = EsSampling.StandardNormalMatrix(_rng, Math.Max(_popsize, index + 1), _nDim);
-        double[] si = s[index];
-        double[] bs = LinAlg.Dot(_b, si);   // B·s
-        var x = new double[_nDim];
+        double[] x = EsSampling.StandardNormalRow(_rng, Math.Max(_popsize, index + 1), _nDim, index);
+        double[] bs = LinAlg.Dot(_b, x);   // B·s
         for (int j = 0; j < _nDim; j++)
             x[j] = _mean[j] + _sigma * bs[j];   // candidate = µ + σ·(B·s)
         return x;
@@ -175,9 +172,10 @@ internal sealed class XnesOptimizer : IEvolutionStrategyOptimizer
         }
 
         // Rank ascending by objective (best = lowest); NaN sinks to the worst rank. Utilities aligned by rank.
-        int[] order = Enumerable.Range(0, _popsize)
-            .OrderBy(i => double.IsNaN(solutions[i].Value) ? double.PositiveInfinity : solutions[i].Value)
-            .ToArray();
+        Span<(double Value, int Index)> order = _popsize <= 64
+            ? stackalloc (double, int)[_popsize]
+            : new (double, int)[_popsize];
+        MathUtil.OrderByFitness(solutions, order, nanLast: true);
         double[] utilities = EsFitnessShaping.NesUtilities(_popsize);
 
         // ∇δ = Σ u_k s_k (d-vector); ∇M = Σ u_k (s_k s_kᵀ − I) (symmetric d×d).
@@ -186,7 +184,7 @@ internal sealed class XnesOptimizer : IEvolutionStrategyOptimizer
         for (int r = 0; r < _popsize; r++)
         {
             double u = utilities[r];
-            double[] sr = s[order[r]];
+            double[] sr = s[order[r].Index];
             for (int a = 0; a < _nDim; a++)
             {
                 gradDelta[a] += u * sr[a];

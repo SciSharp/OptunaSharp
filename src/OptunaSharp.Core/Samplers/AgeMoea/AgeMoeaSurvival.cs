@@ -31,12 +31,19 @@ internal partial class AgeMoeaSurvival
     /// <returns>Euclidean distances from each point to the line through the two endpoints.</returns>
     internal static double[] PointToLineDistance(double[][] p, double[] a, double[] b)
     {
+        var d = new double[p.Length];
+        PointToLineDistanceInto(p, a, b, d);
+        return d;
+    }
+
+    private static void PointToLineDistanceInto(double[][] p, ReadOnlySpan<double> a,
+        ReadOnlySpan<double> b, Span<double> d)
+    {
         int m = p.Length;
         int n = a.Length;
-        var d = new double[m];
 
         // ba = B - A;  baba = dot(ba, ba)
-        var ba = new double[n];
+        Span<double> ba = n <= 128 ? stackalloc double[n] : new double[n];
         double baba = 0.0;
         for (int k = 0; k < n; k++)
         {
@@ -59,7 +66,6 @@ internal partial class AgeMoeaSurvival
             }
             d[i] = s;
         }
-        return d;
     }
 
     /// <summary>
@@ -77,17 +83,20 @@ internal partial class AgeMoeaSurvival
         if (m <= n)
             return Enumerable.Range(0, m).ToArray();
 
-        var zeros = new double[n];
+        Span<double> zeros = n <= 64 ? stackalloc double[n] : new double[n];
+        Span<double> w = n <= 64 ? stackalloc double[n] : new double[n];
+        Span<double> dists = m <= 128 ? stackalloc double[m] : new double[m];
+        Span<bool> selected = m <= 256 ? stackalloc bool[m] : new bool[m];
+        zeros.Clear();
+        selected.Clear();
         var indexes = new int[n];
-        var selected = new bool[m];
 
         for (int i = 0; i < n; i++)
         {
-            var w = new double[n];
             for (int k = 0; k < n; k++)
                 w[k] = 1e-6 + (k == i ? 1.0 : 0.0);
 
-            double[] dists = PointToLineDistance(front, zeros, w);
+            PointToLineDistanceInto(front, zeros, w, dists);
 
             int index = -1;
             double best = double.PositiveInfinity;

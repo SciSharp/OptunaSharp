@@ -259,14 +259,21 @@ public abstract class BaseGASampler : BaseSampler
             IReadOnlyList<FrozenTrial> view = study.GetTrialsView();
             GenerationTracker tracker = Tracker(study, view);
             CatchUp(tracker, view);
-            var result = new List<FrozenTrial>();
             if (!tracker.NumbersByGeneration.TryGetValue(generation, out List<int>? numbers))
-                return result;
-            // Ascending trial-number order = the reference scan's order (it walked the trial list front to
-            // back). Out-of-order completion can append out of order above, so order is restored here. Every
-            // folded number is below view.Count, so the view the tracker caught up with resolves them all.
-            foreach (int number in numbers.OrderBy(n => n))
-                result.Add(view[number]);   // trial numbers equal list positions by construction
+                return new List<FrozenTrial>();
+
+            // Parallel completion can append out of order. Sort a copy only
+            // in that case, leaving the tracker's append order untouched.
+            var result = new List<FrozenTrial>(numbers.Count);
+            for (int i = 1; i < numbers.Count; i++)
+                if (numbers[i] < numbers[i - 1])
+                {
+                    numbers = new List<int>(numbers);
+                    numbers.Sort();
+                    break;
+                }
+            foreach (int number in numbers)
+                result.Add(view[number]);
             return result;
         }
     }
@@ -283,6 +290,13 @@ public abstract class BaseGASampler : BaseSampler
     /// <exception cref="System.OverflowException">A cached parent identifier exceeds Int32.</exception>
     /// <exception cref="System.Exception">The configured parent-selection strategy or storage provider fails; its exception propagates.</exception>
     public List<FrozenTrial> GetParentPopulation(Study study, int generation)
+        => ReadParents(study, generation, copy: true);
+
+    // Built-in crossovers only read the list. Public callers and custom
+    // generation callbacks must always receive a list they may change.
+    private protected bool HasCustomChildGeneration { get; init; }
+
+    private protected List<FrozenTrial> ReadParents(Study study, int generation, bool copy)
     {
         if (generation == 0)
             return new List<FrozenTrial>();
@@ -294,27 +308,27 @@ public abstract class BaseGASampler : BaseSampler
             IReadOnlyList<FrozenTrial> view = study.GetTrialsView();
             GenerationTracker tracker = Tracker(study, view);
             if (tracker.ParentCache.TryGetValue(generation, out List<FrozenTrial>? held))
-                return new List<FrozenTrial>(held);
+                return copy ? new List<FrozenTrial>(held) : held;
 
             // Not cached in this process yet: honor the study-attr cache first (a resumed study's parents
             // were selected by an earlier process) — same protocol, resolved against the zero-copy view.
-            var studySystemAttrs = study.Storage.GetStudySystemAttrs(study.StudyId);
-            var cached = studySystemAttrs.GetValueOrDefault(
-                ParentCacheKeyPrefix + generation.ToString(CultureInfo.InvariantCulture));
-
+            string key = ParentCacheKeyPrefix + generation.ToString(CultureInfo.InvariantCulture);
+            var cached = study.Storage.GetType() == typeof(Storages.InMemoryStorage)
+                ? ((Storages.InMemoryStorage)study.Storage).ReadStudySystemAttr(study.StudyId, key)
+                : study.Storage.GetStudySystemAttrs(study.StudyId).GetValueOrDefault(key);
             if (cached is not null)
             {
                 var ids = new HashSet<int>(
                     ((IEnumerable<object?>)cached).Select(x => Convert.ToInt32(x, CultureInfo.InvariantCulture)));
                 List<FrozenTrial> resolved = view.Where(t => ids.Contains(t.TrialId)).ToList();
                 tracker.ParentCache[generation] = resolved;
-                return new List<FrozenTrial>(resolved);
+                return copy ? new List<FrozenTrial>(resolved) : resolved;
             }
 
             List<FrozenTrial> parentPopulation = SelectParent(study, generation);
             study.Storage.SetStudySystemAttr(
                 study.StudyId,
-                ParentCacheKeyPrefix + generation.ToString(CultureInfo.InvariantCulture),
+                key,
                 parentPopulation.Select(t => (object?)t.TrialId).ToList());
 
             // A fresh view: SelectParent may have read the study long after the one above was taken. Re-resolving

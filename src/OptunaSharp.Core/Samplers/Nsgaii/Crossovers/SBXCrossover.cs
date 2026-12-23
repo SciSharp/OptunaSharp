@@ -47,7 +47,8 @@ public class SBXCrossover : BaseCrossover
         int n = searchSpaceBounds.GetLength(0);
         double eta = _eta ?? (study.IsMultiObjective() ? 20.0 : 2.0);
 
-        var us = NumPyDraws.Rand(rng, n);
+        Span<double> us = n <= 256 ? stackalloc double[n] : new double[n];
+        NumPyDraws.RandomSample(rng, us);
 
         var c1 = new double[n];
         var c2 = new double[n];

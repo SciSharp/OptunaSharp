@@ -1,5 +1,8 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
+using System.Numerics;
+using System.Runtime.InteropServices;
 using NumSharp;
 using OptunaSharp.Internal;
 
@@ -203,53 +206,34 @@ internal sealed class MixtureOfProductDistribution
     internal double[,] Sample(LazyRandomState rng, int batchSize)
     {
         int nDim = Distributions.Count;
-        var activeIndices = Choice(rng, Weights, batchSize);
+        if (batchSize < 0)
+            throw new NumSharp.ValueError("negative dimensions are not allowed");
+        Span<int> activeIndices = batchSize <= 128 ? stackalloc int[batchSize] : new int[batchSize];
+        Choice(rng, Weights, activeIndices);
         var ret = new double[batchSize, nDim];
 
-        var numericalDists = new List<BatchedNumericalDistributions>();
-        var numericalInds = new List<int>();
-        var discInds = new List<int>();
-        var logInds = new List<int>();
-
+        // Store column numbers only. The distributions already own the
+        // ordered numerical bounds, log flags and step sizes.
+        Span<int> numericalInds = nDim <= 128 ? stackalloc int[nDim] : new int[nDim];
+        int nNum = 0, nDiscrete = 0;
+        bool hasLog = false;
         for (int i = 0; i < nDim; i++)
         {
             if (Distributions[i] is BatchedCategoricalDistributions cat)
             {
-                // active_weights = weights[active_indices, :]; rnd_quantile = rng.rand(batch_size).
-                var rndQuantile = NumPyDraws.Rand(rng.Rng, batchSize);
-                int nChoices = cat.Weights.GetLength(1);
-                for (int s = 0; s < batchSize; s++)
-                {
-                    int ai = activeIndices[s];
-                    // cum_probs = cumsum(active_weights, axis=-1); cum_probs[:, -1] = 1;
-                    // ret = sum(cum_probs < rnd_quantile[:, None], axis=-1).
-                    double acc = 0.0;
-                    int count = 0;
-                    for (int c = 0; c < nChoices; c++)
-                    {
-                        acc += cat.Weights[ai, c];
-                        double cp = c == nChoices - 1 ? 1.0 : acc;  // Avoid numerical errors.
-                        if (cp < rndQuantile[s])
-                            count++;
-                    }
-                    ret[s, i] = count;
-                }
+                SampleCategorical(cat, rng, activeIndices, ret, i);
             }
             else
             {
                 var num = (BatchedNumericalDistributions)Distributions[i];
-                numericalDists.Add(num);
-                numericalInds.Add(i);
-                if (num.Step != 0.0)
-                    discInds.Add(i);
-                if (num.IsLog)
-                    logInds.Add(i);
+                numericalInds[nNum++] = i;
+                if (num.Step != 0.0) nDiscrete++;
+                hasLog |= num.IsLog;
             }
         }
 
-        if (numericalDists.Count > 0)
+        if (nNum > 0)
         {
-            int nNum = numericalDists.Count;
             int total = nNum * batchSize;
             // The quantiles, the standardized bounds, loc, scale and the ppf results: six grids of `total` in one rented
             // buffer, each used through a span of exactly that length (2026-12-07 perf pass: six arrays per ask before).
@@ -269,7 +253,7 @@ internal sealed class MixtureOfProductDistribution
 
                 for (int d = 0; d < nNum; d++)
                 {
-                    var nd = numericalDists[d];
+                    var nd = (BatchedNumericalDistributions)Distributions[numericalInds[d]];
                     double adaptedLow = nd.AdaptedLow;
                     double adaptedHigh = nd.AdaptedHigh;
                     for (int s = 0; s < batchSize; s++)
@@ -301,20 +285,21 @@ internal sealed class MixtureOfProductDistribution
             }
 
             // ret[:, log_inds] = np.exp(ret[:, log_inds]) — undo the log transform.
-            foreach (int col in logInds)
-            {
-                for (int s = 0; s < batchSize; s++)
-                    ret[s, col] = Math.Exp(ret[s, col]);
-            }
-
+            if (hasLog)
+                foreach (int col in numericalInds[..nNum])
+                    if (((BatchedNumericalDistributions)Distributions[col]).IsLog)
+                        for (int s = 0; s < batchSize; s++)
+                            ret[s, col] = Math.Exp(ret[s, col]);
             // ret[:, disc_inds] = clip(low + round((v - low) / step) * step, low, high). NumPy clips the (n, k) block
             // against per-column bounds: with one discrete column (k == 1) the bounds broadcast with stride 0 and NumPy
             // runs its const loop (a tie keeps the value); with two or more the inner loop walks the columns and runs
             // the general loop (a tie takes the bound). The two differ only at a zero tie (QA-30).
-            bool constLoop = discInds.Count == 1;
-            foreach (int col in discInds)
+            if (nDiscrete == 0) return ret;
+            bool constLoop = nDiscrete == 1;
+            foreach (int col in numericalInds[..nNum])
             {
                 var nd = (BatchedNumericalDistributions)Distributions[col];
+                if (nd.Step == 0.0) continue;
                 double low = nd.Low, high = nd.High, step = nd.Step;
                 for (int s = 0; s < batchSize; s++)
                 {
@@ -328,6 +313,28 @@ internal sealed class MixtureOfProductDistribution
         return ret;
     }
 
+    private static void SampleCategorical(BatchedCategoricalDistributions cat, LazyRandomState rng,
+        ReadOnlySpan<int> activeIndices, double[,] result, int column)
+    {
+        int size = activeIndices.Length;
+        Span<double> quantiles = size <= 128 ? stackalloc double[size] : new double[size];
+        NumPyDraws.RandomSample(rng.Rng, quantiles);
+        int nChoices = cat.Weights.GetLength(1);
+        for (int s = 0; s < size; s++)
+        {
+            double acc = 0.0;
+            int count = 0;
+            for (int c = 0; c < nChoices; c++)
+            {
+                acc += cat.Weights[activeIndices[s], c];
+                // NumPy overrides the final cumulative probability with 1.
+                if ((c == nChoices - 1 ? 1.0 : acc) < quantiles[s])
+                    count++;
+            }
+            result[s, column] = count;
+        }
+    }
+
     /// <summary>
     ///     NumPy <c>rng.choice(len(weights), p=weights, size=size)</c>: cdf = cumsum(weights) (sequential),
     ///     cdf /= cdf[-1], then <c>cdf.searchsorted(random_sample(size), side='right')</c>. Replicated
@@ -335,12 +342,11 @@ internal sealed class MixtureOfProductDistribution
     /// </summary>
     /// <param name="rng">Random stream whose draw order is shared with the reference algorithm.</param>
     /// <param name="weights">Nonnegative weights aligned with mixture components.</param>
-    /// <param name="size">Number of candidate samples to draw.</param>
-    /// <returns>Mixture-component indices sampled according to the supplied probabilities.</returns>
+    /// <param name="result">Receives one index per candidate.</param>
     /// <exception cref="IndexOutOfRangeException"><paramref name="weights" /> is empty.</exception>
-    /// <exception cref="NumSharp.ValueError"><paramref name="size" /> is negative (NumPy's negative-dimension error); nothing is drawn.</exception>
-    private static int[] Choice(LazyRandomState rng, double[] weights, int size)
+    private static void Choice(LazyRandomState rng, double[] weights, Span<int> result)
     {
+        int size = result.Length;
         int n = weights.Length;
         // The cdf and the uniforms in one rented buffer, each used through a span of its exact length (2026-12-07 perf
         // pass: two arrays per ask, the cdf as long as the history); the values and the draws are the same.
@@ -359,15 +365,10 @@ internal sealed class MixtureOfProductDistribution
             for (int i = 0; i < n; i++)
                 cdf[i] /= last;
 
-            // NumPy's error for a negative size, raised before any draw, as the array draw raised it.
-            if (size < 0)
-                throw new NumSharp.ValueError("negative dimensions are not allowed");
             var u = new Span<double>(buffer, n, size);
             NumPyDraws.RandomSample(rng.Rng, u);
-            var result = new int[size];
             for (int j = 0; j < size; j++)
                 result[j] = BisectRight(cdf, u[j]);
-            return result;
         }
         finally
         {
@@ -381,6 +382,38 @@ internal sealed class MixtureOfProductDistribution
     /// <exception cref="System.InvalidOperationException">A coordinate uses an unknown batched-distribution implementation.</exception>
     internal double[] LogPdf(double[,] x)
     {
+        var result = new double[x.GetLength(0)];
+        Evaluate(x, result, select: false);
+        return result;
+    }
+
+    /// <summary>First maximum of logBelow - LogPdf(x), including NumPy's first-NaN rule.</summary>
+    /// <exception cref="NumSharp.ValueError">There are no candidates or the density count differs from the row count.</exception>
+    internal int BestCandidate(double[,] x, Span<double> logBelow)
+    {
+        if (x.Length == 0)
+            throw new ValueError("The size of `samples` must be positive, but got 0.");
+        if (x.GetLength(0) != logBelow.Length)
+            throw new ValueError(string.Create(CultureInfo.InvariantCulture,
+                $"The sizes of `samples` and `acquisition_func_vals` must be same, but got " +
+                $"(samples.size, acquisition_func_vals.size) = ({x.GetLength(0)}, {logBelow.Length})."));
+
+        return Evaluate(x, logBelow, select: true);
+    }
+
+    /// <summary>Keep the below densities local to the two evaluations that select the winning row.</summary>
+    internal int SelectCandidate(double[,] samples, MixtureOfProductDistribution below)
+    {
+        int count = samples.GetLength(0);
+        Span<double> logBelow = count <= 128 ? stackalloc double[count] : new double[count];
+        below.Evaluate(samples, logBelow, select: false);
+        return BestCandidate(samples, logBelow);
+    }
+
+    // In density mode, fill every row of values. In selection mode, values holds
+    // the exact below log densities and the caller only needs the winning index.
+    private int Evaluate(double[,] x, Span<double> values, bool select)
+    {
         int nSamples = x.GetLength(0);
         int dim = x.GetLength(1);
         // The opt-in fast math (OptunaSharp.FastMath, 2026-12-08 perf pass), read once so one call uses one implementation
@@ -391,51 +424,25 @@ internal sealed class MixtureOfProductDistribution
         // weighted_log_pdf, (n_samples, n_kernels) row-major in a rented buffer (plan 13, item S6): at TPE's 24 candidates
         // and a thousand kernels it is 192 KB, a large-object-heap allocation per call, which kept background GCs busy
         // and made the sampler wait for them. Every element is cleared, then accumulated in the same order as before.
-        double[] weightedLogPdf = System.Buffers.ArrayPool<double>.Shared.Rent(Math.Max(nSamples * nKernels, 1));
+        double[] weightedLogPdf = System.Buffers.ArrayPool<double>.Shared.Rent(Math.Max(checked(nSamples * nKernels), 1));
         try
         {
             Array.Clear(weightedLogPdf, 0, nSamples * nKernels);
 
-            var contDists = new List<BatchedNumericalDistributions>();
-            var contCols = new List<int>();
+            Span<int> contCols = dim <= 128 ? stackalloc int[dim] : new int[dim];
+            int continuous = 0;
 
             for (int i = 0; i < dim; i++)
             {
                 switch (Distributions[i])
                 {
                     case BatchedCategoricalDistributions cat:
-                    {
-                        // xi = x[:, i, None, None].astype(int64); += log(take_along_axis(weights, xi))[..., 0].
-                        // Each candidate adds log(weights[k, xi]) for its choice xi. The log of every (kernel, choice)
-                        // weight is taken once (plan 14; Rustuna 198e484 reduces the log calls too, with other numerics):
-                        // one log per kernel and choice instead of one per candidate and kernel, 3,000 instead of 24,000
-                        // for a three-choice parameter over a thousand kernels. Math.Log is deterministic, so each
-                        // added term, and every sum, keeps its bits; only choices some candidate drew are computed.
-                        int nChoices = cat.Weights.GetLength(1);
-                        var logChoiceWeights = new double[nChoices][];
-                        for (int s = 0; s < nSamples; s++)
-                        {
-                            long xi = (long)x[s, i];
-                            double[]? column = logChoiceWeights[xi];
-                            if (column is null)
-                            {
-                                column = new double[nKernels];
-                                for (int k = 0; k < nKernels; k++)
-                                    column[k] = Math.Log(cat.Weights[k, xi]);
-                                logChoiceWeights[xi] = column;
-                            }
-                            for (int k = 0; k < nKernels; k++)
-                                weightedLogPdf[s * nKernels + k] += column[k];
-                        }
+                        AddCategoricalLogPdf(x, i, cat.Weights, weightedLogPdf, nKernels);
                         break;
-                    }
 
                     case BatchedNumericalDistributions num when num.Step == 0.0:
-                        // Continuous kind: collected and processed together after the loop.
-                        contDists.Add(num);
-                        contCols.Add(i);
+                        contCols[continuous++] = i;
                         break;
-
                     case BatchedNumericalDistributions dtn:
                         // Discrete kind (truncated normal or log-normal).
                         AddDiscreteLogPdf(x, i, dtn, weightedLogPdf);
@@ -446,8 +453,8 @@ internal sealed class MixtureOfProductDistribution
                 }
             }
 
-            if (contDists.Count > 0)
-                AddContinuousLogPdf(x, weightedLogPdf, contDists, contCols);
+            if (continuous > 0)
+                AddContinuousLogPdf(x, weightedLogPdf, contCols[..continuous]);
 
             // The kernels' log weights (first n_kernels) and one candidate's exp terms (next n_kernels) share one rented
             // buffer (2026-12-07 perf pass: two history-sized arrays per call before). Both are fully written before they
@@ -484,7 +491,8 @@ internal sealed class MixtureOfProductDistribution
                 }
 
                 // np.log(np.exp(weighted_log_pdf - max_[:, None]).sum(axis=1)) + max_, with -inf max_ -> 0.
-                var result = new double[nSamples];
+                int best = 0;
+                double bestScore = double.NegativeInfinity;
                 var expBuf = new Span<double>(kernelRows, nKernels, nKernels);
                 for (int s = 0; s < nSamples; s++)
                 {
@@ -540,9 +548,23 @@ internal sealed class MixtureOfProductDistribution
                             expBuf[k] = z < ExpIsZeroBelow ? 0.0 : Math.Exp(z);
                         }
                     }
-                    result[s] = Math.Log(MathUtil.PairwiseSum(kernelRows, nKernels, nKernels)) + max;
+                    double logPdf = Math.Log(MathUtil.PairwiseSum(kernelRows, nKernels, nKernels)) + max;
+                    if (!select)
+                    {
+                        values[s] = logPdf;
+                        continue;
+                    }
+                    double score = values[s] - logPdf;
+                    // A collapsed interval can give -inf for both densities. Keep NumPy's first NaN and first maximum.
+                    if (double.IsNaN(score))
+                        return s;
+                    if (score > bestScore)
+                    {
+                        bestScore = score;
+                        best = s;
+                    }
                 }
-                return result;
+                return best;
             }
             finally
             {
@@ -552,6 +574,47 @@ internal sealed class MixtureOfProductDistribution
         finally
         {
             System.Buffers.ArrayPool<double>.Shared.Return(weightedLogPdf);
+        }
+    }
+
+    // Group candidates with the same choice and apply one column of log
+    // weights to all of them. A row still receives exactly one addition
+    // per dimension in the original order, including zero weights.
+    private static void AddCategoricalLogPdf(double[,] x, int column, double[,] weights,
+        double[] weightedLogPdf, int nKernels)
+    {
+        int choices = weights.GetLength(1), samples = x.GetLength(0);
+        Span<int> head = choices <= 256 ? stackalloc int[choices] : new int[choices];
+        Span<int> next = samples <= 128 ? stackalloc int[samples] : new int[samples];
+        head.Fill(-1);
+        for (int s = samples - 1; s >= 0; s--)
+        {
+            long choice = (long)x[s, column];
+            if ((ulong)choice >= (ulong)choices)
+                throw new IndexOutOfRangeException();
+            next[s] = head[(int)choice];
+            head[(int)choice] = s;
+        }
+
+        double[]? rented = null;
+        Span<double> logs = nKernels <= 128 ? stackalloc double[nKernels]
+            : (rented = System.Buffers.ArrayPool<double>.Shared.Rent(nKernels)).AsSpan(0, nKernels);
+        try
+        {
+            for (int c = 0; c < choices; c++)
+            {
+                if (head[c] < 0) continue;
+                for (int k = 0; k < nKernels; k++)
+                    logs[k] = Math.Log(weights[k, c]);
+                for (int s = head[c]; s >= 0; s = next[s])
+                    for (int k = 0; k < nKernels; k++)
+                        weightedLogPdf[s * nKernels + k] += logs[k];
+            }
+        }
+        finally
+        {
+            if (rented is not null)
+                System.Buffers.ArrayPool<double>.Shared.Return(rented);
         }
     }
 
@@ -566,7 +629,6 @@ internal sealed class MixtureOfProductDistribution
     ///     Log densities including each mixture component weight, (n_samples, n_kernels) row-major; at least
     ///     n_samples × n_kernels long (a rented buffer may be longer).
     /// </param>
-    /// <param name="contDists">Continuous numerical coordinate distributions.</param>
     /// <param name="contCols">Original coordinate indices of continuous numerical distributions.</param>
     /// <remarks>
     ///     <para>
@@ -589,31 +651,25 @@ internal sealed class MixtureOfProductDistribution
     /// </remarks>
     private void AddContinuousLogPdf(
         double[,] x, double[] weightedLogPdf,
-        List<BatchedNumericalDistributions> contDists, List<int> contCols)
+        ReadOnlySpan<int> contCols)
     {
         int nSamples = x.GetLength(0);
         int nKernels = Weights.Length;
-        int nCont = contDists.Count;
-        int gridSize = nKernels * nCont;
+        int nCont = contCols.Length;
+        int gridSize = checked(nKernels * nCont);
 
         // Every buffer below is fully written before it is read, so none is zeroed first: zeroing the grids was a tenth
         // of a 1,000-trial, 40-parameter TPE run, and allocating them put four large-object-heap arrays per call on the
         // GC. The grids are rented, and every use goes through a span of the logical length: LogGaussMass and the
         // vectorized-erf switch depend on the length they are given, never on a rented buffer's size.
-        // x_cont = log(x[:, col]) where is_log else x[:, col], one row per sample ([s * nCont + c]).
-        var xCont = GC.AllocateUninitializedArray<double>(nSamples * nCont);
-        for (int c = 0; c < nCont; c++)
-        {
-            bool isLog = contDists[c].IsLog;
-            int col = contCols[c];
-            for (int s = 0; s < nSamples; s++)
-                xCont[s * nCont + c] = isLog ? Math.Log(x[s, col]) : x[s, col];
-        }
+        int coordinates = checked(nSamples * nCont);
+        bool interior = Vector.IsHardwareAccelerated && nKernels >= Vector<double>.Count
+            && nCont < 8 && nSamples % 4 == 0;
 
         // Standardized bounds a, b, log(sigma), the log Gaussian mass, and the kernels' mu and sigma per (kernel, dim):
         // one rented buffer cut into six grids, each one row per dim over the kernels. mu and sigma are copied into rows
         // of their own so the accumulation reads every operand of a (kernel block, dim) at one offset.
-        double[] gridBuffer = System.Buffers.ArrayPool<double>.Shared.Rent(6 * gridSize);
+        double[] gridBuffer = System.Buffers.ArrayPool<double>.Shared.Rent(checked(6 * gridSize + coordinates));
         try
         {
             var aGrid = new Span<double>(gridBuffer, 0, gridSize);
@@ -622,11 +678,20 @@ internal sealed class MixtureOfProductDistribution
             var logGaussMass = new Span<double>(gridBuffer, 3 * gridSize, gridSize);
             var muGrid = new Span<double>(gridBuffer, 4 * gridSize, gridSize);
             var sigmaGrid = new Span<double>(gridBuffer, 5 * gridSize, gridSize);
+            var xCont = gridBuffer.AsSpan(6 * gridSize, coordinates);
             for (int c = 0; c < nCont; c++)
             {
-                var nd = contDists[c];
+                var nd = (BatchedNumericalDistributions)Distributions[contCols[c]];
                 // AdaptedLow / AdaptedHigh recompute a logarithm per access on the log kinds: the same value every time.
                 double adaptedLow = nd.AdaptedLow, adaptedHigh = nd.AdaptedHigh;
+                bool isLog = nd.IsLog;
+                int col = contCols[c];
+                for (int s = 0; s < nSamples; s++)
+                {
+                    double value = isLog ? Math.Log(x[s, col]) : x[s, col];
+                    xCont[s * nCont + c] = value;
+                    interior &= adaptedLow <= value && value <= adaptedHigh;
+                }
                 double[] mu = nd.Mu, sigma = nd.Sigma;
                 int row = c * nKernels;
                 // log(sigma) through a two-entry cache keyed by the exact bits (2026-12-08 perf pass): with the magic clip
@@ -642,6 +707,7 @@ internal sealed class MixtureOfProductDistribution
                     double sg = sigma[k];
                     aGrid[row + k] = (adaptedLow - mu[k]) / sg;
                     bGrid[row + k] = (adaptedHigh - mu[k]) / sg;
+                    interior &= sg > 0.0 && aGrid[row + k] < bGrid[row + k];
                     long bits = BitConverter.DoubleToInt64Bits(sg);
                     double logOfSigma;
                     if (hasRecent && bits == recentBits)
@@ -674,8 +740,21 @@ internal sealed class MixtureOfProductDistribution
             }
             TruncNorm.LogGaussMass(aGrid, bGrid, logGaussMass);
 
-            AddContinuousSums(
-                xCont, nSamples, nCont, muGrid, sigmaGrid, aGrid, bGrid, logGaussMass, logSigma, weightedLogPdf, nKernels);
+            if (interior)
+            {
+                // Subtraction and division by a positive width are monotone. Every candidate
+                // lies in the original bounds and no standardized interval collapsed, so all
+                // per-lane interval checks would pass. Below eight columns NumPy sums in order.
+                var source = new ContinuousTermSource(xCont, nCont, muGrid, sigmaGrid, aGrid, bGrid,
+                    logGaussMass, logSigma, nKernels);
+                int k = source.AddShortInteriorSums(nSamples, weightedLogPdf);
+                AddContinuousSumsScalar(in source, nSamples, nCont, weightedLogPdf, nKernels, k);
+            }
+            else
+            {
+                AddContinuousSums(
+                    xCont, nSamples, nCont, muGrid, sigmaGrid, aGrid, bGrid, logGaussMass, logSigma, weightedLogPdf, nKernels);
+            }
         }
         finally
         {
@@ -1061,6 +1140,52 @@ internal sealed class MixtureOfProductDistribution
             _logGaussMass = logGaussMass;
             _logSigma = logSigma;
             _nKernels = nKernels;
+        }
+
+        // Four independent candidates share the same kernel coefficients. The caller checks
+        // nSamples is a multiple of four. Return the first kernel outside a complete vector.
+        internal int AddShortInteriorSums(int nSamples, Span<double> destination)
+        {
+            int k = 0, width = Vector<double>.Count;
+            ref double target = ref MemoryMarshal.GetReference(destination);
+            for (; k <= _nKernels - width; k += width)
+            {
+                for (int s = 0; s < nSamples; s += 4)
+                {
+                    var r0 = Vector<double>.Zero;
+                    var r1 = r0;
+                    var r2 = r0;
+                    var r3 = r0;
+                    for (int c = 0; c < _nCont; c++)
+                    {
+                        nuint g = (nuint)(c * _nKernels + k);
+                        var mu = Vector.LoadUnsafe(ref MemoryMarshal.GetReference(_mu), g);
+                        var sigma = Vector.LoadUnsafe(ref MemoryMarshal.GetReference(_sigma), g);
+                        var mass = Vector.LoadUnsafe(ref MemoryMarshal.GetReference(_logGaussMass), g);
+                        var logSigma = Vector.LoadUnsafe(ref MemoryMarshal.GetReference(_logSigma), g);
+                        int i = s * _nCont + c;
+                        r0 += Term(_xCont[i], mu, sigma, mass, logSigma);
+                        r1 += Term(_xCont[i + _nCont], mu, sigma, mass, logSigma);
+                        r2 += Term(_xCont[i + 2 * _nCont], mu, sigma, mass, logSigma);
+                        r3 += Term(_xCont[i + 3 * _nCont], mu, sigma, mass, logSigma);
+                    }
+                    Store(ref target, s * _nKernels + k, r0);
+                    Store(ref target, (s + 1) * _nKernels + k, r1);
+                    Store(ref target, (s + 2) * _nKernels + k, r2);
+                    Store(ref target, (s + 3) * _nKernels + k, r3);
+                }
+            }
+            return k;
+
+            static Vector<double> Term(double x, Vector<double> mu, Vector<double> sigma,
+                Vector<double> mass, Vector<double> logSigma)
+            {
+                var z = (new Vector<double>(x) - mu) / sigma;
+                return -(z * z) * 0.5 - new Vector<double>(TruncNorm.NormPdfLogC) - mass - logSigma;
+            }
+
+            static void Store(ref double target, int at, Vector<double> sum)
+                => Vector.StoreUnsafe(Vector.LoadUnsafe(ref target, (nuint)at) + (Vector<double>.Zero + sum), ref target, (nuint)at);
         }
 
         /// <summary>The term of candidate <paramref name="s" />, dimension <paramref name="c" />, under kernel <paramref name="k" />.</summary>

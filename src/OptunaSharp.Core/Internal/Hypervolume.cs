@@ -111,20 +111,24 @@ internal static class Hypervolume
     ///     fronts of more than a handful of points (measured live: 37 of 240 random 2- to 5-objective volumes before the
     ///     switch, 0 after).
     /// </remarks>
-    private static double Compute2d(double[][] sortedParetoSols, double[] referencePoint)
+    internal static double Compute2d(double[][] sortedParetoSols, double[] referencePoint)
     {
-        // rect_diag_y = concat([ref[1:], sols[:-1, 1]]); edge_x = ref[0]-sols[:,0];
-        // edge_y = rect_diag_y - sols[:,1]; return edge_x @ edge_y.
         int n = sortedParetoSols.Length;
         var edgeX = new double[n];
         var edgeY = new double[n];
-        for (int i = 0; i < n; i++)
+        Fill2d(sortedParetoSols, referencePoint, edgeX, edgeY);
+        double hv = LinAlg.Dot(edgeX, edgeY);
+        return double.IsFinite(hv) ? hv : double.PositiveInfinity;
+    }
+
+    private static void Fill2d(double[][] rows, double[] reference, double[] edgeX, double[] edgeY)
+    {
+        for (int i = 0; i < rows.Length; i++)
         {
-            double rectDiagY = i == 0 ? referencePoint[1] : sortedParetoSols[i - 1][1];
-            edgeX[i] = referencePoint[0] - sortedParetoSols[i][0];
-            edgeY[i] = rectDiagY - sortedParetoSols[i][1];
+            double rectDiagY = i == 0 ? reference[1] : rows[i - 1][1];
+            edgeX[i] = reference[0] - rows[i][0];
+            edgeY[i] = rectDiagY - rows[i][1];
         }
-        return LinAlg.Dot(edgeX, edgeY);
     }
 
     /// <summary>
@@ -142,35 +146,100 @@ internal static class Hypervolume
     ///     <see cref="StableArgsort" /> reproduces it only when those coordinates are distinct; tied y values can move a
     ///     product to another BLAS accumulator, the documented argsort tie class.
     /// </remarks>
-    private static double Compute3d(double[][] sortedParetoSols, double[] referencePoint)
+    internal static double Compute3d(double[][] sortedParetoSols, double[] referencePoint)
     {
         int n = sortedParetoSols.Length;
-        var yOrder = StableArgsort(sortedParetoSols.Select(s => s[1]).ToArray());
-
+        int[] yOrder = OrderByY(sortedParetoSols);
         var zDelta = new double[n, n];
-        for (int k = 0; k < n; k++)
-            zDelta[yOrder[k], k] = referencePoint[2] - sortedParetoSols[yOrder[k]][2];
+        var xDelta = new double[n];
+        var yDelta = new double[n];
+        Fill3d(sortedParetoSols, referencePoint, yOrder, zDelta, xDelta, yDelta);
+        using var z = np.array(zDelta, copy: false);
+        using var x = np.array(xDelta, copy: false);
+        using var y = np.array(yDelta, copy: false);
+        return Volume(z, y, x);
+    }
 
-        // np.maximum.accumulate axis=0 then axis=1 (max is exact, so only the final values matter).
-        for (int c = 0; c < n; c++)
-            for (int r = 1; r < n; r++)
+    private static int[] OrderByY(double[][] rows)
+    {
+        var values = new double[rows.Length];
+        for (int i = 0; i < rows.Length; i++)
+            values[i] = rows[i][1];
+        return StableArgsort(values);
+    }
+
+    private static void Fill3d(double[][] rows, double[] reference, int[] yOrder,
+        double[,] zDelta, double[] xDelta, double[] yDelta)
+    {
+        int n = rows.Length;
+        for (int i = 0; i < n; i++)
+        {
+            int j = yOrder[i];
+            zDelta[j, i] = reference[2] - rows[j][2];
+            xDelta[i] = (i + 1 < n ? rows[i + 1][0] : reference[0]) - rows[i][0];
+            yDelta[i] = (i + 1 < n ? rows[yOrder[i + 1]][1] : reference[1]) - rows[j][1];
+        }
+
+        // Accumulate down every column, then along every row. Within each
+        // pass the independent columns/rows can be visited in memory order.
+        for (int r = 1; r < n; r++)
+            for (int c = 0; c < n; c++)
                 zDelta[r, c] = Math.Max(zDelta[r, c], zDelta[r - 1, c]);
         for (int r = 0; r < n; r++)
             for (int c = 1; c < n; c++)
                 zDelta[r, c] = Math.Max(zDelta[r, c], zDelta[r, c - 1]);
+    }
 
-        var xVals = sortedParetoSols.Select(s => s[0]).ToArray();
-        var yVals = yOrder.Select(idx => sortedParetoSols[idx][1]).ToArray();
-        var xDelta = new double[n];
-        var yDelta = new double[n];
-        for (int i = 0; i < n; i++)
+    private static double Volume(NDArray? z, NDArray y, NDArray x)
+    {
+        // Keep the dgemv result in NumSharp for ddot. Both operands retain
+        // exactly the same order, layout and dimensions as a standalone call.
+        using var zy = z is null ? null : np.dot(z, y);
+        using var product = zy is null ? np.dot(x, y) : np.dot(zy, x);
+        double hv = (double)product;
+        return double.IsFinite(hv) ? hv : double.PositiveInfinity;
+    }
+
+    /// <summary>Volumes after removing each row of a unique, sorted 2-D or 3-D Pareto front.</summary>
+    internal static double[] LeaveOneOut(double[][] sorted, double[] reference)
+    {
+        var volumes = new double[sorted.Length];
+        int n = sorted.Length - 1;
+        if (n <= 0) return volumes;
+
+        var subset = new double[n][];
+        var edgeX = new double[n];
+        var edgeY = new double[n];
+        bool three = reference.Length == 3;
+        var zDelta = three ? new double[n, n] : null;
+        var fullOrder = three ? OrderByY(sorted) : Array.Empty<int>();
+        var yOrder = three ? new int[n] : Array.Empty<int>();
+
+        // All omissions have the same shape. Pin these buffers once and
+        // overwrite them completely before each pair of BLAS calls.
+        using var x = np.array(edgeX, copy: false);
+        using var y = np.array(edgeY, copy: false);
+        using var z = zDelta is null ? null : np.array(zDelta, copy: false);
+        for (int skip = 0; skip < sorted.Length; skip++)
         {
-            xDelta[i] = (i < n - 1 ? xVals[i + 1] : referencePoint[0]) - xVals[i];
-            yDelta[i] = (i < n - 1 ? yVals[i + 1] : referencePoint[1]) - yVals[i];
+            Array.Copy(sorted, subset, skip);
+            Array.Copy(sorted, skip + 1, subset, skip, n - skip);
+            if (zDelta is null)
+                Fill2d(subset, reference, edgeX, edgeY);
+            else
+            {
+                // A stable y sort of any subset is the full sort with that
+                // row removed, including equal coordinates and signed zeros.
+                int k = 0;
+                foreach (int j in fullOrder)
+                    if (j != skip)
+                        yOrder[k++] = j < skip ? j : j - 1;
+                Array.Clear(zDelta);
+                Fill3d(subset, reference, yOrder, zDelta, edgeX, edgeY);
+            }
+            volumes[skip] = Volume(z, y, x);
         }
-
-        // np.dot(np.dot(z_delta, y_delta), x_delta): a matrix-vector product, then an inner product.
-        return LinAlg.Dot(LinAlg.Dot(zDelta, yDelta), xDelta);
+        return volumes;
     }
 
     /// <summary>Python <c>wfg._compute_hv</c> — the WFG recursion for any dimension.</summary>
@@ -305,7 +374,7 @@ internal static class Hypervolume
         double hv = 0.0;
         for (int k = 0; k < subsetSize; k++)
         {
-            int maxIndex = ArgMax(contribs);
+            int maxIndex = ArgMax(System.Runtime.InteropServices.CollectionsMarshal.AsSpan(contribs));
             hv += contribs[maxIndex];
             selectedIndices[k] = indices[maxIndex];
             selectedVecs[k] = (double[])lossVals[maxIndex].Clone();
@@ -333,35 +402,38 @@ internal static class Hypervolume
         double[][] rankILossVals, int[] mappedIndices, int subsetSize, double[] referencePoint)
     {
         int nTrials = rankILossVals.Length;
-        var sortedIndices = Enumerable.Range(0, nTrials).ToList();
-        var sortedLossVals = rankILossVals.Select(r => (double[])r.Clone()).ToList();
-        var rectDiags = new List<double[]>(nTrials);
+        // Each live rectangle needs only its current diagonal and an index
+        // into the immutable loss rows. Reuse the contribution buffer across
+        // removals, preserving the original order for ties and NaNs.
+        Span<(double X, double Y, int Index)> boxes = nTrials <= 96
+            ? stackalloc (double, double, int)[nTrials] : new (double, double, int)[nTrials];
+        Span<double> contributions = nTrials <= 96 ? stackalloc double[nTrials] : new double[nTrials];
         for (int i = 0; i < nTrials; i++)
-            rectDiags.Add((double[])referencePoint.Clone());
+            boxes[i] = (referencePoint[0], referencePoint[1], i);
 
         var selectedIndices = new int[subsetSize];
         for (int i = 0; i < subsetSize; i++)
         {
-            int cur = sortedLossVals.Count;
-            var contribs = new double[cur];
-            for (int t = 0; t < cur; t++)
-                contribs[t] = (rectDiags[t][0] - sortedLossVals[t][0]) * (rectDiags[t][1] - sortedLossVals[t][1]);
+            int count = nTrials - i;
+            for (int j = 0; j < count; j++)
+            {
+                var box = boxes[j];
+                var row = rankILossVals[box.Index];
+                contributions[j] = (box.X - row[0]) * (box.Y - row[1]);
+            }
 
-            int maxIndex = ArgMax(contribs);
-            selectedIndices[i] = mappedIndices[sortedIndices[maxIndex]];
-            var lossVals = (double[])sortedLossVals[maxIndex].Clone();
-
-            sortedIndices.RemoveAt(maxIndex);
-            rectDiags.RemoveAt(maxIndex);
-            sortedLossVals.RemoveAt(maxIndex);
-
-            // Update the rectangle diagonals for the remaining points (see hssp.py).
-            for (int t = 0; t < maxIndex; t++)
-                rectDiags[t][0] = Math.Min(lossVals[0], rectDiags[t][0]);
-            for (int t = maxIndex; t < rectDiags.Count; t++)
-                rectDiags[t][1] = Math.Min(lossVals[1], rectDiags[t][1]);
+            int best = ArgMax(contributions[..count]);
+            int selected = boxes[best].Index;
+            selectedIndices[i] = mappedIndices[selected];
+            var point = rankILossVals[selected];
+            for (int j = 0; j < best; j++)
+                boxes[j].X = Math.Min(point[0], boxes[j].X);
+            for (int j = best + 1; j < count; j++)
+            {
+                var box = boxes[j];
+                boxes[j - 1] = (box.X, Math.Min(point[1], box.Y), box.Index);
+            }
         }
-
         return selectedIndices;
     }
 
@@ -479,14 +551,14 @@ internal static class Hypervolume
     ///     stop at a NaN). NumSharp's <c>np.argmax</c> gives the same index, but this runs once per greedy selection step,
     ///     where a NumSharp call (about 2.3 µs) would cost more than the step's own arithmetic on small fronts.
     /// </remarks>
-    private static int ArgMax(IReadOnlyList<double> values)
+    private static int ArgMax(ReadOnlySpan<double> values)
     {
         int best = 0;
         double bestVal = values[0];
         // NumPy checks the first element on its own: a leading NaN is the answer.
         if (double.IsNaN(bestVal))
             return 0;
-        for (int i = 1; i < values.Count; i++)
+        for (int i = 1; i < values.Length; i++)
         {
             double value = values[i];
             // !(value <= best) is true for a larger value and for a NaN; a NaN ends the search, as in NumPy.

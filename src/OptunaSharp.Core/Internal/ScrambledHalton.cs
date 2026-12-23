@@ -57,23 +57,29 @@ internal static class ScrambledHalton
         int[] primes = QuasiMonteCarlo.HaltonPrimes(dim);
         Generator rng = np.random.default_rng(seed);
 
-        var permutations = new long[dim][][];
+        var contributions = new double[dim][];
         for (int d = 0; d < dim; d++)
         {
             int b = primes[d];
             // scipy _van_der_corput_permutations: `count` shuffles of arange(b) on the shared stream.
             // count = ceil(54 / log2(b)) - 1 (the number of base-b digits below 2**-54).
             int count = (int)Math.Ceiling(54.0 / Math.Log2(b)) - 1;
-            var perms = new long[count][];
+            // Each digit has a fixed place value. Compute it once with scipy's
+            // repeated divisions, keeping the later additions in digit order.
+            var terms = new double[count * b];
+            double place = 1.0 / b;
             for (int j = 0; j < count; j++)
             {
                 using NDArray row = np.arange((long)b);  // int64 [0, b), the row `np.repeat(arange(b))` shuffles
                 rng.shuffle(row);                         // in-place Fisher–Yates (random_interval), byte-exact
-                perms[j] = row.ToArray<long>();
+                var digits = row.ToArray<long>();
+                for (int digit = 0; digit < b; digit++)
+                    terms[j * b + digit] = digits[digit] * place;
+                place /= b;
             }
-            permutations[d] = perms;
+            contributions[d] = terms;
         }
-        return new Engine(primes, permutations);
+        return new Engine(primes, contributions);
     }
 
     /// <summary>
@@ -88,17 +94,13 @@ internal static class ScrambledHalton
     internal sealed class Engine
     {
         private readonly int[] _bases;
-        private readonly long[][][] _permutations;
+        private readonly double[][] _terms;
 
-        /// <summary>Wraps finished permutations; the arrays are owned by the engine from here on.</summary>
-        /// <param name="bases">The prime base of each dimension.</param>
-        /// <param name="permutations">Each dimension's digit permutations, <c>[dim][count][base]</c>.</param>
-        internal Engine(int[] bases, long[][][] permutations)
+        internal Engine(int[] bases, double[][] terms)
         {
             _bases = bases;
-            _permutations = permutations;
+            _terms = terms;
         }
-
         /// <summary>The number of dimensions every point of this sequence has.</summary>
         internal int Dim => _bases.Length;
 
@@ -107,29 +109,32 @@ internal static class ScrambledHalton
         /// <returns>A new array of <see cref="Dim" /> coordinates the caller owns.</returns>
         internal double[] Point(ulong n)
         {
-            var point = new double[_bases.Length];
+            var point = new double[Dim];
+            FillPoint(n, point);
+            return point;
+        }
+
+        internal void FillPoint(ulong n, Span<double> point)
+        {
             for (int d = 0; d < _bases.Length; d++)
             {
                 int b = _bases[d];
-                long[][] perms = _permutations[d];
-
-                // scipy _cy_van_der_corput_scrambled at start_index=n: EXACTLY `count` permuted digits,
-                // so trailing zero digits are permuted too (P[j][0] may be nonzero) — never stop at
-                // quotient==0. Accumulated in scipy's order (add, then advance b2r and quotient).
+                double[] terms = _terms[d];
                 double r = 0.0;
-                double b2r = 1.0 / b;
                 ulong quotient = n;
-                for (int j = 0; j < perms.Length; j++)
+                int offset = 0;
+                for (; offset < terms.Length && quotient != 0; offset += b)
                 {
-                    int remainder = (int)(quotient % (ulong)b);
-                    remainder = (int)perms[j][remainder];
-                    r += remainder * b2r;
-                    b2r /= b;
-                    quotient /= (ulong)b;
+                    ulong next = quotient / (ulong)b;
+                    r += terms[offset + (int)(quotient - next * (ulong)b)];
+                    quotient = next;
                 }
+                // Owen permutations can map zero to a nonzero digit. Keep adding
+                // these individually even after the last significant digit.
+                for (; offset < terms.Length; offset += b)
+                    r += terms[offset];
                 point[d] = r;
             }
-            return point;
         }
     }
 }

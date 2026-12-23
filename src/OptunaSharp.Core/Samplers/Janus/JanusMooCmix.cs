@@ -103,7 +103,11 @@ internal sealed class JanusMooCmix
 
     /// <summary>The reference's per-trial fire decision: <c>cmix_rng.random() &lt; cmix_prob</c> (one PCG64 draw).</summary>
     /// <returns>True when the curvature-injection probability draw succeeds.</returns>
-    internal bool DecideFire() => _rng.random().ToArray<double>()[0] < _cmixProb;
+    internal bool DecideFire()
+    {
+        using var draw = _rng.random();
+        return (double)draw < _cmixProb;
+    }
 
     /// <summary>
     ///     The host-agnostic CMIX gate (the reference's <c>sample_relative</c> tail): past the warm-up, and
@@ -144,23 +148,40 @@ internal sealed class JanusMooCmix
         var transforms = BuildTransforms(searchSpace, paramNames);
         if (transforms is null) return null;
 
-        var completed = study.GetTrialsInternal(deepcopy: false, states: null, useCache: true)
-            .Where(t => t.State == TrialState.Complete && t.Values is not null)
-            .ToList();
+        // Locate the window before filtering for parameter completeness. The
+        // last 'take' completed trials, including unusable rows, define it.
+        var all = study.GetTrialsInternal(deepcopy: false, states: null, useCache: true);
+        int take = Math.Max(4, _cmixWindow);
+        int start = all.Count, count = 0;
+        while (start > 0 && count < take)
+        {
+            var t = all[--start];
+            if (t.State == TrialState.Complete && t.Values is not null)
+                count++;
+        }
 
-        var rows = new List<double[]>();
-        var usedTrials = new List<FrozenTrial>();
+        var rows = new List<double[]>(count);
+        var usedTrials = new List<FrozenTrial>(count);
         var components = new List<double[]>();
         bool hasComponents = true;
-
-        int take = Math.Max(4, _cmixWindow);
-        int start = Math.Max(0, completed.Count - take);
-        for (int ti = start; ti < completed.Count; ti++)
+        for (int ti = start; ti < all.Count; ti++)
         {
-            var t = completed[ti];
-            if (!paramNames.All(n => t.Params.ContainsKey(n))) continue;
-            double[] row;
-            try { row = paramNames.Select(n => ToNorm(t.Params[n], transforms[n])).ToArray(); }
+            var t = all[ti];
+            if (t.State != TrialState.Complete || t.Values is null) continue;
+            var parameters = t.Params;
+            bool complete = true;
+            foreach (string name in paramNames)
+                if (!parameters.ContainsKey(name)) { complete = false; break; }
+            if (!complete) continue;
+            var row = new double[paramNames.Count];
+            try
+            {
+                for (int j = 0; j < row.Length; j++)
+                {
+                    string name = paramNames[j];
+                    row[j] = ToNorm(parameters[name], transforms[name]);
+                }
+            }
             catch (Exception) { continue; }
             rows.Add(row);
             usedTrials.Add(t);
@@ -382,8 +403,10 @@ internal sealed class JanusMooCmix
     /// <param name="cov">Initial covariance matrix, or null for the identity default.</param>
     /// <returns>One covariance-shaped Gaussian candidate using the shared PCG64 stream.</returns>
     private double[] MultivariateNormal(double[] mean, double[,] cov)
-        => JanusMooMetric.MultivariateNormalSvd(
-            _rng.standard_normal(new Shape(mean.Length)).ToArray<double>(), mean, cov);
+    {
+        using var draws = _rng.standard_normal(new Shape(mean.Length));
+        return JanusMooMetric.MultivariateNormalSvd(draws.ToArray<double>(), mean, cov);
+    }
 
     // ---- small helpers ---------------------------------------------------------------------------
 

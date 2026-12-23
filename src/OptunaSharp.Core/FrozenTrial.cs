@@ -850,11 +850,20 @@ public class FrozenTrial : BaseTrial
     /// <summary>Copies an attribute dictionary through the Python-compatible nested-value copier.</summary>
     /// <param name="attrs">Attribute dictionary to copy; a dictionary or a compact record's read-only view.</param>
     /// <returns>A new dictionary with supported nested containers copied.</returns>
-    private static OrderedDict<string, object?> DeepCopyAttrs(IReadOnlyDictionary<string, object?> attrs)
+    internal static OrderedDict<string, object?> DeepCopyAttrs(IReadOnlyDictionary<string, object?> attrs)
     {
         var copy = new OrderedDict<string, object?>(attrs.Count);
-        foreach (var (key, value) in attrs)
-            copy[key] = PyJson.DeepCopy(value);
+        if (attrs is OrderedDict<string, object?> dictionary)
+        {
+            // Use the struct enumerator for ordinary trials, including empty attribute sets.
+            foreach (var (key, value) in dictionary)
+                copy[key] = PyJson.DeepCopy(value);
+        }
+        else
+        {
+            foreach (var (key, value) in attrs)
+                copy[key] = PyJson.DeepCopy(value);
+        }
         return copy;
     }
 

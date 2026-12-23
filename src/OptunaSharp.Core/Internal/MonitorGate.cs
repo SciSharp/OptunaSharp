@@ -108,10 +108,21 @@ internal static class MonitorGate
     /// </remarks>
     internal static MonitorScope Scope(object monitor)
     {
+        var hook = Hook;
+        if (hook is not null)
+            return EnterWithHook(monitor, hook);
+        Monitor.Enter(monitor);
+        return new MonitorScope(monitor);
+    }
+
+    // A bridge may throw after acquiring the monitor. Keep the recovery
+    // handler off the ordinary Monitor.Enter path.
+    private static MonitorScope EnterWithHook(object monitor, EnterHook hook)
+    {
         bool taken = false;
         try
         {
-            Enter(monitor, ref taken);
+            hook(monitor, ref taken);
         }
         catch
         {

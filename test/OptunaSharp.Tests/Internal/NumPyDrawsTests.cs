@@ -16,6 +16,21 @@ namespace OptunaSharp.Tests.Internal;
 [TestClass]
 public class NumPyDrawsTests
 {
+    [TestMethod]
+    public void Randn_InterleavedSmallAndBulkDraws_MatchNumSharpBits()
+    {
+        var (helper, reference) = Pair(271);
+        foreach (int n in new[] { 1, 2, 7, 16, 17, 15, 8, 31, 3, 1, 64 })
+        {
+            using var expected = reference.randn(n);
+            var values = expected.ToArray<double>();
+            var actual = NumPyDraws.Randn(helper, n);
+            for (int i = 0; i < n; i++)
+                Assert.AreEqual(BitConverter.DoubleToInt64Bits(values[i]), BitConverter.DoubleToInt64Bits(actual[i]));
+            AssertInStep(helper, reference);
+        }
+    }
+
     /// <summary>Two generators seeded alike: the left is drawn through <see cref="NumPyDraws" />, the right through NumSharp.</summary>
     /// <param name="seed">The seed both generators start from.</param>
     /// <returns>The helper-side and the NumSharp-side generator.</returns>

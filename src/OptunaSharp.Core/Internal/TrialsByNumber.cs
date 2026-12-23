@@ -14,7 +14,7 @@ namespace OptunaSharp.Internal;
 ///     <para>
 ///         <b>Why.</b> The steady-state samplers (SMS-EMOA, MOEA/D) resolved their population by number or id through
 ///         dictionaries built over every completed trial on every ask: O(n) inserts and about half of their allocations
-///         per trial. A lookup here costs O(log n) after one allocation-free order check over the list.
+///         per trial. After one allocation-free order check, dense histories take O(1) per lookup, sparse ones O(log n).
 ///     </para>
 ///     <para>
 ///         <b>Same answers.</b> In a list whose numbers strictly ascend, each number occurs at most once, so the binary
@@ -87,6 +87,13 @@ internal readonly struct TrialsByNumber
             return _outOfOrder.TryGetValue(number, out trial!);
 
         ReadOnlySpan<FrozenTrial> span = CollectionsMarshal.AsSpan(_trials);
+        // Sequential studies usually have no gaps. Check the number before using
+        // the index since a running or failed trial can shift every later entry.
+        if ((uint)number < (uint)span.Length && span[number].Number == number)
+        {
+            trial = span[number];
+            return true;
+        }
         int lo = 0;
         int hi = span.Length - 1;
         while (lo <= hi)

@@ -54,8 +54,8 @@ public class UNDXCrossover : BaseCrossover
         var p0 = parentsParams[0];
         var p1 = parentsParams[1];
 
-        var xp = new double[n];
-        var d = new double[n];
+        Span<double> xp = n <= 128 ? stackalloc double[n] : new double[n];
+        Span<double> d = n <= 128 ? stackalloc double[n] : new double[n];
         for (int i = 0; i < n; i++)
         {
             xp[i] = (p0[i] + p1[i]) / 2;  // Section 2 (2).
@@ -78,7 +78,8 @@ public class UNDXCrossover : BaseCrossover
         if (n > 1)  // When n == 1 there is no sub-search component.
         {
             double bigD = DistanceFromXToPsl(parentsParams);  // Section 2 (4).
-            var three = new double[n];
+            Span<double> three = n <= 128 ? stackalloc double[n] : new double[n];
+            three.Clear();
             for (int i = 0; i < n - 1; i++)
             {
                 for (int c = 0; c < n; c++)
@@ -110,10 +111,9 @@ public class UNDXCrossover : BaseCrossover
             v12[i] = parentsParams[1][i] - parentsParams[0][i];
         double m12 = LinAlg.Norm(v12);  // np.linalg.norm(v_12, ord=2) = sqrt(v_12.dot(v_12)).
         double denom = Math.Max(m12, 1e-10);  // np.clip(m_12, 1e-10, None).
-        var e12 = new double[n];
         for (int i = 0; i < n; i++)
-            e12[i] = v12[i] / denom;
-        return e12;
+            v12[i] /= denom;
+        return v12;
     }
 
     /// <summary>
@@ -132,10 +132,9 @@ public class UNDXCrossover : BaseCrossover
             v13[i] = parentsParams[2][i] - parentsParams[0][i];
         double dot = LinAlg.Dot(v13, e12);
         // v_12_3 = v_13 - np.dot(v_13, e_12) * e_12: NumPy scales e_12 first, then subtracts, element by element.
-        var v1223 = new double[n];
         for (int i = 0; i < n; i++)
-            v1223[i] = v13[i] - dot * e12[i];
-        return LinAlg.Norm(v1223);
+            v13[i] -= dot * e12[i];
+        return LinAlg.Norm(v13);
     }
 
     /// <summary>Python <c>_orthonormal_basis_vector_to_psl</c> → returns <c>Q.T[1:]</c> (n-1 rows of length n).</summary>
@@ -205,7 +204,7 @@ public class UNDXCrossover : BaseCrossover
         for (int i = 0; i < n; i++)
             q[i, i] = 1.0;
 
-        var v = new double[n];
+        Span<double> v = n <= 128 ? stackalloc double[n] : new double[n];
         for (int k = 0; k < n; k++)
         {
             double normX = 0.0;

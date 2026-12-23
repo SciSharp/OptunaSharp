@@ -408,8 +408,42 @@ internal sealed class GPRegressor
         double[] w = InverseSquaredLengthscales;
         double scale = KernelScale;
         var k = new double[b, nn];
+        // Joint predictions compare the query matrix with itself. Squaring the reversed
+        // difference gives the same bits for finite coordinates (also for the Hamming
+        // indicator). Keep both evaluations for non-finite inputs with distinct NaNs.
+        bool symmetric = ReferenceEquals(x1, x2);
+        if (symmetric)
+            foreach (double value in x1)
+                if (!double.IsFinite(value))
+                {
+                    symmetric = false;
+                    break;
+                }
+        if (symmetric && System.Numerics.Vector.IsHardwareAccelerated && b >= 32)
+        {
+            // Reuse the posterior kernel's point-wise SIMD path on the upper
+            // triangle. Finite coordinates guarantee equal mirrored distances.
+            int length = checked(_nParams * nn);
+            double[] transposed = System.Buffers.ArrayPool<double>.Shared.Rent(length);
+            try
+            {
+                for (int d = 0; d < _nParams; d++)
+                    for (int j = 0; j < nn; j++)
+                        transposed[d * nn + j] = x2[j, d];
+                var output = System.Runtime.InteropServices.MemoryMarshal.CreateSpan(ref k[0, 0], k.Length);
+                KernelRows(x1, 0, b, x2, nn, w, scale, output, transposed.AsSpan(0, length), upperOnly: true);
+                for (int i = 1; i < b; i++)
+                    for (int j = 0; j < i; j++)
+                        k[i, j] = k[j, i];
+                return k;
+            }
+            finally
+            {
+                System.Buffers.ArrayPool<double>.Shared.Return(transposed);
+            }
+        }
         for (int i = 0; i < b; i++)
-            for (int j = 0; j < nn; j++)
+            for (int j = symmetric ? i : 0; j < nn; j++)
             {
                 double acc = 0.0;
                 for (int d = 0; d < _nParams; d++)
@@ -421,6 +455,8 @@ internal sealed class GPRegressor
                     acc += sq * w[d];
                 }
                 k[i, j] = scale * Matern52(acc).Value;
+                if (symmetric && i != j)
+                    k[j, i] = k[i, j];
             }
         return k;
     }
@@ -600,20 +636,44 @@ internal sealed class GPRegressor
     /// </remarks>
     private void KernelRows(
         double[,] x1, int start, int rows, double[,] x2, int nn, double[] w, double scale, Span<double> k,
-        ReadOnlySpan<double> x2ByDimension)
+        ReadOnlySpan<double> x2ByDimension, bool upperOnly = false)
     {
         int lanes = System.Numerics.Vector<double>.Count;
         bool vector = System.Numerics.Vector.IsHardwareAccelerated && nn >= lanes && !x2ByDimension.IsEmpty;
+        bool numerical = vector && nn >= 2 * lanes && Array.IndexOf(_isCategorical, true) < 0;
         ref double t0 = ref System.Runtime.InteropServices.MemoryMarshal.GetReference(x2ByDimension);
         ref double k0 = ref System.Runtime.InteropServices.MemoryMarshal.GetReference(k);
         var scaleVector = new System.Numerics.Vector<double>(scale);
         for (int r = 0; r < rows; r++)
         {
             int i = start + r;
-            int j = 0;
+            int j = upperOnly ? i : 0;
             if (vector)
             {
-                // Vector path: whole vectors of training points.
+                // For numerical spaces share the query and weight broadcasts
+                // between two independent training blocks. Each lane still adds
+                // contributions in increasing dimension order.
+                if (numerical)
+                {
+                    for (; j <= nn - 2 * lanes; j += 2 * lanes)
+                    {
+                        var a = System.Numerics.Vector<double>.Zero;
+                        var b = a;
+                        for (int d = 0; d < _nParams; d++)
+                        {
+                            int offset = d * nn + j;
+                            var query = new System.Numerics.Vector<double>(x1[i, d]);
+                            var weight = new System.Numerics.Vector<double>(w[d]);
+                            var da = query - System.Numerics.Vector.LoadUnsafe(ref t0, (nuint)offset);
+                            var db = query - System.Numerics.Vector.LoadUnsafe(ref t0, (nuint)(offset + lanes));
+                            a += (da * da) * weight;
+                            b += (db * db) * weight;
+                        }
+                        System.Numerics.Vector.StoreUnsafe(scaleVector * Matern52(a).Value, ref k0, (nuint)(r * nn + j));
+                        System.Numerics.Vector.StoreUnsafe(scaleVector * Matern52(b).Value, ref k0, (nuint)(r * nn + j + lanes));
+                    }
+                }
+                // Remaining whole vectors, including mixed spaces.
                 for (; j <= nn - lanes; j += lanes)
                 {
                     var acc = System.Numerics.Vector<double>.Zero;
@@ -666,7 +726,7 @@ internal sealed class GPRegressor
 
         int b = x.GetLength(0);
         double[,] covFxFX = Kernel(x, _xAll);       // (B, N_all)
-        double[,] covFxFx = Kernel(x, x);           // (B, B) joint prior covariance
+        double[,] cov = Kernel(x, x); // Each prior entry is read once, then replaced by its posterior.
 
         var mean = new double[b];
         for (int i = 0; i < b; i++)
@@ -679,16 +739,10 @@ internal sealed class GPRegressor
 
         // V = cov_fx_fX @ C⁻¹  (X (L Lᵀ) = cov_fx_fX).
         double[,] v = SolveCholesky(_covYYChol, covFxFX, left: false);   // (B, N_all)
-        var cov = new double[b, b];
+        // Rounding can make opposite entries different. Compute both triangles.
+        LinAlg.SubtractRowProducts(cov, v, covFxFX);
         for (int a = 0; a < b; a++)
-            for (int c = 0; c < b; c++)
-            {
-                double s = 0.0;
-                for (int j = 0; j < _nAll; j++)
-                    s += v[a, j] * covFxFX[c, j];   // (V @ cov_fx_fX.T)[a,c]
-                double val = covFxFx[a, c] - s;
-                cov[a, c] = a == c ? Math.Max(0.0, val) : val;   // clamp only the diagonal
-            }
+            cov[a, a] = Math.Max(0.0, cov[a, a]);
         return (mean, cov);
     }
 
@@ -714,8 +768,13 @@ internal sealed class GPRegressor
 
         double[] w = InverseSquaredLengthscales;
         double scale = KernelScale;
-        var k = new double[_nAll];
-        var mp = new double[_nAll];
+        // One scratch region per evaluation. The acquisition function retains
+        // only the two derivative arrays, never these kernel and solve vectors.
+        int size = checked(3 * _nAll);
+        Span<double> scratch = size <= 512 ? stackalloc double[size] : new double[size];
+        var k = scratch.Slice(0, _nAll);
+        var mp = scratch.Slice(_nAll, _nAll);
+        var v = scratch.Slice(2 * _nAll);
         for (int j = 0; j < _nAll; j++)
         {
             double s = 0.0;
@@ -728,14 +787,14 @@ internal sealed class GPRegressor
                 s += sq * w[d];
             }
             (double value, double deriv) = Matern52(s);
-            k[j] = scale * value;
+            v[j] = k[j] = scale * value;
             mp[j] = deriv;
         }
 
         // V = C⁻¹ kᵀ via inv(Lᵀ)·inv(L)·k. The Lᵀ solve reads L transposed in place, the same operations as solving with
         // a materialized Lᵀ, without an n × n allocation per point (plan 15).
-        double[] invLk = LinAlg.SolveTriangular(_covYYChol, k, upper: false);
-        double[] v = LinAlg.SolveTriangular(_covYYChol, invLk, upper: false, transposeA: true);
+        LinAlg.SolveTriangularInPlace(_covYYChol, v, upper: false);
+        LinAlg.SolveTriangularInPlace(_covYYChol, v, upper: false, transposeA: true);
 
         // mean = k·C⁻¹y and the variance's k·V, each a sequential sum in j order, run side by side (2026-12-07 perf pass):
         // the mean reads only k, so computing it after the solves changes nothing, and two independent chains hide the
@@ -815,7 +874,7 @@ internal sealed class GPRegressor
     /// <param name="clamped">Whether the variance was clamped at 0.</param>
     /// <returns>The two derivatives.</returns>
     private (double DMean, double DVar) PosteriorGradientDimension(
-        double[] x, int d, double scale, double[] w, double[] mp, double[] v, bool clamped)
+        double[] x, int d, double scale, double[] w, ReadOnlySpan<double> mp, ReadOnlySpan<double> v, bool clamped)
     {
         double dm = 0.0;
         double dv = 0.0;
@@ -847,10 +906,9 @@ internal sealed class GPRegressor
             logdetPart -= Math.Log(l[i, i]);
 
         double[] invLy = LinAlg.SolveTriangular(l, _yTrain, upper: false);
-        var squares = new double[_n];
         for (int i = 0; i < _n; i++)
-            squares[i] = invLy[i] * invLy[i];
-        double quadPart = -0.5 * MathUtil.PairwiseSum(squares);
+            invLy[i] *= invLy[i];
+        double quadPart = -0.5 * MathUtil.PairwiseSum(invLy);
         return logdetPart + quadPart;
     }
 
@@ -941,16 +999,17 @@ internal sealed class GPRegressor
             }
         }
 
-        // The factor and C⁻¹ below land in the scratch too (2026-12-07 perf pass): both are read only within this call.
-        double[,] l = LinAlg.Cholesky(c, _fitScratch.L);
+        // All distances have been consumed. Reuse that matrix for L, then C's for its inverse.
+        double[,] l = _fitScratch.Views?.Factor(sq) ?? LinAlg.Cholesky(c, sq);
         double logdetPart = 0.0;
         for (int i = 0; i < _n; i++)
             logdetPart -= Math.Log(l[i, i]);
-        double[] invLy = LinAlg.SolveTriangular(l, _yTrain, upper: false);
-        var invLySq = new double[_n];
+        double[] invLy = _fitScratch.Solved;
+        _yTrain.CopyTo(invLy, 0);
+        LinAlg.SolveTriangularInPlace(l, invLy, upper: false);
         for (int i = 0; i < _n; i++)
-            invLySq[i] = invLy[i] * invLy[i];
-        double mll = logdetPart - 0.5 * MathUtil.PairwiseSum(invLySq);
+            invLy[i] *= invLy[i];
+        double mll = logdetPart - 0.5 * MathUtil.PairwiseSum(invLy);
         double logPrior = Prior.DefaultLogPrior(this);
         double loss = -mll - logPrior;
 
@@ -958,11 +1017,11 @@ internal sealed class GPRegressor
         // C⁻¹ = L⁻ᵀL⁻¹ is the solve with L, then Lᵀ, of the identity, the two triangular solves this used to spell out,
         // fused on one block (plan 15). Since the 2026-12-07 perf pass CholeskyInverse runs them without an identity
         // matrix and without the first sweep's arithmetic on L⁻¹'s structural zeros, bit for bit the same solve.
-        double[,] cInv = LinAlg.CholeskyInverse(l, _fitScratch.CInv);   // L⁻ᵀL⁻¹ = C⁻¹
-        double[] alpha = LinAlg.Dot(cInv, _yTrain);
+        double[,] cInv = LinAlg.CholeskyInverse(l, c);   // L⁻ᵀL⁻¹ = C⁻¹
+        double[] alpha = _fitScratch.Views?.MultiplyTargets() ?? LinAlg.Dot(cInv, _yTrain);
 
         // ∂MLL/∂ν = ½(α·α - tr(C⁻¹))
-        var alphaSq = new double[_n];
+        double[] alphaSq = invLy; // The quadratic form has already been reduced.
         double traceCInv = 0.0;
         for (int i = 0; i < _n; i++)
         {
@@ -972,28 +1031,29 @@ internal sealed class GPRegressor
         double dmllDNoise = 0.5 * (MathUtil.PairwiseSum(alphaSq) - traceCInv);
 
         // G = ½(ααᵀ - C⁻¹); ∂MLL/∂s = Σ G⊙M(S); P = G⊙M'(S); ∂MLL/∂w[d] = s·Σ P⊙D[:,:,d]
-        double[,] g = _fitScratch.G;
-        double[] gK0 = _fitScratch.GK0;
-        double[,] p = _fitScratch.P;
-        FillGradientMatrices(alpha, cInv, k0, mp, g, gK0, p);
-        double dmllDScale = MathUtil.PairwiseSum(gK0);
+        double[] products = _fitScratch.Products;
+        FillGradientMatrices(alpha, cInv, k0, mp, products);
+        double dmllDScale = MathUtil.PairwiseSum(products);
 
-        var dmllDW = new double[n];
-        double[] pd = _fitScratch.Pd;
+        // Each derivative has been replaced by its product with G. The flattened
+        // scale terms are also dead after the sum, so each plane can reuse their buffer.
+        double[,] p = mp;
+        // Store the unscaled derivatives in the destination until the chain rule below.
+        var grad = new double[n + 2];
+        double[] pd = products;
         for (int d = 0; d < n; d++)
         {
             // pd = P ⊙ squared_X_diff[:, :, d], row-major: elementwise products, the same bits in any lane order.
             MultiplyPlane(p, d, pd);
-            dmllDW[d] = s * MathUtil.PairwiseSum(pd);
+            grad[d] = s * MathUtil.PairwiseSum(pd);
         }
 
         // ---- chain to raw params and add the analytic prior gradient ----
         //   d(log_prior)/d(raw_w[d]) = (0.1/w²-0.1)·w = 0.1/w - 0.1·w
         //   d(log_prior)/d(raw_s)    = (1/s-1)·s      = 1 - s
         //   d(log_prior)/d(raw_ν)    = (0.1/ν-30)·(ν - minimum_noise)
-        var grad = new double[n + 2];
         for (int d = 0; d < n; d++)
-            grad[d] = -(dmllDW[d] * w[d]) - (0.1 / w[d] - 0.1 * w[d]);
+            grad[d] = -(grad[d] * w[d]) - (0.1 / w[d] - 0.1 * w[d]);
         grad[n] = -(dmllDScale * s) - (1.0 - s);
         grad[n + 1] = deterministicObjective
             ? 0.0
@@ -1009,10 +1069,8 @@ internal sealed class GPRegressor
     /// <param name="alpha">α = C⁻¹y.</param>
     /// <param name="cInv">C⁻¹, n × n.</param>
     /// <param name="k0">M(S), n × n.</param>
-    /// <param name="mp">M'(S), n × n.</param>
-    /// <param name="g">Receives G, n × n.</param>
+    /// <param name="mp">M'(S) on input, G ⊙ M'(S) on return.</param>
     /// <param name="gK0">Receives G ⊙ M(S) flattened row-major, n² values.</param>
-    /// <param name="p">Receives P = G ⊙ M'(S), n × n.</param>
     /// <remarks>
     ///     Every element is <c>gij = 0.5 * (alpha[i] * alpha[j] - cInv[i, j])</c>, then <c>gij * k0[i, j]</c> and
     ///     <c>gij * mp[i, j]</c>: no element reads another, so the vector path (one lane per <c>j</c>, lane-wise IEEE
@@ -1020,7 +1078,7 @@ internal sealed class GPRegressor
     ///     vector take the scalar path.
     /// </remarks>
     private void FillGradientMatrices(
-        double[] alpha, double[,] cInv, double[,] k0, double[,] mp, double[,] g, double[] gK0, double[,] p)
+        double[] alpha, double[,] cInv, double[,] k0, double[,] mp, double[] gK0)
     {
         int lanes = System.Numerics.Vector<double>.Count;
         for (int i = 0; i < _n; i++)
@@ -1036,25 +1094,21 @@ internal sealed class GPRegressor
                 ref double cInvRow = ref cInv[i, 0];
                 ref double k0Row = ref k0[i, 0];
                 ref double mpRow = ref mp[i, 0];
-                ref double gRow = ref g[i, 0];
-                ref double pRow = ref p[i, 0];
                 ref double gK0Row = ref gK0[i * _n];
                 for (; j <= _n - lanes; j += lanes)
                 {
                     var gij = half * (ai * System.Numerics.Vector.LoadUnsafe(ref alpha0, (nuint)j)
                                       - System.Numerics.Vector.LoadUnsafe(ref cInvRow, (nuint)j));
-                    System.Numerics.Vector.StoreUnsafe(gij, ref gRow, (nuint)j);
                     System.Numerics.Vector.StoreUnsafe(gij * System.Numerics.Vector.LoadUnsafe(ref k0Row, (nuint)j), ref gK0Row, (nuint)j);
-                    System.Numerics.Vector.StoreUnsafe(gij * System.Numerics.Vector.LoadUnsafe(ref mpRow, (nuint)j), ref pRow, (nuint)j);
+                    System.Numerics.Vector.StoreUnsafe(gij * System.Numerics.Vector.LoadUnsafe(ref mpRow, (nuint)j), ref mpRow, (nuint)j);
                 }
             }
             // Scalar path: the columns after the last whole vector, or the whole row.
             for (; j < _n; j++)
             {
                 double gij = 0.5 * (alphaI * alpha[j] - cInv[i, j]);
-                g[i, j] = gij;
                 gK0[i * _n + j] = gij * k0[i, j];
-                p[i, j] = gij * mp[i, j];
+                mp[i, j] = gij * mp[i, j];
             }
         }
     }
@@ -1106,7 +1160,7 @@ internal sealed class GPRegressor
 
     /// <summary>
     ///     Drops <see cref="LossAndGrad" />'s n × n scratch once a fit has finished evaluating the loss, so a regressor
-    ///     kept for its posterior (or as the next fit's warm start) does not keep ten n × n arrays alive with it.
+    ///     kept for its posterior (or as the next fit's warm start) does not keep the five fit buffers alive.
     /// </summary>
     /// <remarks>A later <see cref="LossAndGrad" /> call simply allocates the scratch again.</remarks>
     internal void ReleaseFitScratch() => _fitScratch = null;
@@ -1125,24 +1179,12 @@ internal sealed class GPRegressor
 
         /// <summary>The covariance C = s·M(S) + ν·I.</summary>
         internal readonly double[,] C;
+        internal readonly double[] Solved;
+        [NumSharp.NDBorrowed] // FitInner owns and disposes the views.
+        internal LinAlg.CovarianceViews? Views;
 
-        /// <summary>G = ½(ααᵀ - C⁻¹).</summary>
-        internal readonly double[,] G;
-
-        /// <summary>G ⊙ M(S), flattened row-major for the pairwise sum.</summary>
-        internal readonly double[] GK0;
-
-        /// <summary>P = G ⊙ M'(S).</summary>
-        internal readonly double[,] P;
-
-        /// <summary>P ⊙ D[:, :, d] for one dimension d at a time, flattened row-major for the pairwise sum.</summary>
-        internal readonly double[] Pd;
-
-        /// <summary>The Cholesky factor L of C (2026-12-07 perf pass); every element is overwritten by each factorization.</summary>
-        internal readonly double[,] L;
-
-        /// <summary>C⁻¹ = L⁻ᵀL⁻¹ (2026-12-07 perf pass); every element is overwritten by each solve.</summary>
-        internal readonly double[,] CInv;
+        /// <summary>Successive row-major reductions of G ⊙ M(S), then P ⊙ D[:, :, d].</summary>
+        internal readonly double[] Products;
 
         /// <summary>Allocates the buffers for <paramref name="n" /> training points.</summary>
         /// <param name="n">The number of training points.</param>
@@ -1152,12 +1194,8 @@ internal sealed class GPRegressor
             K0 = new double[n, n];
             Mp = new double[n, n];
             C = new double[n, n];
-            G = new double[n, n];
-            GK0 = new double[n * n];
-            P = new double[n, n];
-            Pd = new double[n * n];
-            L = new double[n, n];
-            CInv = new double[n, n];
+            Solved = new double[n];
+            Products = new double[n * n];
         }
     }
 
@@ -1176,8 +1214,7 @@ internal sealed class GPRegressor
             c[i, i] += NoiseVar;
         _covYYChol = LinAlg.Cholesky(c);
         // C⁻¹y = L⁻ᵀ(L⁻¹y); the Lᵀ solve reads L transposed in place (plan 15), the same operations as before.
-        double[] invLy = LinAlg.SolveTriangular(_covYYChol, _yTrain, upper: false);
-        _covYYInvY = LinAlg.SolveTriangular(_covYYChol, invLy, upper: false, transposeA: true);
+        _covYYInvY = SolveCholesky(_covYYChol, _yTrain);
     }
 
     /// <summary>
@@ -1299,7 +1336,8 @@ internal sealed class GPRegressor
     {
         double[] invLb = LinAlg.SolveTriangular(l, b, upper: false);
         // Lᵀ read in place (plan 15): the operations of solving with a materialized Lᵀ, without the n × n copy.
-        return LinAlg.SolveTriangular(l, invLb, upper: false, transposeA: true);
+        LinAlg.SolveTriangularInPlace(l, invLb, upper: false, transposeA: true);
+        return invLb;
     }
 
     /// <summary>
@@ -1365,6 +1403,9 @@ internal sealed class GPRegressor
         LBfgsB.Result res;
         try
         {
+            _fitScratch ??= new FitScratch(_n);
+            using var views = new LinAlg.CovarianceViews(_fitScratch.C, _yTrain);
+            _fitScratch.Views = views;
             res = LBfgsB.Minimize(
                 rawParams => LossAndGrad(rawParams, minimumNoise, deterministicObjective),
                 initial, bounds: null, m: 10, factr: 1e7, pgtol: gtol, maxfun: 15000, maxiter: 15000, maxls: 20);

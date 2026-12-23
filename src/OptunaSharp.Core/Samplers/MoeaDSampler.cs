@@ -237,33 +237,7 @@ public class MoeaDSampler : BaseSampler
 
     /// <inheritdoc />
     public override OrderedDict<string, BaseDistribution> InferRelativeSearchSpace(Study study, FrozenTrial trial)
-    {
-        var calculated = _searchSpace.Calculate(study);
-        // Calculate returns a sorted dictionary of its own on every call: when no distribution is a single value it
-        // already is the result and is handed out instead of copied; otherwise the copy is sized for it (2026-12-07 perf
-        // pass: the copy grew from empty on every trial).
-        bool anySingle = false;
-        foreach (var (_, distribution) in calculated)
-        {
-            if (distribution.Single())
-            {
-                anySingle = true;
-                break;
-            }
-        }
-        if (!anySingle)
-            return calculated;
-
-        var searchSpace = new OrderedDict<string, BaseDistribution>(calculated.Count);
-        foreach (var (name, distribution) in calculated)
-        {
-            // Single-value distributions are sampled in Trial; the GA works on the multi-value space.
-            if (distribution.Single())
-                continue;
-            searchSpace[name] = distribution;
-        }
-        return searchSpace;
-    }
+        => RelativeSearchSpaceFilter.MultiValued(_searchSpace.Calculate(study));
 
     /// <inheritdoc />
     public override OrderedDict<string, object?> SampleRelative(
@@ -289,7 +263,10 @@ public class MoeaDSampler : BaseSampler
 
         var completed = study.GetTrialsInternal(
             deepcopy: false, states: new[] { TrialState.Complete }, useCache: true);
-        double[] signs = DirectionSigns(study);
+        var directions = study.Directions;
+        Span<double> signs = m <= 64 ? stackalloc double[m] : new double[m];
+        for (int j = 0; j < m; j++)
+            signs[j] = directions[j] == StudyDirection.Minimize ? 1.0 : -1.0;
 
         List<FrozenTrial> population;
         int subproblem;
@@ -310,13 +287,12 @@ public class MoeaDSampler : BaseSampler
             if (completed.Count < n)
                 return new OrderedDict<string, object?>();   // still filling the random initial population
 
-            population = ReconstructPopulation(decomposition, study, completed, signs);
+            population = ReconstructPopulation(decomposition, study, completed, signs, out int offspringCompleted);
             if (population.Count < n)
                 return new OrderedDict<string, object?>();
 
             // Cyclic subproblem assignment: the c-th offspring targets subproblem c mod N. Under sequential
             // execution c equals the number of completed offspring at generation time.
-            int offspringCompleted = completed.Count(t => t.SystemAttrs.ContainsKey(AttrKeySubproblem));
             subproblem = offspringCompleted % n;
             neighbors = decomposition.Neighbors![subproblem];
         }
@@ -456,13 +432,16 @@ public class MoeaDSampler : BaseSampler
     /// <exception cref="System.InvalidCastException">A stored subproblem stamp does not support integer conversion.</exception>
     /// <exception cref="System.OverflowException">A stored subproblem stamp exceeds Int32.</exception>
     private List<FrozenTrial> ReconstructPopulation(
-        StudyDecomposition decomposition, Study study, List<FrozenTrial> completed, double[] signs)
+        StudyDecomposition decomposition, Study study, List<FrozenTrial> completed, ReadOnlySpan<double> signs,
+        out int offspringCompleted)
     {
+        offspringCompleted = 0;
         // Lookups by number: a binary search over the number-ordered history instead of a dictionary over every
         // completed trial rebuilt on each ask (plan 15: over a third of the sampler's allocations, O(n) per ask).
         var byNumber = TrialsByNumber.Over(completed);
 
         int m = signs.Length;
+        Span<double> offLoss = m <= 64 ? stackalloc double[m] : new double[m];
 
         if (decomposition.PopulationNumbers is null)
         {
@@ -479,25 +458,31 @@ public class MoeaDSampler : BaseSampler
             for (int j = 0; j < m; j++) decomposition.Ideal[j] = double.PositiveInfinity;
             foreach (int number in decomposition.PopulationNumbers)
             {
-                double[] loss = Loss(Member(byNumber, number), signs);
+                FillLoss(Member(byNumber, number), signs, offLoss);
                 for (int j = 0; j < m; j++)
-                    if (loss[j] < decomposition.Ideal[j]) decomposition.Ideal[j] = loss[j];
+                    if (offLoss[j] < decomposition.Ideal[j]) decomposition.Ideal[j] = offLoss[j];
             }
             decomposition.FoldedNumbers = new HashSet<int>();
         }
 
         // Fold every offspring not yet folded, in ascending trial-number order (steady-state: each fold
         // sees the population and ideal point left by the previous folds).
-        // The filter stays LINQ: the framework ships it precompiled, where a hand-written loop here ran as unoptimized
-        // tier-0 code for the first few thousand asks of a process and measured slower until it tiered up (plan 15).
-        var newOffspring = completed
-            .Where(t => t.SystemAttrs.ContainsKey(AttrKeySubproblem) && !decomposition.FoldedNumbers!.Contains(t.Number))
-            .ToList();
+        // Count all stamps (including stale ones) in the same pass that finds
+        // the new offspring. The cycle index uses that count even for a resume.
+        var newOffspring = new List<FrozenTrial>();
+        foreach (var t in completed)
+            if (t.SystemAttrs.ContainsKey(AttrKeySubproblem))
+            {
+                offspringCompleted++;
+                if (!decomposition.FoldedNumbers!.Contains(t.Number))
+                    newOffspring.Add(t);
+            }
         // LINQ's stable OrderBy(t => t.Number) leaves a list already in strictly ascending number order as it is, so it
         // runs only when the history came out of order (plan 15: its buffers were 13% of the allocations).
         if (!byNumber.IsAscending)
             newOffspring = newOffspring.OrderBy(t => t.Number).ToList();
 
+        Span<double> currentLoss = m <= 64 ? stackalloc double[m] : new double[m];
         foreach (var off in newOffspring)
         {
             int sc = Convert.ToInt32(off.SystemAttrs[AttrKeySubproblem]);
@@ -507,7 +492,7 @@ public class MoeaDSampler : BaseSampler
                 continue;
             }
 
-            double[] offLoss = Loss(off, signs);
+            FillLoss(off, signs, offLoss);
             for (int j = 0; j < m; j++)
                 if (offLoss[j] < decomposition.Ideal![j]) decomposition.Ideal[j] = offLoss[j];
 
@@ -516,7 +501,9 @@ public class MoeaDSampler : BaseSampler
             {
                 var current = Member(byNumber, decomposition.PopulationNumbers[j]);
                 double gOff = MoeadDecomposition.Scalarize(_scalarization, offLoss, decomposition.Weights![j], decomposition.Ideal!);
-                double gCur = MoeadDecomposition.Scalarize(_scalarization, Loss(current, signs), decomposition.Weights[j], decomposition.Ideal!);
+                FillLoss(current, signs, currentLoss);
+                double gCur = MoeadDecomposition.Scalarize(_scalarization, currentLoss,
+                    decomposition.Weights[j], decomposition.Ideal!);
                 if (gOff < gCur)
                 {
                     decomposition.PopulationNumbers[j] = off.Number;
@@ -544,28 +531,11 @@ public class MoeaDSampler : BaseSampler
             : throw new KeyNotFoundException(string.Create(CultureInfo.InvariantCulture,
                 $"The given key '{number}' was not present in the dictionary."));
 
-    /// <summary>Per-objective sign so every objective becomes a minimization (Optuna internal convention).</summary>
-    /// <param name="study">Study supplying trial history, objective directions, and storage.</param>
-    /// <returns>One multiplier per objective: plus one for minimization and minus one for maximization.</returns>
-    private static double[] DirectionSigns(Study study)
-    {
-        var directions = study.Directions;
-        var signs = new double[directions.Count];
-        for (int j = 0; j < directions.Count; j++)
-            signs[j] = directions[j] == StudyDirection.Minimize ? 1.0 : -1.0;
-        return signs;
-    }
-
-    /// <summary>Converts objective values into minimization-oriented losses using one sign per objective.</summary>
-    /// <param name="trial">Trial snapshot being examined; copy its contents before modifying them.</param>
-    /// <param name="signs">One multiplier per objective: +1 for minimization and -1 for maximization.</param>
-    /// <returns>Minimization-oriented objective values in study objective order.</returns>
-    private static double[] Loss(FrozenTrial trial, double[] signs)
+    /// <summary>Convert the trial's objectives into minimization losses in the caller's scratch space.</summary>
+    private static void FillLoss(FrozenTrial trial, ReadOnlySpan<double> signs, Span<double> loss)
     {
         var values = trial.Values!;
-        var loss = new double[signs.Length];
         for (int j = 0; j < signs.Length; j++)
             loss[j] = signs[j] * values[j];
-        return loss;
     }
 }

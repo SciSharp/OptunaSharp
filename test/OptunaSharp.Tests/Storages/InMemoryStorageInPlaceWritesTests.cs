@@ -22,6 +22,30 @@ public class InMemoryStorageInPlaceWritesTests
 {
     private static readonly StudyDirection[] Minimize = { StudyDirection.Minimize };
 
+    [TestMethod]
+    public void StampReads_PreserveOldStudySnapshotsAndInvalidateDeletedLocations()
+    {
+        var storage = new InMemoryStorage();
+        var study = Optuna.CreateStudy(storage: storage);
+        int studyId = study.StudyId;
+        storage.SetStudySystemAttr(studyId, "counter", 1);
+        var snapshot = storage.GetStudySystemAttrs(studyId);
+        storage.ReadStudySystemAttr(studyId, "counter").Should().Be(1);
+        storage.SetStudySystemAttr(studyId, "counter", 2);
+        storage.SetStudySystemAttr(studyId, "other", 3);
+        snapshot.Count.Should().Be(1);
+        snapshot["counter"].Should().Be(1);
+        storage.ReadStudySystemAttr(studyId, "counter").Should().Be(2);
+
+        int trialId = storage.CreateNewTrial(studyId);
+        storage.SetTrialSystemAttr(trialId, "grid_id", 17);
+        storage.TryReadTrialSystemAttr(trialId, "grid_id", out object? stamp).Should().BeTrue();
+        stamp.Should().Be(17);
+        storage.DeleteStudy(studyId);
+        Action read = () => storage.GetTrial(trialId);
+        read.Should().Throw<KeyError>();
+    }
+
     // ------------------------------------------------------------------ S4: snapshots never change
 
     /// <summary>

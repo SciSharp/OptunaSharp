@@ -1,7 +1,44 @@
+using System;
+using System.Globalization;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using OptunaSharp.Collections;
 
 namespace OptunaSharp.Internal;
+
+/// <summary>
+///     One restored optimizer for samplers whose candidate draws always reseed and leave the
+///     learned state intact. Taking it removes it from the cache. After Tell, only a
+///     snapshot of the new, successfully persisted state may be published.
+/// </summary>
+internal sealed class OptimizerSnapshot<T> where T : class
+{
+    private readonly string _text;
+    internal T Optimizer { get; }
+
+    private OptimizerSnapshot(string text, T optimizer)
+    {
+        _text = text;
+        Optimizer = optimizer;
+    }
+
+    // For optimizers whose entire learned state round-trips unchanged. Named
+    // NaN literals lose their payload, so those states must be read back.
+    internal static OptimizerSnapshot<T>? FromPersisted(string text, T optimizer)
+        => text.Contains("\"NaN\"", StringComparison.Ordinal) ? null : new(text, optimizer);
+
+    internal static OptimizerSnapshot<T>? Take(ref OptimizerSnapshot<T>? cache,
+        FrozenTrial? holder, string prefix, Func<string, T> deserialize)
+    {
+        var cached = System.Threading.Interlocked.Exchange(ref cache, null);
+        if (holder is null)
+            return null;
+        string text = OptimizerStateJson.ReadChunks(holder, prefix, cached?._text);
+        return cached is not null && string.Equals(text, cached._text, StringComparison.Ordinal)
+            ? cached
+            : new OptimizerSnapshot<T>(text, deserialize(text));
+    }
+}
 
 /// <summary>
 ///     The single System.Text.Json configuration for every sampler's persisted optimizer state — the
@@ -29,6 +66,85 @@ namespace OptunaSharp.Internal;
 /// </remarks>
 internal static class OptimizerStateJson
 {
+    /// <summary>Write each chunk directly, in numeric order, under RDBStorage's 2046-character limit.</summary>
+    internal static void WriteChunks(Storages.BaseStorage storage, int trialId, string prefix, string text)
+    {
+        const int chunkSize = 2045;
+        for (int offset = 0; offset < text.Length; offset += chunkSize)
+        {
+            string key = string.Create(CultureInfo.InvariantCulture, $"{prefix}:{offset / chunkSize}");
+            storage.SetTrialSystemAttr(trialId, key, text.Substring(offset, Math.Min(chunkSize, text.Length - offset)));
+        }
+    }
+
+    // The usual case is a second ask from the same generation. Check both
+    // keys and contents without building another set of strings. Reordered or
+    // malformed chunks still go through the general reader and its validation.
+    private static bool EqualsInOrder(OrderedDict<string, object?> attrs, string prefix, string text)
+    {
+        Span<char> digits = stackalloc char[10];
+        int part = 0, offset = 0;
+        foreach (var (key, value) in attrs)
+        {
+            if (!key.StartsWith(prefix, StringComparison.Ordinal)) continue;
+            if (key.Length <= prefix.Length || key[prefix.Length] != ':' ||
+                !part.TryFormat(digits, out int length, provider: CultureInfo.InvariantCulture) ||
+                !key.AsSpan(prefix.Length + 1).SequenceEqual(digits[..length]) ||
+                value is not string chunk || !text.AsSpan(offset).StartsWith(chunk.AsSpan(), StringComparison.Ordinal))
+                return false;
+            offset += chunk.Length;
+            part++;
+        }
+        return part != 0 && offset == text.Length;
+    }
+
+    /// <summary>
+    ///     Reassemble tagged optimizer text in numeric order. Validate every matching value
+    ///     before indexing so corrupt attributes fail in the same order as the dictionary copy.
+    /// </summary>
+    internal static string ReadChunks(FrozenTrial holder, string prefix, string? previous = null)
+    {
+        var attrs = holder.SystemAttrs;
+        int count = 0;
+        if (attrs is OrderedDict<string, object?> ordered)
+        {
+            if (previous is not null && EqualsInOrder(ordered, prefix, previous))
+                return previous;
+            foreach (var (key, value) in ordered)
+                if (key.StartsWith(prefix, StringComparison.Ordinal))
+                {
+                    _ = (string?)value; // Validate all matching values before indexing, including malformed keys.
+                    count++;
+                }
+        }
+        else
+        {
+            foreach (var (key, value) in attrs)
+                if (key.StartsWith(prefix, StringComparison.Ordinal))
+                {
+                    _ = (string?)value;
+                    count++;
+                }
+        }
+        if (count == 1)
+            return (string?)attrs[prefix + ":0"] ?? string.Empty;
+
+        // Multiple asks in a generation see the same chunks. Compare their actual
+        // contents, including lengths, before sharing the last parsed string.
+        var chunks = new string[count];
+        int offset = 0;
+        for (int part = 0; part < count; part++)
+        {
+            string key = string.Create(CultureInfo.InvariantCulture, $"{prefix}:{part}");
+            string chunk = (string?)attrs[key] ?? string.Empty;
+            chunks[part] = chunk;
+            if (previous is not null && !previous.AsSpan(offset).StartsWith(chunk.AsSpan(), StringComparison.Ordinal))
+                previous = null;
+            offset += chunk.Length;
+        }
+        return previous is not null && previous.Length == offset ? previous : string.Concat(chunks);
+    }
+
     // One shared, immutable instance: JsonSerializerOptions caches type metadata per instance, so a fresh
     // instance per call would rebuild the converters on every trial.
     private static readonly JsonSerializerOptions Options = new()

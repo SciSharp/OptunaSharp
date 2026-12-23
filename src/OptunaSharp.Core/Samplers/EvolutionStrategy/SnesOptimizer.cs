@@ -15,7 +15,7 @@
 using System;
 using System.Collections.Generic;
 using System.Globalization;
-using System.Linq;
+using OptunaSharp.Internal;
 using NumSharp;
 
 namespace OptunaSharp.Samplers.EvolutionStrategy;
@@ -98,11 +98,9 @@ internal sealed class SnesOptimizer : IEvolutionStrategyOptimizer
         // any trial can reproduce any row. An extra candidate (index >= popsize) draws the stream further; the
         // members' rows are its prefix, so they are unchanged.
         _rng.seed(EsSampling.Combine(_seed, _generation));
-        double[][] s = EsSampling.StandardNormalMatrix(_rng, Math.Max(_popsize, index + 1), _nDim);
-        double[] si = s[index];
-        var x = new double[_nDim];
+        double[] x = EsSampling.StandardNormalRow(_rng, Math.Max(_popsize, index + 1), _nDim, index);
         for (int j = 0; j < _nDim; j++)
-            x[j] = _mean[j] + _sigma[j] * si[j];   // candidate = μ + σ ⊙ s
+            x[j] = _mean[j] + _sigma[j] * x[j];   // candidate = μ + σ ⊙ s
         return x;
     }
 
@@ -115,29 +113,31 @@ internal sealed class SnesOptimizer : IEvolutionStrategyOptimizer
                 $"Must tell exactly {_popsize} solutions for one generation."), nameof(solutions));
 
         // Reconstruct each standardized perturbation s = (x − μ)/σ from the actually-evaluated candidate.
-        var s = new double[_popsize][];
+        int entries = checked(_popsize * _nDim);
+        Span<double> s = entries <= 256 ? stackalloc double[entries] : new double[entries];
         for (int i = 0; i < _popsize; i++)
         {
-            var row = new double[_nDim];
+            var candidate = solutions[i].X;
             for (int j = 0; j < _nDim; j++)
-                row[j] = (solutions[i].X[j] - _mean[j]) / _sigma[j];
-            s[i] = row;
+                s[i * _nDim + j] = (candidate[j] - _mean[j]) / _sigma[j];
         }
-
         // Rank ascending by objective (best = lowest); NaN sinks to the worst rank. Utilities are then
         // aligned by rank so the best individual carries the largest weight.
-        int[] order = Enumerable.Range(0, _popsize)
-            .OrderBy(i => double.IsNaN(solutions[i].Value) ? double.PositiveInfinity : solutions[i].Value)
-            .ToArray();
+        Span<(double Value, int Index)> order = _popsize <= 64
+            ? stackalloc (double, int)[_popsize]
+            : new (double, int)[_popsize];
+        MathUtil.OrderByFitness(solutions, order, nanLast: true);
         double[] utilities = EsFitnessShaping.NesUtilities(_popsize);
 
         // Natural-gradient accumulators: ∇_μ = Σ u_k s_k, ∇_σ = Σ u_k (s_k² − 1), element-wise.
-        var gradMu = new double[_nDim];
-        var gradSigma = new double[_nDim];
+        Span<double> gradMu = _nDim <= 128 ? stackalloc double[_nDim] : new double[_nDim];
+        Span<double> gradSigma = _nDim <= 128 ? stackalloc double[_nDim] : new double[_nDim];
+        gradMu.Clear();
+        gradSigma.Clear();
         for (int r = 0; r < _popsize; r++)
         {
             double u = utilities[r];
-            double[] sr = s[order[r]];
+            var sr = s.Slice(order[r].Index * _nDim, _nDim);
             for (int j = 0; j < _nDim; j++)
             {
                 gradMu[j] += u * sr[j];

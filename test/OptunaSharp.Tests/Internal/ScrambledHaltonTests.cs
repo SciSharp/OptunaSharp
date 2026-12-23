@@ -24,7 +24,8 @@ public class ScrambledHaltonTests
         foreach (var (dim, seed) in new[] { (1, 0), (3, 42), (10, 0), (20, 2024) })
         {
             ScrambledHalton.Engine engine = ScrambledHalton.Create(dim, seed);
-            foreach (ulong n in new ulong[] { 0, 1, 2, 3, 7, 100, 4095, 4096, 99_991, 1_000_003, 123_456_789 })
+            foreach (ulong n in new ulong[] { 0, 1, 2, 3, 7, 100, 4095, 4096, 99_991, 1_000_003, 123_456_789,
+                         (1UL << 53) - 1, 1UL << 53, ulong.MaxValue })
             {
                 double[] expected = ReplacedPoint(dim, n, seed);
                 double[] actual = engine.Point(n);
@@ -65,7 +66,7 @@ public class ScrambledHaltonTests
             var perms = new long[count][];
             for (int j = 0; j < count; j++)
             {
-                NDArray row = np.arange((long)b);
+                using NDArray row = np.arange((long)b);
                 rng.shuffle(row);
                 perms[j] = row.ToArray<long>();
             }

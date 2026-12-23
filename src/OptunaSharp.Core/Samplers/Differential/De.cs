@@ -166,29 +166,37 @@ internal sealed class De
     {
         if (target < 0 || target >= _popsize) throw new ArgumentOutOfRangeException(nameof(target));
 
-        var used = new HashSet<int> { target };
+        // At most three earlier indices can exclude a donor. A repeated
+        // target/best index excludes the same slot twice with no extra draws.
+        Span<int> used = stackalloc int[3];
+        used[0] = target;
         double[] mutant = new double[_nDim];
         if (_strategy == DeStrategy.Best1Bin)
         {
             int best = BestIndex();
-            used.Add(best);
-            int r1 = SampleDistinct(used), r2 = SampleDistinct(used);
+            used[1] = best;
+            int r1 = used[2] = SampleDistinct(used[..2]);
+            int r2 = SampleDistinct(used);
             for (int i = 0; i < _nDim; i++) mutant[i] = _pop[best][i] + _f * (_pop[r1][i] - _pop[r2][i]);
         }
         else   // DE/rand/1
         {
-            int r1 = SampleDistinct(used), r2 = SampleDistinct(used), r3 = SampleDistinct(used);
+            int r1 = used[1] = SampleDistinct(used[..1]);
+            int r2 = used[2] = SampleDistinct(used[..2]);
+            int r3 = SampleDistinct(used);
             for (int i = 0; i < _nDim; i++) mutant[i] = _pop[r1][i] + _f * (_pop[r2][i] - _pop[r3][i]);
         }
 
         // Binomial crossover: inherit the mutant coordinate where U(0,1) < CR, else the target's; the
         // single j_rand coordinate is always taken from the mutant (guarantees a genuine offspring).
         int jrand = (int)NumPyDraws.RandInt(_rng, 0, _nDim);
-        double[] cross = _rng.uniform(0.0, 1.0, new Shape(_nDim)).ToArray<double>();
+        Span<double> cross = _nDim <= 128 ? stackalloc double[_nDim] : new double[_nDim];
+        NumPyDraws.RandomSample(_rng, cross);
         double[] tgt = _pop[target];
-        var u = new double[_nDim];
-        for (int i = 0; i < _nDim; i++) u[i] = (cross[i] < _cr || i == jrand) ? mutant[i] : tgt[i];
-        return u;
+        for (int i = 0; i < _nDim; i++)
+            if (!(cross[i] < _cr || i == jrand))
+                mutant[i] = tgt[i];
+        return mutant;
     }
 
     /// <summary>
@@ -245,16 +253,16 @@ internal sealed class De
     /// <returns>A minimization-sortable score with unusable values ranked last.</returns>
     private static double SortKey(double v) => IsFinite(v) ? v : double.PositiveInfinity;
 
-    /// <summary>A distinct index in [0, NP) not already in <paramref name="exclude" /> (which it mutates).
+    /// <summary>A distinct index in [0, NP) not already in <paramref name="exclude" />.
     ///     NP ≥ 4 guarantees termination for both strategies.</summary>
     /// <param name="exclude">Population indices unavailable for this donor draw.</param>
     /// <returns>A sampled population index not present in the excluded set.</returns>
-    private int SampleDistinct(HashSet<int> exclude)
+    private int SampleDistinct(ReadOnlySpan<int> exclude)
     {
         while (true)
         {
             int r = (int)NumPyDraws.RandInt(_rng, 0, _popsize);
-            if (exclude.Add(r)) return r;
+            if (!exclude.Contains(r)) return r;
         }
     }
 

@@ -139,64 +139,44 @@ internal sealed class RveaApdSurvival
             if (colMin < _ideal[j]) _ideal[j] = colMin;
         }
 
-        var translated = new double[n][];
-        var distToIdeal = new double[n];
-        for (int i = 0; i < n; i++)
-        {
-            translated[i] = new double[m];
-            for (int j = 0; j < m; j++)
-                translated[i][j] = f[i][j] - _ideal[j];
-            // The norm as before (√Σv², summed in the same order) unless Σv² overflows: objectives of magnitude 1e155 and
-            // up made it +inf, every unit vector 0, every angle 90° and everyone niche 0 (QA-92); see OverflowSafeNorm.
-            distToIdeal[i] = Math.Max(OverflowSafeNorm(translated[i]), 1e-64);
-        }
-
-        // Acute angle of each individual to each reference vector; niche = nearest reference vector.
+        // Only the nearest angle of each individual is ever read again.
+        // Reuse one translated row and retain the APD needed for top-up.
         int refCount = _v.Length;
-        var acuteAngle = new double[n][];
-        var niche = new int[n];
+        Span<double> translated = m <= 64 ? stackalloc double[m] : new double[m];
+        Span<double> apds = n <= 256 ? stackalloc double[n] : new double[n];
+        Span<int> winners = refCount <= 256 ? stackalloc int[refCount] : new int[refCount];
+        winners.Fill(-1);
+        double mCoef = m > 2 ? m : 1.0;
+        double genRatio = Math.Min(1.0, generation / (double)_nMaxGenerations);
+        double ratioAlpha = Math.Pow(genRatio, _alpha);
         for (int i = 0; i < n; i++)
         {
-            acuteAngle[i] = new double[refCount];
+            for (int j = 0; j < m; j++)
+                translated[j] = f[i][j] - _ideal[j];
+            double distance = Math.Max(OverflowSafeNorm(translated), 1e-64);
             int best = 0;
             double bestAngle = double.PositiveInfinity;
             for (int k = 0; k < refCount; k++)
             {
                 double dot = 0.0;
-                for (int j = 0; j < m; j++) dot += (translated[i][j] / distToIdeal[i]) * _v[k][j];
+                for (int j = 0; j < m; j++) dot += (translated[j] / distance) * _v[k][j];
                 double angle = Math.Acos(Math.Min(1.0, Math.Max(-1.0, dot)));
-                acuteAngle[i][k] = angle;
                 if (angle < bestAngle) { bestAngle = angle; best = k; }
             }
-            niche[i] = best;
+            // If every angle is NaN, the original loop selects niche zero
+            // and reads its NaN angle. A later finite APD must still win.
+            if (double.IsPositiveInfinity(bestAngle)) bestAngle = double.NaN;
+            double penalty = mCoef * ratioAlpha * (bestAngle / _gamma[best]);
+            double apd = apds[i] = distance * (1.0 + penalty);
+            int incumbent = winners[best];
+            if (incumbent < 0 || apd < (double.IsNaN(apds[incumbent]) ? double.PositiveInfinity : apds[incumbent]))
+                winners[best] = i;
         }
 
-        var nichesToInd = new List<int>[refCount];
-        for (int k = 0; k < refCount; k++) nichesToInd[k] = new List<int>();
-        for (int i = 0; i < n; i++) nichesToInd[niche[i]].Add(i);
-
-        double mCoef = m > 2 ? m : 1.0;
-        double genRatio = Math.Min(1.0, generation / (double)_nMaxGenerations);   // clamp to [0,1]
-        double ratioAlpha = Math.Pow(genRatio, _alpha);
-
-        var survivors = new List<int>();
-        for (int k = 0; k < refCount; k++)
-        {
-            var assigned = nichesToInd[k];
-            if (assigned.Count == 0) continue;
-
-            double gamma = _gamma[k];
-            int survivor = assigned[0];
-            double bestApd = double.PositiveInfinity;
-            foreach (int i in assigned)
-            {
-                double theta = acuteAngle[i][k];
-                double penalty = mCoef * ratioAlpha * (theta / gamma);
-                double apd = distToIdeal[i] * (1.0 + penalty);
-                if (apd < bestApd) { bestApd = apd; survivor = i; }
-            }
-            survivors.Add(survivor);
-        }
+        var survivors = new List<int>(Math.Min(n, refCount));
+        foreach (int winner in winners)
+            if (winner >= 0)
+                survivors.Add(winner);
 
         // Fewer occupied niches than a mating needs parents (a flat objective, or a degenerate geometry that puts
         // everyone in one niche): top up with the best remaining individuals by their APD to their own niche, the
@@ -208,9 +188,7 @@ internal sealed class RveaApdSurvival
             for (int i = 0; i < n; i++)
             {
                 if (chosen.Contains(i)) continue;
-                int k = niche[i];
-                double penalty = mCoef * ratioAlpha * (acuteAngle[i][k] / _gamma[k]);
-                rest.Add((distToIdeal[i] * (1.0 + penalty), i));
+                rest.Add((apds[i], i));
             }
             // A NaN APD (an angle of NaN when the translated vector itself overflowed) sorts last, after every real one.
             rest.Sort((a, b) =>
@@ -240,7 +218,7 @@ internal sealed class RveaApdSurvival
     private void Adapt()
     {
         int m = _v0[0].Length;
-        var range = new double[m];
+        Span<double> range = m <= 128 ? stackalloc double[m] : new double[m];
         for (int j = 0; j < m; j++) range[j] = _nadir![j] - _ideal[j];
 
         var scaled = new double[_v0.Length][];
@@ -294,7 +272,7 @@ internal sealed class RveaApdSurvival
     ///     because it rounds differently in the last bits, which would change the trajectory of every ordinary run;
     ///     taking it only after an overflow keeps those runs bit-identical.
     /// </remarks>
-    private static double OverflowSafeNorm(double[] v)
+    private static double OverflowSafeNorm(ReadOnlySpan<double> v)
     {
         double s = 0.0;
         for (int j = 0; j < v.Length; j++) s += v[j] * v[j];

@@ -302,7 +302,14 @@ internal static class MultiObjective
         var (uniqueRows, orderInv) = UniqueRows(lossValues);
         int nUnique = uniqueRows.Length;
         int below = Math.Min(nBelow ?? nUnique, nUnique);
-        var ranks = new int[nUnique];
+        Span<int> ranks = nUnique <= 256 ? stackalloc int[nUnique] : new int[nUnique];
+        if (nObjectives == 2 && TryRank2d(uniqueRows, ranks, below))
+        {
+            // Expand equal rows only after applying the cutoff to the unique rows.
+            for (int i = 0; i < orderInv.Length; i++)
+                orderInv[i] = ranks[orderInv[i]];
+            return orderInv;
+        }
         int rank = 0;
         // The rows not yet ranked, in their lexsorted order, with their indices into the unique rows. Python takes
         // indices[~on_front] and loss_values[~on_front] after every front; since the 2026-12-08 perf pass the survivors
@@ -310,7 +317,7 @@ internal static class MultiObjective
         // tests the same rows in the same order), and one flag buffer serves every front: MOTPE ranks its trials on every
         // sample, and the arrays and lists per front were a tenth of a large MOTPE study's allocation. uniqueRows is this
         // call's own array (UniqueRows builds it), so overwriting its slots changes nothing anyone else holds.
-        var indices = new int[nUnique];
+        Span<int> indices = nUnique <= 256 ? stackalloc int[nUnique] : new int[nUnique];
         for (int i = 0; i < nUnique; i++)
             indices[i] = i;
         double[][] remaining = uniqueRows;
@@ -346,10 +353,57 @@ internal static class MultiObjective
         for (int i = 0; i < remainingCount; i++)
             ranks[indices[i]] = rank;
 
-        var result = new int[lossValues.Length];
-        for (int i = 0; i < lossValues.Length; i++)
-            result[i] = ranks[orderInv[i]];
-        return result;
+        for (int i = 0; i < orderInv.Length; i++)
+            orderInv[i] = ranks[orderInv[i]];
+        return orderInv;
+    }
+
+    /// <summary>
+    ///     Rank two-objective rows in lexicographic order. Peeling one front at a time
+    ///     accepts a row exactly when its second coordinate is a new strict minimum for
+    ///     that front. These minima are nondecreasing by rank, so one upper-bound search
+    ///     finds the first front that would accept each row.
+    /// </summary>
+    private static bool TryRank2d(double[][] rows, Span<int> ranks, int below)
+    {
+        int n = rows.Length;
+        Span<double> minima = n <= 256 ? stackalloc double[n] : new double[n];
+        int fronts = 0;
+        for (int i = 0; i < n; i++)
+        {
+            double y = rows[i][1];
+            if (double.IsNaN(y))
+                return false; // Preserve the original Math.Min chain for unordered values.
+            int lo = 0, hi = fronts;
+            while (lo < hi)
+            {
+                int mid = lo + (hi - lo) / 2;
+                if (y < minima[mid])
+                    hi = mid;
+                else
+                    lo = mid + 1;
+            }
+            if (lo == fronts)
+                fronts++;
+            minima[lo] = y;
+            ranks[i] = lo;
+        }
+
+        if (below < n)
+        {
+            // Optuna finishes the front containing the cutoff and collapses all later
+            // fronts to the next rank. Duplicates still count just once at this point.
+            Span<int> counts = fronts <= 256 ? stackalloc int[fronts] : new int[fronts];
+            counts.Clear();
+            foreach (int rank in ranks)
+                counts[rank]++;
+            int cutoff = 0;
+            while (below > 0)
+                below -= counts[cutoff++];
+            for (int i = 0; i < n; i++)
+                ranks[i] = Math.Min(ranks[i], cutoff);
+        }
+        return true;
     }
 
     /// <summary>Python <c>_dominates(trial0, trial1, directions)</c>.</summary>
@@ -426,16 +480,21 @@ internal static class MultiObjective
         var order = Enumerable.Range(0, n).ToArray();
         Array.Sort(order, (a, b) => CompareRows(rows[a], rows[b]));
 
-        var uniqueRows = new List<double[]>();
+        // Preserve the exact sort and its representative for ties, including signed
+        // zeros. A full set of unique rows needs no list growth or final copy.
+        var uniqueRows = new double[n][];
+        int distinct = 0;
         var orderInv = new int[n];
         for (int i = 0; i < n; i++)
         {
             int rowIdx = order[i];
-            if (uniqueRows.Count == 0 || CompareRows(uniqueRows[^1], rows[rowIdx]) != 0)
-                uniqueRows.Add(rows[rowIdx]);
-            orderInv[rowIdx] = uniqueRows.Count - 1;
+            if (distinct == 0 || CompareRows(uniqueRows[distinct - 1], rows[rowIdx]) != 0)
+                uniqueRows[distinct++] = rows[rowIdx];
+            orderInv[rowIdx] = distinct - 1;
         }
-        return (uniqueRows.ToArray(), orderInv);
+        if (distinct != n)
+            Array.Resize(ref uniqueRows, distinct);
+        return (uniqueRows, orderInv);
     }
 
     /// <summary>

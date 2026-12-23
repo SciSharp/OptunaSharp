@@ -65,7 +65,7 @@ internal sealed class SaasPosterior
             throw new ArgumentException(string.Create(CultureInfo.InvariantCulture,
                 $"Query point must have length {_dim}."), nameof(xStar));
 
-        var k = new double[_n];
+        Span<double> k = _n <= 128 ? stackalloc double[_n] : new double[_n];
         for (int j = 0; j < _n; j++)
         {
             double s = 0.0;
@@ -81,10 +81,10 @@ internal sealed class SaasPosterior
         for (int j = 0; j < _n; j++)
             mean += k[j] * _invY[j];
 
-        double[] invLk = LinAlg.SolveTriangular(_cholL, k, upper: false);
+        LinAlg.SolveTriangularInPlace(_cholL, k, upper: false);
         double rCinvR = 0.0;
         for (int j = 0; j < _n; j++)
-            rCinvR += invLk[j] * invLk[j];
+            rCinvR += k[j] * k[j];
 
         double var = Math.Max(0.0, _kernelVar - rCinvR);
         return (mean, var);
@@ -103,11 +103,21 @@ internal sealed class SaasPosterior
     /// <exception cref="System.ArgumentException"><paramref name="xStar" /> does not have length <c>dim</c>.</exception>
     internal (double Mean, double Var, double[] DMean, double[] DVar, bool VarClamped) PredictWithGrad(double[] xStar)
     {
+        var dMean = new double[_dim];
+        var dVar = new double[_dim];
+        var (mean, variance, clamped) = PredictWithGradInto(xStar, dMean, dVar);
+        return (mean, variance, dMean, dVar, clamped);
+    }
+
+    /// <summary>Write every derivative into the caller's scratch vectors for one posterior sample.</summary>
+    internal (double Mean, double Var, bool VarClamped) PredictWithGradInto(
+        double[] xStar, Span<double> dMean, Span<double> dVar)
+    {
         if (xStar.Length != _dim)
             throw new ArgumentException(string.Create(CultureInfo.InvariantCulture,
                 $"Query point must have length {_dim}."), nameof(xStar));
 
-        var k = new double[_n];
+        Span<double> k = _n <= 128 ? stackalloc double[_n] : new double[_n];
         for (int j = 0; j < _n; j++)
         {
             double s = 0.0;
@@ -124,8 +134,10 @@ internal sealed class SaasPosterior
             mean += k[j] * _invY[j];
 
         // V = C⁻¹kᵀ via L⁻ᵀ(L⁻¹k).
-        double[] invLk = LinAlg.SolveTriangular(_cholL, k, upper: false);
-        double[] v = LinAlg.SolveTriangular(SaasGaussianProcess.Transpose(_cholL), invLk, upper: true);
+        Span<double> v = _n <= 128 ? stackalloc double[_n] : new double[_n];
+        k.CopyTo(v);
+        LinAlg.SolveTriangularInPlace(_cholL, v, upper: false);
+        LinAlg.SolveTriangularInPlace(_cholL, v, upper: false, transposeA: true);
 
         double rawVar = _kernelVar;
         for (int j = 0; j < _n; j++)
@@ -133,8 +145,6 @@ internal sealed class SaasPosterior
         bool clamped = rawVar < 0.0;
         double variance = clamped ? 0.0 : rawVar;
 
-        var dMean = new double[_dim];
-        var dVar = new double[_dim];
         for (int d = 0; d < _dim; d++)
         {
             double dm = 0.0;
@@ -149,6 +159,6 @@ internal sealed class SaasPosterior
             dMean[d] = dm;
             dVar[d] = clamped ? 0.0 : -2.0 * dv;
         }
-        return (mean, variance, dMean, dVar, clamped);
+        return (mean, variance, clamped);
     }
 }

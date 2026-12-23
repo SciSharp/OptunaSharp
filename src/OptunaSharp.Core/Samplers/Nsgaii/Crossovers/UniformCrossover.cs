@@ -1,3 +1,4 @@
+using System;
 using NumSharp;
 using OptunaSharp.Internal;
 
@@ -31,15 +32,21 @@ public class UniformCrossover : BaseCrossover
         double[][] parentsParams, NumPyRandom rng, Study study, double[,] searchSpaceBounds)
     {
         int nParams = searchSpaceBounds.GetLength(0);
-        // masks = (rng.rand(n_params) >= swapping_prob).astype(int)
-        // child_params = parents_params[masks, range(n_params)]
-        var r = NumPyDraws.Rand(rng, nParams);
-        var child = new double[nParams];
+        var child = NumPyDraws.Rand(rng, nParams);
         for (int j = 0; j < nParams; j++)
         {
-            int mask = r[j] >= _swappingProb ? 1 : 0;
+            int mask = child[j] >= _swappingProb ? 1 : 0;
             child[j] = parentsParams[mask][j];
         }
         return child;
+    }
+
+    /// <summary>Uniform crossover into a caller-owned row, using that row for the mask first.</summary>
+    internal void Combine(ReadOnlySpan<double> first, ReadOnlySpan<double> second,
+        NumPyRandom rng, Span<double> child)
+    {
+        NumPyDraws.RandomSample(rng, child);
+        for (int i = 0; i < child.Length; i++)
+            child[i] = child[i] >= _swappingProb ? second[i] : first[i];
     }
 }

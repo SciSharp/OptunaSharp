@@ -82,7 +82,9 @@ internal sealed class JanusOptimizer
     private readonly List<double[]?> _winR = new();
     private readonly List<double> _winF = new();
     private readonly HashSet<int> _seen = new();
-    private readonly List<int> _trialsUsed = new();
+    // Asked numbers are unique. The host consumes a contiguous prefix in
+    // ask order, even when later evaluations finish first.
+    private int _consumed;
     // Trials JANUS actually generated a candidate for, in ask order. The host is told only these,
     // grouped into coherent generations of `popsize` — startup trials feed the window (Harvest) but
     // are NOT told as host generations. This avoids the reference's startup-remainder batch
@@ -158,15 +160,8 @@ internal sealed class JanusOptimizer
 
         // The driver derives only the box bounds it needs for candidate clipping and κ√d from the
         // transform; the host owns the proposal (mean/step/covariance) and the population size λ.
-        double[] boundsFlat = trans.Bounds.ToArray<double>();
-        _d = boundsFlat.Length / 2;
-        _lo = new double[_d];
-        _hi = new double[_d];
-        for (int i = 0; i < _d; i++)
-        {
-            _lo[i] = boundsFlat[i * 2];
-            _hi[i] = boundsFlat[i * 2 + 1];
-        }
+        (_lo, _hi) = trans.BoundsVectors();
+        _d = _lo.Length;
         _sqrtD = Math.Sqrt(_d);
         _popsize = host.PopulationSize;
 
@@ -197,7 +192,7 @@ internal sealed class JanusOptimizer
             double[] x;
             try
             {
-                x = _trans.Transform(t.Params).ToArray<double>();
+                x = _trans.TransformValues(t.Params);
             }
             catch (Exception)
             {
@@ -599,7 +594,7 @@ internal sealed class JanusOptimizer
         if (metric is null) return null;
         var (eigvecs, eigvals) = metric.Value;
 
-        var sqrtEig = new double[_d];
+        Span<double> sqrtEig = _d <= 128 ? stackalloc double[_d] : new double[_d];
         for (int i = 0; i < _d; i++) sqrtEig[i] = Math.Sqrt(eigvals[i]);
 
         // cmix_candidate_center="archive": one sample per Pareto-archive center (round-robined via
@@ -614,13 +609,11 @@ internal sealed class JanusOptimizer
                 var archived = new double[centers.Count][];
                 for (int k = 0; k < centers.Count; k++)
                 {
-                    double[] zk = NumPyDraws.Randn(_rng, _d);
-                    var nk = new double[_d];
-                    for (int i = 0; i < _d; i++) nk[i] = zk[i] * sqrtEig[i] * sig;   // normal · √eig · σ
-                    double[] y = MatVec(eigvecs, nk);                                // eigvecs @ noise
-                    var s = new double[_d];
-                    for (int i = 0; i < _d; i++) s[i] = Clip(centers[k][i] + y[i], _lo[i], _hi[i]);
-                    archived[k] = s;
+                    double[] noise = NumPyDraws.Randn(_rng, _d);
+                    for (int i = 0; i < _d; i++) noise[i] = noise[i] * sqrtEig[i] * sig;
+                    double[] sample = MatVec(eigvecs, noise);
+                    for (int i = 0; i < _d; i++) sample[i] = Clip(centers[k][i] + sample[i], _lo[i], _hi[i]);
+                    archived[k] = sample;
                 }
                 return archived;
             }
@@ -640,12 +633,10 @@ internal sealed class JanusOptimizer
         for (int k = 0; k < count; k++)
         {
             double[] zk = NumPyDraws.Randn(_rng, _d);
-            var nk = new double[_d];
-            for (int i = 0; i < _d; i++) nk[i] = zk[i] * sqrtEig[i];
-            double[] y = MatVec(eigvecs, nk);                 // eigvecs @ (√eigvals ⊙ z)
-            var s = new double[_d];
-            for (int i = 0; i < _d; i++) s[i] = Clip(center[i] + sigScale * y[i], _lo[i], _hi[i]);
-            samples[k] = s;
+            for (int i = 0; i < _d; i++) zk[i] *= sqrtEig[i];
+            double[] sample = MatVec(eigvecs, zk);
+            for (int i = 0; i < _d; i++) sample[i] = Clip(center[i] + sigScale * sample[i], _lo[i], _hi[i]);
+            samples[k] = sample;
         }
         return samples;
     }
@@ -695,8 +686,8 @@ internal sealed class JanusOptimizer
         for (int k = 0; k < nt; k++) { rMat[k] = _winR[order[k]]!; xMat[k] = _winX[order[k]]; }
 
         // reference-quirk "non-dominated" filter (keeps the DOMINATED points; see _nondominated_indices)
-        var keep = new bool[nt];
-        for (int k = 0; k < nt; k++) keep[k] = true;
+        Span<bool> keep = nt <= 256 ? stackalloc bool[nt] : new bool[nt];
+        keep.Fill(true);
         for (int i = 0; i < nt; i++)
         {
             if (!keep[i]) continue;
@@ -888,18 +879,16 @@ internal sealed class JanusOptimizer
         // reference; popsize consecutive asked trials consume exactly one pending generation.
         if (_asked.Add(trialNumber)) _askedOrder.Add(trialNumber);
         double[] x = _pending![slot];
-        var safe = new double[_d];
+        Span<double> safe = _d <= 128 ? stackalloc double[_d] : new double[_d];
         for (int i = 0; i < _d; i++)
         {
             double v = x[i];
             // Non-finite candidate (a failed fit slipped through) → fall back to a uniform box draw,
             // mirroring the reference's `x = lo + rng.random(d)*(hi-lo)` guard.
-            if (!IsFinite(v)) v = _lo[i] + (_hi[i] - _lo[i]) * _rng.uniform(0.0, 1.0).ToArray<double>()[0];
+            if (!IsFinite(v)) v = _lo[i] + (_hi[i] - _lo[i]) * NumPyDraws.Rand(_rng);
             safe[i] = Clip(v, _lo[i], _hi[i]);
         }
-        // View the clamped candidate zero-copy; Untransform copies it out, so dispose here.
-        using NDArray nd = np.array(safe, copy: false);
-        return _trans.Untransform(nd);
+        return _trans.UntransformValues(safe);
     }
 
     /// <summary>
@@ -948,13 +937,11 @@ internal sealed class JanusOptimizer
         // order, grouped by popsize. Each such group is exactly one pending generation (popsize
         // consecutive asked trials consume one `_generate()` batch), so every CMA update sees samples
         // from a single distribution — regardless of nStartupTrials.
-        var byNumber = new Dictionary<int, FrozenTrial>(_completedTrials.Count);
-        foreach (var t in _completedTrials) byNumber[t.Number] = t;
-        var used = new HashSet<int>(_trialsUsed);
-        var ready = new List<FrozenTrial>();
-        foreach (int number in _askedOrder)
+        var byNumber = TrialsByNumber.Over(_completedTrials);
+        var ready = new List<FrozenTrial>(_askedOrder.Count - _consumed);
+        for (int i = _consumed; i < _askedOrder.Count; i++)
         {
-            if (used.Contains(number)) continue;
+            int number = _askedOrder[i];
             if (byNumber.TryGetValue(number, out var t) && t.Value is not null) ready.Add(t);
             else break;   // preserve ask order; wait for an earlier trial to complete before batching later ones
         }
@@ -967,10 +954,10 @@ internal sealed class JanusOptimizer
             for (int k = 0; k < _popsize; k++)
             {
                 var t = ready[b * _popsize + k];
-                double[] x = _trans.Transform(t.Params).ToArray<double>();
+                double[] x = _trans.TransformValues(t.Params);
                 double y = _direction == StudyDirection.Maximize ? -t.Value!.Value : t.Value!.Value;
                 solutions.Add((x, y));
-                _trialsUsed.Add(t.Number);
+                _consumed++;
             }
             _host.Tell(solutions);
             _generation += 1;
@@ -986,7 +973,7 @@ internal sealed class JanusOptimizer
     private static (double[,] Z, double[] Sd) Standardize(double[,] x)
     {
         int n = x.GetLength(0), d = x.GetLength(1);
-        var mu = new double[d];
+        Span<double> mu = d <= 128 ? stackalloc double[d] : new double[d];
         var sd = new double[d];
         for (int j = 0; j < d; j++) { double s = 0; for (int i = 0; i < n; i++) s += x[i, j]; mu[j] = s / n; }
         for (int j = 0; j < d; j++)

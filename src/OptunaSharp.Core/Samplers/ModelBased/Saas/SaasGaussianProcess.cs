@@ -96,7 +96,8 @@ internal sealed class SaasGaussianProcess
     /// <param name="y">Standardized, maximization-oriented targets, length <c>n</c>.</param>
     /// <param name="noiseVar">The fixed observation-noise variance (SAASBO uses <c>1e-6</c>; must be positive).</param>
     /// <exception cref="System.ArgumentException">The shapes are inconsistent, or <paramref name="noiseVar" /> is not positive.</exception>
-    internal SaasGaussianProcess(double[,] x, double[] y, double noiseVar)
+    /// <param name="views">Optional views owned by the enclosing fit, bound to the same training targets.</param>
+    internal SaasGaussianProcess(double[,] x, double[] y, double noiseVar, LinAlg.CovarianceViews? views = null)
     {
         _n = x.GetLength(0);
         _dim = x.GetLength(1);
@@ -110,6 +111,8 @@ internal sealed class SaasGaussianProcess
         _x = x;
         _y = y;
         _noiseVar = noiseVar;
+        if (views is not null)
+            _workspace = new GradientWorkspace(_n, views);
 
         // squared_X_diff[i,j,d] = (x_i,d − x_j,d)². SAASBO models continuous/integer coordinates only, so
         // there is no categorical (Hamming) branch here — categoricals are delegated by the sampler.
@@ -123,35 +126,41 @@ internal sealed class SaasGaussianProcess
                 }
     }
 
-    /// <summary>
-    ///     The RBF kernel value <c>M(S) = e^{−S/2}</c> and derivative <c>M'(S) = dM/dS = −½e^{−S/2}</c> at
-    ///     the length-scale-weighted squared distance <c>S = Σ_d ρ_d (x_d − y_d)²</c>. Splitting the value
-    ///     and its <c>S</c>-derivative lets the marginal-likelihood and posterior gradients reuse one
-    ///     exponential per pair (mirroring <see cref="Gp.GPRegressor" />'s Matérn helper).
-    /// </summary>
-    /// <param name="s">The nonnegative weighted squared distance between two input points.</param>
-    /// <returns>The RBF kernel value and its derivative with respect to the squared distance.</returns>
-    private static (double Value, double Deriv) Rbf(double s)
+    // NUTS and MAP evaluate many gradients for this training set. A workspace
+    // belongs to one evaluation at a time. No result or conditioned posterior
+    // refers to any of these buffers.
+    private GradientWorkspace? _workspace;
+
+    private sealed class GradientWorkspace(int n, LinAlg.CovarianceViews? views = null)
     {
-        double e = Math.Exp(-0.5 * s);
-        return (e, -0.5 * e);
+        internal readonly double[,] Kernel = new double[n, n];
+        [NumSharp.NDBorrowed] // SaasboOptimizer.Propose owns the views.
+        internal readonly LinAlg.CovarianceViews? Views = views;
+        internal readonly double[,] Covariance = views?.Matrix ?? new double[n, n];
+        internal readonly double[,] Factor = new double[n, n];
+        internal readonly double[] Terms = new double[checked(n * n)];
+        internal readonly double[] Solved = new double[n];
     }
 
-    /// <summary>Weighted pairwise squared distance <c>S[i,j] = Σ_d squaredXDiff[i,j,d] · ρ_d</c>.</summary>
-    /// <param name="rho">The per-dimension inverse-squared length scales.</param>
-    /// <returns>The <c>n × n</c> matrix of weighted squared distances between training rows.</returns>
-    private double[,] WeightedSquaredDistance(double[] rho)
+    /// <summary>Build C, optionally keeping the unscaled RBF values for the gradient.</summary>
+    private double[,] Covariance(ReadOnlySpan<double> rho, double variance,
+        double[,]? kernel = null, double[,]? destination = null)
     {
-        var s = new double[_n, _n];
+        var c = destination ?? new double[_n, _n];
         for (int i = 0; i < _n; i++)
-            for (int j = 0; j < _n; j++)
+            for (int j = i; j < _n; j++)
             {
-                double acc = 0.0;
+                // Squared differences of normalized coordinates are symmetric. Keep the
+                // dimension order of the sum, including the diagonal, for every pair.
+                double s = 0.0;
                 for (int d = 0; d < _dim; d++)
-                    acc += _squaredXDiff[i, j, d] * rho[d];
-                s[i, j] = acc;
+                    s += _squaredXDiff[i, j, d] * rho[d];
+                double value = Math.Exp(-0.5 * s);
+                if (kernel is not null)
+                    kernel[i, j] = kernel[j, i] = value;
+                c[i, j] = c[j, i] = variance * value + (i == j ? _noiseVar : 0.0);
             }
-        return s;
+        return c;
     }
 
     /// <summary>
@@ -177,74 +186,82 @@ internal sealed class SaasGaussianProcess
     internal (double Mll, double[] DRho, double DKernelVariance) MarginalLogLikelihoodAndGrad(SaasHyperparameters hp)
     {
         double[] rho = hp.Rho;
-        double sigma = hp.KernelVariance;
         if (rho.Length != _dim)
             throw new ArgumentException(string.Create(CultureInfo.InvariantCulture,
                 $"rho length must equal the input dimension {_dim}."), nameof(hp));
 
-        double[,] sqd = WeightedSquaredDistance(rho);
+        var gradient = new double[_dim];
+        var (mll, dKernelVar) = MarginalLogLikelihoodAndGrad(rho, hp.KernelVariance, gradient);
+        return (mll, gradient, dKernelVar);
+    }
 
-        // forward: M(S), M'(S), C = σ²_k·M(S) + σ²·I.
-        var mVal = new double[_n, _n];
-        var mDer = new double[_n, _n];
-        var c = new double[_n, _n];
-        for (int i = 0; i < _n; i++)
-            for (int j = 0; j < _n; j++)
-            {
-                (double v, double dv) = Rbf(sqd[i, j]);
-                mVal[i, j] = v;
-                mDer[i, j] = dv;
-                c[i, j] = sigma * v + (i == j ? _noiseVar : 0.0);
-            }
+    /// <summary>Write the likelihood gradient directly to the caller's per-evaluation buffer.</summary>
+    internal (double Mll, double DKernelVariance) MarginalLogLikelihoodAndGrad(
+        ReadOnlySpan<double> rho, double variance, Span<double> gradient)
+    {
+        if (rho.Length != _dim || gradient.Length != _dim)
+            throw new ArgumentException("The scale and gradient buffers must match the input dimension.");
+        var work = System.Threading.Interlocked.Exchange(ref _workspace, null) ?? new GradientWorkspace(_n);
+        try
+        {
+            return EvaluateGradient(rho, variance, gradient, work);
+        }
+        finally
+        {
+            System.Threading.Interlocked.CompareExchange(ref _workspace, work, null);
+        }
+    }
 
-        if (!TryFactor(c, out double[,] l))
-            return (double.NegativeInfinity, new double[_dim], 0.0);
-
+    private (double Mll, double DKernelVariance) EvaluateGradient(
+        ReadOnlySpan<double> rho, double sigma, Span<double> dRho, GradientWorkspace work)
+    {
+        var kernel = work.Kernel;
+        double[,] c = Covariance(rho, sigma, kernel, work.Covariance);
+        if (!TryFactor(c, out double[,] l, work))
+        {
+            dRho.Clear();
+            return (double.NegativeInfinity, 0.0);
+        }
         // MLL = −½ logdet C − ½ yᵀC⁻¹y − ½ n log 2π, using logdet C = 2·Σ log L_ii and yᵀC⁻¹y = ‖L⁻¹y‖².
         double logdet = 0.0;
         for (int i = 0; i < _n; i++)
             logdet += 2.0 * Math.Log(l[i, i]);
-        double[] invLy = LinAlg.SolveTriangular(l, _y, upper: false);
-        var invLySq = new double[_n];
+        double[] invLy = work.Solved;
+        _y.CopyTo(invLy, 0);
+        LinAlg.SolveTriangularInPlace(l, invLy, upper: false);
         for (int i = 0; i < _n; i++)
-            invLySq[i] = invLy[i] * invLy[i];
-        double mll = -0.5 * logdet - 0.5 * MathUtil.PairwiseSum(invLySq) - 0.5 * _n * Math.Log(2.0 * Math.PI);
+            invLy[i] *= invLy[i];
+        double mll = -0.5 * logdet - 0.5 * MathUtil.PairwiseSum(invLy) - 0.5 * _n * Math.Log(2.0 * Math.PI);
 
-        // backward: C⁻¹ = L⁻ᵀL⁻¹, α = C⁻¹y, G = ½(ααᵀ − C⁻¹).
-        var identity = new double[_n, _n];
-        for (int i = 0; i < _n; i++)
-            identity[i, i] = 1.0;
-        double[,] invL = LinAlg.SolveTriangular(l, identity, upper: false);      // L⁻¹
-        double[,] cInv = LinAlg.SolveTriangular(Transpose(l), invL, upper: true); // L⁻ᵀL⁻¹ = C⁻¹
-        double[] alpha = LinAlg.Dot(cInv, _y);
+        // C has already been factored. The same two solves as in GPRegressor write
+        // its inverse over it, without building an identity, L⁻¹ or a transpose.
+        double[,] cInv = LinAlg.CholeskyInverse(l, c);
+        double[] alpha = work.Views?.MultiplyTargets() ?? LinAlg.Dot(cInv, _y);
 
-        // ∂MLL/∂σ²_k = Σ G ⊙ M(S); P = G ⊙ M'(S); ∂MLL/∂ρ_d = σ²_k·Σ P ⊙ D[:,:,d].
-        var g = new double[_n, _n];
-        var gM = new double[_n * _n];
-        var p = new double[_n, _n];
+        // Keep the original row-major reductions. Each kernel value is needed once
+        // for G ⊙ M and once for G ⊙ M' before its slot can hold the latter product.
+        var terms = work.Terms;
         int flat = 0;
         for (int i = 0; i < _n; i++)
             for (int j = 0; j < _n; j++)
             {
                 double gij = 0.5 * (alpha[i] * alpha[j] - cInv[i, j]);
-                g[i, j] = gij;
-                gM[flat++] = gij * mVal[i, j];
-                p[i, j] = gij * mDer[i, j];
+                double value = kernel[i, j];
+                terms[flat++] = gij * value;
+                kernel[i, j] = gij * (-0.5 * value);
             }
-        double dKernelVar = MathUtil.PairwiseSum(gM);
+        double dKernelVar = MathUtil.PairwiseSum(terms);
 
-        var dRho = new double[_dim];
-        var pd = new double[_n * _n];
         for (int d = 0; d < _dim; d++)
         {
             flat = 0;
             for (int i = 0; i < _n; i++)
                 for (int j = 0; j < _n; j++)
-                    pd[flat++] = p[i, j] * _squaredXDiff[i, j, d];
-            dRho[d] = sigma * MathUtil.PairwiseSum(pd);
+                    terms[flat++] = kernel[i, j] * _squaredXDiff[i, j, d];
+            dRho[d] = sigma * MathUtil.PairwiseSum(terms);
         }
 
-        return (mll, dRho, dKernelVar);
+        return (mll, dKernelVar);
     }
 
     /// <summary>
@@ -262,26 +279,15 @@ internal sealed class SaasGaussianProcess
     /// <exception cref="System.ArgumentException"><paramref name="hp" />'s <c>ρ</c> length does not equal <see cref="Dim" />.</exception>
     internal double LeaveOneOutLogLikelihood(SaasHyperparameters hp)
     {
-        double[] rho = hp.Rho;
-        double sigma = hp.KernelVariance;
-        if (rho.Length != _dim)
+        if (hp.Rho.Length != _dim)
             throw new ArgumentException(string.Create(CultureInfo.InvariantCulture,
                 $"rho length must equal the input dimension {_dim}."), nameof(hp));
 
-        double[,] sqd = WeightedSquaredDistance(rho);
-        var c = new double[_n, _n];
-        for (int i = 0; i < _n; i++)
-            for (int j = 0; j < _n; j++)
-                c[i, j] = sigma * Rbf(sqd[i, j]).Value + (i == j ? _noiseVar : 0.0);
-
+        double[,] c = Covariance(hp.Rho, hp.KernelVariance);
         if (!TryFactor(c, out double[,] l))
             return double.NegativeInfinity;
 
-        var identity = new double[_n, _n];
-        for (int i = 0; i < _n; i++)
-            identity[i, i] = 1.0;
-        double[,] invL = LinAlg.SolveTriangular(l, identity, upper: false);
-        double[,] cInv = LinAlg.SolveTriangular(Transpose(l), invL, upper: true);
+        double[,] cInv = LinAlg.CholeskyInverse(l, c);
         double[] alpha = LinAlg.Dot(cInv, _y);
 
         var terms = new double[_n];
@@ -313,17 +319,12 @@ internal sealed class SaasGaussianProcess
             throw new ArgumentException(string.Create(CultureInfo.InvariantCulture,
                 $"rho length must equal the input dimension {_dim}."), nameof(hp));
 
-        double[,] sqd = WeightedSquaredDistance(hp.Rho);
-        var c = new double[_n, _n];
-        for (int i = 0; i < _n; i++)
-            for (int j = 0; j < _n; j++)
-                c[i, j] = hp.KernelVariance * Rbf(sqd[i, j]).Value + (i == j ? _noiseVar : 0.0);
-
+        double[,] c = Covariance(hp.Rho, hp.KernelVariance);
         if (!TryFactor(c, out double[,] l))
             throw new NumSharp.LinAlgError("SAAS covariance is not positive definite at the largest jitter.");
 
-        double[] invLy = LinAlg.SolveTriangular(l, _y, upper: false);
-        double[] invY = LinAlg.SolveTriangular(Transpose(l), invLy, upper: true);   // C⁻¹y
+        double[] invY = LinAlg.SolveTriangular(l, _y, upper: false);
+        LinAlg.SolveTriangularInPlace(l, invY, upper: false, transposeA: true);   // C⁻¹y
         return new SaasPosterior(this, hp.Rho, hp.KernelVariance, l, invY);
     }
 
@@ -331,7 +332,7 @@ internal sealed class SaasGaussianProcess
     /// <param name="c">The covariance matrix (mutated: jitter is added in place on retries).</param>
     /// <param name="l">The lower Cholesky factor when the method returns <c>true</c>.</param>
     /// <returns><c>true</c> if some jitter level factored; <c>false</c> if even the largest failed.</returns>
-    private bool TryFactor(double[,] c, out double[,] l)
+    private bool TryFactor(double[,] c, out double[,] l, GradientWorkspace? work = null)
     {
         double prev = 0.0;
         foreach (double jitter in JitterLevels)
@@ -345,7 +346,8 @@ internal sealed class SaasGaussianProcess
                     c[i, i] += add;
             try
             {
-                l = LinAlg.Cholesky(c);
+                l = work is null ? LinAlg.Cholesky(c)
+                    : work.Views?.Factor(work.Factor) ?? LinAlg.Cholesky(c, work.Factor);
                 return true;
             }
             catch (NumSharp.LinAlgError)
@@ -360,17 +362,4 @@ internal sealed class SaasGaussianProcess
     /// <summary>The pairwise squared differences <c>(x_i − x_j)²</c> per coordinate — the posterior's kernel derivative reuses this.</summary>
     /// <returns>The precomputed <c>n × n × dim</c> squared-difference tensor (retained by reference).</returns>
     internal double[,,] SquaredXDiff => _squaredXDiff;
-
-    /// <summary>Returns a new matrix with rows and columns exchanged (for the <c>L⁻ᵀ</c> triangular solve).</summary>
-    /// <param name="a">The matrix to transpose.</param>
-    /// <returns>The transposed matrix.</returns>
-    internal static double[,] Transpose(double[,] a)
-    {
-        int rows = a.GetLength(0), cols = a.GetLength(1);
-        var t = new double[cols, rows];
-        for (int i = 0; i < rows; i++)
-            for (int j = 0; j < cols; j++)
-                t[j, i] = a[i, j];
-        return t;
-    }
 }

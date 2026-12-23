@@ -14,6 +14,49 @@ namespace OptunaSharp.Tests.Internal;
 public class LBfgsBTests
 {
     [TestMethod]
+    public void ReusedMatrices_NestedAndInterruptedRestartsLeaveTheTrajectoryUnchanged()
+    {
+        static (double, double[]) Evaluate(double[] x)
+        {
+            double dx = 1.0 - x[0], dy = x[1] - x[0] * x[0];
+            return (dx * dx + 100 * dy * dy,
+                new[] { -2 * dx - 400 * x[0] * dy, 200 * dy });
+        }
+
+        var start = new[] { -1.2, 1.0 };
+        var expected = LBfgsB.Minimize(Evaluate, start);
+        var savedX = (double[])expected.X.Clone();
+        var savedG = (double[])expected.G.Clone();
+        int evaluations = 0;
+        Action interrupted = () => LBfgsB.Minimize(x =>
+        {
+            if (++evaluations == 10)
+                throw new InvalidOperationException("interrupted");
+            return Evaluate(x);
+        }, start);
+        interrupted.Should().Throw<InvalidOperationException>().WithMessage("interrupted");
+
+        evaluations = 0;
+        var actual = LBfgsB.Minimize(x =>
+        {
+            if (++evaluations == 12)
+                LBfgsB.Minimize(Evaluate, new[] { 0.8, -0.2 });
+            return Evaluate(x);
+        }, start);
+        Assert.IsTrue(evaluations >= 12);
+        Assert.AreEqual(expected.NumIterations, actual.NumIterations);
+        Assert.AreEqual(expected.NumFuncEvals, actual.NumFuncEvals);
+        Assert.AreEqual(BitConverter.DoubleToInt64Bits(expected.F), BitConverter.DoubleToInt64Bits(actual.F));
+        for (int i = 0; i < start.Length; i++)
+        {
+            Assert.AreEqual(BitConverter.DoubleToInt64Bits(savedX[i]), BitConverter.DoubleToInt64Bits(actual.X[i]));
+            Assert.AreEqual(BitConverter.DoubleToInt64Bits(savedG[i]), BitConverter.DoubleToInt64Bits(actual.G[i]));
+        }
+        expected.X.Should().Equal(savedX);
+        expected.G.Should().Equal(savedG);
+    }
+
+    [TestMethod]
     public void Minimize_SeparableQuadratic_FindsMinimum()
     {
         var target = new[] { 1.0, -2.0, 3.5 };

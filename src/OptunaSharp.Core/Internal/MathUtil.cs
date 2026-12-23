@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Globalization;
 using System.Runtime.CompilerServices;
 using NumSharp.Utilities;
@@ -8,6 +9,19 @@ namespace OptunaSharp.Internal;
 /// <summary>Floating-point and reduction helpers preserving the numerical conventions expected by the Optuna port.</summary>
 internal static class MathUtil
 {
+    /// <summary>Rank a population by score, breaking ties in original trial order.</summary>
+    internal static void OrderByFitness(IReadOnlyList<(double[] X, double Value)> solutions,
+        Span<(double Value, int Index)> order, bool nanLast = false)
+    {
+        // Tuple comparison uses Double.CompareTo, as OrderBy did. NES maps NaN
+        // to +infinity before ranking. CMA retains the original score bits.
+        for (int i = 0; i < order.Length; i++)
+        {
+            double value = solutions[i].Value;
+            order[i] = (nanLast && double.IsNaN(value) ? double.PositiveInfinity : value, i);
+        }
+        order.Sort();
+    }
     /// <summary>
     ///     Python <c>f"{x:.3g}"</c> — 3 significant figures, C-style <c>%g</c>. .NET's <c>"G3"</c>
     ///     reproduces C <c>%g</c> exactly (same fixed/scientific threshold, same rounding, same
@@ -308,6 +322,9 @@ internal static class MathUtil
     /// <returns>The sum using NumPy's contiguous float64 pairwise accumulation order.</returns>
     internal static double PairwiseSum(double[] a) => PairwiseSum(a, 0, a.Length);
 
+    internal static double PairwiseSum(ReadOnlySpan<double> values)
+        => PairwiseSum(values, 0, values.Length);
+
     /// <inheritdoc cref="PairwiseSum(double[])" />
     /// <param name="a">The contiguous values containing the slice to sum.</param>
     /// <param name="offset">The zero-based inclusive start of the slice.</param>
@@ -319,6 +336,9 @@ internal static class MathUtil
     ///     when the hardware has them (2026-12-07 perf pass): lane-wise additions in the scalar order, so the same bits.
     /// </remarks>
     internal static double PairwiseSum(double[] a, int offset, int n)
+        => PairwiseSum(a.AsSpan(), offset, n);
+
+    private static double PairwiseSum(ReadOnlySpan<double> a, int offset, int n)
     {
         if (n < 8)
         {
@@ -339,7 +359,7 @@ internal static class MathUtil
                 // checked first, with the exception the scalar indexing throws.
                 if (offset < 0 || n > a.Length - offset)
                     throw new IndexOutOfRangeException("The pairwise-sum slice lies outside the array.");
-                ref double first = ref a[offset];
+                ref double first = ref System.Runtime.InteropServices.MemoryMarshal.GetReference(a[offset..]);
                 var low = System.Runtime.Intrinsics.Vector256.LoadUnsafe(ref first);
                 var high = System.Runtime.Intrinsics.Vector256.LoadUnsafe(ref first, 4);
                 int i;

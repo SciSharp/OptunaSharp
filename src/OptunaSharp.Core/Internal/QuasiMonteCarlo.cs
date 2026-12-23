@@ -1,3 +1,4 @@
+using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.Numerics;
@@ -64,15 +65,27 @@ internal static class QuasiMonteCarlo
     /// <exception cref="NumSharp.ValueError">The dimension is outside the supported table or the point index exceeds the fixed-bit sequence capacity.</exception>
     internal static double[] SobolPoint(int dim, ulong n)
     {
+        ValidateSobol(dim, n);
+        var point = new double[dim];
+        FillSobolPoint(point, n);
+        return point;
+    }
+
+    private static void ValidateSobol(int dim, ulong n)
+    {
         if (dim < 1 || dim > SobolDirectionNumbers.MaxDim)
             throw new ValueError(string.Create(CultureInfo.InvariantCulture,
                 $"Sobol' dimension must be in 1..={SobolDirectionNumbers.MaxDim}, got {dim}."));
         if (n >= Capacity)
             throw new ValueError(string.Create(CultureInfo.InvariantCulture,
                 $"Sobol' point index must be below 2**{Bits}={Capacity}, got {n}."));
+    }
 
+    internal static void FillSobolPoint(Span<double> point, ulong n)
+    {
+        int dim = point.Length;
+        ValidateSobol(dim, n);
         uint[][] sv = DirectionNumbers();
-        var point = new double[dim];
         for (int d = 0; d < dim; d++)
         {
             // XOR the direction numbers selected by the set bits of the Gray code of n.
@@ -88,7 +101,6 @@ internal static class QuasiMonteCarlo
             }
             point[d] = quasi * (1.0 / Capacity);
         }
-        return point;
     }
 
     /// <summary>
@@ -153,12 +165,24 @@ internal static class QuasiMonteCarlo
     /// <exception cref="NumSharp.ValueError">The dimension is outside the supported prime-base table.</exception>
     internal static double[] HaltonPoint(int dim, ulong n)
     {
+        ValidateHalton(dim);
+        var point = new double[dim];
+        FillHaltonPoint(point, n);
+        return point;
+    }
+
+    private static void ValidateHalton(int dim)
+    {
         if (dim < 1 || dim > SobolDirectionNumbers.MaxDim)
             throw new ValueError(string.Create(CultureInfo.InvariantCulture,
                 $"Halton dimension must be in 1..={SobolDirectionNumbers.MaxDim}, got {dim}."));
+    }
 
+    internal static void FillHaltonPoint(Span<double> point, ulong n)
+    {
+        int dim = point.Length;
+        ValidateHalton(dim);
         int[] primes = Primes();
-        var point = new double[dim];
         for (int d = 0; d < dim; d++)
         {
             ulong b = (ulong)primes[d];
@@ -174,7 +198,6 @@ internal static class QuasiMonteCarlo
             }
             point[d] = r;
         }
-        return point;
     }
 
     /// <summary>

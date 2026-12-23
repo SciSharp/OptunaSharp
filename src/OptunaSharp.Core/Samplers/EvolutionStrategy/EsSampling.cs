@@ -8,6 +8,7 @@
 // seeded MT19937 stream and simply indexes its own row. This file centralizes that derivation so the three
 // optimizers agree bit-for-bit and stay byte-reproducible against a numpy `RandomState` reference.
 
+using System;
 using NumSharp;
 using OptunaSharp.Internal;
 
@@ -41,6 +42,35 @@ internal static class EsSampling
         z = (z ^ (z >> 27)) * 0x94D049BB133111EBUL;
         z ^= z >> 31;
         return (uint)(z & 0xFFFFFFFFUL);
+    }
+
+    /// <summary>
+    ///     Draw the same full matrix as StandardNormalMatrix, retaining only
+    ///     the requested row. Preserve the polar generator's cached value
+    ///     and the position after the last row, even for the first candidate.
+    /// </summary>
+    internal static double[] StandardNormalRow(NumPyRandom rng, int rows, int cols, int row)
+    {
+        int length = checked(rows * cols);
+        int start = checked(row * cols);
+        var result = new double[cols];
+        if (length is > 0 and <= 16)
+        {
+            Span<double> draws = stackalloc double[length];
+            lock (rng.get_bit_generator().@lock)
+                for (int i = 0; i < length; i++)
+                    draws[i] = rng.randn<double>();
+            draws.Slice(start, cols).CopyTo(result);
+        }
+        else
+        {
+            using var draws = rng.randn(length);
+            if (draws.typecode == NPTypeCode.Double && draws.Shape.IsContiguous && draws.Shape.Offset == 0)
+                draws.Unsafe.Storage.AsSpan<double>().Slice(start, cols).CopyTo(result);
+            else
+                draws.ToArray<double>().AsSpan(start, cols).CopyTo(result);
+        }
+        return result;
     }
 
     /// <summary>

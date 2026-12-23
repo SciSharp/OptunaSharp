@@ -18,6 +18,51 @@ namespace OptunaSharp.Tests.Samplers;
 [TestClass]
 public class TpeExactKernelTests
 {
+    [TestMethod]
+    [DataRow(1)]
+    [DataRow(6)]
+    [DataRow(7)]
+    [DataRow(8)]
+    public void ContinuousLogPdf_InteriorBlocksAndRemainders_MatchScalarBits(int dimensions)
+    {
+        var rng = new Random(173 + dimensions);
+        foreach (int kernels in new[] { 3, 4, 17, 96 })
+        {
+            var mixture = RandomMixture(rng, kernels, dimensions, logEvery: 2);
+            foreach (int samples in new[] { 4, 23, 24, 25 })
+            {
+                var x = RandomCandidates(rng, samples, dimensions, 0.0);
+                x[0, 0] = 0.5;
+                x[samples - 1, dimensions - 1] = 3.5;
+                AssertSameBits(mixture, x);
+            }
+        }
+    }
+
+    [TestMethod]
+    [DataRow(1999)]
+    [DataRow(2000)]
+    [DataRow(2001)]
+    public void LogGaussMass_SaturatedIntervalsStillCountForErfSelection(int central)
+    {
+        // The total count is always over the threshold. Only a few central intervals
+        // have a nonzero tail, but all central intervals choose the erf formula.
+        double[] a = Fill(central + 2, -9.0), b = Fill(central + 2, 9.0);
+        a[0] = double.NegativeInfinity;
+        b[0] = double.PositiveInfinity;
+        a[1] = -0.023;
+        b[1] = 0.09375;
+        a[central / 2] = -1.56;
+        b[central - 1] = 0.43;
+        b[central] = -2.0;
+        a[central + 1] = 2.0;
+
+        var actual = TruncNorm.LogGaussMass(a, b);
+        var expected = ReferenceLogGaussMass(a, b);
+        for (int i = 0; i < actual.Length; i++)
+            Assert.AreEqual(BitConverter.DoubleToInt64Bits(expected[i]), BitConverter.DoubleToInt64Bits(actual[i]), $"interval {i}");
+    }
+
     // ------------------------------------------------------------------ the continuous log-pdf
 
     /// <summary>
@@ -96,9 +141,8 @@ public class TpeExactKernelTests
     }
 
     /// <summary>
-    ///     The log-pdf as it was computed before item S6, for mixtures of continuous dimensions: per candidate, per kernel,
-    ///     per dimension, with <c>log(sigma)</c> taken in the innermost loop, the bounds grid kernel-major, then the log
-    ///     weights per (candidate, kernel) and the log-sum-exp.
+    ///     Materialize scalar terms independently of the fused kernels. The release uses NumPy's
+    ///     pairwise sum over dimensions (which differs from a linear sum at eight or more terms).
     /// </summary>
     /// <param name="mixture">A mixture of continuous dimensions only.</param>
     /// <param name="x">The candidates, one row each.</param>
@@ -128,12 +172,12 @@ public class TpeExactKernelTests
             }
         }
         double[] logGaussMass = ReferenceLogGaussMass(aGrid, bGrid);
+        var terms = new double[nCont];
 
         for (int s = 0; s < nSamples; s++)
         {
             for (int k = 0; k < nKernels; k++)
             {
-                double sum = 0.0;
                 for (int c = 0; c < nCont; c++)
                 {
                     double mu = dists[c].Mu[k], sigma = dists[c].Sigma[k];
@@ -144,9 +188,9 @@ public class TpeExactKernelTests
                         val = double.NaN;
                     else if (xstd < aGrid[gi] || xstd > bGrid[gi])
                         val = double.NegativeInfinity;
-                    sum += val;
+                    terms[c] = val;
                 }
-                weighted[s, k] += sum;
+                weighted[s, k] += MathUtil.PairwiseSum(terms);
             }
         }
 

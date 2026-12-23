@@ -259,18 +259,17 @@ public class TPESampler : BaseSampler
         if (!multivariate)
             return new OrderedDict<string, BaseDistribution>();
 
-        var searchSpace = new OrderedDict<string, BaseDistribution>();
         bool useTrialCache = multivariate || !_constantLiar;
 
         if (_group)
         {
-            _searchSpaceGroup = _groupDecomposedSearchSpace!.Calculate(study, useTrialCache);
+            var searchSpace = new OrderedDict<string, BaseDistribution>();
+            // The private snapshot is sorted once for inference and sampling.
+            _searchSpaceGroup = _groupDecomposedSearchSpace!.Calculate(study, useTrialCache, sortKeys: true);
             foreach (var subSpace in _searchSpaceGroup.SearchSpaces)
             {
-                // Sort keys because Python's string hashing is nondeterministic.
-                foreach (var name in subSpace.Keys.OrderBy(k => k, StringComparer.Ordinal))
+                foreach (var (name, distribution) in subSpace)
                 {
-                    var distribution = subSpace[name];
                     if (distribution.Single())
                         continue;
                     searchSpace[name] = distribution;
@@ -279,14 +278,7 @@ public class TPESampler : BaseSampler
             return searchSpace;
         }
 
-        foreach (var (name, distribution) in _searchSpace.Calculate(study, useTrialCache))
-        {
-            if (distribution.Single())
-                continue;
-            searchSpace[name] = distribution;
-        }
-
-        return searchSpace;
+        return RelativeSearchSpaceFilter.MultiValued(_searchSpace.Calculate(study, useTrialCache));
     }
 
     /// <inheritdoc />
@@ -296,14 +288,12 @@ public class TPESampler : BaseSampler
         OrderedDict<string, object?> @params;
         if (_group)
         {
-            @params = new OrderedDict<string, object?>();
+            @params = new OrderedDict<string, object?>(searchSpace.Count);
             foreach (var subSpace in _searchSpaceGroup!.SearchSpaces)
             {
-                var localSearchSpace = new OrderedDict<string, BaseDistribution>();
-                // Sort keys because Python's string hashing is nondeterministic.
-                foreach (var name in subSpace.Keys.OrderBy(k => k, StringComparer.Ordinal))
+                var localSearchSpace = new OrderedDict<string, BaseDistribution>(subSpace.Count);
+                foreach (var (name, distribution) in subSpace)
                 {
-                    var distribution = subSpace[name];
                     if (distribution.Single())
                         continue;
                     if (!searchSpace.ContainsKey(name))
@@ -432,30 +422,19 @@ public class TPESampler : BaseSampler
         return @params;
     }
 
-    /// <summary>Python <c>_get_internal_repr</c>.</summary>
-    /// <param name="trials">Trial history available to the operation, in its existing order.</param>
-    /// <param name="searchSpace">Ordered parameter distributions defining the coordinates used by this operation.</param>
+    /// <summary>Python <c>_get_internal_repr</c>, in search-space order with a slot for the prior.</summary>
+    /// <param name="trials">Trial history in its existing order.</param>
+    /// <param name="names">Parameter names in search-space order.</param>
+    /// <param name="distributions">The distribution for each name.</param>
     /// <param name="study">Study supplying trial history, objective directions, and storage.</param>
-    /// <returns>Encoded observation columns from trials carrying every search-space parameter.</returns>
-    private OrderedDict<string, double[]> GetInternalRepr(
-        IReadOnlyList<FrozenTrial> trials, OrderedDict<string, BaseDistribution> searchSpace, Study study)
+    /// <returns>Fresh observation columns owned by the estimator. Only trials carrying all parameters contribute.</returns>
+    private double[][] GetInternalRepr(
+        IReadOnlyList<FrozenTrial> trials, string[] names, BaseDistribution[] distributions, Study study)
     {
-        // One column per search-space parameter, by position, sized for every trial up front (plan 13, item S6): the
-        // per-trial LINQ closure, the dictionary lookup per value and the list regrowth were a fifth of a 1,000-trial
-        // multi-objective run, which converts the whole history once per parameter. The values and their order are the
-        // same: every trial in order, each column in search-space order.
-        int nParams = searchSpace.Count;
-        var names = new string[nParams];
-        var distributions = new BaseDistribution[nParams];
+        int nParams = names.Length;
         var columns = new double[nParams][];
-        int p = 0;
-        foreach (var (name, distribution) in searchSpace)
-        {
-            names[p] = name;
-            distributions[p] = distribution;
-            columns[p] = new double[trials.Count];
-            p++;
-        }
+        for (int i = 0; i < nParams; i++)
+            columns[i] = new double[trials.Count + 1];
 
         int rows = 0;
         // A finished trial never changes, so its conversions are kept in the observation cache (plan 14): once each of
@@ -556,10 +535,12 @@ public class TPESampler : BaseSampler
             rows++;
         }
 
-        var result = new OrderedDict<string, double[]>(nParams);
-        for (int i = 0; i < nParams; i++)
-            result[names[i]] = rows == trials.Count ? columns[i] : columns[i][..rows];
-        return result;
+        // In a static space every trial contributed. For a conditional space, trim the unused
+        // suffix but keep the prior slot. The cache retains scalar values only.
+        if (rows != trials.Count)
+            for (int i = 0; i < nParams; i++)
+                Array.Resize(ref columns[i], rows + 1);
+        return columns;
     }
 
     /// <summary>What the observation cache knows of one finished trial's row for a search space.</summary>
@@ -646,17 +627,24 @@ public class TPESampler : BaseSampler
         // The groups are only read by the two estimator builds below, so the cache's own lists serve without copies.
         var (belowTrials, aboveTrials) = _splitCache.SplitShared(study, trials, _gamma(n));
 
-        var mpeBelow = BuildParzenEstimator(study, searchSpace, belowTrials, handleBelow: true);
-        var mpeAbove = BuildParzenEstimator(study, searchSpace, aboveTrials, handleBelow: false);
+        // Both fits and the sample matrix share this one column order. Optuna's _untransform
+        // followed by _transform only splits the matrix into named columns and stacks them back.
+        var names = new string[searchSpace.Count];
+        var distributions = new BaseDistribution[searchSpace.Count];
+        int column = 0;
+        foreach (var (name, distribution) in searchSpace)
+        {
+            names[column] = name;
+            distributions[column++] = distribution;
+        }
+        var below = BuildParzenEstimator(study, names, distributions, belowTrials, handleBelow: true);
+        var above = BuildParzenEstimator(study, names, distributions, aboveTrials, handleBelow: false);
+        var samples = below.Sample(_rng, _nEiCandidates);
+        int best = above.SelectCandidate(samples, below);
 
-        var samplesBelow = mpeBelow.Sample(_rng, _nEiCandidates);
-        var acqFuncVals = ComputeAcquisitionFunc(samplesBelow, mpeBelow, mpeAbove);
-        var ret = Compare(samplesBelow, acqFuncVals);
-
-        var result = new OrderedDict<string, object?>(searchSpace.Count);
-        foreach (var (name, dist) in searchSpace)
-            result[name] = dist.ToExternalRepr(ret[name]);
-
+        var result = new OrderedDict<string, object?>(names.Length);
+        for (int i = 0; i < names.Length; i++)
+            result[names[i]] = distributions[i].ToExternalRepr(samples[best, i]);
         return result;
     }
 
@@ -699,109 +687,17 @@ public class TPESampler : BaseSampler
     }
 
     /// <summary>Python <c>_build_parzen_estimator</c>.</summary>
-    /// <param name="study">Study supplying trial history, objective directions, and storage.</param>
-    /// <param name="searchSpace">Ordered parameter distributions defining the coordinates used by this operation.</param>
-    /// <param name="trials">Trial history available to the operation, in its existing order.</param>
-    /// <param name="handleBelow">Whether this estimator represents the preferred trial group.</param>
-    /// <returns>The mixture estimator fitted to the selected trial group.</returns>
-    private ParzenEstimator BuildParzenEstimator(
-        Study study, OrderedDict<string, BaseDistribution> searchSpace,
-        IReadOnlyList<FrozenTrial> trials, bool handleBelow)
+    private MixtureOfProductDistribution BuildParzenEstimator(
+        Study study, string[] names, BaseDistribution[] distributions, IReadOnlyList<FrozenTrial> trials, bool handleBelow)
     {
-        var observations = GetInternalRepr(trials, searchSpace, study);
+        var columns = GetInternalRepr(trials, names, distributions, study);
+        double[]? weights = null;
         if (handleBelow && study.IsMultiObjective())
         {
-            int nBelow = observations.Count > 0 ? observations[searchSpace.Keys.First()].Length : 0;
-            var weightsBelow = new double[nBelow];
-            for (int i = 0; i < nBelow; i++)
-                weightsBelow[i] = 1.0;
-            return new ParzenEstimator(observations, searchSpace, _parzenEstimatorParameters, weightsBelow);
+            weights = new double[columns.Length == 0 ? 0 : columns[0].Length - 1];
+            Array.Fill(weights, 1.0);
         }
-        return new ParzenEstimator(observations, searchSpace, _parzenEstimatorParameters);
-    }
-
-    /// <summary>Python <c>_compute_acquisition_func</c>.</summary>
-    /// <param name="samples">Candidate values whose density or acquisition scores are evaluated.</param>
-    /// <param name="mpeBelow">Density estimator fitted to the preferred trial group.</param>
-    /// <param name="mpeAbove">Density estimator fitted to the remaining trial group.</param>
-    /// <returns>Log-density ratios aligned with the candidate samples.</returns>
-    private static double[] ComputeAcquisitionFunc(
-        OrderedDict<string, double[]> samples, ParzenEstimator mpeBelow, ParzenEstimator mpeAbove)
-    {
-        var logLikelihoodsBelow = mpeBelow.LogPdf(samples);
-        var logLikelihoodsAbove = mpeAbove.LogPdf(samples);
-        var acqFuncVals = new double[logLikelihoodsBelow.Length];
-        for (int i = 0; i < acqFuncVals.Length; i++)
-            acqFuncVals[i] = logLikelihoodsBelow[i] - logLikelihoodsAbove[i];
-        return acqFuncVals;
-    }
-
-    /// <summary>Python <c>_compare</c>: pick the candidate maximizing the acquisition function.</summary>
-    /// <param name="samples">Candidate values whose density or acquisition scores are evaluated.</param>
-    /// <param name="acquisitionFuncVals">Acquisition values aligned with the candidate sample rows.</param>
-    /// <returns>The candidate with maximum acquisition value, keyed by parameter name.</returns>
-    /// <exception cref="NumSharp.ValueError">There are no candidates or the candidate and acquisition arrays have different lengths.</exception>
-    private static OrderedDict<string, double> Compare(
-        OrderedDict<string, double[]> samples, double[] acquisitionFuncVals)
-    {
-        int sampleSize = samples.Count == 0 ? 0 : samples.Values.First().Length;
-        if (sampleSize == 0)
-            throw new ValueError(string.Create(CultureInfo.InvariantCulture,
-                $"The size of `samples` must be positive, but got {sampleSize}."));
-
-        if (sampleSize != acquisitionFuncVals.Length)
-            throw new ValueError(string.Create(CultureInfo.InvariantCulture,
-                $"The sizes of `samples` and `acquisition_func_vals` must be same, but got " +
-                $"(samples.size, acquisition_func_vals.size) = " +
-                $"({sampleSize}, {acquisitionFuncVals.Length})."));
-
-        int bestIdx = ArgMax(acquisitionFuncVals);
-        var result = new OrderedDict<string, double>(samples.Count);
-        foreach (var (k, v) in samples)
-            result[k] = v[bestIdx];
-        return result;
-    }
-
-    /// <summary>
-    ///     NumPy <c>np.argmax</c> for <c>_compare</c>: the first index of the maximum, or the index of the first NaN when
-    ///     there is one — NumPy treats a NaN as maximal and stops at it.
-    /// </summary>
-    /// <param name="values">The acquisition values <c>log l(x) - log g(x)</c> of the candidates; at least one.</param>
-    /// <returns>The index of the first NaN if any value is NaN, else the first index holding the largest value.</returns>
-    /// <remarks>
-    ///     <para>
-    ///         An acquisition value is NaN when a candidate has no mass under either mixture (<c>-inf - -inf</c>), e.g.
-    ///         a log int in the hundreds of trillions and up, where the bin <c>[log(x - 0.5), log(x + 0.5)]</c> can
-    ///         collapse to one double (QA-29). Optuna then picks the first NaN candidate; the former strict <c>&gt;</c>
-    ///         loop skipped NaNs and picked the best finite one.
-    ///     </para>
-    ///     <para>
-    ///         The statements are NumPy's <c>@fname@_argmax</c> loop (<c>if (!(v &lt;= mp))</c>, stopping at a NaN), so a
-    ///         tie keeps the earlier index (<c>-0.0</c> and <c>0.0</c> included). NumSharp's <c>np.argmax</c> returns the
-    ///         same index on every input, but costs about 2.3 µs against about 17 ns here (24 candidates, measured
-    ///         2026-11-11), and this runs once per parameter per trial in independent sampling.
-    ///     </para>
-    /// </remarks>
-    private static int ArgMax(double[] values)
-    {
-        int best = 0;
-        double bestVal = values[0];
-        // NumPy checks the first element on its own: a leading NaN is the answer.
-        if (double.IsNaN(bestVal))
-            return 0;
-        for (int i = 1; i < values.Length; i++)
-        {
-            double value = values[i];
-            // !(value <= best) is true for a larger value and for a NaN; a NaN ends the search, as in NumPy.
-            if (!(value <= bestVal))
-            {
-                bestVal = value;
-                best = i;
-                if (double.IsNaN(value))
-                    break;
-            }
-        }
-        return best;
+        return new ParzenEstimator(columns, distributions, _parzenEstimatorParameters, weights).MixtureDistribution;
     }
 
     /// <inheritdoc />

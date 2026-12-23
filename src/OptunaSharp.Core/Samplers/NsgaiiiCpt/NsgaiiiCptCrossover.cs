@@ -163,17 +163,10 @@ internal static class NsgaiiiCptCrossover
             var transform = new SearchSpaceTransform(common);
             var parentsNumerical = new double[parents.Count][];
             for (int i = 0; i < parents.Count; i++)
-            {
-                var row = new OrderedDict<string, object?>();
-                foreach (var key in common.Keys)
-                    row[key] = parents[i].Params[key];
-                parentsNumerical[i] = transform.Transform(row).ToArray<double>();
-            }
+                parentsNumerical[i] = transform.TransformValues(parents[i].Params);
 
             var childNumericalArray = crossover.Crossover(parentsNumerical, rng, study, transform.RawBounds);
-            // View the crossover child zero-copy; Untransform copies it out, so dispose here.
-            using NDArray childNd = np.array(childNumericalArray, copy: false);
-            crossedNumerical = transform.Untransform(childNd);
+            crossedNumerical = transform.UntransformValues(childNumericalArray);
         }
 
         foreach (var key in numericalSearchSpace.Keys)
@@ -184,7 +177,7 @@ internal static class NsgaiiiCptCrossover
             }
             else if (partialCarriers.TryGetValue(key, out var carriers))
             {
-                var carrier = carriers.Count == 1 ? carriers[0] : carriers[(int)rng.randint(0, carriers.Count)];
+                var carrier = carriers.Count == 1 ? carriers[0] : carriers[(int)NumPyDraws.RandInt(rng, 0, carriers.Count)];
                 childParams[key] = carrier.Params[key];
             }
         }
@@ -235,8 +228,8 @@ internal static class NsgaiiiCptCrossover
         Func<FrozenTrial, FrozenTrial, IReadOnlyList<StudyDirection>, bool> dominates)
     {
         int populationSize = parentPopulation.Count;
-        var candidate0 = parentPopulation[(int)rng.randint(0, populationSize)];
-        var candidate1 = parentPopulation[(int)rng.randint(0, populationSize)];
+        var candidate0 = parentPopulation[(int)NumPyDraws.RandInt(rng, 0, populationSize)];
+        var candidate1 = parentPopulation[(int)NumPyDraws.RandInt(rng, 0, populationSize)];
 
         // TODO(ohta): Consider crowding distance.
         return dominates(candidate0, candidate1, study.Directions) ? candidate0 : candidate1;
@@ -275,7 +268,7 @@ internal static class NsgaiiiCptCrossover
         object?[] parent0, object?[] parentLast, NumPyRandom rng, double swappingProb, int nCategorical)
     {
         // masks = (rng.rand(n) >= swapping_prob).astype(int); child = parent_params[masks, range(n)].
-        var r = rng.rand(nCategorical).ToArray<double>();
+        var r = NumPyDraws.Rand(rng, nCategorical);
         var child = new object?[nCategorical];
         for (int j = 0; j < nCategorical; j++)
             child[j] = r[j] >= swappingProb ? parentLast[j] : parent0[j];
