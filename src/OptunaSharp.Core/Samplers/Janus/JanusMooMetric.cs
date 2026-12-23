@@ -36,22 +36,7 @@ internal static class JanusMooMetric
     /// <param name="x">Input numerical coordinates or observation rows.</param>
     /// <returns>Standardized observations and the column standard deviations used to scale them.</returns>
     internal static (double[,] Z, double[] Sd) Standardize(double[,] x)
-    {
-        int n = x.GetLength(0), d = x.GetLength(1);
-        Span<double> mu = d <= 128 ? stackalloc double[d] : new double[d];
-        var sd = new double[d];
-        for (int j = 0; j < d; j++) { double s = 0; for (int i = 0; i < n; i++) s += x[i, j]; mu[j] = s / n; }
-        for (int j = 0; j < d; j++)
-        {
-            double s = 0;
-            for (int i = 0; i < n; i++) { double diff = x[i, j] - mu[j]; s += diff * diff; }
-            double std = Math.Sqrt(s / n);
-            sd[j] = std < Eps ? 1.0 : std;
-        }
-        var z = new double[n, d];
-        for (int i = 0; i < n; i++) for (int j = 0; j < d; j++) z[i, j] = (x[i, j] - mu[j]) / sd[j];
-        return (z, sd);
-    }
+        => JanusMetric.Standardize(x, minimumStd: Eps);
 
     /// <summary>
     ///     Reference <c>_fit_component_metric</c>: from a window of inputs <c>X</c> (n×d) and observed

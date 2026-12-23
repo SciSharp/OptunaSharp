@@ -4,8 +4,8 @@ using OptunaSharp.Internal;
 namespace OptunaSharp.Samplers.Nsgaii;
 
 /// <summary>
-///     Shared tail of <see cref="SBXCrossover" /> and <see cref="VSBXCrossover" />: both produce two
-///     candidate children <c>c1</c>/<c>c2</c> from the two parents, then collapse them into one via
+///     Two-child tail of <see cref="VSBXCrossover" />. The equivalent selection in
+///     <see cref="SBXCrossover" /> computes only the winning genes. Both select via
 ///     <c>use_child_gene_prob</c> and <c>uniform_crossover_prob</c>. The RNG draw order — for each
 ///     gene one <c>rand()</c> (use-child decision) then one <c>rand()</c> (swap decision), and a final
 ///     <c>rand()</c> to pick which candidate to return — is preserved exactly.

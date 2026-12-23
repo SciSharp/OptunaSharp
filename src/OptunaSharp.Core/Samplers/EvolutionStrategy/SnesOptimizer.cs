@@ -15,6 +15,7 @@
 using System;
 using System.Collections.Generic;
 using System.Globalization;
+using System.Numerics;
 using OptunaSharp.Internal;
 using NumSharp;
 
@@ -112,15 +113,6 @@ internal sealed class SnesOptimizer : IEvolutionStrategyOptimizer
             throw new ArgumentException(string.Create(CultureInfo.InvariantCulture,
                 $"Must tell exactly {_popsize} solutions for one generation."), nameof(solutions));
 
-        // Reconstruct each standardized perturbation s = (x − μ)/σ from the actually-evaluated candidate.
-        int entries = checked(_popsize * _nDim);
-        Span<double> s = entries <= 256 ? stackalloc double[entries] : new double[entries];
-        for (int i = 0; i < _popsize; i++)
-        {
-            var candidate = solutions[i].X;
-            for (int j = 0; j < _nDim; j++)
-                s[i * _nDim + j] = (candidate[j] - _mean[j]) / _sigma[j];
-        }
         // Rank ascending by objective (best = lowest); NaN sinks to the worst rank. Utilities are then
         // aligned by rank so the best individual carries the largest weight.
         Span<(double Value, int Index)> order = _popsize <= 64
@@ -137,11 +129,26 @@ internal sealed class SnesOptimizer : IEvolutionStrategyOptimizer
         for (int r = 0; r < _popsize; r++)
         {
             double u = utilities[r];
-            var sr = s.Slice(order[r].Index * _nDim, _nDim);
-            for (int j = 0; j < _nDim; j++)
+            // The mean and scale stay fixed until every ranked row has contributed.
+            var candidate = solutions[order[r].Index].X;
+            int j = 0;
+            if (Vector.IsHardwareAccelerated && _nDim >= Vector<double>.Count)
             {
-                gradMu[j] += u * sr[j];
-                gradSigma[j] += u * (sr[j] * sr[j] - 1.0);
+                var weight = new Vector<double>(u);
+                for (; j <= _nDim - Vector<double>.Count; j += Vector<double>.Count)
+                {
+                    var value = (new Vector<double>(candidate, j) - new Vector<double>(_mean, j))
+                        / new Vector<double>(_sigma, j);
+                    var scale = value * value - Vector<double>.One;
+                    (new Vector<double>(gradMu[j..]) + weight * value).CopyTo(gradMu[j..]);
+                    (new Vector<double>(gradSigma[j..]) + weight * scale).CopyTo(gradSigma[j..]);
+                }
+            }
+            for (; j < _nDim; j++)
+            {
+                double value = (candidate[j] - _mean[j]) / _sigma[j];
+                gradMu[j] += u * value;
+                gradSigma[j] += u * (value * value - 1.0);
             }
         }
 

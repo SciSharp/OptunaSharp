@@ -10,6 +10,7 @@
 
 using System;
 using System.Collections.Generic;
+using System.Numerics;
 using System.Runtime.InteropServices;
 using NumSharp;
 using OptunaSharp.Internal;
@@ -251,7 +252,14 @@ internal sealed class LmCma : ICmaOptimizer
         int first = SelectSubset(k);
         if (first != _nStored)
             ApplyDirections(x, first);
-        for (int i = 0; i < _nDim; i++) x[i] = _mean[i] + _sigma * x[i];
+        int i = 0;
+        if (Vector.IsHardwareAccelerated)
+        {
+            var scale = new Vector<double>(_sigma);
+            for (; i <= _nDim - Vector<double>.Count; i += Vector<double>.Count)
+                (new Vector<double>(_mean, i) + scale * new Vector<double>(x, i)).CopyTo(x, i);
+        }
+        for (; i < _nDim; i++) x[i] = _mean[i] + _sigma * x[i];
         return x;
     }
 
@@ -297,9 +305,8 @@ internal sealed class LmCma : ICmaOptimizer
         for (int pos = first; pos < _nStored; pos++)
         {
             int slot = _jarr[pos];
-            double dot = Dot(_V, slot, z);                 // V[slot,:] · z
-            double kk = _b[slot] * dot;
-            for (int i = 0; i < _nDim; i++) x[i] = _a * x[i] + kk * _P[slot, i];
+            double kk = _b[slot] * Dot(Row(_V, slot), z);
+            UpdateDirection(x, _a, kk, Row(_P, slot), subtract: false);
         }
     }
 
@@ -317,9 +324,9 @@ internal sealed class LmCma : ICmaOptimizer
         for (int pos = 0; pos < count; pos++)
         {
             int slot = _jarr[pos];
-            double dot = Dot(_V, slot, x);                 // V[slot,:] · x
-            double kk = _d[slot] * dot;
-            for (int i = 0; i < _nDim; i++) x[i] = _cInv * x[i] - kk * _V[slot, i];
+            var direction = Row(_V, slot);
+            double kk = _d[slot] * Dot(direction, x);
+            UpdateDirection(x, _cInv, kk, direction, subtract: true);
         }
     }
 
@@ -347,11 +354,20 @@ internal sealed class LmCma : ICmaOptimizer
             : new (double, int)[_popsize];
         MathUtil.OrderByFitness(solutions, order);
         var newMean = new double[_nDim];
+        // One lane per coordinate. Every coordinate still visits the parents
+        // in rank order, so the weighted sum has the original rounding.
         for (int i = 0; i < _mu; i++)
         {
             double[] parent = solutions[order[i].Index].X;
             double weight = _weights[i];
-            for (int j = 0; j < _nDim; j++)
+            int j = 0;
+            if (Vector.IsHardwareAccelerated)
+            {
+                var w = new Vector<double>(weight);
+                for (; j <= _nDim - Vector<double>.Count; j += Vector<double>.Count)
+                    (new Vector<double>(newMean, j) + w * new Vector<double>(parent, j)).CopyTo(newMean, j);
+            }
+            for (; j < _nDim; j++)
                 newMean[j] += weight * parent[j];
         }
 
@@ -402,7 +418,7 @@ internal sealed class LmCma : ICmaOptimizer
             int slot = _nStored;
             _jarr[_nStored] = slot;
             _l[slot] = tOrig;
-            SetRow(_P, slot, pc);
+            pc.AsSpan().CopyTo(Row(_P, slot));
             changePos = _nStored;
             _nStored++;
         }
@@ -426,7 +442,7 @@ internal sealed class LmCma : ICmaOptimizer
             for (int i = imin; i < _mVec - 1; i++) _jarr[i] = _jarr[i + 1];
             _jarr[_mVec - 1] = recycled;
             _l[recycled] = tOrig;
-            SetRow(_P, recycled, pc);
+            pc.AsSpan().CopyTo(Row(_P, recycled));
             changePos = imin;
         }
         return changePos;
@@ -447,7 +463,7 @@ internal sealed class LmCma : ICmaOptimizer
             Span<double> v = Row(_V, slot);
             Ainvz(Row(_P, slot), pos, v);
 
-            double vv = 0; for (int i = 0; i < _nDim; i++) vv += v[i] * v[i];   // ‖v‖²
+            double vv = Dot(v, v);
             if (vv < Eps)
             {
                 _b[slot] = 0.0;
@@ -497,29 +513,40 @@ internal sealed class LmCma : ICmaOptimizer
 
     // ---- helpers ------------------------------------------------------------------------------
 
-    /// <summary>Computes a scalar dot product using the reference accumulation order.</summary>
-    /// <param name="mat">Matrix whose specified row participates in the operation.</param>
-    /// <param name="row">Zero-based matrix row.</param>
-    /// <param name="vec">Vector with entries aligned to the matrix coordinates.</param>
-    /// <returns>The scalar inner product.</returns>
-    private double Dot(double[,] mat, int row, ReadOnlySpan<double> vec)
-    {
-        double s = 0;
-        for (int i = 0; i < _nDim; i++) s += mat[row, i] * vec[i];
-        return s;
-    }
-
-    // A CLR rectangular array is contiguous along its last dimension.
+    // Each row is contiguous. Use its actual width so a malformed state cannot
+    // extend a span past the row. LM-CMA always has at least two dimensions.
     private static Span<double> Row(double[,] matrix, int row)
         => MemoryMarshal.CreateSpan(ref matrix[row, 0], matrix.GetLength(1));
 
-    /// <summary>Writes a vector into the specified matrix row.</summary>
-    /// <param name="mat">Matrix whose specified row participates in the operation.</param>
-    /// <param name="row">Zero-based matrix row.</param>
-    /// <param name="vec">Vector with entries aligned to the matrix coordinates.</param>
-    private void SetRow(double[,] mat, int row, double[] vec)
+    // Keep the dot product sequential. Only the subsequent updates of independent
+    // coordinates can share a vector. Both products round before the add or subtract.
+    private static double Dot(ReadOnlySpan<double> row, ReadOnlySpan<double> x)
     {
-        for (int i = 0; i < _nDim; i++) mat[row, i] = vec[i];
+        double sum = 0.0;
+        for (int i = 0; i < x.Length; i++) sum += row[i] * x[i];
+        return sum;
+    }
+
+    private static void UpdateDirection(Span<double> x, double scale, double weight,
+        ReadOnlySpan<double> direction, bool subtract)
+    {
+        int i = 0;
+        if (Vector.IsHardwareAccelerated && x.Length >= Vector<double>.Count)
+        {
+            var a = new Vector<double>(scale);
+            var b = new Vector<double>(weight);
+            for (; i <= x.Length - Vector<double>.Count; i += Vector<double>.Count)
+            {
+                var scaled = a * new Vector<double>(x[i..]);
+                var step = b * new Vector<double>(direction[i..]);
+                (subtract ? scaled - step : scaled + step).CopyTo(x[i..]);
+            }
+        }
+        for (; i < x.Length; i++)
+        {
+            double scaled = scale * x[i], step = weight * direction[i];
+            x[i] = subtract ? scaled - step : scaled + step;
+        }
     }
 
     // ---- state serialization (own JSON; mirrors the SepCma pattern) ---------------------------

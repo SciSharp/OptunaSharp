@@ -57,10 +57,35 @@ public class TpeExactKernelTests
         b[central] = -2.0;
         a[central + 1] = 2.0;
 
+        AssertLogMassBits(a, b);
+    }
+
+    [TestMethod]
+    public void LogGaussMass_OneSaturatedTailKeepsTheOriginalErfThreshold()
+    {
+        foreach (int n in new[] { 1999, 2000, 2001, 4099 })
+        {
+            var a = new double[n];
+            var b = new double[n];
+            for (int i = 0; i < n; i++)
+            {
+                a[i] = i % 2 == 0 ? -9.0 : -0.002 * i;
+                b[i] = i % 3 == 0 ? double.PositiveInfinity : 0.001 * (i + 1);
+            }
+            a[11] = double.NaN;
+            b[12] = double.NaN;
+            b[13] = BitConverter.Int64BitsToDouble(0x7ff8000000000042);
+            AssertLogMassBits(a, b);
+        }
+    }
+
+    private static void AssertLogMassBits(double[] a, double[] b)
+    {
         var actual = TruncNorm.LogGaussMass(a, b);
         var expected = ReferenceLogGaussMass(a, b);
         for (int i = 0; i < actual.Length; i++)
-            Assert.AreEqual(BitConverter.DoubleToInt64Bits(expected[i]), BitConverter.DoubleToInt64Bits(actual[i]), $"interval {i}");
+            Assert.AreEqual(BitConverter.DoubleToInt64Bits(expected[i]), BitConverter.DoubleToInt64Bits(actual[i]),
+                $"interval {i} of {a.Length}");
     }
 
     // ------------------------------------------------------------------ the continuous log-pdf

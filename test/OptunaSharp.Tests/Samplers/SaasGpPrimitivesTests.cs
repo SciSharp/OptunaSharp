@@ -102,11 +102,14 @@ public class SaasGpPrimitivesTests
     }
 
     [TestMethod]
-    public void ReusedCovarianceAndGradientBuffers_MatchFullMatricesBitForBit()
+    [DataRow(3)]
+    [DataRow(4)]
+    [DataRow(5)]
+    [DataRow(17)]
+    public void ReusedCovarianceAndGradientBuffers_MatchFullMatricesBitForBit(int n)
     {
         // Evaluate the old full square with a separate identity and transpose. Check the
         // row-major reduction order as well as the values of the individual kernel entries.
-        const int n = 17;
         const double variance = 1.4, noise = 1e-6;
         var (x, y) = MakeData(7, n, 3, row => row[0] - 0.5 * row[2]);
         var rho = new[] { 0.7, 1.3, 0.2 };
@@ -122,7 +125,10 @@ public class SaasGpPrimitivesTests
             {
                 double distance = 0.0;
                 for (int d = 0; d < rho.Length; d++)
-                    distance += gp.SquaredXDiff[i, j, d] * rho[d];
+                {
+                    double diff = x[i, d] - x[j, d];
+                    distance += (diff * diff) * rho[d];
+                }
                 kernel[i, j] = Math.Exp(-0.5 * distance);
                 covariance[i, j] = variance * kernel[i, j] + (i == j ? noise : 0.0);
             }
@@ -145,7 +151,8 @@ public class SaasGpPrimitivesTests
                 {
                     double g = 0.5 * (alpha[i] * alpha[j] - inverse[i, j]);
                     scaleTerms[i * n + j] = g * kernel[i, j];
-                    lengthTerms[i * n + j] = g * (-0.5 * kernel[i, j]) * gp.SquaredXDiff[i, j, d];
+                    double diff = x[i, d] - x[j, d];
+                    lengthTerms[i * n + j] = g * (-0.5 * kernel[i, j]) * (diff * diff);
                 }
             BitConverter.DoubleToInt64Bits(actual.DRho[d]).Should().Be(
                 BitConverter.DoubleToInt64Bits(variance * MathUtil.PairwiseSum(lengthTerms)));

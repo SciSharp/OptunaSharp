@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Globalization;
+using System.Numerics;
 using System.Runtime.CompilerServices;
 using NumSharp.Utilities;
 
@@ -453,18 +454,31 @@ internal static class MathUtil
     /// </summary>
     /// <param name="a">The observations whose population standard deviation is computed.</param>
     /// <returns>The population standard deviation of the input values.</returns>
-    internal static double Std(double[] a)
+    internal static double Std(double[] a) => Math.Sqrt(Variance(a));
+
+    /// <summary>NumPy's population variance, with the same pairwise order in both reductions.</summary>
+    internal static double Variance(double[] a)
     {
         int n = a.Length;
         if (n == 0)
             return double.NaN;
         double mean = PairwiseSum(a) / n;
         var sq = new double[n];
-        for (int i = 0; i < n; i++)
+        int i = 0;
+        if (Vector.IsHardwareAccelerated && n >= Vector<double>.Count)
+        {
+            var center = new Vector<double>(mean);
+            for (; i <= n - Vector<double>.Count; i += Vector<double>.Count)
+            {
+                var residual = new Vector<double>(a, i) - center;
+                (residual * residual).CopyTo(sq, i);
+            }
+        }
+        for (; i < n; i++)
         {
             double d = a[i] - mean;
             sq[i] = d * d;
         }
-        return Math.Sqrt(PairwiseSum(sq) / n);
+        return PairwiseSum(sq) / n;
     }
 }

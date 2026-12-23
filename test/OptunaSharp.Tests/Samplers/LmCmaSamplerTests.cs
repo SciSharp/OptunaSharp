@@ -40,6 +40,87 @@ public class LmCmaSamplerTests
         }
     }
 
+    [TestMethod]
+    [DataRow(2)]
+    [DataRow(3)]
+    [DataRow(4)]
+    [DataRow(5)]
+    [DataRow(8)]
+    [DataRow(17)]
+    [DataRow(40)]
+    public void StoredDirections_MatchScalarUpdatesBitForBit(int dimensions)
+    {
+        const int seed = 873;
+        var optimizer = new LmCma(new double[dimensions], 0.9, seed, populationSize: 6, nVectors: 3);
+        var rng = NumSharp.np.random.RandomState();
+        rng.seed(seed);
+        double scale = Math.Sqrt(1 - 1.0 / (10.0 * Math.Log(dimensions + 1)));
+        double[] weights = { Math.Log(4) - Math.Log(1), Math.Log(4) - Math.Log(2), Math.Log(4) - Math.Log(3) };
+        double total = weights[0] + weights[1] + weights[2];
+
+        // Fill and recycle the store. The forward transform always takes the
+        // dot with the original draw. The inverse uses the running result.
+        for (int generation = 0; generation < 16; generation++)
+        {
+            var state = optimizer.ToState();
+            var solutions = new List<(double[], double)>();
+            var mean = new double[dimensions];
+            for (int k = 1; k <= 6; k++)
+            {
+                using var bits = rng.randint(0, 2, new NumSharp.Shape(dimensions), typeof(int));
+                using var gaussian = rng.randn(1);
+                var z = bits.ToArray<int>().Select(bit => 2.0 * bit - 1).ToArray();
+                int count = (int)((k == 1 ? 40.0 : 4.0) * Math.Abs(gaussian.ToArray<double>()[0]));
+                var x = (double[])z.Clone();
+                for (int pos = Math.Max(0, state.NStored - count); pos < state.NStored; pos++)
+                {
+                    int slot = state.Jarr[pos];
+                    double weight = state.B[slot] * Dot(state.V[slot], z);
+                    for (int i = 0; i < dimensions; i++)
+                        x[i] = scale * x[i] + weight * state.P[slot][i];
+                }
+                var actual = optimizer.AskCandidate(k);
+                for (int i = 0; i < dimensions; i++)
+                {
+                    x[i] = state.Mean[i] + state.Sigma * x[i];
+                    if (k <= weights.Length) mean[i] += (weights[k - 1] / total) * x[i];
+                }
+                AssertBits(x, actual);
+                solutions.Add((actual, k));
+            }
+            optimizer.Tell(solutions);
+            state = optimizer.ToState();
+            AssertBits(mean, state.Mean);
+            for (int pos = 0; pos < state.NStored; pos++)
+            {
+                int slot = state.Jarr[pos];
+                var v = (double[])state.P[slot].Clone();
+                for (int j = 0; j < pos; j++)
+                {
+                    int older = state.Jarr[j];
+                    double weight = state.D[older] * Dot(state.V[older], v);
+                    for (int i = 0; i < dimensions; i++)
+                        v[i] = (1.0 / scale) * v[i] - weight * state.V[older][i];
+                }
+                AssertBits(v, state.V[slot]);
+            }
+        }
+
+        static double Dot(double[] a, double[] b)
+        {
+            double sum = 0.0;
+            for (int i = 0; i < a.Length; i++) sum += a[i] * b[i];
+            return sum;
+        }
+
+        static void AssertBits(double[] expected, double[] actual)
+        {
+            for (int i = 0; i < expected.Length; i++)
+                Assert.AreEqual(BitConverter.DoubleToInt64Bits(expected[i]), BitConverter.DoubleToInt64Bits(actual[i]),
+                    $"coordinate {i} of {expected.Length}");
+        }
+    }
+
     private static double Sphere(double[] x)
     {
         double s = 0;

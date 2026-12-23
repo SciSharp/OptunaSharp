@@ -1,4 +1,5 @@
 using System;
+using System.Numerics;
 using NumSharp;
 using OptunaSharp.Internal;
 
@@ -33,6 +34,13 @@ public class UniformCrossover : BaseCrossover
     {
         int nParams = searchSpaceBounds.GetLength(0);
         var child = NumPyDraws.Rand(rng, nParams);
+        if (parentsParams is { Length: >= 2 } && parentsParams[0]?.Length >= nParams && parentsParams[1]?.Length >= nParams)
+        {
+            SelectParents(parentsParams[0], parentsParams[1], child, _swappingProb, child);
+            return child;
+        }
+
+        // For ragged inputs access only the parent selected by each draw.
         for (int j = 0; j < nParams; j++)
         {
             int mask = child[j] >= _swappingProb ? 1 : 0;
@@ -46,7 +54,24 @@ public class UniformCrossover : BaseCrossover
         NumPyRandom rng, Span<double> child)
     {
         NumPyDraws.RandomSample(rng, child);
-        for (int i = 0; i < child.Length; i++)
-            child[i] = child[i] >= _swappingProb ? second[i] : first[i];
+        SelectParents(first, second, child, _swappingProb, child);
+    }
+
+    internal static void SelectParents(ReadOnlySpan<double> first, ReadOnlySpan<double> second,
+        ReadOnlySpan<double> draws, double probability, Span<double> child)
+    {
+        int i = 0;
+        if (Vector.IsHardwareAccelerated && child.Length >= Vector<double>.Count)
+        {
+            var threshold = new Vector<double>(probability);
+            for (; i <= child.Length - Vector<double>.Count; i += Vector<double>.Count)
+            {
+                var mask = Vector.GreaterThanOrEqual(new Vector<double>(draws[i..]), threshold);
+                Vector.ConditionalSelect(mask, new Vector<double>(second[i..]), new Vector<double>(first[i..]))
+                    .CopyTo(child[i..]);
+            }
+        }
+        for (; i < child.Length; i++)
+            child[i] = draws[i] >= probability ? second[i] : first[i];
     }
 }

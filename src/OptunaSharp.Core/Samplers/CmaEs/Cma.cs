@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Globalization;
+using System.Numerics;
 using System.Linq;
 using NumSharp;
 using OptunaSharp.Internal;
@@ -705,24 +706,15 @@ internal class Cma : ICmaOptimizer
         // x_k ~ N(m, σ² C); y_k = (x_k - m) / σ ~ N(0, C).
         var yk = new double[_popsize, _nDim];
         for (int k = 0; k < _popsize; k++)
-        {
-            double[] parent = solutions[order[k].Index].X;
-            for (int i = 0; i < _nDim; i++)
-                yk[k, i] = (parent[i] - _mean[i]) / _sigma;
-        }
+            VectorMath.Standardize(solutions[order[k].Index].X, _mean, _sigma, VectorMath.Row(yk, k));
 
         // y_w = np.sum(y_k[:μ].T * weights[:μ], axis=1)  (eq.41). `y_k[:μ].T` is an F-contiguous
         // view, so the broadcast product stays F-contiguous and the axis=1 reduction is STRIDED →
         // numpy sums it SEQUENTIALLY (its pairwise 8-way only fires on a contiguous/last-axis
         // reduction). A plain accumulation is required — PairwiseSum here diverges once μ ≥ 8.
         var yw = new double[_nDim];
-        for (int i = 0; i < _nDim; i++)
-        {
-            double s = 0;
-            for (int k = 0; k < _mu; k++)
-                s += yk[k, i] * _weights[k];
-            yw[i] = s;
-        }
+        for (int k = 0; k < _mu; k++)
+            VectorMath.AddScaled(yw, _weights[k], VectorMath.Row(yk, k));
 
         for (int i = 0; i < _nDim; i++)
             _mean[i] += _cm * _sigma * yw[i];
@@ -785,7 +777,26 @@ internal class Cma : ICmaOptimizer
         double sumWeights = MathUtil.PairwiseSum(_weights);
         double cCoef = 1 + _c1 * deltaHSigma - _c1 - _cmu * sumWeights;
         for (int i = 0; i < _nDim; i++)
-            for (int j = 0; j < _nDim; j++)
+        {
+            int j = 0;
+            if (Vector.IsHardwareAccelerated && _nDim >= 2 * Vector<double>.Count)
+            {
+                var path = new Vector<double>(_pc[i]);
+                Span<double> covariance = VectorMath.Row(_c, i);
+                for (; j <= _nDim - Vector<double>.Count; j += Vector<double>.Count)
+                {
+                    var rankMu = Vector<double>.Zero;
+                    for (int k = 0; k < _popsize; k++)
+                    {
+                        var product = new Vector<double>(yk[k, i]) * Vector.LoadUnsafe(ref yk[k, j]);
+                        rankMu += wio[k] * product;
+                    }
+                    var rankOne = path * new Vector<double>(_pc, j);
+                    var updated = cCoef * new Vector<double>(covariance[j..]) + _c1 * rankOne + _cmu * rankMu;
+                    updated.CopyTo(covariance[j..]);
+                }
+            }
+            for (; j < _nDim; j++)
             {
                 double rankMu = 0.0;
                 for (int k = 0; k < _popsize; k++)
@@ -793,6 +804,7 @@ internal class Cma : ICmaOptimizer
                 double rankOne = _pc[i] * _pc[j];
                 _c[i, j] = cCoef * _c[i, j] + _c1 * rankOne + _cmu * rankMu;
             }
+        }
         if (_lrAdapt)
             LrAdaptation(oldMean!, oldSigma, oldSigmaMat!, oldInvSqrtC!);
     }

@@ -321,7 +321,7 @@ internal sealed class JanusOptimizer
         double[,] x, double[,] rComponents, double gnRidge)
     {
         int n = x.GetLength(0), d = x.GetLength(1), m = rComponents.GetLength(1);
-        var (z, sd) = Standardize(x);
+        var (z, sd) = JanusMetric.Standardize(x);
         // S = √max(R,0); center each column (S − S.mean(0)).
         var s = new double[n, m];
         for (int i = 0; i < n; i++)
@@ -366,7 +366,7 @@ internal sealed class JanusOptimizer
         int m = mLast ?? 0;
 
         // Standardize (population std + 1e-9), matching JanusMetric / the reference _standardize.
-        var (z, sd) = Standardize(x);
+        var (z, sd) = JanusMetric.Standardize(x);
         // Gram A = ZᵀZ + gn_ridge·I  (reused by the component fit and the pseudo scalar gradient).
         double[,] gram = LinAlg.Dot(Transpose(z), z);
         for (int i = 0; i < _d; i++) gram[i, i] += _gnRidge;
@@ -966,26 +966,6 @@ internal sealed class JanusOptimizer
     }
 
     // ---- small numpy-shaped helpers --------------------------------------------------------------
-
-    /// <summary>Centers and scales each observation column for numerically stable local regression.</summary>
-    /// <param name="x">Input numerical coordinates or observation rows.</param>
-    /// <returns>Standardized observations and the column standard deviations used to scale them.</returns>
-    private static (double[,] Z, double[] Sd) Standardize(double[,] x)
-    {
-        int n = x.GetLength(0), d = x.GetLength(1);
-        Span<double> mu = d <= 128 ? stackalloc double[d] : new double[d];
-        var sd = new double[d];
-        for (int j = 0; j < d; j++) { double s = 0; for (int i = 0; i < n; i++) s += x[i, j]; mu[j] = s / n; }
-        for (int j = 0; j < d; j++)
-        {
-            double s = 0;
-            for (int i = 0; i < n; i++) { double diff = x[i, j] - mu[j]; s += diff * diff; }
-            sd[j] = Math.Sqrt(s / n) + 1e-9;
-        }
-        var z = new double[n, d];
-        for (int i = 0; i < n; i++) for (int j = 0; j < d; j++) z[i, j] = (x[i, j] - mu[j]) / sd[j];
-        return (z, sd);
-    }
 
     /// <summary>Solve <c>A X = B</c> for matrix RHS <c>B</c> (column by column).</summary>
     /// <param name="a">First numerical array operand.</param>

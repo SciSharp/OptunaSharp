@@ -176,7 +176,7 @@ internal sealed class MixtureOfProductDistribution
     ///     path costs about three normal calls; <c>TpeExpUnderflowTests</c> pins that <see cref="Math.Exp" /> returns
     ///     <c>+0.0</c> below it on the platform that runs the tests.
     /// </summary>
-    internal const double ExpIsZeroBelow = -746.0;
+    internal const double ExpIsZeroBelow = VectorMath.ExpIsZeroBelow;
 
     /// <summary>Nonnegative mixture-component probabilities, in shared kernel order.</summary>
     internal double[] Weights { get; }
@@ -268,7 +268,7 @@ internal sealed class MixtureOfProductDistribution
                     }
                 }
 
-                TruncNorm.Ppf(quantiles, aFlat, bFlat, ppf);
+                TruncNorm.Ppf(quantiles, aFlat, bFlat, ppf, activeIndices);
                 for (int d = 0; d < nNum; d++)
                 {
                     int col = numericalInds[d];
@@ -416,10 +416,6 @@ internal sealed class MixtureOfProductDistribution
     {
         int nSamples = x.GetLength(0);
         int dim = x.GetLength(1);
-        // The opt-in fast math (OptunaSharp.FastMath, 2026-12-08 perf pass), read once so one call uses one implementation
-        // for all of its samples: the log-sum-exp takes its exponentials a vector at a time from VectorMath; deterministic on
-        // every machine, not bit-identical to Math.Exp.
-        bool fastMath = OptunaSharp.FastMath.Enabled;
         int nKernels = Weights.Length;
         // weighted_log_pdf, (n_samples, n_kernels) row-major in a rented buffer (plan 13, item S6): at TPE's 24 candidates
         // and a thousand kernels it is 192 KB, a large-object-heap allocation per call, which kept background GCs busy
@@ -469,93 +465,34 @@ internal sealed class MixtureOfProductDistribution
                 for (int k = 0; k < nKernels; k++)
                     logWeights[k] = Math.Log(Weights[k]);
                 for (int s = 0; s < nSamples; s++)
-                {
-                    int k = 0;
-                    if (System.Numerics.Vector.IsHardwareAccelerated && nKernels >= System.Numerics.Vector<double>.Count)
-                    {
-                        // Vector path (2026-12-08 perf pass): each lane adds the same log weight to the same entry, one
-                        // IEEE addition as in the scalar loop, so every entry keeps its bits.
-                        ref double row = ref weightedLogPdf[s * nKernels];
-                        ref double lw = ref System.Runtime.InteropServices.MemoryMarshal.GetReference(logWeights);
-                        for (; k <= nKernels - System.Numerics.Vector<double>.Count; k += System.Numerics.Vector<double>.Count)
-                        {
-                            System.Numerics.Vector.StoreUnsafe(
-                                System.Numerics.Vector.LoadUnsafe(ref row, (nuint)k)
-                                + System.Numerics.Vector.LoadUnsafe(ref lw, (nuint)k),
-                                ref row, (nuint)k);
-                        }
-                    }
-                    // Scalar path: the kernels after the last whole vector, or every kernel.
-                    for (; k < nKernels; k++)
-                        weightedLogPdf[s * nKernels + k] += logWeights[k];
-                }
+                    AccumulateLogRow(weightedLogPdf.AsSpan(s * nKernels, nKernels), logWeights);
 
                 // np.log(np.exp(weighted_log_pdf - max_[:, None]).sum(axis=1)) + max_, with -inf max_ -> 0.
                 int best = 0;
                 double bestScore = double.NegativeInfinity;
-                var expBuf = new Span<double>(kernelRows, nKernels, nKernels);
                 for (int s = 0; s < nSamples; s++)
                 {
-                    // max_ = weighted_log_pdf.max(axis=1): the Math.Max chain from -inf over the candidate's kernels, its
-                    // exact result taken a vector at a time where possible (MathUtil.MaxFromNegativeInfinity, 2026-12-08
-                    // perf pass: the chain was a fifth of a large MOTPE study).
-                    double max = MathUtil.MaxFromNegativeInfinity(new ReadOnlySpan<double>(weightedLogPdf, s * nKernels, nKernels));
-                    if (double.IsNegativeInfinity(max))
-                        max = 0.0;
-                    if (fastMath)
+                    var row = weightedLogPdf.AsSpan(s * nKernels, nKernels);
+                    double max = MathUtil.MaxFromNegativeInfinity(row);
+                    if (select && double.IsFinite(max) && double.IsFinite(values[s]))
                     {
-                        // e^(w - max) for every kernel in one pass, a vector at a time; a vector of kernels all below the
-                        // underflow threshold stores zeros without evaluating anything, as the exact path skips Math.Exp.
-                        VectorMath.ExpShifted(
-                            new ReadOnlySpan<double>(weightedLogPdf, s * nKernels, nKernels), max, expBuf);
+                        // The largest term contributes exp(0) = 1. Every other
+                        // contribution is nonnegative. Tighten this bound only if needed.
+                        if (values[s] - max < bestScore)
+                            continue;
+                        if (s != 0 && nKernels >= 32 && values[s] - VectorMath.LowerLogDensity(row, max) < bestScore)
+                            continue;
                     }
-                    else
-                    {
-                        // exp(z) is exactly +0.0 for every z below the underflow point (about -745.13: the result is under half the
-                        // smallest subnormal), so the call is skipped well below it (plan 14): kernels far from a candidate are most of a
-                        // long history and each exp was a few nanoseconds of the hottest loop. The zero still goes into the buffer, so the
-                        // pairwise sum sees the same elements; NaN fails the test and still reaches Math.Exp, as everything at or above
-                        // the bound does. Since the 2026-12-08 perf pass the z values are taken a vector at a time (z = w - max, one IEEE
-                        // subtraction per lane, the scalar's), a vector wholly below the bound stores zeros at once, and any other vector
-                        // goes lane by lane through the scalar test and Math.Exp, so every entry keeps its bits.
-                        int k = 0;
-                        if (System.Numerics.Vector.IsHardwareAccelerated && nKernels >= System.Numerics.Vector<double>.Count)
-                        {
-                            int width = System.Numerics.Vector<double>.Count;
-                            ref double row = ref weightedLogPdf[s * nKernels];
-                            ref double target = ref System.Runtime.InteropServices.MemoryMarshal.GetReference(expBuf);
-                            var maxVector = new System.Numerics.Vector<double>(max);
-                            var bound = new System.Numerics.Vector<double>(ExpIsZeroBelow);
-                            for (; k <= nKernels - width; k += width)
-                            {
-                                System.Numerics.Vector<double> z = System.Numerics.Vector.LoadUnsafe(ref row, (nuint)k) - maxVector;
-                                if (System.Numerics.Vector.LessThanAll(z, bound))
-                                {
-                                    System.Numerics.Vector.StoreUnsafe(System.Numerics.Vector<double>.Zero, ref target, (nuint)k);
-                                    continue;
-                                }
-                                for (int lane = 0; lane < width; lane++)
-                                {
-                                    double zl = z[lane];
-                                    expBuf[k + lane] = zl < ExpIsZeroBelow ? 0.0 : Math.Exp(zl);
-                                }
-                            }
-                        }
-                        // Scalar path: the kernels after the last whole vector, or every kernel.
-                        for (; k < nKernels; k++)
-                        {
-                            double z = weightedLogPdf[s * nKernels + k] - max;
-                            expBuf[k] = z < ExpIsZeroBelow ? 0.0 : Math.Exp(z);
-                        }
-                    }
-                    double logPdf = Math.Log(MathUtil.PairwiseSum(kernelRows, nKernels, nKernels)) + max;
+
+                    double logPdf = VectorMath.LogSumExp(row, max, kernelRows);
                     if (!select)
                     {
                         values[s] = logPdf;
                         continue;
                     }
                     double score = values[s] - logPdf;
-                    // A collapsed interval can give -inf for both densities. Keep NumPy's first NaN and first maximum.
+                    // A collapsed discrete interval can give -inf in both mixtures (QA-29).
+                    // NumPy takes the first NaN and keeps the first maximum even for signed-zero ties.
                     if (double.IsNaN(score))
                         return s;
                     if (score > bestScore)
@@ -607,14 +544,55 @@ internal sealed class MixtureOfProductDistribution
                 for (int k = 0; k < nKernels; k++)
                     logs[k] = Math.Log(weights[k, c]);
                 for (int s = head[c]; s >= 0; s = next[s])
-                    for (int k = 0; k < nKernels; k++)
-                        weightedLogPdf[s * nKernels + k] += logs[k];
+                    AccumulateLogRow(weightedLogPdf.AsSpan(s * nKernels, nKernels), logs);
             }
         }
         finally
         {
             if (rented is not null)
                 System.Buffers.ArrayPool<double>.Shared.Return(rented);
+        }
+    }
+
+    // Each lane updates one kernel. Preserve the order across dimensions.
+    private static void AccumulateLogRow(Span<double> row, ReadOnlySpan<double> terms, bool subtract = false)
+    {
+        int i = 0;
+        if (Vector.IsHardwareAccelerated)
+        {
+            // Cast covers whole vectors only. The scalar loop handles the suffix.
+            var target = MemoryMarshal.Cast<double, Vector<double>>(row);
+            var values = MemoryMarshal.Cast<double, Vector<double>>(terms);
+            for (int v = 0; v < target.Length; v++)
+                target[v] = subtract ? target[v] - values[v] : target[v] + values[v];
+            i = target.Length * Vector<double>.Count;
+        }
+        for (; i < row.Length; i++)
+            row[i] = subtract ? row[i] - terms[i] : row[i] + terms[i];
+    }
+
+    // Use two divisions per kernel. A reciprocal can round differently at a
+    // bin boundary.
+    private static void StandardizeBounds(double low, double high, ReadOnlySpan<double> mu,
+        ReadOnlySpan<double> sigma, Span<double> a, Span<double> b)
+    {
+        int i = 0;
+        if (Vector.IsHardwareAccelerated && mu.Length >= Vector<double>.Count)
+        {
+            var lo = new Vector<double>(low);
+            var hi = new Vector<double>(high);
+            for (; i <= mu.Length - Vector<double>.Count; i += Vector<double>.Count)
+            {
+                var center = new Vector<double>(mu[i..]);
+                var width = new Vector<double>(sigma[i..]);
+                ((lo - center) / width).CopyTo(a[i..]);
+                ((hi - center) / width).CopyTo(b[i..]);
+            }
+        }
+        for (; i < mu.Length; i++)
+        {
+            a[i] = (low - mu[i]) / sigma[i];
+            b[i] = (high - mu[i]) / sigma[i];
         }
     }
 
@@ -663,8 +641,7 @@ internal sealed class MixtureOfProductDistribution
         // GC. The grids are rented, and every use goes through a span of the logical length: LogGaussMass and the
         // vectorized-erf switch depend on the length they are given, never on a rented buffer's size.
         int coordinates = checked(nSamples * nCont);
-        bool interior = Vector.IsHardwareAccelerated && nKernels >= Vector<double>.Count
-            && nCont < 8 && nSamples % 4 == 0;
+        bool interior = Vector.IsHardwareAccelerated && nKernels >= Vector<double>.Count;
 
         // Standardized bounds a, b, log(sigma), the log Gaussian mass, and the kernels' mu and sigma per (kernel, dim):
         // one rented buffer cut into six grids, each one row per dim over the kernels. mu and sigma are copied into rows
@@ -740,7 +717,7 @@ internal sealed class MixtureOfProductDistribution
             }
             TruncNorm.LogGaussMass(aGrid, bGrid, logGaussMass);
 
-            if (interior)
+            if (interior && nCont < 8 && nSamples % 4 == 0)
             {
                 // Subtraction and division by a positive width are monotone. Every candidate
                 // lies in the original bounds and no standardized interval collapsed, so all
@@ -753,7 +730,7 @@ internal sealed class MixtureOfProductDistribution
             else
             {
                 AddContinuousSums(
-                    xCont, nSamples, nCont, muGrid, sigmaGrid, aGrid, bGrid, logGaussMass, logSigma, weightedLogPdf, nKernels);
+                    xCont, nSamples, nCont, muGrid, sigmaGrid, aGrid, bGrid, logGaussMass, logSigma, weightedLogPdf, nKernels, interior);
             }
         }
         finally
@@ -820,7 +797,7 @@ internal sealed class MixtureOfProductDistribution
         ReadOnlySpan<double> xCont, int nSamples, int nCont,
         ReadOnlySpan<double> muGrid, ReadOnlySpan<double> sigmaGrid,
         ReadOnlySpan<double> aGrid, ReadOnlySpan<double> bGrid, ReadOnlySpan<double> logGaussMass, ReadOnlySpan<double> logSigma,
-        Span<double> weightedLogPdf, int nKernels)
+        Span<double> weightedLogPdf, int nKernels, bool interior = false)
     {
         // The unchecked reads in ContinuousTermSource rely on these sizes: nothing may be computed or added for impossible
         // sizes, so they are checked before anything is touched.
@@ -835,7 +812,7 @@ internal sealed class MixtureOfProductDistribution
         if (nRows == 0)
             return;   // no (candidate, kernel) entry to add to
 
-        var source = new ContinuousTermSource(xCont, nCont, muGrid, sigmaGrid, aGrid, bGrid, logGaussMass, logSigma, nKernels);
+        var source = new ContinuousTermSource(xCont, nCont, muGrid, sigmaGrid, aGrid, bGrid, logGaussMass, logSigma, nKernels, interior);
         if (System.Numerics.Vector.IsHardwareAccelerated && nKernels >= System.Numerics.Vector<double>.Count)
         {
             // Vector path: whole vector-wide kernel blocks, one lane per kernel, then the kernels after the last whole block
@@ -1115,6 +1092,7 @@ internal sealed class MixtureOfProductDistribution
         private readonly int _nCont;
         /// <summary>The number of kernels (the grids' row length).</summary>
         private readonly int _nKernels;
+        private readonly bool _interior;
 
         /// <summary>Wraps the operands; the caller has checked their lengths.</summary>
         /// <param name="xCont">The candidates' coordinates.</param>
@@ -1129,9 +1107,10 @@ internal sealed class MixtureOfProductDistribution
         internal ContinuousTermSource(
             ReadOnlySpan<double> xCont, int nCont, ReadOnlySpan<double> mu, ReadOnlySpan<double> sigma,
             ReadOnlySpan<double> a, ReadOnlySpan<double> b, ReadOnlySpan<double> logGaussMass, ReadOnlySpan<double> logSigma,
-            int nKernels)
+            int nKernels, bool interior = false)
         {
             _xCont = xCont;
+            _interior = interior;
             _nCont = nCont;
             _mu = mu;
             _sigma = sigma;
@@ -1219,8 +1198,6 @@ internal sealed class MixtureOfProductDistribution
         {
             // One offset per (kernel block, dimension) for all six grids: the grids share one layout.
             nuint g = (nuint)c * (nuint)_nKernels + (nuint)k;
-            var aV = System.Numerics.Vector.LoadUnsafe(ref System.Runtime.InteropServices.MemoryMarshal.GetReference(_a), g);
-            var bV = System.Numerics.Vector.LoadUnsafe(ref System.Runtime.InteropServices.MemoryMarshal.GetReference(_b), g);
             var xv = new System.Numerics.Vector<double>(
                 System.Runtime.CompilerServices.Unsafe.Add(
                     ref System.Runtime.InteropServices.MemoryMarshal.GetReference(_xCont), (nuint)s * (nuint)_nCont + (nuint)c));
@@ -1230,6 +1207,10 @@ internal sealed class MixtureOfProductDistribution
                              - new System.Numerics.Vector<double>(TruncNorm.NormPdfLogC);
             var val = (normLogPdf - System.Numerics.Vector.LoadUnsafe(ref System.Runtime.InteropServices.MemoryMarshal.GetReference(_logGaussMass), g))
                       - System.Numerics.Vector.LoadUnsafe(ref System.Runtime.InteropServices.MemoryMarshal.GetReference(_logSigma), g);
+            if (_interior)
+                return val;
+            var aV = System.Numerics.Vector.LoadUnsafe(ref System.Runtime.InteropServices.MemoryMarshal.GetReference(_a), g);
+            var bV = System.Numerics.Vector.LoadUnsafe(ref System.Runtime.InteropServices.MemoryMarshal.GetReference(_b), g);
             val = System.Numerics.Vector.ConditionalSelect(
                 System.Numerics.Vector.LessThan(xstd, aV) | System.Numerics.Vector.GreaterThan(xstd, bV),
                 new System.Numerics.Vector<double>(double.NegativeInfinity), val);
@@ -1357,11 +1338,8 @@ internal sealed class MixtureOfProductDistribution
                 {
                     double left = isLog ? Math.Log(xiUniq[p] - step / 2.0) : xiUniq[p] - step / 2.0;
                     double right = isLog ? Math.Log(xiUniq[p] + step / 2.0) : xiUniq[p] + step / 2.0;
-                    for (int qi = 0; qi < nMs; qi++)
-                    {
-                        a[p * nMs + qi] = (left - muUniq[qi]) / sigmaUniq[qi];
-                        b[p * nMs + qi] = (right - muUniq[qi]) / sigmaUniq[qi];
-                    }
+                    StandardizeBounds(left, right, muUniq[..nMs], sigmaUniq,
+                        a.Slice(p * nMs, nMs), b.Slice(p * nMs, nMs));
                 }
                 int nUnique = UniqueInverse(a, b, aUniq, bUniq, gridInv);
                 // Exactly the unique pairs, as _log_gauss_mass_unique passes them: their count picks the erf path.
@@ -1380,18 +1358,14 @@ internal sealed class MixtureOfProductDistribution
                 System.Buffers.ArrayPool<int>.Shared.Return(gridIndexes);
             }
 
-            for (int qi = 0; qi < nMs; qi++)
-            {
-                normLow[qi] = (adaptedLow - muUniq[qi]) / sigmaUniq[qi];
-                normHigh[qi] = (adaptedHigh - muUniq[qi]) / sigmaUniq[qi];
-            }
+            StandardizeBounds(adaptedLow, adaptedHigh, muUniq[..nMs], sigmaUniq, normLow, normHigh);
             // Python skips the dedup here ("very unlikely to observe duplications"), so the count is the unique kernels'.
             TruncNorm.LogGaussMass(normLow[..nMs], normHigh[..nMs], norm);
+            // Expand the normalizers once into the now idle lower-bound buffer.
+            for (int k = 0; k < nKernels; k++)
+                normLow[k] = norm[msInv[k]];
             for (int s = 0; s < nSamples; s++)
-            {
-                for (int k = 0; k < nKernels; k++)
-                    weightedLogPdf[s * nKernels + k] -= norm[msInv[k]];
-            }
+                AccumulateLogRow(weightedLogPdf.AsSpan(s * nKernels, nKernels), normLow, subtract: true);
         }
         finally
         {

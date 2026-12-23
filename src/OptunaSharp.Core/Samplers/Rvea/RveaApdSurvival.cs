@@ -154,12 +154,14 @@ internal sealed class RveaApdSurvival
             for (int j = 0; j < m; j++)
                 translated[j] = f[i][j] - _ideal[j];
             double distance = Math.Max(OverflowSafeNorm(translated), 1e-64);
+            // Reuse each rounded quotient for every reference direction.
+            VectorMath.Divide(translated, distance, translated);
             int best = 0;
             double bestAngle = double.PositiveInfinity;
             for (int k = 0; k < refCount; k++)
             {
                 double dot = 0.0;
-                for (int j = 0; j < m; j++) dot += (translated[j] / distance) * _v[k][j];
+                for (int j = 0; j < m; j++) dot += translated[j] * _v[k][j];
                 double angle = Math.Acos(Math.Min(1.0, Math.Max(-1.0, dot)));
                 if (angle < bestAngle) { bestAngle = angle; best = k; }
             }
@@ -252,7 +254,7 @@ internal sealed class RveaApdSurvival
                 continue;
             }
             var row = new double[rows[k].Length];
-            for (int j = 0; j < rows[k].Length; j++) row[j] = rows[k][j] / norm;
+            VectorMath.Divide(rows[k], norm, row);
             result[k] = row;
         }
         return result;

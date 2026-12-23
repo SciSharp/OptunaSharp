@@ -16,6 +16,7 @@
 using System;
 using System.Collections.Generic;
 using System.Globalization;
+using System.Numerics;
 using NumSharp;
 using OptunaSharp.Internal;
 
@@ -170,21 +171,21 @@ internal sealed class De
         // target/best index excludes the same slot twice with no extra draws.
         Span<int> used = stackalloc int[3];
         used[0] = target;
-        double[] mutant = new double[_nDim];
+        double[] basis, plus, minus;
         if (_strategy == DeStrategy.Best1Bin)
         {
             int best = BestIndex();
             used[1] = best;
             int r1 = used[2] = SampleDistinct(used[..2]);
             int r2 = SampleDistinct(used);
-            for (int i = 0; i < _nDim; i++) mutant[i] = _pop[best][i] + _f * (_pop[r1][i] - _pop[r2][i]);
+            (basis, plus, minus) = (_pop[best], _pop[r1], _pop[r2]);
         }
         else   // DE/rand/1
         {
             int r1 = used[1] = SampleDistinct(used[..1]);
             int r2 = used[2] = SampleDistinct(used[..2]);
             int r3 = SampleDistinct(used);
-            for (int i = 0; i < _nDim; i++) mutant[i] = _pop[r1][i] + _f * (_pop[r2][i] - _pop[r3][i]);
+            (basis, plus, minus) = (_pop[r1], _pop[r2], _pop[r3]);
         }
 
         // Binomial crossover: inherit the mutant coordinate where U(0,1) < CR, else the target's; the
@@ -193,10 +194,26 @@ internal sealed class De
         Span<double> cross = _nDim <= 128 ? stackalloc double[_nDim] : new double[_nDim];
         NumPyDraws.RandomSample(_rng, cross);
         double[] tgt = _pop[target];
-        for (int i = 0; i < _nDim; i++)
-            if (!(cross[i] < _cr || i == jrand))
-                mutant[i] = tgt[i];
-        return mutant;
+        var child = new double[_nDim];
+        int i = 0;
+        if (Vector.IsHardwareAccelerated && _nDim >= Vector<double>.Count)
+        {
+            var scale = new Vector<double>(_f);
+            var rate = new Vector<double>(_cr);
+            for (; i <= _nDim - Vector<double>.Count; i += Vector<double>.Count)
+            {
+                var diff = new Vector<double>(plus, i) - new Vector<double>(minus, i);
+                var donor = new Vector<double>(basis, i) + scale * diff;
+                var mask = Vector.LessThan(new Vector<double>(cross[i..]), rate);
+                Vector.ConditionalSelect(mask, donor, new Vector<double>(tgt, i)).CopyTo(child, i);
+            }
+        }
+        for (; i < _nDim; i++)
+            child[i] = cross[i] < _cr ? basis[i] + _f * (plus[i] - minus[i]) : tgt[i];
+
+        // Even CR=0 forces this coordinate. The mask still consumes every draw.
+        child[jrand] = basis[jrand] + _f * (plus[jrand] - minus[jrand]);
+        return child;
     }
 
     /// <summary>

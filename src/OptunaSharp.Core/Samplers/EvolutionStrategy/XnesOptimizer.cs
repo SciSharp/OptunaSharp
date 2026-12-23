@@ -187,11 +187,10 @@ internal sealed class XnesOptimizer : IEvolutionStrategyOptimizer
             double[] sr = s[order[r].Index];
             for (int a = 0; a < _nDim; a++)
             {
-                gradDelta[a] += u * sr[a];
-                for (int b = 0; b < _nDim; b++)
-                    // The −I term is folded in below via the diagonal subtraction of u·(sum of utilities);
-                    // here accumulate u·s_aᵀs_b, then subtract u on the diagonal.
-                    gradM[a, b] += u * sr[a] * sr[b];
+                double weight = u * sr[a];
+                gradDelta[a] += weight;
+                // Subtract the identity contribution on the diagonal below.
+                VectorMath.AddScaled(VectorMath.Row(gradM, a), weight, sr);
             }
         }
         // Subtract Σ u_k on the diagonal to complete Σ u_k (s_k s_kᵀ − I).

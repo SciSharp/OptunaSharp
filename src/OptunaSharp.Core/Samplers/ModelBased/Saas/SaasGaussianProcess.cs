@@ -21,6 +21,8 @@
 
 using System;
 using System.Globalization;
+using System.Numerics;
+using System.Runtime.InteropServices;
 using OptunaSharp.Internal;
 
 namespace OptunaSharp.Samplers.ModelBased.Saas;
@@ -67,7 +69,7 @@ internal sealed class SaasGaussianProcess
 
     private readonly double[,] _x;             // (n, dim) normalized training inputs
     private readonly double[] _y;              // (n,) standardized, maximization-oriented targets
-    private readonly double[,,] _squaredXDiff; // (n, n, dim): (x_i - x_j)² per coordinate
+    private readonly double[,,] _squaredXDiff; // (dim, n, n): one contiguous matrix per coordinate
     private readonly double _noiseVar;         // fixed observation noise σ² (1e-6 for the noise-free paper)
     private readonly int _n;
     private readonly int _dim;
@@ -114,15 +116,15 @@ internal sealed class SaasGaussianProcess
         if (views is not null)
             _workspace = new GradientWorkspace(_n, views);
 
-        // squared_X_diff[i,j,d] = (x_i,d − x_j,d)². SAASBO models continuous/integer coordinates only, so
-        // there is no categorical (Hamming) branch here — categoricals are delegated by the sampler.
-        _squaredXDiff = new double[_n, _n, _dim];
-        for (int i = 0; i < _n; i++)
-            for (int j = 0; j < _n; j++)
-                for (int d = 0; d < _dim; d++)
+        // A contiguous plane per dimension serves both the covariance rows and
+        // the gradient's row-major pairwise sum. No extra transpose is needed.
+        _squaredXDiff = new double[_dim, _n, _n];
+        for (int d = 0; d < _dim; d++)
+            for (int i = 0; i < _n; i++)
+                for (int j = 0; j < _n; j++)
                 {
                     double diff = _x[i, d] - _x[j, d];
-                    _squaredXDiff[i, j, d] = diff * diff;
+                    _squaredXDiff[d, i, j] = diff * diff;
                 }
     }
 
@@ -148,18 +150,37 @@ internal sealed class SaasGaussianProcess
     {
         var c = destination ?? new double[_n, _n];
         for (int i = 0; i < _n; i++)
-            for (int j = i; j < _n; j++)
+        {
+            int j = i;
+            if (Vector.IsHardwareAccelerated)
             {
-                // Squared differences of normalized coordinates are symmetric. Keep the
-                // dimension order of the sum, including the diagonal, for every pair.
-                double s = 0.0;
-                for (int d = 0; d < _dim; d++)
-                    s += _squaredXDiff[i, j, d] * rho[d];
-                double value = Math.Exp(-0.5 * s);
-                if (kernel is not null)
-                    kernel[i, j] = kernel[j, i] = value;
-                c[i, j] = c[j, i] = variance * value + (i == j ? _noiseVar : 0.0);
+                // Different pairs in each lane. Each sum visits d in order,
+                // including the diagonal, and keeps the scalar exponential.
+                for (; j <= _n - Vector<double>.Count; j += Vector<double>.Count)
+                {
+                    var sums = Vector<double>.Zero;
+                    for (int d = 0; d < _dim; d++)
+                        sums += Vector.LoadUnsafe(ref _squaredXDiff[d, i, j]) * rho[d];
+                    for (int lane = 0; lane < Vector<double>.Count; lane++)
+                        Store(i, j + lane, sums[lane]);
+                }
             }
+            for (; j < _n; j++)
+            {
+                double sum = 0;
+                for (int d = 0; d < _dim; d++)
+                    sum += _squaredXDiff[d, i, j] * rho[d];
+                Store(i, j, sum);
+            }
+        }
+
+        void Store(int i, int j, double sum)
+        {
+            double value = Math.Exp(-0.5 * sum);
+            if (kernel is not null)
+                kernel[i, j] = kernel[j, i] = value;
+            c[i, j] = c[j, i] = variance * value + (i == j ? _noiseVar : 0.0);
+        }
         return c;
     }
 
@@ -252,12 +273,23 @@ internal sealed class SaasGaussianProcess
             }
         double dKernelVar = MathUtil.PairwiseSum(terms);
 
+        // Each plane contains exactly n*n entries. Preserve their positions
+        // so the existing reduction still gets the same sequence of products.
+        var factors = MemoryMarshal.CreateReadOnlySpan(ref kernel[0, 0], terms.Length);
         for (int d = 0; d < _dim; d++)
         {
-            flat = 0;
-            for (int i = 0; i < _n; i++)
-                for (int j = 0; j < _n; j++)
-                    terms[flat++] = kernel[i, j] * _squaredXDiff[i, j, d];
+            var squares = MemoryMarshal.CreateReadOnlySpan(ref _squaredXDiff[d, 0, 0], terms.Length);
+            int offset = 0;
+            if (Vector.IsHardwareAccelerated)
+            {
+                for (; offset <= terms.Length - Vector<double>.Count; offset += Vector<double>.Count)
+                {
+                    var row = new Vector<double>(factors[offset..]);
+                    (row * new Vector<double>(squares[offset..])).CopyTo(terms, offset);
+                }
+            }
+            for (; offset < terms.Length; offset++)
+                terms[offset] = factors[offset] * squares[offset];
             dRho[d] = sigma * MathUtil.PairwiseSum(terms);
         }
 
@@ -358,8 +390,4 @@ internal sealed class SaasGaussianProcess
         l = new double[0, 0];
         return false;
     }
-
-    /// <summary>The pairwise squared differences <c>(x_i − x_j)²</c> per coordinate — the posterior's kernel derivative reuses this.</summary>
-    /// <returns>The precomputed <c>n × n × dim</c> squared-difference tensor (retained by reference).</returns>
-    internal double[,,] SquaredXDiff => _squaredXDiff;
 }

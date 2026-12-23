@@ -50,35 +50,55 @@ public class SBXCrossover : BaseCrossover
         Span<double> us = n <= 256 ? stackalloc double[n] : new double[n];
         NumPyDraws.RandomSample(rng, us);
 
-        var c1 = new double[n];
-        var c2 = new double[n];
-        for (int j = 0; j < n; j++)
+        // The original two-child calculation reads every coordinate before
+        // drawing the collapse masks. Reject incomplete rows at that same point.
+        if (n > 0 && searchSpaceBounds.GetLength(1) < 2) throw new IndexOutOfRangeException();
+        var first = parentsParams[0];
+        if (n > 0 && first.Length < n) throw new IndexOutOfRangeException();
+        var second = parentsParams[1];
+        if (n > 0 && second.Length < n) throw new IndexOutOfRangeException();
+
+        // Keep the exact sequence of use-child, swap and final child draws.
+        // Only one side of each selected gene can reach the returned child.
+        Span<double> use = n <= 256 ? stackalloc double[n] : new double[n];
+        Span<double> order = n <= 256 ? stackalloc double[n] : new double[n];
+        bool takeFirst;
+        var generator = rng.get_bit_generator();
+        lock (generator.@lock)
         {
-            double xls = searchSpaceBounds[j, 0];
-            double xus = searchSpaceBounds[j, 1];
-            double xsMin = Math.Min(parentsParams[0][j], parentsParams[1][j]);
-            double xsMax = Math.Max(parentsParams[0][j], parentsParams[1][j]);
-
-            double xsDiff = Math.Max(xsMax - xsMin, 1e-10);  // np.clip(..., 1e-10, None).
-            double beta1 = 1 + 2 * (xsMin - xls) / xsDiff;
-            double beta2 = 1 + 2 * (xus - xsMax) / xsDiff;
-            double alpha1 = 2 - Math.Pow(beta1, -(eta + 1));
-            double alpha2 = 2 - Math.Pow(beta2, -(eta + 1));
-
-            double u = us[j];
-            double betaq1 = u > 1 / alpha1  // Equation (3).
-                ? Math.Pow(1 / (2 - u * alpha1), 1 / (eta + 1))
-                : Math.Pow(u * alpha1, 1 / (eta + 1));
-            double betaq2 = u > 1 / alpha2  // Equation (3).
-                ? Math.Pow(1 / (2 - u * alpha2), 1 / (eta + 1))
-                : Math.Pow(u * alpha2, 1 / (eta + 1));
-
-            c1[j] = 0.5 * ((xsMin + xsMax) - betaq1 * xsDiff);  // Equation (4).
-            c2[j] = 0.5 * ((xsMin + xsMax) + betaq2 * xsDiff);  // Equation (5).
+            for (int j = 0; j < n; j++)
+            {
+                use[j] = generator.NextDouble();
+                order[j] = generator.NextDouble();
+            }
+            takeFirst = generator.NextDouble() < 0.5;
         }
 
-        var child = SbxLike.CollapseTwoChildren(
-            c1, c2, parentsParams[0], parentsParams[1], rng, _useChildGeneProb, _uniformCrossoverProb);
+        var child = new double[n];
+        if (_useChildGeneProb != 1.0)
+        {
+            // A draw at or above the threshold keeps the original order.
+            UniformCrossover.SelectParents(takeFirst ? second : first, takeFirst ? first : second,
+                order, _uniformCrossoverProb, child);
+        }
+        for (int j = 0; j < n; j++)
+        {
+            if (!(use[j] < _useChildGeneProb)) continue;
+            bool left = (order[j] >= _uniformCrossoverProb) == takeFirst;
+            double xsMin = Math.Min(first[j], second[j]);
+            double xsMax = Math.Max(first[j], second[j]);
+            double xsDiff = Math.Max(xsMax - xsMin, 1e-10);
+            double gap = left ? xsMin - searchSpaceBounds[j, 0] : searchSpaceBounds[j, 1] - xsMax;
+            double beta = 1 + 2 * gap / xsDiff;
+            double alpha = 2 - Math.Pow(beta, -(eta + 1));
+            double u = us[j];
+            double betaq = u > 1 / alpha
+                ? Math.Pow(1 / (2 - u * alpha), 1 / (eta + 1))
+                : Math.Pow(u * alpha, 1 / (eta + 1));
+            child[j] = left
+                ? 0.5 * ((xsMin + xsMax) - betaq * xsDiff)
+                : 0.5 * ((xsMin + xsMax) + betaq * xsDiff);
+        }
         return child;
     }
 }

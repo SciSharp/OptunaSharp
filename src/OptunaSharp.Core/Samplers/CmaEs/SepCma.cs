@@ -446,21 +446,13 @@ internal class SepCma : ICmaOptimizer
         int entries = checked(_popsize * _nDim);
         Span<double> yk = entries <= 256 ? stackalloc double[entries] : new double[entries];
         for (int k = 0; k < _popsize; k++)
-        {
-            double[] parent = solutions[order[k].Index].X;
-            for (int i = 0; i < _nDim; i++)
-                yk[k * _nDim + i] = (parent[i] - _mean[i]) / _sigma;
-        }
+            VectorMath.Standardize(solutions[order[k].Index].X, _mean, _sigma, yk.Slice(k * _nDim, _nDim));
 
         // y_w = np.sum(y_k[:μ].T * weights[:μ], axis=1) — F-contiguous product → strided → sequential.
         Span<double> yw = _nDim <= 128 ? stackalloc double[_nDim] : new double[_nDim];
-        for (int i = 0; i < _nDim; i++)
-        {
-            double s = 0;
-            for (int k = 0; k < _mu; k++)
-                s += yk[k * _nDim + i] * _weights[k];
-            yw[i] = s;
-        }
+        yw.Clear();
+        for (int k = 0; k < _mu; k++)
+            VectorMath.AddScaled(yw, _weights[k], yk.Slice(k * _nDim, _nDim));
 
         for (int i = 0; i < _nDim; i++)
             _mean[i] += _cm * _sigma * yw[i];

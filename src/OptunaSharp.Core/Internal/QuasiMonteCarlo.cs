@@ -1,4 +1,5 @@
 using System;
+using System.Numerics;
 using System.Collections.Generic;
 using System.Globalization;
 using System.Numerics;
@@ -47,11 +48,15 @@ internal static class QuasiMonteCarlo
         uint[][] sv = DirectionNumbers();
         var copy = new uint[dim][];
         for (int d = 0; d < dim; d++)
-            copy[d] = (uint[])sv[d].Clone();
+        {
+            copy[d] = new uint[Bits];
+            for (int bit = 0; bit < Bits; bit++)
+                copy[d][bit] = sv[bit][d];
+        }
         return copy;
     }
 
-    private static uint[][]? _sv;      // Sobol' direction numbers [MaxDim][Bits], left-aligned.
+    private static uint[][]? _sv;      // Sobol' direction numbers [Bits][MaxDim], left-aligned.
     private static int[]? _primes;     // The first MaxDim primes (Halton bases).
 
     // ===========================================================================================
@@ -85,22 +90,41 @@ internal static class QuasiMonteCarlo
     {
         int dim = point.Length;
         ValidateSobol(dim, n);
-        uint[][] sv = DirectionNumbers();
-        for (int d = 0; d < dim; d++)
+        FillFromDirections(point, n, DirectionNumbers(), default, 1.0 / Capacity);
+    }
+
+    // A set Gray-code bit selects a contiguous row of unsigned directions.
+    // XOR is exact. Widen before conversion so no coordinate goes through float.
+    internal static void FillFromDirections(Span<double> point, ulong index, uint[][] byBit,
+        ReadOnlySpan<uint> shift, double scale)
+    {
+        ulong gray = index ^ (index >> 1);
+        int j = 0;
+        if (Vector.IsHardwareAccelerated && point.Length >= Vector<uint>.Count)
         {
-            // XOR the direction numbers selected by the set bits of the Gray code of n.
-            ulong gray = n ^ (n >> 1);
-            uint quasi = 0;
-            int j = 0;
-            while (gray != 0)
+            for (; j <= point.Length - Vector<uint>.Count; j += Vector<uint>.Count)
             {
-                if ((gray & 1UL) == 1UL)
-                    quasi ^= sv[d][j];
-                gray >>= 1;
-                j++;
+                var bits = shift.IsEmpty ? Vector<uint>.Zero : new Vector<uint>(shift[j..]);
+                for (ulong g = gray; g != 0; g &= g - 1)
+                    bits ^= new Vector<uint>(byBit[BitOperations.TrailingZeroCount(g)], j);
+
+                StoreCoordinates(bits, scale, point[j..]);
             }
-            point[d] = quasi * (1.0 / Capacity);
         }
+        for (; j < point.Length; j++)
+        {
+            uint bits = shift.IsEmpty ? 0 : shift[j];
+            for (ulong g = gray; g != 0; g &= g - 1)
+                bits ^= byBit[BitOperations.TrailingZeroCount(g)][j];
+            point[j] = bits * scale;
+        }
+    }
+
+    internal static void StoreCoordinates(Vector<uint> bits, double scale, Span<double> coordinates)
+    {
+        Vector.Widen(bits, out var low, out var high);
+        (Vector.ConvertToDouble(low) * scale).CopyTo(coordinates);
+        (Vector.ConvertToDouble(high) * scale).CopyTo(coordinates[Vector<double>.Count..]);
     }
 
     /// <summary>
@@ -116,13 +140,13 @@ internal static class QuasiMonteCarlo
 
         int dim = SobolDirectionNumbers.MaxDim;
         ushort[] vinit = SobolDirectionNumbers.Vinit();
-        var sv = new uint[dim][];
-        for (int i = 0; i < dim; i++)
-            sv[i] = new uint[Bits];
+        var sv = new uint[Bits][];
+        for (int j = 0; j < Bits; j++)
+            sv[j] = new uint[dim];
 
         // Dimension 0 is the van der Corput sequence: m_i = 1 for every i (unshifted).
         for (int j = 0; j < Bits; j++)
-            sv[0][j] = 1;
+            sv[j][0] = 1;
 
         int vpos = 0;  // Dimension 0 has degree 0 → consumes no m-values.
         for (int i = 1; i < dim; i++)
@@ -130,25 +154,25 @@ internal static class QuasiMonteCarlo
             int p = SobolDirectionNumbers.Poly(i);
             int degree = BitLength(p) - 1;
             for (int j = 0; j < degree; j++)
-                sv[i][j] = vinit[vpos++];
+                sv[j][i] = vinit[vpos++];
             for (int j = degree; j < Bits; j++)
             {
-                uint newv = sv[i][j - degree];
+                uint newv = sv[j - degree][i];
                 uint pow2 = 1;
                 for (int k = 0; k < degree; k++)
                 {
                     pow2 <<= 1;
                     if (((p >> (degree - 1 - k)) & 1) == 1)
-                        newv ^= pow2 * sv[i][j - k - 1];
+                        newv ^= pow2 * sv[j - k - 1][i];
                 }
-                sv[i][j] = newv;
+                sv[j][i] = newv;
             }
         }
 
         // Left-align every m_j so the stored integer is the direction number times 2^Bits.
-        for (int i = 0; i < dim; i++)
-            for (int j = 0; j < Bits; j++)
-                sv[i][j] <<= Bits - 1 - j;
+        for (int j = 0; j < Bits; j++)
+            for (int i = 0; i < dim; i++)
+                sv[j][i] <<= Bits - 1 - j;
 
         _sv = sv;
         return sv;

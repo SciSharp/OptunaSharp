@@ -19,6 +19,7 @@
 using System;
 using System.Collections.Generic;
 using System.Globalization;
+using System.Numerics;
 using NumSharp;
 
 namespace OptunaSharp.Samplers.EvolutionStrategy;
@@ -165,17 +166,9 @@ internal sealed class OpenEsOptimizer : IEvolutionStrategyOptimizer
             throw new ArgumentException(string.Create(CultureInfo.InvariantCulture,
                 $"Must tell exactly {_popsize} solutions for one generation."), nameof(solutions));
 
-        // Reconstruct each perturbation from the actually-evaluated candidate using the CURRENT σ (the σ
-        // that produced this generation — annealing happens only at the end of this method).
-        int entries = checked(_popsize * _nDim);
-        Span<double> epsilon = entries <= 256 ? stackalloc double[entries] : new double[entries];
         var rawReward = new double[_popsize];
         for (int i = 0; i < _popsize; i++)
         {
-            var candidate = solutions[i].X;
-            for (int j = 0; j < _nDim; j++)
-                epsilon[i * _nDim + j] = (candidate[j] - _mean[j]) / _sigma;
-
             double value = solutions[i].Value;
             // Minimization → maximization: reward = −value, so the best (lowest) value earns the highest
             // reward. NaN is treated as the worst possible reward so it sinks to rank 0 without poisoning
@@ -193,8 +186,9 @@ internal sealed class OpenEsOptimizer : IEvolutionStrategyOptimizer
         {
             for (int i = 0; i < _popsize; i++)
             {
+                var candidate = solutions[i].X;
                 double meanSq = 0;
-                for (int j = 0; j < _nDim; j++) meanSq += solutions[i].X[j] * solutions[i].X[j];
+                for (int j = 0; j < _nDim; j++) meanSq += candidate[j] * candidate[j];
                 meanSq /= _nDim;
                 reward[i] += -_weightDecay * meanSq;
             }
@@ -219,13 +213,29 @@ internal sealed class OpenEsOptimizer : IEvolutionStrategyOptimizer
         // negated reward gradient, after the original scale multiplication.
         Span<double> gradient = _nDim <= 128 ? stackalloc double[_nDim] : new double[_nDim];
         double scale = 1.0 / (_popsize * _sigma);
-        for (int j = 0; j < _nDim; j++)
+        gradient.Clear();
+        for (int i = 0; i < _popsize; i++)
         {
-            double acc = 0;
-            for (int i = 0; i < _popsize; i++) acc += reward[i] * epsilon[i * _nDim + j];
-            gradient[j] = -(scale * acc);
+            // Reconstruct the perturbation with the current (pre-annealing) sigma.
+            var candidate = solutions[i].X;
+            int j = 0;
+            if (Vector.IsHardwareAccelerated && _nDim >= Vector<double>.Count)
+            {
+                var weight = new Vector<double>(reward[i]);
+                var sigma = new Vector<double>(_sigma);
+                for (; j <= _nDim - Vector<double>.Count; j += Vector<double>.Count)
+                {
+                    var epsilon = (new Vector<double>(candidate, j) - new Vector<double>(_mean, j)) / sigma;
+                    (new Vector<double>(gradient[j..]) + weight * epsilon).CopyTo(gradient[j..]);
+                }
+            }
+            for (; j < _nDim; j++)
+                gradient[j] += reward[i] * ((candidate[j] - _mean[j]) / _sigma);
         }
+        for (int j = 0; j < _nDim; j++)
+            gradient[j] = -(scale * gradient[j]);
         AdamStep(gradient);
+
         // Anneal σ and the learning rate toward their floors (estool). With the defaults these shrink the
         // exploration radius as the search settles.
         if (_sigma > _sigmaLimit) _sigma *= _sigmaDecay;

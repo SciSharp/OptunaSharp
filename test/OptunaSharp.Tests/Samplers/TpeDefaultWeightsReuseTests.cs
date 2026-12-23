@@ -43,20 +43,13 @@ public class TpeDefaultWeightsReuseTests
         }
         var values = product.LogPdf(x);
         var row = new double[kernels];
-        var terms = new double[kernels];
+        var scratch = new double[2 * kernels];
         for (int s = 0; s < count; s++)
         {
             for (int k = 0; k < kernels; k++)
                 row[k] = Math.Log(weights[k, (int)x[s, 0]]) + Math.Log(weights[k, (int)x[s, 1]])
                     + Math.Log(mixture[k]);
-            double max = MathUtil.MaxFromNegativeInfinity(row);
-            if (double.IsNegativeInfinity(max)) max = 0.0;
-            if (FastMath.Enabled)
-                VectorMath.ExpShifted(row, max, terms);
-            else
-                for (int k = 0; k < kernels; k++)
-                    terms[k] = Math.Exp(row[k] - max);
-            double expected = Math.Log(MathUtil.PairwiseSum(terms)) + max;
+            double expected = VectorMath.LogSumExp(row, MathUtil.MaxFromNegativeInfinity(row), scratch);
             BitConverter.DoubleToInt64Bits(values[s]).Should().Be(BitConverter.DoubleToInt64Bits(expected));
         }
     }

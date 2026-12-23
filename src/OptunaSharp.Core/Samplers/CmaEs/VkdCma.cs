@@ -363,7 +363,7 @@ internal sealed class VkdCma : ICmaOptimizer
             for (int j = 0; j < ka; j++)
             {
                 double cj = coeff[j]; double[] vj = _V[j];
-                for (int i = 0; i < _nDim; i++) y[i] += cj * vj[i];
+                VectorMath.AddScaled(y, cj, vj);
             }
         }
         for (int i = 0; i < _nDim; i++) y[i] *= _D[i] * _sigma;
@@ -393,7 +393,7 @@ internal sealed class VkdCma : ICmaOptimizer
             for (int j = 0; j < ka; j++)
             {
                 double cj = coeff[j]; double[] vj = _V[j];
-                for (int i = 0; i < _nDim; i++) y[i] += cj * vj[i];
+                VectorMath.AddScaled(y, cj, vj);
             }
         }
         return y;
@@ -443,8 +443,7 @@ internal sealed class VkdCma : ICmaOptimizer
         for (int l = 0; l < mu; l++)
         {
             var row = sary.Slice(l * N, N);
-            double[] parent = solutions[order[l].Index].X;
-            for (int i = 0; i < N; i++) row[i] = (parent[i] - m[i]) / sigmaOld;
+            VectorMath.Standardize(solutions[order[l].Index].X, m, sigmaOld, row);
         }
         double[] w = _weights;
         var (cc, cone, cmu) = GetParams(_k);
