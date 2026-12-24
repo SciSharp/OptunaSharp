@@ -103,7 +103,8 @@ figure.os-articles-figure {
   text-align: center;
 }
 
-figure.os-articles-figure img {
+figure.os-articles-figure img,
+figure.os-articles-figure video {
   max-width: 100%;
   max-height: min(560px, 72vh);
   width: auto;
@@ -120,6 +121,18 @@ figure.os-articles-figure figcaption {
   margin-top: 6px;
   font-size: 0.875rem;
   color: var(--bs-secondary-color);
+}
+
+/* A live box: a small page of its own in a frame, as high as its drawing needs on a phone and on a large screen. Its
+   ground is always light, so the frame is, too, while the page loads. */
+.os-articles-box {
+  display: block;
+  width: 100%;
+  height: clamp(320px, 58vw, 470px);
+  margin: 22px 0;
+  border: 1px solid var(--bs-border-color);
+  border-radius: 6px;
+  background: #f3f1f8;
 }
 
 /* Program output keeps the lines the program printed (the Medium story wrapped them at 68-75 characters). A log line

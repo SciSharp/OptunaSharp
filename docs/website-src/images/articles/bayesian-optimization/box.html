@@ -1,0 +1,1340 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Drop your own line: Bayesian optimization in a box</title>
+<!-- Made by make_docs_files.py (the OptunaSharp Medium series) from the same source as the CodePen in the Medium
+     story; shown in a frame by docs/articles/bayesian-optimization.md. Change the source, not this file. -->
+<style>
+html, body { margin: 0; height: 100%; background: #f3f1f8; color: #2b0b3a; }
+body { display: flex; flex-direction: column; font: 16px/1.35 "Palatino Linotype", Palatino, Georgia, serif; }
+#says { margin: 0; padding: 10px 14px 0; min-height: 1.35em; }
+#sea { flex: 1; min-height: 0; width: 100%; cursor: crosshair; touch-action: manipulation; }
+nav { display: flex; flex-wrap: wrap; gap: 8px; padding: 0 14px 10px; }
+button { font: 14px Bahnschrift, "DIN Alternate", "Segoe UI", sans-serif; color: #2b0b3a; background: #fff; border: 1px solid #2b0b3a; padding: 6px 12px; cursor: pointer; }
+button:first-child { background: #2b0b3a; color: #f3f1f8; }
+button:focus-visible { outline: 3px solid #178bb3; outline-offset: 2px; }
+
+/* a phone shows the box in a story 342 pixels wide and about 180 high */
+@media (max-height: 260px) {
+  body { font-size: 12.5px; }
+  #says { padding: 4px 10px 0; }
+  nav { gap: 6px; padding: 0 10px 5px; }
+  button { font-size: 11.5px; padding: 3px 8px; }
+}
+
+/* opened by itself in a large window, where the picture grows, too; CodePen photographs it at 1280 x 720 and a story shows
+   that still behind "Run Pen" with 5 % cut off at both sides, so the margin keeps the words and the buttons in it */
+@media (min-width: 1100px) and (min-height: 600px) {
+  body { font-size: 21px; padding: 0 6%; }
+  button { font-size: 18px; padding: 8px 16px; }
+}
+</style>
+</head>
+<body>
+<p id="says" aria-live="polite"></p>
+<canvas id="sea" role="img" aria-label="A ship on a sea whose floor is hidden. Dozens of lines show possible floors."></canvas>
+<nav>
+  <button id="ask">Let the model choose</button>
+  <button id="show">Show the floor</button>
+  <button id="next">New sea</button>
+</nav>
+<script>
+// Bayesian optimization in a box. Pictures and mathematics belong to the story "Bayesian Optimization Illustrated: A
+// Visual Guide in C#"; in .NET, OptunaSharp's GPSampler does this for you: https://github.com/SciSharp/OptunaSharp
+(() => {
+const modules = {};
+modules['engine.js'] = (() => {
+// engine.js - the Gaussian-process mathematics behind every picture of the deck.
+//
+// Nothing on the slides is drawn by eye: the threads are joint draws from the posterior, the shading is its cumulative
+// probability and the swell is the acquisition function, all computed here from the settings OptunaSharp's GPSampler
+// fitted in a recorded run. tests/check_engine.mjs proves that this file and OptunaSharp give the same posterior and the
+// same log-EI. The file is an ES module; build.mjs drops the export keywords and inlines it in the page.
+//
+// Convention: as in GPSampler, the model lives in a standardized SCORE (the negated loss, mean 0, standard deviation 1),
+// so higher is better inside this file. Model.toLoss turns a score back into the loss the slides show.
+
+/** The objective of the recorded run, a hidden "sea floor"; the twin of Seafloor in data/record_run.cs.
+ *  @param {number} x Position in [0, 1].
+ *  @returns {number} The loss there; lower is better. */
+function seafloor(x) {
+  const bump = (centre, width) => Math.exp(-((x - centre) ** 2) / (2 * width * width));
+  return 0.72 - 0.26 * bump(0.13, 0.055) - 0.42 * bump(0.42, 0.085) - 0.66 * bump(0.80, 0.042)
+    + 0.12 * bump(0.62, 0.06) + 0.025 * Math.sin(19 * x);
+}
+
+/** How long a trial takes on the cost slide: from a quarter of an hour at x = 0 to eight hours at x = 1, as for a model
+ *  that grows along x.
+ *  @param {number} x Position in [0, 1]. @returns {number} Hours. */
+function hours(x) {
+  return 0.25 * 32 ** x;
+}
+
+/** An example training loss over learning rate and batch size, the twin of TrainingLoss in data/record_studies.cs.
+ *  @param {number} u Learning rate's place on its logarithmic range, in [0, 1].
+ *  @param {number} v Batch size's place on its logarithmic range, in [0, 1].
+ *  @returns {number} The loss; the learning rate decides it, the batch size hardly matters. */
+function trainingLoss(u, v) {
+  return 0.34 + 1.5 * (u - 0.44) ** 2 - 0.16 * Math.exp(-((u - 0.62) ** 2) / 0.012) + 0.05 * (v - 0.3) ** 2;
+}
+
+/** The Branin-Hoo function in unit coordinates, the paper's first benchmark on its standard domain.
+ *  @param {number} u First coordinate, x1 = 15u - 5. @param {number} v Second coordinate, x2 = 15v.
+ *  @returns {number} The value; three equal minima of 0.397887. */
+function branin(u, v) {
+  const x1 = 15 * u - 5, x2 = 15 * v, b = 5.1 / (4 * Math.PI ** 2), c = 5 / Math.PI, t = 1 / (8 * Math.PI);
+  return (x2 - b * x1 * x1 + c * x1 - 6) ** 2 + 10 * (1 - t) * Math.cos(x1) + 10;
+}
+
+/** A seeded random stream (mulberry32), so every reload of a slide draws the same picture.
+ *  @param {number} seed Any integer.
+ *  @returns {{uniform: () => number, normal: () => number}} Draws from [0, 1) and from the standard normal. */
+function makeRandom(seed) {
+  let state = seed >>> 0;
+  let spare = null;
+  const uniform = () => {
+    state = (state + 0x6d2b79f5) >>> 0;
+    let t = state;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+  const normal = () => {
+    // Box-Muller gives two independent normals per pair of uniforms; the second waits for the next call
+    if (spare !== null) { const z = spare; spare = null; return z; }
+    const radius = Math.sqrt(-2 * Math.log(1 - uniform()));
+    const angle = 2 * Math.PI * uniform();
+    spare = radius * Math.sin(angle);
+    return radius * Math.cos(angle);
+  };
+  return { uniform, normal };
+}
+
+/** The Matérn 5/2 covariance (the paper's equation 5) for unit amplitude: draws are twice differentiable.
+ *  @param {number} r2 Squared distance after dividing each coordinate by its length scale.
+ *  @returns {number} Correlation in (0, 1]. */
+function matern52(r2) {
+  const s = Math.sqrt(5 * r2);
+  return (1 + s + (5 / 3) * r2) * Math.exp(-s);
+}
+
+/** The squared exponential covariance (equation 4): draws are infinitely smooth, which the paper calls unrealistic.
+ *  @param {number} r2 Squared scaled distance.
+ *  @returns {number} Correlation in (0, 1]. */
+function squaredExponential(r2) {
+  return Math.exp(-0.5 * r2);
+}
+
+// Coefficients of W. J. Cody's rational approximations to the error function (CALERF, Math. Comp. 23, 1969).
+const CODY = {
+  a: [3.16112374387056560e00, 1.13864154151050156e02, 3.77485237685302021e02, 3.20937758913846947e03, 1.85777706184603153e-1],
+  b: [2.36012909523441209e01, 2.44024637934444173e02, 1.28261652607737228e03, 2.84423683343917062e03],
+  c: [5.64188496988670089e-1, 8.88314979438837594e00, 6.61191906371416295e01, 2.98635138197400131e02,
+    8.81952221241769090e02, 1.71204761263407058e03, 2.05107837782607147e03, 1.23033935479799725e03, 2.15311535474403846e-8],
+  d: [1.57449261107098347e01, 1.17693950891312499e02, 5.37181101862009858e02, 1.62138957456669019e03,
+    3.29079923573345963e03, 4.36261909014324716e03, 3.43936767414372164e03, 1.23033935480374942e03],
+  p: [3.05326634961232344e-1, 3.60344899949804439e-1, 1.25781726111229246e-1, 1.60837851487422766e-2,
+    6.58749161529837803e-4, 1.63153871373020978e-2],
+  q: [2.56852019228982242e00, 1.87295284992346725e00, 5.27905102951428412e-1, 6.05183413124413191e-2, 2.33520497626869185e-3],
+};
+
+/** The error function's scaled complement, exp(z²)·erfc(z), accurate where erfc itself underflows. It is called for
+ *  every point of every animated frame, hence the rational approximations instead of a series.
+ *  @param {number} z Any real number; the result overflows for z below about -26.
+ *  @returns {number} exp(z²)·erfc(z), with a relative error near 1e-15. */
+function erfcx(z) {
+  const x = Math.abs(z);
+  let value;
+  if (x <= 0.46875) {
+    const y = x * x;
+    let top = CODY.a[4] * y, bottom = y;
+    for (let i = 0; i < 3; i++) { top = (top + CODY.a[i]) * y; bottom = (bottom + CODY.b[i]) * y; }
+    value = Math.exp(y) * (1 - x * (top + CODY.a[3]) / (bottom + CODY.b[3]));
+  } else if (x <= 4) {
+    let top = CODY.c[8] * x, bottom = x;
+    for (let i = 0; i < 7; i++) { top = (top + CODY.c[i]) * x; bottom = (bottom + CODY.d[i]) * x; }
+    value = (top + CODY.c[7]) / (bottom + CODY.d[7]);
+  } else {
+    const y = 1 / (x * x);
+    let top = CODY.p[5] * y, bottom = y;
+    for (let i = 0; i < 4; i++) { top = (top + CODY.p[i]) * y; bottom = (bottom + CODY.q[i]) * y; }
+    value = (1 / Math.sqrt(Math.PI) - y * (top + CODY.p[4]) / (bottom + CODY.q[4])) / x;
+  }
+  // erfc(-x) = 2 - erfc(x), scaled by exp(x²)
+  return z < 0 ? 2 * Math.exp(x * x) - value : value;
+}
+
+/** The standard normal density.
+ *  @param {number} z Standardized argument.
+ *  @returns {number} φ(z). */
+function normalPdf(z) {
+  return Math.exp(-0.5 * z * z) / Math.sqrt(2 * Math.PI);
+}
+
+/** The standard normal distribution function, accurate in both tails.
+ *  @param {number} z Standardized argument.
+ *  @returns {number} Φ(z). */
+function normalCdf(z) {
+  const w = Math.abs(z) / Math.SQRT2;
+  const tail = 0.5 * Math.exp(-w * w) * erfcx(w);
+  return z > 0 ? 1 - tail : tail;
+}
+
+/** Expected improvement (the paper's equation 2) of a normal belief over a threshold, in score units.
+ *  @param {number} mean Posterior mean of the score.
+ *  @param {number} variance Posterior variance of the score.
+ *  @param {number} best Best score observed so far.
+ *  @returns {number} E[max(score - best, 0)], never negative. */
+function expectedImprovement(mean, variance, best) {
+  const sigma = Math.sqrt(Math.max(variance, 1e-300));
+  const z = (mean - best) / sigma;
+  return Math.max(0, sigma * (z * normalCdf(z) + normalPdf(z)));
+}
+
+/** The logarithm of expected improvement in the stable form GPSampler maximizes (Ament et al. 2023).
+ *  Use it wherever EI underflows: far below the best score EI is 1e-40 while its logarithm still has a slope.
+ *  @param {number} mean Posterior mean of the score.
+ *  @param {number} variance Posterior variance of the score.
+ *  @param {number} best Best score observed so far.
+ *  @returns {number} log EI. */
+function logExpectedImprovement(mean, variance, best) {
+  const sigma = Math.sqrt(variance);
+  const z = (mean - best) / sigma;
+  // log(φ(z) + zΦ(z)) with φ factored out, so nothing underflows: Φ(z)/φ(z) = √(π/2)·erfcx(-z/√2)
+  const ratio = 1 + z * Math.sqrt(Math.PI / 2) * erfcx(-z / Math.SQRT2);
+  const core = z > -1e4 && ratio > 0 ? Math.log(ratio) : -2 * Math.log(Math.abs(z));
+  return -0.5 * z * z - 0.5 * Math.log(2 * Math.PI) + core + Math.log(sigma);
+}
+
+/** Cholesky factor of a symmetric positive definite matrix, row-major, lower triangle.
+ *  @param {Float64Array} a The n × n matrix; left unchanged.
+ *  @param {number} n Its size.
+ *  @returns {Float64Array} L with a = L·Lᵀ and zeros above the diagonal.
+ *  @throws {RangeError} The matrix is not positive definite: two rows are (numerically) the same point without noise. */
+function cholesky(a, n) {
+  const l = new Float64Array(n * n);
+  for (let i = 0; i < n; i++) {
+    for (let j = 0; j <= i; j++) {
+      let sum = a[i * n + j];
+      for (let k = 0; k < j; k++) sum -= l[i * n + k] * l[j * n + k];
+      if (i === j) {
+        if (!(sum > 0)) throw new RangeError(`Matrix is not positive definite at row ${i}.`);
+        l[i * n + i] = Math.sqrt(sum);
+      } else {
+        l[i * n + j] = sum / l[j * n + j];
+      }
+    }
+  }
+  return l;
+}
+
+/** Solves L·x = b for a lower-triangular L.
+ *  @param {Float64Array} l The factor from cholesky.
+ *  @param {number} n Its size.
+ *  @param {ArrayLike<number>} b Right-hand side.
+ *  @returns {Float64Array} x. */
+function solveLower(l, n, b) {
+  const x = new Float64Array(n);
+  for (let i = 0; i < n; i++) {
+    let sum = b[i];
+    for (let k = 0; k < i; k++) sum -= l[i * n + k] * x[k];
+    x[i] = sum / l[i * n + i];
+  }
+  return x;
+}
+
+/** Solves Lᵀ·x = b, the second half of a Cholesky solve.
+ *  @param {Float64Array} l The factor from cholesky.
+ *  @param {number} n Its size.
+ *  @param {ArrayLike<number>} b Right-hand side.
+ *  @returns {Float64Array} x. */
+function solveUpper(l, n, b) {
+  const x = new Float64Array(n);
+  for (let i = n - 1; i >= 0; i--) {
+    let sum = b[i];
+    for (let k = i + 1; k < n; k++) sum -= l[k * n + i] * x[k];
+    x[i] = sum / l[i * n + i];
+  }
+  return x;
+}
+
+/** A fitted Gaussian process: observations, kernel settings and everything the slides ask of them. */
+class Model {
+  /** Builds the model from raw losses, standardizing them the way GPSampler does.
+   *  @param {object} o Named settings.
+   *  @param {number[][]} o.points Observed positions, one array of coordinates per trial, each in [0, 1].
+   *  @param {number[]} o.losses The losses observed there; may be empty for the prior.
+   *  @param {number[]} o.w Inverse squared length scale per coordinate (1/ℓ²).
+   *  @param {number} o.scale Kernel amplitude θ₀.
+   *  @param {number} o.noise Noise variance added on the diagonal; GPSampler's floor is 1e-6.
+   *  @param {(r2: number) => number} [o.kernel] Correlation function; Matérn 5/2 when omitted.
+   *  @param {{mean: number, std: number}} [o.units] Fixed standardization, for models that must share one scale (a
+   *         fantasy added to a finished set must not rescale the others). Computed from the losses when omitted.
+   *  @throws {RangeError} Two observations coincide and the noise is too small to tell them apart. */
+  constructor({ points, losses, w, scale, noise, kernel = matern52, units }) {
+    this.points = points;
+    this.losses = losses;
+    this.w = w;
+    this.scale = scale;
+    this.noise = noise;
+    this.kernel = kernel;
+    const n = points.length;
+    this.n = n;
+    if (units) {
+      this.units = units;
+    } else if (n === 0) {
+      this.units = { mean: 0, std: 1 };
+    } else {
+      const mean = losses.reduce((s, v) => s - v, 0) / n;
+      const std = Math.sqrt(losses.reduce((s, v) => s + (-v - mean) ** 2, 0) / n);
+      this.units = { mean, std: Math.max(1e-10, std) };
+    }
+    this.scores = losses.map(v => this.toScore(v));
+    this.best = n ? Math.max(...this.scores) : -Infinity;
+    if (n) {
+      const c = new Float64Array(n * n);
+      for (let i = 0; i < n; i++)
+        for (let j = 0; j < n; j++)
+          c[i * n + j] = this.covariance(points[i], points[j]) + (i === j ? noise : 0);
+      this.l = cholesky(c, n);
+      this.alpha = solveUpper(this.l, n, solveLower(this.l, n, this.scores));
+    }
+  }
+
+  /** @param {number} loss A loss. @returns {number} Its standardized score (higher is better). */
+  toScore(loss) { return (-loss - this.units.mean) / this.units.std; }
+
+  /** @param {number} score A standardized score. @returns {number} The loss it stands for. */
+  toLoss(score) { return -(score * this.units.std + this.units.mean); }
+
+  /** The kernel between two positions, amplitude included.
+   *  @param {ArrayLike<number>} a First position. @param {ArrayLike<number>} b Second position.
+   *  @returns {number} Prior covariance of the two function values. */
+  covariance(a, b) {
+    let r2 = 0;
+    for (let d = 0; d < this.w.length; d++) r2 += this.w[d] * (a[d] - b[d]) ** 2;
+    return this.scale * this.kernel(r2);
+  }
+
+  /** The belief at one position: how good, and how sure.
+   *  @param {ArrayLike<number>} at The position.
+   *  @returns {{mean: number, variance: number}} Posterior mean and variance of the score, noise excluded. */
+  posterior(at) {
+    if (this.n === 0) return { mean: 0, variance: this.scale };
+    const k = new Float64Array(this.n);
+    let mean = 0;
+    for (let i = 0; i < this.n; i++) {
+      k[i] = this.covariance(at, this.points[i]);
+      mean += k[i] * this.alpha[i];
+    }
+    const v = solveLower(this.l, this.n, k);
+    let explained = 0;
+    for (let i = 0; i < this.n; i++) explained += v[i] * v[i];
+    return { mean, variance: Math.max(0, this.scale - explained) };
+  }
+
+  /** Expected improvement over the best observation, in loss units.
+   *  @param {ArrayLike<number>} at The position.
+   *  @param {number} [best] Best score to beat; the model's own when omitted.
+   *  @returns {number} How much lower than the best loss the objective is expected to go, counting a miss as 0. */
+  improvement(at, best = this.best) {
+    const { mean, variance } = this.posterior(at);
+    return expectedImprovement(mean, variance, best) * this.units.std;
+  }
+
+  /** The log marginal likelihood of the observations (constants included), the evidence for these kernel settings.
+   *  @returns {number} log p(scores | positions, settings). */
+  logEvidence() {
+    let value = -0.5 * this.n * Math.log(2 * Math.PI);
+    for (let i = 0; i < this.n; i++)
+      value -= 0.5 * this.scores[i] * this.alpha[i] + Math.log(this.l[i * this.n + i]);
+    return value;
+  }
+}
+
+/** Expected improvement while other trials are still running (the paper's equation 7).
+ *
+ *  A running trial has no result yet, so the paper invents ("fantasizes") many: joint draws from the posterior at the
+ *  running positions. Each draw, treated as if it had been observed, gives its own expected improvement; their average
+ *  is what the next worker should maximize. Near a running trial every draw already accounts for a good result there,
+ *  so the average falls and the next worker goes elsewhere.
+ *  @param {Model} model The model of the finished trials.
+ *  @param {number[][]} running Positions still running; may be empty, which gives plain expected improvement.
+ *  @param {number} draws Fantasies to average. @param {number} seed Seed of the draws.
+ *  @returns {(at: ArrayLike<number>) => number} The averaged expected improvement at a position, in loss units. */
+function pendingImprovement(model, running, draws, seed) {
+  if (running.length === 0) return at => model.improvement(at);
+  const j = running.length, random = makeRandom(seed);
+  const joint = jointPosterior(model, running);
+  const c = Float64Array.from(joint.covariance);
+  for (let a = 0; a < j; a++) c[a * j + a] += model.noise;
+  const l = cholesky(c, j);
+  // one conditioned model serves all draws: conditioning changes the variance the same way whatever the result is, and
+  // the mean linearly, so each draw needs only its own weights
+  const both = new Model({ points: [...model.points, ...running], losses: [...model.losses, ...joint.mean.map(m => model.toLoss(m))],
+    w: model.w, scale: model.scale, noise: model.noise, kernel: model.kernel, units: model.units });
+  const fantasies = Array.from({ length: draws }, () => {
+    const z = Float64Array.from({ length: j }, () => random.normal());
+    const shift = new Float64Array(j);
+    for (let a = 0; a < j; a++) for (let b = 0; b <= a; b++) shift[a] += l[a * j + b] * z[b];
+    return { weights: solveUpper(l, j, z), best: Math.max(model.best, ...shift.map((s, a) => joint.mean[a] + s)) };
+  });
+  return at => {
+    const base = model.posterior(at), { variance } = both.posterior(at);
+    const cross = running.map(p => crossCovariance(model, at, p));
+    let sum = 0;
+    for (const { weights, best } of fantasies) {
+      let mean = base.mean;
+      for (let a = 0; a < j; a++) mean += cross[a] * weights[a];
+      sum += expectedImprovement(mean, variance, best);
+    }
+    return sum / draws * model.units.std;
+  };
+}
+
+/** Posterior covariance of the function at two positions.
+ *  @param {Model} model The model. @param {ArrayLike<number>} a First position. @param {ArrayLike<number>} b Second.
+ *  @returns {number} Covariance of the two scores given the observations. */
+function crossCovariance(model, a, b) {
+  let value = model.covariance(a, b);
+  if (model.n === 0) return value;
+  const ka = solveLower(model.l, model.n, model.points.map(p => model.covariance(a, p)));
+  const kb = solveLower(model.l, model.n, model.points.map(p => model.covariance(b, p)));
+  for (let i = 0; i < model.n; i++) value -= ka[i] * kb[i];
+  return value;
+}
+
+/** The joint belief about several positions, for drawing results that agree with each other.
+ *  @param {Model} model The model. @param {number[][]} at Positions.
+ *  @returns {{mean: number[], covariance: Float64Array}} Means and the row-major covariance matrix of the scores. */
+function jointPosterior(model, at) {
+  const n = at.length, covariance = new Float64Array(n * n);
+  for (let a = 0; a < n; a++) for (let b = 0; b < n; b++) covariance[a * n + b] = crossCovariance(model, at[a], at[b]);
+  return { mean: at.map(p => model.posterior(p).mean), covariance };
+}
+
+/** GPSampler's log prior over the kernel settings (OptunaSharp's Prior.DefaultLogPrior, up to a constant).
+ *  It keeps a fit from very few trials away from absurd length scales.
+ *  @param {number[]} w Inverse squared length scales. @param {number} scale Amplitude.
+ *  @returns {number} Log density; the noise term is left out because the deck's runs fix the noise. */
+function logPrior(w, scale) {
+  return -w.reduce((s, v) => s + 0.1 / v + 0.1 * v, 0) + Math.log(scale) - scale;
+}
+
+/** A bundle of functions drawn from a model: the threads of the pictures.
+ *
+ *  Each thread is a prior draw bent through the observations by Matheron's rule,
+ *      posterior draw = prior draw + k(·, X)·(K + noise)⁻¹·(observations - prior draw at X),
+ *  which gives exact joint posterior draws and, unlike a factorization of the posterior, shows what learning does: an
+ *  observation tugs the same thread, and the tug reaches as far as the length scale. Every thread holds two
+ *  independent draws a and b; a·cos t + b·sin t is again a valid draw for every t, so the bundle can drift forever
+ *  without leaving the posterior. */
+class Threads {
+  /** Draws the bundle's random numbers once; the same numbers serve every model, so bundles morph into each other.
+   *  @param {number} count Number of threads. @param {number} size Grid points per thread. @param {number} seed Seed. */
+  constructor(count, size, seed) {
+    this.count = count;
+    this.size = size;
+    const random = makeRandom(seed);
+    this.normals = [0, 1].map(() => {
+      const z = new Float64Array(count * size);
+      for (let i = 0; i < z.length; i++) z[i] = random.normal();
+      return z;
+    });
+  }
+
+  /** Position of a grid point on [0, 1]. @param {number} i Index. @returns {number} Position. */
+  at(i) { return i / (this.size - 1); }
+
+  /** Bends the threads through a one-dimensional model's observations.
+   *  @param {Model} model The model; its first coordinate runs along the thread.
+   *  @param {number} [jitter] Independent noise on every grid point, as a share of the amplitude. It keeps the
+   *         factorization positive definite; choose it smaller when the curves are going to be differentiated.
+   *  @returns {{mean: Float64Array, a: Float64Array, b: Float64Array}} The posterior mean on the grid and, thread
+   *           after thread, the two deviations from it; mean + a·cos t + b·sin t is a posterior draw. Scores. */
+  bend(model, jitter = 1e-7) {
+    const m = this.size;
+    const prior = new Float64Array(m * m);
+    // the grid is even and the kernel depends on distance only, so one row of values fills the whole matrix
+    const row = new Float64Array(m);
+    for (let i = 0; i < m; i++) row[i] = model.covariance([this.at(i)], [0]);
+    for (let i = 0; i < m; i++)
+      for (let j = 0; j < m; j++) prior[i * m + j] = row[Math.abs(i - j)] + (i === j ? jitter * model.scale : 0);
+    const l = cholesky(prior, m);
+    const n = model.n;
+    // the gain k(grid, X)·(K + noise)⁻¹ is the same for every thread: compute it once
+    const gain = new Float64Array(m * n);
+    for (let i = 0; i < m; i++) {
+      const k = Float64Array.from(model.points, p => model.covariance([this.at(i)], p));
+      const g = n ? solveUpper(model.l, n, solveLower(model.l, n, k)) : [];
+      for (let j = 0; j < n; j++) gain[i * n + j] = g[j];
+    }
+    const mean = new Float64Array(m);
+    for (let i = 0; i < m; i++)
+      for (let j = 0; j < n; j++) mean[i] += gain[i * n + j] * model.scores[j];
+    const bent = this.normals.map(z => {
+      const out = new Float64Array(this.count * m);
+      for (let t = 0; t < this.count; t++) {
+        for (let i = 0; i < m; i++) {
+          let v = 0;
+          for (let k = 0; k <= i; k++) v += l[i * m + k] * z[t * m + k];
+          out[t * m + i] = v;
+        }
+        if (!n) continue;
+        const pull = model.points.map(p => this.read(out, t, p[0]));
+        for (let i = 0; i < m; i++)
+          for (let j = 0; j < n; j++) out[t * m + i] -= gain[i * n + j] * pull[j];
+      }
+      return out;
+    });
+    return { mean, a: bent[0], b: bent[1] };
+  }
+
+  /** Reads a thread between grid points by linear interpolation.
+   *  @param {Float64Array} values Threads laid out one after another. @param {number} t Thread index.
+   *  @param {number} x Position in [0, 1]. @returns {number} The thread's value there. */
+  read(values, t, x) {
+    const u = Math.min(Math.max(x, 0), 1) * (this.size - 1);
+    const i = Math.min(Math.floor(u), this.size - 2);
+    const f = u - i;
+    return values[t * this.size + i] * (1 - f) + values[t * this.size + i + 1] * f;
+  }
+}
+
+return { seafloor, hours, trainingLoss, branin, makeRandom, matern52, squaredExponential, erfcx, normalPdf, normalCdf, expectedImprovement, logExpectedImprovement, cholesky, solveLower, solveUpper, Model, pendingImprovement, jointPosterior, logPrior, Threads };
+})();
+modules['sea.js'] = (() => {
+// sea.js - draws a belief about a function as a cross-section of the sea.
+//
+// Minimizing is finding the deepest point of a floor nobody can see, and every part of the picture is a quantity:
+//   the strata               the posterior: ten layers, each a 10 % chance that the ground reaches that high, so they
+//                            pinch into one line where a trial measured the floor and fan out where none did;
+//   the sand                 the same belief as grains: each grain has its own random threshold and lies there only if
+//                            the chance of ground at its place is higher, so grain density is the probability;
+//   the hairlines            joint draws from the posterior, possible floors;
+//   the swell on the surface the acquisition function: the sea rises where a trial is worth its cost;
+//   the brass level          the deepest measurement so far, the value to beat;
+//   the graduated frame      the axes, drawn as the scale bars that border a nautical chart.
+const { makeRandom } = modules['engine.js'];
+
+/** The deck's colours. Violet, purple and cyan are the OptunaSharp logo's; brass is their complement and marks only the
+ *  best value so far and the sounding leads, so it always means "measured". */
+const COLORS = {
+  paper: '#f3f1f8', ink: '#2b0b3a', soft: '#6d5a7d', faint: '#b9aec6', brass: '#c98512', cyan: '#178bb3',
+  violet: '#8058c0', purple: '#480860', rose: '#c03a72',
+  depths: ['#c4e9f5', '#9bd4ec', '#7db9e3', '#7499d8', '#7479ca', '#6f5bb8', '#5f3f9c', '#4a2680', '#351263'],
+};
+
+/** Typefaces installed with Windows (and their closest relatives on macOS): the page must work offline.
+ *  Charts set the names of waters in italics and everything on land upright; the deck keeps that rule. */
+const FONTS = {
+  text: '"Palatino Linotype", Palatino, "Book Antiqua", Georgia, serif',
+  scale: 'Bahnschrift, "DIN Alternate", "Segoe UI", sans-serif',
+};
+
+/** Standard normal quantiles at 95 %, 85 %, ... 5 %: the tops of the ten strata of a normal belief, shallowest first. */
+const STRATA = [1.6449, 1.0364, 0.6745, 0.3853, 0.1257, -0.1257, -0.3853, -0.6745, -1.0364, -1.6449];
+
+/** One cross-section on a canvas: a sky, a sea and a graduated frame, addressed in the objective's own units.
+ *  It holds no state of the slides, only geometry; player.js decides what is drawn. */
+class Sea {
+  /** @param {CanvasRenderingContext2D} g The context, already scaled to CSS pixels.
+   *  @param {object} [layout] Edges as fractions of the box: surface, floor, left, right; and the losses at the surface
+   *         (shallow) and at the frame (deep). */
+  constructor(g, layout = {}) {
+    this.g = g;
+    this.layout = { surface: 0.47, floor: 0.895, left: 0.06, right: 0.955, shallow: 0.98, deep: -0.06, ...layout };
+  }
+
+  /** Lays the picture out for a window size. Drawing sizes follow the unit u, 1/900 of the height (1/1600 of the width
+   *  on narrow windows), so the picture keeps its proportions.
+   *  @param {number} width CSS pixels. @param {number} height CSS pixels. */
+  fit(width, height) {
+    const l = this.layout;
+    Object.assign(this, {
+      width, height, u: Math.min(height / 900, width / 1600),
+      surface: l.surface * height, floor: l.floor * height, left: l.left * width, right: l.right * width,
+    });
+    this.scatter();
+  }
+
+  /** Places the grains of sand once per size: a jittered grid, which looks sprinkled but leaves no clumps or holes.
+   *  A changing belief then covers and uncovers the same grains, so the floor settles instead of flickering. */
+  scatter() {
+    const random = makeRandom(1875), step = 7.2 * this.u, grains = [];
+    for (let y = this.surface; y < this.floor; y += step)
+      for (let x = this.left; x < this.right; x += step)
+        grains.push([x + random.uniform() * step, y + random.uniform() * step, random.uniform(), random.uniform()]);
+    this.grains = grains;
+  }
+
+  /** @param {number} p A position in [0, 1]. @returns {number} Its horizontal pixel. */
+  x(p) { return this.left + p * (this.right - this.left); }
+
+  /** @param {number} loss A loss. @returns {number} Its vertical pixel; a lower loss is deeper. */
+  y(loss) {
+    const { shallow, deep } = this.layout;
+    return this.surface + (shallow - loss) / (shallow - deep) * (this.floor - this.surface);
+  }
+
+  /** Limits drawing to the water box until the returned function is called; floors above the surface would be islands,
+   *  and clipping ends their lines there instead of flattening them.
+   *  @param {number} [top] Upper pixel of the box, the calm surface when omitted. @returns {() => void} Undoes it. */
+  inside(top = this.surface) {
+    const g = this.g;
+    g.save();
+    g.beginPath();
+    g.rect(this.left, top, this.right - this.left, this.floor - top);
+    g.clip();
+    return () => g.restore();
+  }
+
+  /** Traces a curve given on an even grid of positions, continuing the current path.
+   *  @param {(i: number) => number} pixel Vertical pixel of grid point i. @param {number} count Grid points. */
+  trace(pixel, count) {
+    for (let i = 0; i < count; i++) this.g.lineTo(this.x(i / (count - 1)), pixel(i));
+  }
+
+  /** Sets the surface for this frame; everything that floats or hangs from it reads it back.
+   *  @param {ArrayLike<number>} swell Heights on an even grid, 1 for the highest crest.
+   *  @param {number} height How far a swell of 1 lifts the surface, in units u.
+   *  @param {number} time Seconds, for a ripple under half a unit that keeps still water from looking frozen. */
+  setSurface(swell, height, time) {
+    const n = swell.length;
+    this.crest = i => this.surface - swell[i] * height * this.u + Math.sin(i / (n - 1) * 132 + time * 1.4) * 0.35 * this.u;
+    this.crestCount = n;
+  }
+
+  /** The surface at any position, for things that float or hang from it.
+   *  @param {number} p Position in [0, 1]. @returns {number} Its pixel height. */
+  afloat(p) {
+    const at = Math.min(Math.max(p, 0), 1) * (this.crestCount - 1), i = Math.min(Math.floor(at), this.crestCount - 2);
+    const a = this.crest(i), b = this.crest(i + 1);
+    return a + (b - a) * (at - i);
+  }
+
+  /** Paints the water in flat depth tints under the surface set for this frame. */
+  water() {
+    const g = this.g, n = this.crestCount;
+    g.save();
+    g.beginPath();
+    this.trace(this.crest, n);
+    g.lineTo(this.right, this.floor); g.lineTo(this.left, this.floor); g.closePath();
+    g.clip();
+    const tints = COLORS.depths, step = (this.floor - this.surface) / tints.length;
+    tints.forEach((tint, k) => {
+      g.fillStyle = tint;
+      // the first tint also fills the swell; bands overlap by half a pixel so no seam of paper shows between them
+      const top = k === 0 ? 0 : this.surface + k * step - 0.5;
+      g.fillRect(this.left, top, this.right - this.left, this.surface + (k + 1) * step - top);
+    });
+    g.restore();
+    this.waterline(this.crest, n, COLORS.cyan, 2.5);
+  }
+
+  /** Strokes a line along or above the surface: the crest itself, or the swell of one chart among several.
+   *  @param {(i: number) => number} pixel Height of grid point i. @param {number} count Grid points.
+   *  @param {string} color Stroke colour. @param {number} width Width in u. */
+  waterline(pixel, count, color, width) {
+    const g = this.g;
+    g.beginPath();
+    this.trace(pixel, count);
+    g.strokeStyle = color;
+    g.lineWidth = width * this.u;
+    g.lineJoin = 'round';
+    g.stroke();
+  }
+
+  /** Paints the belief about the floor as ten translucent strata. Count the layers above a point: each one is a 10 %
+   *  chance that it is solid ground.
+   *  @param {ArrayLike<number>} layers Ten curves of losses one after another, the shallowest first. */
+  strata(layers) {
+    const g = this.g, n = layers.length / 10, undo = this.inside();
+    g.fillStyle = COLORS.paper;
+    for (let k = 0; k < 10; k++) {
+      g.beginPath();
+      this.trace(i => this.y(layers[k * n + i]), n);
+      g.lineTo(this.right, this.floor + 9); g.lineTo(this.left, this.floor + 9); g.closePath();
+      // layer k must raise the opacity from k/10 to (k+1)/10 whatever lies beneath, hence 1/(10 - k); the last is solid
+      g.globalAlpha = 1 / (10 - k);
+      g.fill();
+    }
+    undo();
+  }
+
+  /** Sprinkles the sand: a grain is drawn if the probability of ground at its place exceeds the grain's threshold.
+   *  @param {ArrayLike<number>} layers The same ten curves as for strata. @param {number} alpha Opacity of the grains. */
+  sand(layers, alpha) {
+    const g = this.g, n = layers.length / 10, { shallow, deep } = this.layout, undo = this.inside();
+    const perPixel = (shallow - deep) / (this.floor - this.surface);
+    g.fillStyle = COLORS.purple;
+    g.globalAlpha = alpha;
+    for (const [px, py, threshold, size] of this.grains) {
+      const at = (px - this.left) / (this.right - this.left) * (n - 1);
+      if (at > n - 1) continue;
+      const i = Math.min(Math.floor(at), n - 2), f = at - i, loss = shallow - (py - this.surface) * perPixel;
+      /** Loss of stratum k over the grain. @param {number} k Stratum. @returns {number} Loss. */
+      const top = k => layers[k * n + i] * (1 - f) + layers[k * n + i + 1] * f;
+      // the k-th stratum's top is the depth where the chance of ground is (5 + 10k) %; between two tops it is linear
+      let below = 0;
+      while (below < 10 && loss < top(below)) below++;
+      const upper = below === 0 ? top(0) + 1.5 * (top(0) - top(1)) : top(below - 1);
+      const lower = below === 10 ? top(9) - 1.5 * (top(8) - top(9)) : top(below);
+      const t = Math.min(1, Math.max(0, (upper - loss) / Math.max(upper - lower, 1e-9)));
+      const from = below === 0 ? 0 : 0.05 + 0.1 * (below - 1), to = below === 10 ? 1 : 0.05 + 0.1 * below;
+      if (from + (to - from) * t <= threshold) continue;
+      // the grains thin out with depth, so the eye stays on the floor's edge
+      if (size < ((top(4) + top(5)) / 2 - loss) * 0.9) continue;
+      const r = (0.8 + 0.9 * size) * this.u;
+      g.fillRect(px, py, r, r);
+    }
+    undo();
+  }
+
+  /** Draws possible floors as hairlines, and in cyan the parts that dip under the level to beat.
+   *  @param {(t: number, i: number) => number} loss Loss of thread t at grid point i.
+   *  @param {number} count Threads to draw. @param {number} size Grid points per thread.
+   *  @param {number} alpha Opacity of the hairlines.
+   *  @param {number} [level] The best loss so far. @param {number} [dips] Opacity of the cyan parts, 0 for none. */
+  threads(loss, count, size, alpha, level, dips = 0) {
+    const g = this.g, undo = this.inside();
+    g.lineJoin = 'round';
+    g.strokeStyle = COLORS.purple;
+    g.globalAlpha = alpha;
+    g.lineWidth = 1 * this.u;
+    for (let t = 0; t < count; t++) {
+      g.beginPath();
+      this.trace(i => this.y(loss(t, i)), size);
+      g.stroke();
+    }
+    undo();
+    if (dips <= 0 || level === undefined) return;
+    const y = this.y(level), stop = this.inside(y);
+    for (let t = 0; t < count; t++) {
+      // the improvement itself: the sliver between the level to beat and a floor that dips under it
+      g.beginPath();
+      this.trace(i => Math.max(y, this.y(loss(t, i))), size);
+      g.lineTo(this.right, y); g.lineTo(this.left, y); g.closePath();
+      g.fillStyle = COLORS.cyan;
+      g.globalAlpha = dips * 0.18;
+      g.fill();
+      g.beginPath();
+      this.trace(i => this.y(loss(t, i)), size);
+      g.strokeStyle = COLORS.cyan;
+      g.globalAlpha = dips;
+      g.lineWidth = 2.2 * this.u;
+      g.stroke();
+    }
+    stop();
+  }
+
+  /** Draws the real floor, which the sampler never saw, as a heavy line.
+   *  @param {(x: number) => number} loss The objective. @param {number} alpha Opacity. */
+  truth(loss, alpha) {
+    const g = this.g, undo = this.inside();
+    g.globalAlpha = alpha;
+    g.beginPath();
+    this.trace(i => this.y(loss(i / 480)), 481);
+    g.strokeStyle = COLORS.ink;
+    g.lineWidth = 3.4 * this.u;
+    g.lineJoin = 'round';
+    g.stroke();
+    undo();
+  }
+
+  /** Draws the brass level: the deepest measurement so far.
+   *  @param {number} loss The best loss. @param {string} [label] Text at its right end. @param {number} [alpha] Opacity. */
+  level(loss, label, alpha = 1) {
+    const g = this.g, u = this.u, y = this.y(loss);
+    g.save();
+    g.globalAlpha = alpha;
+    g.strokeStyle = COLORS.brass;
+    g.lineWidth = 2 * u;
+    g.setLineDash([14 * u, 6 * u]);
+    g.beginPath(); g.moveTo(this.left, y); g.lineTo(this.right, y); g.stroke();
+    g.restore();
+    if (label) this.tag(label, this.right - 10 * u, y + 24 * u, { align: 'right', alpha });
+  }
+
+  /** Writes a short label on a chip of paper, so it stays readable over water, strata and hairlines alike.
+   *  @param {string} text The label. @param {number} x Anchor pixel. @param {number} y Baseline pixel.
+   *  @param {object} [o] Options. @param {CanvasTextAlign} [o.align] Which side of the text sits on the anchor.
+   *  @param {number} [o.size] Font size in u. @param {number} [o.alpha] Opacity.
+   *  @param {string} [o.color] Text colour. */
+  tag(text, x, y, { align = 'left', size = 17, alpha = 1, color = COLORS.ink } = {}) {
+    const g = this.g, u = this.u;
+    g.save();
+    g.font = `${size * u}px ${FONTS.scale}`;
+    g.textAlign = align;
+    const width = g.measureText(text).width;
+    const from = align === 'right' ? x - width : align === 'center' ? x - width / 2 : x;
+    g.fillStyle = COLORS.paper;
+    g.globalAlpha = 0.88 * alpha;
+    g.fillRect(from - 6 * u, y - size * 0.98 * u, width + 12 * u, size * 1.36 * u);
+    g.globalAlpha = alpha;
+    g.fillStyle = color;
+    g.fillText(text, x, y);
+    g.restore();
+  }
+
+  /** Draws a sounding: the line from the surface and the brass lead at its end.
+   *  @param {number} p Its position. @param {number} loss The loss its lead hangs at or rests on.
+   *  @param {object} [o] Options. @param {number} [o.fraction] How far the lead has come down, 1 when it rests.
+   *  @param {boolean} [o.best] Draws the lead larger. @param {number} [o.alpha] Opacity.
+   *  @param {boolean} [o.line] False for a lead without its line. @param {boolean} [o.hollow] An imagined lead: brass
+   *         means measured, so it is only an outline. */
+  sounding(p, loss, { fraction = 1, best = false, alpha = 1, line = true, hollow = false } = {}) {
+    const g = this.g, u = this.u, px = this.x(p), top = this.afloat(p), y = top + (this.y(loss) - top) * fraction;
+    g.save();
+    if (line) {
+      g.strokeStyle = COLORS.ink;
+      g.globalAlpha = 0.72 * alpha;
+      g.lineWidth = 1.3 * u;
+      g.beginPath(); g.moveTo(px, top); g.lineTo(px, Math.max(top, y - 12 * u)); g.stroke();
+    }
+    g.globalAlpha = alpha;
+    // the lead: a long drop, as the weights of deep-sea sounding lines were
+    const s = (best ? 1.35 : 1) * u;
+    g.beginPath();
+    g.moveTo(px, y - 17 * s);
+    g.bezierCurveTo(px + 3 * s, y - 13 * s, px + 6.5 * s, y - 6 * s, px + 5 * s, y - 1 * s);
+    g.quadraticCurveTo(px, y + 3.5 * s, px - 5 * s, y - 1 * s);
+    g.bezierCurveTo(px - 6.5 * s, y - 6 * s, px - 3 * s, y - 13 * s, px, y - 17 * s);
+    g.fillStyle = hollow ? COLORS.paper : COLORS.brass;
+    g.fill();
+    g.strokeStyle = COLORS.ink;
+    g.lineWidth = 1.2 * u;
+    g.stroke();
+    g.restore();
+  }
+
+  /** Draws the survey ship riding the surface.
+   *  @param {number} p Its position; values outside [0, 1] are beyond the edge of the chart.
+   *  @param {object} [o] Options. @param {number} [o.scale] Size, 1 for about 110 units of length.
+   *  @param {number} [o.alpha] Opacity. @param {number} [o.facing] 1 when it heads right, -1 left; values between
+   *         turn it. */
+  ship(p, { scale = 0.86, alpha = 1, facing = 1 } = {}) {
+    const g = this.g, s = this.u * scale, half = 46 * s / (this.right - this.left);
+    // the hull averages the slope under its whole length, so a narrow swell lifts it without tipping it over
+    const slope = (this.afloat(p + half) - this.afloat(p - half)) / (92 * s);
+    g.save();
+    // at the edges of the chart the ship stays inside the window, bowsprit included
+    g.translate(Math.min(this.width - 70 * s, Math.max(this.x(p), 0)), this.afloat(p));
+    g.rotate(Math.atan(slope) * 0.75);
+    g.scale(s * (Math.abs(facing) < 0.12 ? 0.12 : facing), s);
+    g.globalAlpha = alpha;
+    g.lineJoin = g.lineCap = 'round';
+    g.strokeStyle = COLORS.ink;
+    // masts, bowsprit and stays
+    g.lineWidth = 2.4;
+    g.beginPath();
+    g.moveTo(-20, -8); g.lineTo(-20, -74);
+    g.moveTo(16, -9); g.lineTo(16, -82);
+    g.moveTo(44, -14); g.lineTo(68, -27);
+    g.stroke();
+    g.lineWidth = 0.9;
+    g.beginPath();
+    g.moveTo(68, -27); g.lineTo(16, -82); g.lineTo(-20, -74); g.lineTo(-47, -12);
+    g.moveTo(68, -27); g.lineTo(16, -52);
+    g.stroke();
+    // square sails, bellied by the wind; white, so they read against the paper sky
+    g.lineWidth = 1.5;
+    g.fillStyle = '#ffffff';
+    for (const [mast, top, half, drop] of [[-20, -70, 11, 14], [-20, -54, 15, 17], [-20, -35, 18, 18],
+      [16, -78, 11, 15], [16, -61, 16, 18], [16, -41, 20, 21]]) {
+      g.beginPath();
+      g.moveTo(mast - half, top);
+      g.lineTo(mast + half, top);
+      g.quadraticCurveTo(mast + half + 7, top + drop * 0.55, mast + half + 1, top + drop);
+      g.quadraticCurveTo(mast + 3, top + drop - 4, mast - half + 1, top + drop);
+      g.quadraticCurveTo(mast - half + 6, top + drop * 0.5, mast - half, top);
+      g.fill(); g.stroke();
+    }
+    // the hull with its gun-port stripe
+    g.beginPath();
+    g.moveTo(-50, -14);
+    g.bezierCurveTo(-34, -8, 10, -7, 50, -17);
+    g.bezierCurveTo(46, -4, 40, 6, 32, 8);
+    g.lineTo(-38, 8);
+    g.bezierCurveTo(-46, 4, -49, -4, -50, -14);
+    g.closePath();
+    g.fillStyle = COLORS.ink;
+    g.fill();
+    g.strokeStyle = COLORS.paper;
+    g.lineWidth = 2;
+    g.beginPath(); g.moveTo(-46, -7); g.bezierCurveTo(-30, -2, 10, -1, 45, -9); g.stroke();
+    g.restore();
+  }
+
+  /** Draws the graduated frame: the position scale below and the loss scale at the left. Its alternating bars are
+   *  0.05 of the axis wide and 0.1 of loss tall: the border of a chart is its ruler.
+   *  @param {object} [o] Options. @param {string} [o.xLabel] Name of the position. @param {string} [o.yLabel] Name of
+   *         the value. @param {boolean} [o.numbers] False for a frame without figures. */
+  frame({ xLabel = 'x', yLabel = 'loss', numbers = true } = {}) {
+    const g = this.g, u = this.u, thick = 9 * u, { shallow, deep } = this.layout;
+    g.save();
+    g.lineWidth = 1.2 * u;
+    g.strokeStyle = g.fillStyle = COLORS.ink;
+    for (let k = 0; k < 20; k += 2) g.fillRect(this.x(k / 20), this.floor, this.x(1 / 20) - this.left, thick);
+    g.strokeRect(this.left, this.floor, this.right - this.left, thick);
+    for (let k = Math.ceil(deep / 0.1); k * 0.1 < shallow; k++) {
+      const upper = this.y(Math.min(shallow, (k + 1) * 0.1));
+      if (k % 2 === 0) g.fillRect(this.left - thick, upper, thick, Math.min(this.y(k * 0.1), this.floor) - upper);
+    }
+    g.strokeRect(this.left - thick, this.surface, thick, this.floor - this.surface + thick);
+    if (numbers) {
+      g.font = `${17 * u}px ${FONTS.scale}`;
+      g.textAlign = 'center';
+      for (let k = 0; k <= 5; k++) g.fillText((k / 5).toFixed(1), this.x(k / 5), this.floor + 29 * u);
+      g.textAlign = 'right';
+      for (let k = 0; k <= 4; k++) g.fillText((k / 5).toFixed(1), this.left - 16 * u, this.y(k / 5) + 6 * u);
+      g.font = `italic ${19 * u}px ${FONTS.text}`;
+      g.textAlign = 'center';
+      g.fillText(xLabel, this.x(0.5), this.floor + 30 * u);
+      g.textAlign = 'right';
+      g.fillText(yLabel, this.left - 16 * u, this.surface + 5 * u);
+    }
+    g.restore();
+  }
+}
+
+return { COLORS, FONTS, STRATA, Sea };
+})();
+modules['player.js'] = (() => {
+// player.js - one continuous sea: turns beliefs into pictures and moves from one picture to the next.
+//
+// Every cross-section slide describes what should be seen as a plain "view" object. The player draws the current view
+// and, when it changes, blends every quantity: strata, threads and swell morph, ships sail, leads drop. Because all
+// sea slides share one player, the sea never cuts; going to the next slide is just another change of view.
+const { Threads, hours, seafloor } = modules['engine.js'];
+const { COLORS, STRATA } = modules['sea.js'];
+
+/** Grid points of every belief curve. */
+const GRID = 241;
+/** Grid points of a swell: four times finer, because a summit near a cluster of soundings can be narrower than a step. */
+const FINE = 4 * (GRID - 1) + 1;
+/** Threads of the bundle; a view shows as many of them as it asks for. */
+const BUNDLE = 120;
+/** The swell of a calm sea. */
+const FLAT = new Float64Array(FINE);
+
+const bundle = new Threads(BUNDLE, GRID, 5);
+
+/** What a one-dimensional model believes, as curves in loss units.
+ *  @param {import('./engine.js').Model} model The model.
+ *  @returns {{layers: Float64Array, c: Float64Array, a: Float64Array, b: Float64Array}} The ten strata, and for every
+ *           thread its centre c and two deviations: c + a·cos t + b·sin t is a possible floor for every angle t. */
+function believe(model) {
+  const layers = new Float64Array(10 * GRID), { std } = model.units;
+  for (let i = 0; i < GRID; i++) {
+    const p = model.posterior([bundle.at(i)]), mean = model.toLoss(p.mean), sd = Math.sqrt(p.variance) * std;
+    STRATA.forEach((z, k) => { layers[k * GRID + i] = mean + z * sd; });
+  }
+  const bent = bundle.bend(model), c = new Float64Array(BUNDLE * GRID);
+  for (let t = 0; t < BUNDLE; t++) for (let i = 0; i < GRID; i++) c[t * GRID + i] = model.toLoss(bent.mean[i]);
+  /** Turns deviations from score units into loss units (a score is a negated, scaled loss).
+   *  @param {Float64Array} values Deviations of all threads, overwritten. @returns {Float64Array} The same array. */
+  const inLoss = values => { for (let j = 0; j < values.length; j++) values[j] *= -std; return values; };
+  return { layers, c, a: inLoss(bent.a), b: inLoss(bent.b) };
+}
+
+/** What several equally likely models believe together, for the threads only: each takes an equal share of the bundle.
+ *  @param {import('./engine.js').Model[]} models The models.
+ *  @returns {{c: Float64Array, a: Float64Array, b: Float64Array}} Threads as from believe. */
+function believeTogether(models) {
+  const parts = models.map(believe), out = { c: new Float64Array(BUNDLE * GRID), a: new Float64Array(BUNDLE * GRID), b: new Float64Array(BUNDLE * GRID) };
+  for (let t = 0; t < BUNDLE; t++) {
+    const part = parts[t % models.length], from = t * GRID;
+    for (const key of ['c', 'a', 'b']) out[key].set(part[key].subarray(from, from + GRID), from);
+  }
+  return out;
+}
+
+/** An acquisition function as a swell: values on the grid, divided by the highest one.
+ *  @param {(x: number) => number} value The function, never negative.
+ *  @returns {{swell: Float64Array, peak: number, at: number}} Heights in [0, 1], the highest value, its position. */
+function raise(value) {
+  const swell = Float64Array.from(FLAT, (_, i) => value(i / (FINE - 1)));
+  let peak = 0, at = 0;
+  swell.forEach((v, i) => { if (v > peak) { peak = v; at = i / (FINE - 1); } });
+  if (peak > 0) for (let i = 0; i < FINE; i++) swell[i] /= peak;
+  return { swell, peak, at };
+}
+
+/** @param {number} t Progress in [0, 1]. @returns {number} The same with a soft start and end. */
+const ease = t => (t < 0.5 ? 4 * t ** 3 : 1 - (-2 * t + 2) ** 3 / 2);
+
+/** Progress inside a part of a move. @param {number} t Progress of the whole. @param {number} from Start of the part.
+ *  @param {number} to Its end. @returns {number} Eased progress of the part, 0 before it and 1 after it. */
+const during = (t, from, to) => ease(Math.min(1, Math.max(0, (t - from) / (to - from))));
+
+/** Default values of a view; a slide states only what differs. */
+const REST = {
+  layers: null, c: null, a: null, b: null, shown: 34, hair: 0.28, dips: 0, sand: 0.5, swell: FLAT, height: 84,
+  level: undefined, levelLabel: '', levelAlpha: 1, soundings: [], ships: [], ghosts: [], ghostAlpha: 0, truth: 0,
+  charts: [], chartsAlpha: 0, dials: 0, tags: [], strata: 1,
+};
+
+/** Completes a slide's description into a full view.
+ *  @param {object} view Any of the fields of REST. layers, c, a and b usually come from believe; soundings are
+ *         {x, loss}; ships are {x, to?, down?}, with the loss their lead hangs toward and how far it is down; tags are
+ *         {x, loss, text, align?}, written once the picture is at rest.
+ *  @returns {object} The view with every field set. */
+const view = v => ({ ...REST, ...v });
+
+/** Draws the current view and blends it into the next ones. */
+class Player {
+  /** @param {import('./sea.js').Sea} sea Where to draw. @param {boolean} still True when the viewer prefers no motion:
+   *         views then change at once and nothing drifts. */
+  constructor(sea, still) {
+    this.sea = sea;
+    this.still = still;
+    this.queue = [];
+    this.move = null;
+    this.now = null;
+    this.rested = 0;
+    // which way each ship heads: 1 right, -1 left. It depends on where the ship came from, so it cannot live in a view
+    this.headings = [];
+    this.buffers = Object.fromEntries(['layers', 'c', 'a', 'b', 'swell'].map(k => [k, null]));
+  }
+
+  /** Shows a view at once and forgets everything queued. @param {object} next A full view. */
+  jump(next) {
+    this.queue = [];
+    this.move = null;
+    this.now = next;
+    this.rested = 0;
+    this.headings = next.ships.map(() => 1);
+  }
+
+  /** Queues moves after the running one.
+   *  @param {{view: () => object, ms?: number, kind?: 'morph' | 'sounding'}[]} moves Where to go, how long it takes, and
+   *         how: a morph blends everything together; a sounding first drops the lead of the waiting ship, then lets the
+   *         belief bend, then the swell, and only then sends the ship on. Views are functions, so a long queue
+   *         computes each belief when it is needed. */
+  play(moves) {
+    if (!this.now || this.still) { this.jump(moves[moves.length - 1].view()); return; }
+    this.queue.push(...moves);
+  }
+
+  /** @returns {boolean} True while something moves. */
+  get busy() { return this.move !== null || this.queue.length > 0; }
+
+  /** Finishes everything queued at once, for a viewer who clicks ahead. */
+  finish() {
+    if (this.queue.length) this.jump(this.queue[this.queue.length - 1].view());
+    else if (this.move) this.jump(this.move.to);
+    this.move = null;
+  }
+
+  /** Advances to a time and draws. @param {number} ms Page time in milliseconds. */
+  paint(ms) {
+    if (!this.move && this.queue.length) {
+      const next = this.queue.shift(), to = next.view();
+      // ships turn toward where they are sent, and keep that heading at rest
+      const headings = to.ships.map((ship, k) => {
+        const from = this.now.ships[k], way = from ? ship.x - from.x : 0;
+        return Math.abs(way) > 0.004 ? Math.sign(way) : this.headings[k] ?? 1;
+      });
+      this.move = { from: this.now, to, start: ms, ms: next.ms ?? 900, kind: next.kind ?? 'morph', turned: this.headings, headings };
+    }
+    let frame = this.now;
+    if (this.move) {
+      const t = (ms - this.move.start) / this.move.ms;
+      if (t >= 1) {
+        this.now = frame = this.move.to;
+        this.headings = this.move.headings;
+        this.move = null;
+        this.rested = ms;
+      } else {
+        frame = this.blend(this.move, t);
+      }
+    }
+    this.draw(frame, this.still ? 0 : ms / 1000, this.move ? 0 : this.still ? 1 : Math.min(1, (ms - this.rested) / 350));
+  }
+
+  /** The picture part-way through a move.
+   *  @param {{from: object, to: object, kind: string, turned: number[], headings: number[]}} move The running move. @param {number} t Progress in [0, 1].
+   *  @returns {object} A view to draw; its arrays are reused by the next frame. */
+  blend({ from, to, kind, turned, headings }, t) {
+    const drop = kind === 'sounding';
+    const lead = drop ? during(t, 0, 0.3) : ease(t), belief = drop ? during(t, 0.27, 0.62) : ease(t);
+    const swell = drop ? during(t, 0.45, 0.76) : ease(t), sail = drop ? during(t, 0.62, 1) : ease(t);
+    /** Blends two numbers. @param {number} a From. @param {number} b To. @param {number} p Progress. @returns {number} */
+    const mix = (a, b, p) => a + (b - a) * p;
+    /** Blends two arrays into a reused buffer. @param {string} key Field. @param {number} p Progress. @returns {Float64Array} */
+    const array = (key, p) => {
+      const a = from[key], b = to[key];
+      if (!a || !b || a === b) return b ?? a;
+      const out = this.buffers[key] ??= new Float64Array(b.length);
+      const count = key === 'layers' || key === 'swell' ? b.length : Math.max(from.shown, to.shown) * GRID;
+      for (let i = 0; i < count; i++) out[i] = a[i] + (b[i] - a[i]) * p;
+      return out;
+    };
+    const known = new Set(from.soundings.map(s => s.x)), kept = new Set(to.soundings.map(s => s.x));
+    const soundings = [
+      ...to.soundings.map(s => (known.has(s.x) ? s : { ...s, fraction: lead })),
+      ...from.soundings.filter(s => !kept.has(s.x)).map(s => ({ ...s, alpha: 1 - ease(t) })),
+    ];
+    const ships = to.ships.map((s, k) => {
+      const f = from.ships[k];
+      if (!f) return { ...s, alpha: (s.alpha ?? 1) * ease(t), down: (s.down ?? 0) * ease(t), facing: headings[k] };
+      return {
+        ...s, x: mix(f.x, s.x, sail), alpha: mix(f.alpha ?? 1, s.alpha ?? 1, ease(t)),
+        // the turn is quick and happens as the ship sets off, not over the whole passage
+        facing: mix(turned[k] ?? 1, headings[k], Math.min(1, sail * 5)),
+        to: s.to ?? f.to, down: mix(f.down ?? 0, s.down ?? 0, ease(t)),
+      };
+    });
+    from.ships.slice(to.ships.length).forEach(s => ships.push({ ...s, alpha: (s.alpha ?? 1) * (1 - ease(t)) }));
+    const levels = from.level === undefined || to.level === undefined;
+    return {
+      ...to, soundings, ships, tags: [],
+      layers: array('layers', belief), c: array('c', belief), a: array('a', belief), b: array('b', belief),
+      swell: array('swell', swell), height: mix(from.height, to.height, swell),
+      shown: Math.max(from.shown, to.shown), hair: mix(from.hair, to.hair, ease(t)), dips: mix(from.dips, to.dips, ease(t)),
+      sand: mix(from.sand, to.sand, ease(t)), strata: mix(from.strata, to.strata, ease(t)),
+      level: levels ? to.level ?? from.level : mix(from.level, to.level, belief),
+      levelAlpha: to.level === undefined ? 1 - ease(t) : from.level === undefined ? ease(t) : 1,
+      levelLabel: from.levelLabel === to.levelLabel ? to.levelLabel : '',
+      truth: mix(from.truth, to.truth, ease(t)), dials: mix(from.dials, to.dials, ease(t)),
+      charts: to.charts.length ? to.charts : from.charts, chartsAlpha: mix(from.chartsAlpha, to.chartsAlpha, ease(t)),
+      ghosts: to.ghosts.length ? to.ghosts : from.ghosts, ghostAlpha: mix(from.ghostAlpha, to.ghostAlpha, ease(t)),
+    };
+  }
+
+  /** Draws one view.
+   *  @param {object} v The view. @param {number} time Seconds, for the drift of the threads and the ripple.
+   *  @param {number} settled Opacity of the labels: 0 while something moves, 1 at rest. */
+  draw(v, time, settled) {
+    const { sea } = this, angle = time * 0.22, cos = Math.cos(angle), sin = Math.sin(angle);
+    sea.setSurface(v.swell, v.height, time);
+    if (v.chartsAlpha > 0) {
+      // the swells of several charts at once, each in its own colour, over the water that carries their average
+      sea.g.globalAlpha = v.chartsAlpha;
+      for (const chart of v.charts)
+        sea.waterline(i => sea.surface - chart.swell[i] * chart.height * sea.u, GRID, chart.color, 3);
+      sea.g.globalAlpha = 1;
+    }
+    sea.water();
+    v.ships.forEach((s, k) => sea.ship(s.x, { alpha: s.alpha ?? 1, facing: s.facing ?? this.headings[k] ?? 1, scale: s.scale }));
+    if (v.layers && v.strata > 0) {
+      sea.strata(v.layers);
+      if (v.sand > 0) sea.sand(v.layers, v.sand);
+      if (v.hair > 0 || v.dips > 0)
+        sea.threads((t, i) => { const j = t * GRID + i; return v.c[j] + v.a[j] * cos + v.b[j] * sin; }, v.shown, GRID, v.hair, v.level, v.dips);
+    }
+    if (v.truth > 0) sea.truth(seafloor, v.truth);
+    if (v.level !== undefined) sea.level(v.level, v.levelLabel, v.levelAlpha);
+    for (const s of v.soundings) sea.sounding(s.x, s.loss, { fraction: s.fraction ?? 1, alpha: s.alpha ?? 1, best: s.loss === v.level });
+    if (v.ghostAlpha > 0) for (const s of v.ghosts) sea.sounding(s.x, s.loss, { alpha: v.ghostAlpha, line: false, hollow: true });
+    for (const s of v.ships) if (s.down > 0) sea.sounding(s.x, s.to, { fraction: s.down, alpha: s.alpha ?? 1 });
+    if (v.dials > 0) this.dials(v.dials);
+    sea.frame();
+    for (const tag of v.tags)
+      sea.tag(tag.text, sea.x(tag.x) + (tag.dx ?? 0) * sea.u, sea.y(tag.loss) + (tag.dy ?? 0) * sea.u, { align: tag.align ?? 'left', alpha: settled, size: tag.size ?? 17, color: tag.color });
+  }
+
+  /** Draws the hours a sounding takes as clock faces along the frame, eight hours filling the whole face.
+   *  @param {number} alpha Opacity. */
+  dials(alpha) {
+    const { sea } = this, g = sea.g, u = sea.u, r = 17 * u, y = sea.floor - 62 * u;
+    g.save();
+    g.globalAlpha = alpha;
+    for (let k = 0; k <= 5; k++) {
+      const p = k / 5, x = Math.min(sea.right - r - 8 * u, Math.max(sea.left + r + 14 * u, sea.x(p))), h = hours(p);
+      g.beginPath(); g.arc(x, y, r, 0, 2 * Math.PI);
+      g.fillStyle = COLORS.paper; g.fill();
+      g.beginPath(); g.moveTo(x, y); g.arc(x, y, r, -Math.PI / 2, -Math.PI / 2 + 2 * Math.PI * h / 8); g.closePath();
+      g.fillStyle = COLORS.violet; g.fill();
+      g.beginPath(); g.arc(x, y, r, 0, 2 * Math.PI);
+      g.strokeStyle = COLORS.ink; g.lineWidth = 1.6 * u; g.stroke();
+      const text = h < 0.99 ? `${Math.round(h * 60)} min` : `${Math.round(h)} h`;
+      sea.tag(text, x, y + 38 * u, { align: 'center', alpha });
+    }
+    g.restore();
+  }
+}
+
+return { GRID, FINE, BUNDLE, FLAT, believe, believeTogether, raise, view, Player };
+})();
+// "Drop your own line": a reader searches a hidden sea floor, and a Gaussian process shows what it believes after every
+// line and where the next one is worth most.
+//
+// The mathematics (engine.js) and the drawing (sea.js, player.js) above come from the pictures of the story. The kernel's
+// settings are fixed here instead of fitted, because a reader's first two lines are too few for a fit.
+const { Model, makeRandom, seafloor } = modules['engine.js'], { COLORS, Sea } = modules['sea.js'];
+const { FLAT, Player, believe, raise, view } = modules['player.js'];
+
+/** Seas a reader gets one after another: 0 is the story's own floor, the others were picked by choose_seas.mjs, because
+ *  the model alone finds their deepest point with 6 to 13 lines. */
+const SEAS = [0,2,5,6,7,8,11,12,13,14,15,16];
+/** More lines than this hide the picture. */
+const MOST = 30;
+
+/** Makes a sea floor: one deep and narrow trench, a broad basin that tempts, a shallow one and a hill.
+ *  @param {number} seed Any whole number; 0 is the floor of the story.
+ *  @returns {(x: number) => number} The loss at a position in [0, 1]; lower is deeper. */
+function makeSea(seed) {
+  if (seed === 0) return seafloor;
+  const random = makeRandom(seed), between = (a, b) => a + (b - a) * random.uniform();
+  // Four places at least 0.18 apart, or the trench could disappear in the basin. They are drawn on an axis shortened by
+  // the three gaps and then pushed apart. Drawing until a place is free would not always end: three places can block all.
+  const spots = Array.from({ length: 4 }, () => between(0.07, 0.93 - 3 * 0.18)).sort((a, b) => a - b).map((spot, k) => spot + 0.18 * k);
+  for (let k = 3; k > 0; k--) {
+    const other = Math.floor(random.uniform() * (k + 1));
+    [spots[k], spots[other]] = [spots[other], spots[k]];
+  }
+  const parts = [[-between(0.58, 0.66), between(0.036, 0.055)], [-between(0.3, 0.42), between(0.07, 0.1)],
+    [-between(0.14, 0.26), between(0.045, 0.07)], [between(0.06, 0.14), between(0.05, 0.07)]];
+  const phase = between(0, 6.28);
+  return x => 0.72 + 0.025 * Math.sin(19 * x + phase)
+    + parts.reduce((sum, [height, width], k) => sum + height * Math.exp(-((x - spots[k]) ** 2) / (2 * width * width)), 0);
+}
+
+/** The deepest loss of a floor, on a grid finer than any line needs.
+ *  @param {(x: number) => number} floor The floor. @returns {number} Its lowest loss. */
+function deepest(floor) {
+  let low = Infinity;
+  for (let i = 0; i <= 2000; i++) low = Math.min(low, floor(i / 2000));
+  return low;
+}
+
+/** What the model holds after some lines.
+ *  @param {number[]} lines Positions. @param {(x: number) => number} floor The floor they were dropped on.
+ *  @returns {object} The model. */
+function learn(lines, floor) {
+  return new Model({ points: lines.map(x => [x]), losses: lines.map(floor), w: [1 / 0.12 ** 2], scale: 1, noise: 1e-6, units: { mean: -0.5, std: 0.2 } });
+}
+
+/** Where the model would drop the next line.
+ *  @param {object} model The model. @param {number} count How many lines it knows.
+ *  @returns {{swell: Float64Array, at: number}} The swell and the place of its crest; the middle of a sea nobody knows. */
+function choose(model, count) {
+  return count ? raise(x => model.improvement([x])) : { swell: FLAT, at: 0.5 };
+}
+
+/** Lets the model search a floor on its own.
+ *  @param {(x: number) => number} floor The floor. @param {number} goal The loss that counts as found.
+ *  @returns {number} How many lines it needed; Infinity when MOST were not enough. */
+function alone(floor, goal) {
+  const lines = [];
+  while (lines.length < MOST) {
+    lines.push(choose(learn(lines, floor), lines.length).at);
+    if (floor(lines[lines.length - 1]) <= goal) return lines.length;
+  }
+  return Infinity;
+}
+
+/** Runs the box in the page. choose_seas.mjs loads this file without a page and never calls it. */
+function start() {
+  const canvas = document.getElementById('sea'), g = canvas.getContext('2d'), says = document.getElementById('says'), show = document.getElementById('show');
+  const still = matchMedia('(prefers-reduced-motion: reduce)').matches;
+  const sea = new Sea(g), player = new Player(sea, still), ruler = sea.frame.bind(sea), line = sea.truth.bind(sea);
+  let turn = 0, floor, goal, lines, byModel, open, small;
+
+  // the player draws the story's floor when it shows the truth; here it must be the floor of this sea
+  sea.truth = (_, alpha) => line(floor, alpha);
+  // a box as low as a phone's has no room for figures along the edge
+  sea.frame = () => ruler({ numbers: !small });
+
+  /** Starts a new search. @param {number} k Which of the SEAS. */
+  function begin(k) {
+    turn = k % SEAS.length;
+    floor = makeSea(SEAS[turn]);
+    goal = deepest(floor) + 0.02;
+    lines = []; byModel = 0; open = false;
+  }
+
+  /** @returns {number} The best loss so far, 1 before the first line. */
+  const best = () => Math.min(1, ...lines.map(floor));
+  /** @param {number} loss A loss. @returns {string} It as text; near the bottom one more digit tells soundings apart. */
+  const depth = loss => loss.toFixed(loss < 0.1 ? 3 : 2);
+
+  /** What the box shows now. @param {number} [ship] Where the ship lies; at the crest when omitted. @returns {object} A view. */
+  function picture(ship) {
+    const model = learn(lines, floor), { swell, at } = choose(model, lines.length), low = best();
+    return view({
+      ...believe(model), shown: small ? 22 : 34, hair: open ? 0.14 : 0.32, swell, height: small ? 36 : 78, truth: open ? 1 : 0,
+      level: lines.length ? low : undefined, levelLabel: lines.length && !small ? `deepest so far ${depth(low)}` : '',
+      soundings: lines.map((x, i) => ({ x, loss: floor(x), number: i + 1 })), ships: [{ x: ship ?? at, scale: small ? 0.52 : 0.86 }] });
+  }
+
+  /** Writes how the reader stands. */
+  function tell() {
+    const n = lines.length, count = `${n} ${n === 1 ? 'line' : 'lines'}`;
+    show.textContent = open ? 'Hide the floor' : 'Show the floor';
+    // a phone has room for one short line, and no label at the brass line, so the depth stands in the sentence there
+    if (!n) says.textContent = small ? 'Click the water to measure how deep it is.' : 'The floor is hidden. Click the water to measure how deep it is.';
+    else if (best() <= goal && byModel === n) says.textContent = `The model found the deepest point with ${count}.`;
+    else if (best() <= goal) says.textContent = `${small ? 'Found' : 'You found the deepest point'} with ${count}. The model alone needs ${alone(floor, goal)}.`;
+    else if (n >= MOST) says.textContent = `${MOST} lines are all this ship has. Try a new sea.`;
+    else says.textContent = small ? `${count}, deepest ${depth(best())}. The sea rises where to look next.` : `${count}. The sea is highest where another one is worth most.`;
+  }
+
+  /** Drops a line. @param {number} x Position in [0, 1]. @param {boolean} chosen True when the model chose the place. */
+  function drop(x, chosen) {
+    // a click on top of an older line would teach nothing; the model's own places may lie closer together
+    if (lines.length >= MOST || lines.some(o => Math.abs(o - x) < (chosen ? 1e-4 : 0.006))) return;
+    player.finish();
+    const before = picture(x), found = best() <= goal;
+    lines = [...lines, x]; byModel += chosen ? 1 : 0;
+    const moves = [{ view: () => before, ms: 420 }, { view: () => picture(), ms: 1500, kind: 'sounding' }];
+    if (!found && best() <= goal) {
+      // found: the floor comes up once the lead has landed
+      moves.push({ view: () => { open = true; const last = picture(); tell(); return last; }, ms: 700 });
+    }
+    player.play(moves);
+    tell();
+  }
+
+  /** Fits the picture to the box it lives in. */
+  function fit() {
+    const ratio = devicePixelRatio || 1, width = canvas.clientWidth, height = canvas.clientHeight;
+    if (!width || !height) return;
+    small = height < 230;
+    Object.assign(sea.layout, small ? { surface: 0.44, floor: 0.93, left: 0.035, right: 0.985 } : { surface: 0.39, floor: 0.885, left: 0.08, right: 0.968 });
+    canvas.width = Math.round(width * ratio); canvas.height = Math.round(height * ratio);
+    g.setTransform(ratio, 0, 0, ratio, 0, 0);
+    sea.fit(width, height);
+    sea.u = Math.max(0.56, Math.min(width / 660, height / 400, 1.5));
+    sea.scatter();   // the grains depend on the unit
+    player.finish();
+    player.jump(picture());
+    tell();   // the sentence depends on the room, too
+  }
+
+  /** Draws one frame and asks for the next. @param {number} ms Page time in milliseconds. */
+  function frame(ms) {
+    g.globalAlpha = 1; g.fillStyle = COLORS.paper; g.fillRect(0, 0, canvas.clientWidth, canvas.clientHeight);
+    player.paint(ms);
+    requestAnimationFrame(frame);
+  }
+
+  canvas.addEventListener('click', e => {
+    const x = (e.clientX - canvas.getBoundingClientRect().left - sea.left) / (sea.right - sea.left);
+    if (x >= 0 && x <= 1) drop(x, false);
+  });
+  document.getElementById('ask').addEventListener('click', () => {
+    player.finish();
+    drop(choose(learn(lines, floor), lines.length).at, true);
+  });
+  show.addEventListener('click', () => { open = !open; player.finish(); player.play([{ view: () => picture(), ms: 600 }]); tell(); });
+  document.getElementById('next').addEventListener('click', () => { begin(turn + 1); player.finish(); player.play([{ view: () => picture(), ms: 700 }]); tell(); });
+
+  begin(0);
+  fit();
+  new ResizeObserver(fit).observe(canvas);   // the text above may wrap, and a phone may turn
+  tell();
+  requestAnimationFrame(frame);
+  /** For the test that plays the box. */
+  globalThis.box = { lines: () => lines, best, goal: () => goal, sea: () => turn, floor: x => floor(x) };
+}
+
+if (typeof document !== 'undefined') start();
+})();
+</script>
+</body>
+</html>

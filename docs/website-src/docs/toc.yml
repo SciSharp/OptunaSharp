@@ -98,6 +98,8 @@
       href: articles/feature-selection.md
     - name: "LightGBM Tuner"
       href: articles/lightgbm-tuner.md
+    - name: "Bayesian Optimization"
+      href: articles/bayesian-optimization.md
 # end of Articles
 - name: Integrations
   items:

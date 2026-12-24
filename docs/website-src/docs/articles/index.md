@@ -7,7 +7,7 @@ description: "Popular Optuna articles retold in C# with OptunaSharp."
 
 # Articles
 
-Popular Optuna articles, retold in C# with OptunaSharp and published on Medium. The beginner’s guide draws on Optuna’s MIT-licensed tutorial. The C# examples run on the released OptunaSharp packages.
+Popular Optuna articles, retold in C# with OptunaSharp and published on Medium. The beginner’s guide draws on Optuna’s MIT-licensed tutorial, and the illustrated guide to Bayesian optimization on the paper by Snoek, Larochelle and Adams. The C# examples run on the released OptunaSharp packages.
 
 <div class="os-articles">
 <a class="os-articles-card" href="beginners-guide.md"><img class="os-articles-pic" src="~/images/articles/cards/beginners-guide.png" alt=""><span class="os-articles-body"><span class="os-articles-title">Hyperparameter Optimization in C# with OptunaSharp</span><span class="os-articles-blurb">A beginner’s guide: your first study, search spaces, samplers and pruners, parallel workers and charts</span></span></a>
@@ -16,4 +16,5 @@ Popular Optuna articles, retold in C# with OptunaSharp and published on Medium. 
 <a class="os-articles-card" href="random-forest.md"><img class="os-articles-pic" src="~/images/articles/cards/random-forest.png" alt=""><span class="os-articles-body"><span class="os-articles-title">Optimizing Random Forest Models: A Deep Dive into Hyperparameter Tuning in C#</span><span class="os-articles-blurb">In this project, I’ll leverage OptunaSharp, the C# port of Optuna, for hyperparameter tuning optimization.</span></span></a>
 <a class="os-articles-card" href="feature-selection.md"><img class="os-articles-pic" src="~/images/articles/cards/feature-selection.jpg" alt=""><span class="os-articles-body"><span class="os-articles-title">Feature Selection in C# with OptunaSharp</span><span class="os-articles-blurb">A versatile and promising approach for the feature selection task</span></span></a>
 <a class="os-articles-card" href="lightgbm-tuner.md"><img class="os-articles-pic" src="~/images/articles/cards/lightgbm-tuner.png" alt=""><span class="os-articles-body"><span class="os-articles-title">LightGBM Tuner: New OptunaSharp Integration for Hyperparameter Optimization</span><span class="os-articles-blurb">In this article, we will introduce the LightGBM Tuner in OptunaSharp, a hyperparameter optimization framework for C#, ported from Optuna, particularly designed for machine learning.</span></span></a>
+<a class="os-articles-card" href="bayesian-optimization.md"><img class="os-articles-pic" src="~/images/articles/cards/bayesian-optimization.png" alt=""><span class="os-articles-body"><span class="os-articles-title">Bayesian Optimization Illustrated: A Visual Guide in C#</span><span class="os-articles-blurb">How OptunaSharp finds the deepest point of a sea it cannot see into</span></span></a>
 </div>
