@@ -7,7 +7,7 @@ description: "Popular Optuna articles retold in C# with OptunaSharp."
 
 # Articles
 
-Popular Optuna articles, retold in C# with OptunaSharp and published on Medium. The beginner’s guide is our own, adapted from Optuna’s MIT-licensed tutorial; the others are adapted from their authors’ posts with their permission. Their C# code runs on the released OptunaSharp packages.
+Popular Optuna articles, retold in C# with OptunaSharp and published on Medium. The beginner’s guide draws on Optuna’s MIT-licensed tutorial. The C# examples run on the released OptunaSharp packages.
 
 <div class="os-articles">
 <a class="os-articles-card" href="beginners-guide.md"><img class="os-articles-pic" src="~/images/articles/cards/beginners-guide.png" alt=""><span class="os-articles-body"><span class="os-articles-title">Hyperparameter Optimization in C# with OptunaSharp</span><span class="os-articles-blurb">A beginner’s guide: your first study, search spaces, samplers and pruners, parallel workers and charts</span></span></a>

@@ -904,4 +904,4 @@ void PrintTable(params Dictionary<string, object>[] rows)
 }
 ```
 
-<blockquote><p>Adapted, with the author’s permission, from <a href="https://medium.com/@ehsannabatchian">Ehsan Nabatchian</a>’s “<a href="https://medium.com/@ehsannabatchian/optimizing-random-forest-models-a-deep-dive-into-hyperparameter-tuning-with-optuna-b8e4fe7f3670">Optimizing Random Forest Models: A Deep Dive into Hyperparameter Tuning with Optuna</a>” (2024).</p></blockquote>
+<blockquote><p>Inspired by “<a href="https://medium.com/@ehsannabatchian/optimizing-random-forest-models-a-deep-dive-into-hyperparameter-tuning-with-optuna-b8e4fe7f3670">Optimizing Random Forest Models: A Deep Dive into Hyperparameter Tuning with Optuna</a>” (2024) by <a href="https://medium.com/@ehsannabatchian">Ehsan Nabatchian</a>.</p></blockquote>

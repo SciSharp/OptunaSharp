@@ -243,4 +243,4 @@ string Show(IEnumerable<KeyValuePair<string, object?>> ps) =>
   "{" + string.Join(", ", ps.Select(p => $"'{p.Key}': {p.Value}")) + "}";
 ```
 
-<blockquote><p>Adapted, with the author’s permission, from <a href="https://medium.com/@smly">Kohei Ozaki</a>’s “<a href="https://medium.com/optuna/lightgbm-tuner-new-optuna-integration-for-hyperparameter-optimization-8b7095e99258">LightGBM Tuner: New Optuna Integration for Hyperparameter Optimization</a>” (2020).</p></blockquote>
+<blockquote><p>Inspired by “<a href="https://medium.com/optuna/lightgbm-tuner-new-optuna-integration-for-hyperparameter-optimization-8b7095e99258">LightGBM Tuner: New Optuna Integration for Hyperparameter Optimization</a>” (2020) by <a href="https://medium.com/@smly">Kohei Ozaki</a>.</p></blockquote>

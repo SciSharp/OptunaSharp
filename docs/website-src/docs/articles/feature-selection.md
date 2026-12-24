@@ -738,4 +738,4 @@ string[] SequentialFeatureSelector(
 }
 ```
 
-<blockquote><p>Adapted, with the author’s permission, from <a href="https://medium.com/@nicolupi.2">Nicolas Lupi</a>’s “<a href="https://medium.com/data-science/feature-selection-with-optuna-0ddf3e0f7d8c">Feature Selection with Optuna</a>” (2024). Photo by <a href="https://unsplash.com/@edgr">Edu Grande</a> on <a href="https://unsplash.com/">Unsplash</a>.</p></blockquote>
+<blockquote><p>Inspired by “<a href="https://medium.com/data-science/feature-selection-with-optuna-0ddf3e0f7d8c">Feature Selection with Optuna</a>” (2024) by <a href="https://medium.com/@nicolupi.2">Nicolas Lupi</a>. Photo by <a href="https://unsplash.com/@edgr">Edu Grande</a> on <a href="https://unsplash.com/">Unsplash</a>.</p></blockquote>
