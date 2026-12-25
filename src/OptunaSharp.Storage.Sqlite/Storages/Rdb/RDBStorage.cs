@@ -1,8 +1,11 @@
 using System;
 using System.Collections.Generic;
 using System.Globalization;
+using System.IO;
 using System.Linq;
+using System.Runtime.CompilerServices;
 using System.Text;
+using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Data.Sqlite;
 using NumSharp;
@@ -236,6 +239,8 @@ public sealed partial class RDBStorage : BaseStorage, ICachedStorageBackend, IDi
             ? urlBusyTimeoutMs
             : options.BusyTimeoutMs;
         ApplyPragmas(options, busyTimeoutMs);
+        if (ScalarString("PRAGMA journal_mode", null) == "wal")
+            WatchTheLog();
 
         if (!options.SkipTableCreation)
             CreateSchema();
@@ -1801,15 +1806,107 @@ public sealed partial class RDBStorage : BaseStorage, ICachedStorageBackend, IDi
         return value is null or DBNull ? null : Convert.ToString(value, CultureInfo.InvariantCulture);
     }
 
+    // The storages with a write-ahead log whose process may end before they are disposed. Weak, so that the list keeps none alive.
+    private static readonly ConditionalWeakTable<RDBStorage, object> _withLog = new();
+    private static int _exitWatched;
+
     /// <summary>
-    ///     Disposes the underlying <see cref="SqliteConnection" /> — unless it was injected with
-    ///     <c>ownsConnection: false</c>, in which case the caller retains ownership and it is left open.
+    ///     Takes care of a write-ahead log's two traps: warns about a file on a network, where the log does not work, and makes
+    ///     sure that the log is merged into the database file when the process ends without disposing the storage.
+    /// </summary>
+    /// <remarks>
+    ///     Python closes its connections when the interpreter ends, and SQLite merges the log with the last of them. .NET runs no
+    ///     finalizers at exit, so a program that never disposes its storage left every trial in the <c>-wal</c> file, and
+    ///     the database file alone was empty.
+    /// </remarks>
+    private void WatchTheLog()
+    {
+        if (IsOnNetwork(_conn.DataSource))
+            _logger.Warning(
+                $"{_conn.DataSource} uses SQLite's write-ahead log on a network file system. The log only works when all of its " +
+                "users are on one machine: from several machines, workers fail with 'disk I/O error' and finished trials can be " +
+                "lost. Use the default journal mode there, or PostgreSQL or MySQL.");
+        if (!_ownsConnection)
+            return; // whoever opened the connection closes it
+        _withLog.AddOrUpdate(this, this);
+        if (Interlocked.Exchange(ref _exitWatched, 1) == 0)
+            AppDomain.CurrentDomain.ProcessExit += (_, _) =>
+            {
+                foreach (var (storage, _) in _withLog)
+                    storage.MergeLog();
+            };
+    }
+
+    /// <summary>
+    ///     Copies the write-ahead log into the database file, as far as no other process holds it back. Never throws: it runs
+    ///     while the process ends, when nobody could do anything about a failure.
+    /// </summary>
+    /// <remarks>
+    ///     Copies instead of closing the connection, because background threads may still be running trials on it: one of them
+    ///     failing on a closed connection could turn a normal exit into a crash.
+    /// </remarks>
+    internal void MergeLog()
+    {
+        if (!Monitor.TryEnter(_lock, TimeSpan.FromSeconds(1)))
+            return; // a statement that takes this long at the very end is not worth waiting for
+        try
+        {
+            if (_conn.State == System.Data.ConnectionState.Open)
+                Exec("PRAGMA wal_checkpoint(PASSIVE)", null); // passive: does not wait for other processes
+        }
+        catch (Exception e) when (e is SqliteException or InvalidOperationException)
+        {
+            // The log stays where it is, and the next one to open the database reads it.
+        }
+        finally
+        {
+            Monitor.Exit(_lock);
+        }
+    }
+
+    /// <summary>Whether a database file is on a volume that other machines can share.</summary>
+    /// <param name="dataSource">The connection's data source: a path, a <c>file:</c> URI, or an in-memory name.</param>
+    /// <returns><c>false</c> also when it cannot be told, since a wrong warning would be worse than none.</returns>
+    internal static bool IsOnNetwork(string dataSource)
+    {
+        try
+        {
+            if (dataSource.Length == 0 || dataSource.StartsWith("file:", StringComparison.OrdinalIgnoreCase)
+                                       || dataSource.StartsWith(':'))
+                return false;
+            string full = Path.GetFullPath(dataSource);
+            if (OperatingSystem.IsWindows())
+                return full.StartsWith(@"\\", StringComparison.Ordinal)
+                       || new DriveInfo(Path.GetPathRoot(full)!).DriveType == DriveType.Network;
+            // On Unix a DriveInfo takes any folder and reports the kind of the file system it lies on.
+            return new DriveInfo(Path.GetDirectoryName(full) ?? "/").DriveType == DriveType.Network;
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
+        {
+            return false;
+        }
+    }
+
+    /// <summary>
+    ///     Disposes the underlying <see cref="SqliteConnection" /> and closes the database file — unless the connection was
+    ///     injected with <c>ownsConnection: false</c>, in which case the caller retains ownership and it is left open.
+    ///     Afterwards the file is complete, can be copied, and on Windows can be deleted, unless another storage has it open.
     /// </summary>
     public void Dispose()
     {
-        if (_ownsConnection)
-            _conn.Dispose();
+        if (!_ownsConnection)
+            return;
+        _conn.Dispose();
+        CloseFile();
     }
+
+    /// <summary>
+    ///     Takes the disposed connection out of Microsoft.Data.Sqlite's pool, which would keep the file open for minutes. SQLite
+    ///     merges a write-ahead log into the database file when the last connection closes, so a copy made before that has
+    ///     none of the study's trials, and nothing says so.
+    /// </summary>
+    /// <remarks>Another storage on the same file keeps working; its connection leaves the pool when that storage is disposed.</remarks>
+    private void CloseFile() => SqliteConnection.ClearPool(_conn);
 
     /// <summary>
     ///     The asynchronous form of <see cref="Dispose" />: disposes the underlying <see cref="SqliteConnection" />
@@ -1823,5 +1920,11 @@ public sealed partial class RDBStorage : BaseStorage, ICachedStorageBackend, IDi
     ///     exists so every OptunaSharp storage that owns a resource supports both <c>using</c> and <c>await using</c>.
     ///     A second disposal, by either method, does nothing: <see cref="SqliteConnection" /> ignores it.
     /// </remarks>
-    public ValueTask DisposeAsync() => _ownsConnection ? _conn.DisposeAsync() : default;
+    public async ValueTask DisposeAsync()
+    {
+        if (!_ownsConnection)
+            return;
+        await _conn.DisposeAsync().ConfigureAwait(false);
+        CloseFile();
+    }
 }

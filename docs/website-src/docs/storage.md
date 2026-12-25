@@ -17,14 +17,14 @@ namespace (journal backends in **`OptunaSharp.Storages.Journal`**).
 | `JournalStorage` + `JournalFileBackend` | Yes (a file) | Multi-process, multi-host (shared file) | **Yes** — Python Optuna reads/writes the same journal | Core |
 | `JournalStorage` + a Redis client backend | Yes (Redis) | Distributed workers | Shared journal logs; runtime-specific snapshots | [Choose a Redis adapter](../integrations/storage/redis/index.md) |
 | `RDBStorage` (SQLite) | Yes (a `.db` file) | Multi-process (one host) | **Yes** — Python Optuna opens the same SQLite file | `OptunaSharp.Storage.Sqlite` |
-| `OptunaSharp.Storages.EFCore.RDBStorage` | Yes (PostgreSQL / MySQL) | See the [trial-creation concurrency limit](../integrations/storage/ef-core.md#concurrency-heartbeats-and-schema-lifecycle) | Optuna-compatible head schema | `OptunaSharp.Storage.EFCore` |
+| `OptunaSharp.Storages.EFCore.RDBStorage` | Yes (PostgreSQL / MySQL) | [Distributed workers](../integrations/storage/ef-core.md#concurrency-heartbeats-and-schema-lifecycle), which outlast a [restart or failover](../integrations/storage/ef-core.md#running-against-a-managed-server) of the server | **Yes** — Python Optuna opens the same database | `OptunaSharp.Storage.EFCore` |
 | `GrpcStorageProxy` + `GrpcProxyServer` | Via the fronted backend | Distributed workers (over the network) | **Yes** — interoperates with Python's gRPC proxy | `OptunaSharp.Storage.Grpc` |
 | `CachedStorage` | Wraps another | Read-through cache over a backend | Inherited | Core |
 
 The [Storage integrations](../integrations/storage/index.md) section documents SQLite, the
 implemented EF Core PostgreSQL/MySQL backend, all three Redis client adapters, and gRPC. Construct
-these backends directly: Core's `StorageFunctions.GetStorage` accepts a storage instance but does
-not resolve an RDB URL merely because its satellite package is installed.
+these backends directly, or open an RDB URL with Core's `StorageFunctions.GetStorage`, which uses the
+storage package that your application references.
 
 ## In-memory (the default)
 
@@ -396,18 +396,29 @@ var cached = new CachedStorage(backend);   // backend : ICachedStorageBackend
 ## Resilience: heartbeats and failed-trial retry
 
 A worker that dies mid-trial leaves that trial `Running` forever. Storages that support a
-**heartbeat** can detect such stale trials and hand them to a callback. `RetryHeartbeatStaleTrialCallback`
-re-enqueues a stale trial's parameters as a fresh trial:
+**heartbeat** (SQLite, PostgreSQL and MySQL) can detect such stale trials and hand them to a callback.
+`RetryHeartbeatStaleTrialCallback` re-enqueues a stale trial's parameters as a fresh trial. Both the
+interval and the callback belong to the storage:
 
 ```csharp
-using OptunaSharp.Storages;
+using OptunaSharp;
+using OptunaSharp.Storages;   // OptunaSharp.Storage.Sqlite; the EF Core storage has the same options
 
-var callback = new RetryHeartbeatStaleTrialCallback(maxRetry: 3);
-study.Optimize(Objective, nTrials: 100, callbacks: new[] { callback.Invoke });
+using var storage = new RDBStorage(
+    "sqlite:///study.db",
+    heartbeatInterval: 60,    // a running trial shows that it is alive every 60 s
+    gracePeriod: 120,         // after 120 s without a sign it counts as dead
+    heartbeatStaleTrialCallback: new RetryHeartbeatStaleTrialCallback(maxRetry: 3));
 
-// Inspecting a retried trial:
-int? original = RetryHeartbeatStaleTrialCallback.RetriedTrialNumber(trial);
+var study = Optuna.CreateStudy(storage: storage, studyName: "resilient", loadIfExists: true);
+study.Optimize(Objective, nTrials: 100);
+
+// The number of the trial that a retried one repeats, or null:
+int? original = RetryHeartbeatStaleTrialCallback.RetriedTrialNumber(study.Trials[^1]);
 ```
+
+Stale trials are looked for when any worker of the study starts a trial. Do not pass the callback to
+`Optimize`: it would run after every trial there, and queue each finished one again.
 
 `RetryFailedTrialCallback` is a deprecated alias of the same type.
 
@@ -419,10 +430,14 @@ int? original = RetryHeartbeatStaleTrialCallback.RetriedTrialNumber(trial);
 using OptunaSharp.Storages;
 
 BaseStorage s1 = StorageFunctions.GetStorage((BaseStorage?)null); // -> new InMemoryStorage()
-BaseStorage s2 = StorageFunctions.GetStorage(existingStorage); // returned as-is
-// RDB URL strings throw NotSupportedException; construct the satellite backend explicitly.
-// redis:// URLs throw ValueError (construct JournalRedisBackend explicitly instead).
+BaseStorage s2 = StorageFunctions.GetStorage(existingStorage); // a database storage comes back wrapped in CachedStorage
+BaseStorage s3 = StorageFunctions.GetStorage("sqlite:///study.db"); // needs the OptunaSharp.Storage.Sqlite package
+// Without the package that serves a URL's dialect this throws NotSupportedException and names the package.
+// redis:// URLs throw ValueError (construct a Redis journal backend explicitly instead).
 ```
+
+The cache does not own the storage it wraps, as in Python. For anything that lives longer than a script,
+construct the package's `RDBStorage` in a `using` and pass that to the study instead.
 
 ## Disposing a storage
 

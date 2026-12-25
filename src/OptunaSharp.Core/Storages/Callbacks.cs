@@ -19,6 +19,11 @@ namespace OptunaSharp.Storages;
 ///     number of the original trial. To get a full list including the numbers of the retried
 ///     trials as well as their original trial, call <see cref="RetryHistory" />.
 /// </summary>
+/// <remarks>
+///     <b>Pass it to the storage</b> (<c>heartbeatStaleTrialCallback</c>, together with a heartbeat interval), <b>never to
+///     <c>Study.Optimize</c></b>. The two take the same kind of delegate, so the mistake compiles; <c>Optimize</c> would call
+///     it after every trial, and it would queue each finished one again until <c>maxRetry</c> is used up.
+/// </remarks>
 public class RetryHeartbeatStaleTrialCallback
 {
     private readonly int? _maxRetry;

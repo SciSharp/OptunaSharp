@@ -48,24 +48,24 @@ leaves SQLite's default in place (the exceptions are `BusyTimeoutMs`, which defa
 using var storage = new RDBStorage("sqlite:///study.db", new SqliteRdbOptions
 {
     // PRAGMAs
-    JournalMode  = SqliteJournalMode.Wal,      // better read/write concurrency
-    Synchronous  = SqliteSynchronous.Normal,
     BusyTimeoutMs = 15_000,
     CacheSize    = -16_000,                     // 16 MiB page cache
-    MmapSize     = 256L * 1024 * 1024,
     TempStore    = SqliteTempStore.Memory,
     ForeignKeys  = true,                        // safe with the explicit cascade in DeleteStudy
-    AdditionalPragmas = new[] { "wal_autocheckpoint=1000" },
+    AdditionalPragmas = new[] { "cell_size_check=ON" },
 
     // connection string
-    Cache   = SqliteCacheMode.Shared,
-    Pooling = true,
+    DefaultTimeoutSeconds = 30,
 
     // escape hatches
-    ConfigureConnectionString = b => b.DefaultTimeout = 30,
+    ConfigureConnectionString = b => b.RecursiveTriggers = true,
     ConfigureConnection       = c => { /* register a collation, run setup SQL, … */ },
 });
 ```
+
+`JournalMode = SqliteJournalMode.Wal` lets a dashboard read while a worker writes. Use it on a local disk
+only: on a network volume (NFS, Amazon EFS, SMB) workers fail and finished trials can be lost. Its newest
+trials are in `study.db-wal` until the storage is disposed, so dispose it before you copy the file.
 
 The five constructors cover every way to supply the connection:
 
@@ -113,8 +113,9 @@ are stored as a typed tag with a `NULL` value, distributions use Optuna's `distr
 attributes use `json.dumps` — all byte-compatible with Optuna.
 
 > **Concurrency.** As with Python Optuna, SQLite is **not recommended for parallel optimization**.
-> This backend serializes all access through a single connection; for concurrent workers use the
-> journal, Redis, or (later) gRPC backends.
+> This backend serializes all access through a single connection; for concurrent workers use
+> [PostgreSQL or MySQL](https://www.nuget.org/packages/OptunaSharp.Storage.EFCore), a Redis journal, or the
+> gRPC proxy.
 
 ## License
 
