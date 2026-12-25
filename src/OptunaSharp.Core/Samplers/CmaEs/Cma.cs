@@ -586,6 +586,12 @@ internal class Cma : ICmaOptimizer
         return (b, d);
     }
 
+    /// <summary>Reconstructs the inverse square root of the covariance from its eigendecomposition.</summary>
+    /// <param name="b">Orthonormal eigenvectors arranged by column.</param>
+    /// <param name="d">Square roots of the corresponding eigenvalues.</param>
+    /// <returns>
+    ///     The product of the eigenvectors, reciprocal diagonal and transposed eigenvectors, in that order.
+    /// </returns>
     private static double[,] InverseSquareRoot(double[,] b, double[] d)
     {
         Span<double> inv = d.Length <= 128 ? stackalloc double[d.Length] : new double[d.Length];
@@ -610,6 +616,9 @@ internal class Cma : ICmaOptimizer
     /// <summary>
     ///     <c>B.dot(np.diag(D))</c>, shared across all samples from this eigendecomposition.
     /// </summary>
+    /// <param name="b">Matrix of eigenvectors arranged by column.</param>
+    /// <param name="d">Square roots of the corresponding eigenvalues.</param>
+    /// <returns>The sampling transform, reused while both input arrays retain their identities.</returns>
     private double[,] BDiagD(double[,] b, double[] d)
     {
         if (_bDiagD is null || !ReferenceEquals(_bDiagDOfB, b) || !ReferenceEquals(_bDiagDOfD, d))

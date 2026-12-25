@@ -44,7 +44,7 @@ internal readonly record struct SaasHyperparameters(double[] Rho, double KernelV
 ///     normalized <c>[0, 1]^D</c> input box (Eriksson &amp; Jankowiak 2021, §3.1 &amp; §4.1). It stores the
 ///     training data and the precomputed pairwise squared differences, and evaluates the GP quantities
 ///     inference needs at an arbitrary hyperparameter setting: the marginal log likelihood and its analytic
-///     gradient (<see cref="MarginalLogLikelihoodAndGrad" />), the leave-one-out predictive log likelihood
+///     gradient (<see cref="MarginalLogLikelihoodAndGrad(SaasHyperparameters)" />), the leave-one-out predictive log likelihood
 ///     for MAP model selection (<see cref="LeaveOneOutLogLikelihood" />), and a factored
 ///     <see cref="SaasPosterior" /> (<see cref="Condition" />) for the acquisition.
 ///
@@ -135,16 +135,35 @@ internal sealed class SaasGaussianProcess
 
     private sealed class GradientWorkspace(int n, LinAlg.CovarianceViews? views = null)
     {
+        /// <summary>
+        ///     Unscaled radial basis kernel, reused for the weighted derivative terms once its original values
+        ///     have been consumed.
+        /// </summary>
         internal readonly double[,] Kernel = new double[n, n];
+        /// <summary>Optional covariance and target views borrowed for the duration of a proposal.</summary>
         [NumSharp.NDBorrowed] // SaasboOptimizer.Propose owns the views.
         internal readonly LinAlg.CovarianceViews? Views = views;
+        /// <summary>
+        ///     Workspace for the noisy covariance matrix, overwritten by its inverse after factorization.
+        /// </summary>
         internal readonly double[,] Covariance = views?.Matrix ?? new double[n, n];
+        /// <summary>Storage for the lower Cholesky factor used in the likelihood and inverse calculations.</summary>
         internal readonly double[,] Factor = new double[n, n];
+        /// <summary>Row-major contributions to a single gradient component before pairwise summation.</summary>
         internal readonly double[] Terms = new double[checked(n * n)];
+        /// <summary>
+        ///     Scratch vector for the triangular solve against the training targets and the subsequent sum of
+        ///     squares.
+        /// </summary>
         internal readonly double[] Solved = new double[n];
     }
 
     /// <summary>Build C, optionally keeping the unscaled RBF values for the gradient.</summary>
+    /// <param name="rho">Inverse squared length scale for each input dimension.</param>
+    /// <param name="variance">Kernel variance multiplying the unscaled radial basis function.</param>
+    /// <param name="kernel">Optional matrix to receive the unscaled kernel entries.</param>
+    /// <param name="destination">Optional matrix to fill with the covariance including observation noise.</param>
+    /// <returns>The supplied destination or a newly allocated training covariance matrix.</returns>
     private double[,] Covariance(ReadOnlySpan<double> rho, double variance,
         double[,]? kernel = null, double[,]? destination = null)
     {
@@ -226,6 +245,18 @@ internal sealed class SaasGaussianProcess
     }
 
     /// <summary>Write the likelihood gradient directly to the caller's per-evaluation buffer.</summary>
+    /// <param name="rho">Inverse squared length scale for each input dimension.</param>
+    /// <param name="variance">Kernel variance before adding observation noise.</param>
+    /// <param name="gradient">
+    ///     Destination for the likelihood derivatives with respect to the inverse squared length scales.
+    /// </param>
+    /// <returns>
+    ///     Marginal log likelihood and its kernel variance derivative. A failed factorization gives negative
+    ///     infinity and zero derivatives.
+    /// </returns>
+    /// <exception cref="System.ArgumentException">
+    ///     The scale or gradient length differs from the input dimension.
+    /// </exception>
     internal (double Mll, double DKernelVariance) MarginalLogLikelihoodAndGrad(
         ReadOnlySpan<double> rho, double variance, Span<double> gradient)
     {
@@ -242,6 +273,18 @@ internal sealed class SaasGaussianProcess
         }
     }
 
+    /// <summary>
+    ///     Factors the training covariance and accumulates the analytic likelihood derivatives in row-major
+    ///     order.
+    /// </summary>
+    /// <param name="rho">Inverse squared length scales in feature order.</param>
+    /// <param name="sigma">Kernel variance multiplying the radial basis function.</param>
+    /// <param name="dRho">Destination for one derivative per inverse squared length scale.</param>
+    /// <param name="work">Exclusive buffers for this evaluation, overwritten during the solves and reductions.</param>
+    /// <returns>
+    ///     The log likelihood and kernel variance derivative, or negative infinity and zero if all jitter
+    ///     attempts fail.
+    /// </returns>
     private (double Mll, double DKernelVariance) EvaluateGradient(
         ReadOnlySpan<double> rho, double sigma, Span<double> dRho, GradientWorkspace work)
     {
@@ -373,6 +416,9 @@ internal sealed class SaasGaussianProcess
     /// <summary>Attempts a Cholesky factorization, escalating the diagonal jitter until it succeeds.</summary>
     /// <param name="c">The covariance matrix (mutated: jitter is added in place on retries).</param>
     /// <param name="l">The lower Cholesky factor when the method returns <c>true</c>.</param>
+    /// <param name="work">
+    ///     Optional evaluation workspace whose factor buffer and matrix view can be reused across attempts.
+    /// </param>
     /// <returns><c>true</c> if some jitter level factored; <c>false</c> if even the largest failed.</returns>
     private bool TryFactor(double[,] c, out double[,] l, GradientWorkspace? work = null)
     {

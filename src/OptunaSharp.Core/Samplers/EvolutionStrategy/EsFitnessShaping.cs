@@ -43,6 +43,11 @@ internal static class EsFitnessShaping
         return ranks;
     }
 
+    /// <summary>
+    ///     Assigns ascending ranks, treating NaN as negative infinity and resolving ties by input position.
+    /// </summary>
+    /// <param name="scores">Fitness scores in population order.</param>
+    /// <param name="ranks">Zero-based rank for each member at its original index.</param>
     private static void FillRanks(ReadOnlySpan<double> scores, Span<int> ranks)
     {
         int n = scores.Length;

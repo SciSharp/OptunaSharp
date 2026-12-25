@@ -151,6 +151,10 @@ internal sealed class LBfgsB
         _indx2 = new int[n];
     }
 
+    /// <summary>Rents a matrix buffer and clears the portion used by this optimization.</summary>
+    /// <param name="length">Number of elements that must start at zero.</param>
+    /// <returns>A pooled array whose first requested elements are zero. The unused tail is unspecified.</returns>
+    /// <exception cref="System.OverflowException">The requested length is negative.</exception>
     private static double[] RentCleared(int length)
     {
         if (length < 0)
@@ -160,6 +164,7 @@ internal sealed class LBfgsB
         return matrix;
     }
 
+    /// <summary>Returns the solver's matrix buffers to the shared pool after the optimization ends.</summary>
     private void ReleaseMatrices()
     {
         var pool = ArrayPool<double>.Shared;
@@ -247,6 +252,17 @@ internal sealed class LBfgsB
         }
     }
 
+    /// <summary>
+    ///     Drives the solver through objective requests and accepted iterates until a stopping condition is
+    ///     reached.
+    /// </summary>
+    /// <param name="funcAndGrad">Callback returning the objective and its gradient at the current iterate.</param>
+    /// <param name="maxfun">Evaluation budget checked after each accepted iterate.</param>
+    /// <param name="maxiter">Maximum number of accepted iterations.</param>
+    /// <returns>The final iterate, value, last gradient, counters and termination flag.</returns>
+    /// <exception cref="System.Exception">
+    ///     An exception raised by the objective or gradient callback propagates.
+    /// </exception>
     private Result Run(Func<double[], (double, double[])> funcAndGrad, int maxfun, int maxiter)
     {
         int n = _n;

@@ -69,6 +69,9 @@ internal sealed class SearchSpaceGroup
     }
 
     /// <summary>Returns a new group containing independently copied distribution dictionaries.</summary>
+    /// <param name="sortKeys">
+    ///     True to sort parameter names within each copied group, false to preserve insertion order.
+    /// </param>
     /// <returns>A new group containing independently copied distribution dictionaries.</returns>
     internal SearchSpaceGroup DeepCopy(bool sortKeys = false)
     {
@@ -96,10 +99,13 @@ internal sealed class GroupDecomposedSearchSpace
         _includePruned = includePruned;
     }
 
-    /// <summary>Returns the cached decomposition of the study's observed parameter distributions.</summary>
+    /// <summary>Updates the cached groups using the study's observed parameter distributions.</summary>
     /// <param name="study">The study supplying trial history, objective directions, and storage.</param>
     /// <param name="useCache">Whether the study may reuse its cached trial snapshots for this calculation.</param>
-    /// <returns>The cached decomposition of the study's observed parameter distributions.</returns>
+    /// <param name="sortKeys">
+    ///     True to sort names within the returned groups without reordering the cached decomposition.
+    /// </param>
+    /// <returns>A copy of the groups with independent distribution dictionaries.</returns>
     /// <exception cref="NumSharp.ValueError">This cache is reused with a different study identifier.</exception>
     public SearchSpaceGroup Calculate(Study study, bool useCache = false, bool sortKeys = false)
     {

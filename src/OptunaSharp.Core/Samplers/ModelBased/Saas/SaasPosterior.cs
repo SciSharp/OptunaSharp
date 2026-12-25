@@ -110,6 +110,13 @@ internal sealed class SaasPosterior
     }
 
     /// <summary>Write every derivative into the caller's scratch vectors for one posterior sample.</summary>
+    /// <param name="xStar">Query point in the training input coordinate system.</param>
+    /// <param name="dMean">Destination for the mean derivative with respect to each query coordinate.</param>
+    /// <param name="dVar">Destination for the variance derivative, set to zero when the variance is clamped.</param>
+    /// <returns>
+    ///     The posterior mean, nonnegative variance and whether a negative computed variance was clamped to zero.
+    /// </returns>
+    /// <exception cref="System.ArgumentException">The query length differs from the input dimension.</exception>
     internal (double Mean, double Var, bool VarClamped) PredictWithGradInto(
         double[] xStar, Span<double> dMean, Span<double> dVar)
     {

@@ -14,6 +14,16 @@ namespace OptunaSharp.Samplers.Nsgaii;
 internal static class NsgaiiMutation
 {
     /// <summary>Mutate a private child in parameter order, dropping coordinates that require independent sampling.</summary>
+    /// <param name="child">Private parameter map that may be modified in place.</param>
+    /// <param name="searchSpace">Distributions supplied to the mutation operator.</param>
+    /// <param name="mutation">Optional mutation operator. Without one, a selected coordinate is dropped.</param>
+    /// <param name="probability">Per-coordinate probability of attempting mutation.</param>
+    /// <param name="rng">Generator shared by the selection draws and any custom mutation calls.</param>
+    /// <param name="study">Study supplied to the mutation operator.</param>
+    /// <returns>The updated child or a replacement map containing only the retained coordinates.</returns>
+    /// <exception cref="System.Exception">
+    ///     Exceptions from a custom mutation operator propagate to the caller.
+    /// </exception>
     internal static OrderedDict<string, object?> Apply(OrderedDict<string, object?> child,
         OrderedDict<string, BaseDistribution> searchSpace, BaseMutation? mutation, double probability,
         NumPyRandom rng, Study study)

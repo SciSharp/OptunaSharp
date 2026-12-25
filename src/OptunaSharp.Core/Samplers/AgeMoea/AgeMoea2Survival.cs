@@ -29,6 +29,10 @@ internal sealed class AgeMoea2Survival : AgeMoeaSurvival
     }
 
     // The midpoint can be scaled in place once its norm has been accumulated.
+    /// <summary>Projects a point radially onto the unit surface used by AGE-MOEA-II.</summary>
+    /// <param name="point">Coordinates to scale. Only positive entries contribute to the distance.</param>
+    /// <param name="p">Exponent defining the surface.</param>
+    /// <param name="result">Destination for each original coordinate divided by the computed distance.</param>
     private static void ProjectInto(ReadOnlySpan<double> point, double p, Span<double> result)
     {
         double acc = 0.0;

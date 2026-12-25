@@ -496,6 +496,9 @@ public class BruteForceSampler : BaseSampler
         private readonly Dictionary<(long, long, bool, long, bool), List<double>> _progressions = new();
         private readonly Dictionary<List<double>, OrderedDict<double, byte>> _indices = new();
 
+        /// <summary>Caches an ordered membership index for a numeric candidate progression.</summary>
+        /// <param name="args">Distribution arguments identifying the progression.</param>
+        /// <returns>The index shared by queries for the same cached candidate list.</returns>
         internal OrderedDict<double, byte> GetIndex(ChoicesArgs args)
         {
             // CandidatesFor returns the same list instance for the same bitwise key.
@@ -505,6 +508,11 @@ public class BruteForceSampler : BaseSampler
             return index;
         }
 
+        /// <summary>
+        ///     Indexes distinct numerical candidates without moving equal values that recur after conversion.
+        /// </summary>
+        /// <param name="values">Candidate values in enumeration order.</param>
+        /// <returns>An ordered set represented by dictionary keys in first-occurrence order.</returns>
         internal static OrderedDict<double, byte> Index(List<double> values)
         {
             // The indexer preserves the original first insertion position when

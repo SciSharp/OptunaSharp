@@ -57,6 +57,10 @@ internal static class TruncNorm
     // doing the division just to test it. Keep log1p's sign for two zero tails.
     private static readonly double FullLogMass = MathUtil.Log1p(-0.0);
 
+    /// <summary>Computes the logarithm of the normal mass across zero by removing both exterior tails.</summary>
+    /// <param name="a">Standardized lower bound on the nonpositive side.</param>
+    /// <param name="b">Standardized upper bound on the positive side.</param>
+    /// <returns>Log probability of the central interval.</returns>
     private static double CentralLogMass(double a, double b)
     {
         double left = a <= -9.0 ? 0.0 : 0.5 + 0.5 * Erf.Compute(a / Sqrt2);
@@ -67,6 +71,10 @@ internal static class TruncNorm
         return MathUtil.Log1p(-left - right);
     }
 
+    /// <summary>Chooses a tail or central calculation for one standard normal interval.</summary>
+    /// <param name="lo">Lower standardized bound.</param>
+    /// <param name="hi">Upper standardized bound.</param>
+    /// <returns>Log probability between the bounds, using reflection for a positive lower bound.</returns>
     private static double ScalarLogMass(double lo, double hi)
         => lo > 0.0 ? LogDiff(LogNdtrSingle(-lo), LogNdtrSingle(-hi))
             : hi <= 0.0 ? LogDiff(LogNdtrSingle(hi), LogNdtrSingle(lo))
@@ -107,14 +115,26 @@ internal static class TruncNorm
     // Near zero solve for the complementary probability and flip the sign at the end.
     private const double FlipThreshold = -1e-2;
 
+    /// <summary>Reflects probabilities close to one before the inverse normal calculation.</summary>
+    /// <param name="y">Natural logarithm of the requested cumulative probability.</param>
+    /// <returns>The log of the complementary probability near one, otherwise the original log probability.</returns>
     private static double StableLogProbability(double y) =>
         y > FlipThreshold ? Math.Log(-MathUtil.Expm1(y)) : y;
 
+    /// <summary>Estimates the starting point for the inverse normal Newton iteration.</summary>
+    /// <param name="z">Log probability after any tail reflection.</param>
+    /// <returns>The initial quantile estimate, using a square-root approximation in the far tail.</returns>
     private static double InitialQuantile(double z) => z < -5.0
         ? -Math.Sqrt(-2.0 * (z + NormPdfLogC))
         : -NdtriExpApproxC * Math.Log(MathUtil.Expm1(-z));
 
     // Return the length of the prefix that can use an ordinary logarithm.
+    /// <summary>Evaluates leading blocks of normal CDF values while all lanes can share a polynomial branch.</summary>
+    /// <param name="x">Current quantile estimates.</param>
+    /// <param name="cdfs">
+    ///     Buffer for cumulative probabilities before taking logarithms. Only the returned prefix is valid.
+    /// </param>
+    /// <returns>Number of coordinates evaluated before a mixed block or scalar remainder.</returns>
     private static int ComputeCdfPrefix(ReadOnlySpan<double> x, Span<double> cdfs)
     {
         int i = 0;
@@ -166,6 +186,14 @@ internal static class TruncNorm
 
     // The two likely polynomial ranges are only grouping hints. Recheck
     // the actual scaled arguments on every Newton step.
+    /// <summary>
+    ///     Groups log probabilities by approximation interval, refines the quantiles and restores input order.
+    /// </summary>
+    /// <param name="y">Input log probabilities, retained to undo tail reflection.</param>
+    /// <param name="x">Work area for iterates and destination for the final quantiles in original order.</param>
+    /// <param name="z">Scratch space for reflected log probabilities.</param>
+    /// <param name="cdfs">Scratch space for normal CDF values and their logarithms.</param>
+    /// <param name="order">Scratch indices mapping the grouped entries back to input positions.</param>
     private static void NdtriExpVectorized(ReadOnlySpan<double> y, Span<double> x,
         Span<double> z, Span<double> cdfs, Span<int> order)
     {
@@ -241,6 +269,11 @@ internal static class TruncNorm
         z.CopyTo(x);
     }
 
+    /// <summary>Performs one Newton correction for a normal quantile in log probability space.</summary>
+    /// <param name="x">Current estimate, replaced by the corrected quantile.</param>
+    /// <param name="z">Target log probability.</param>
+    /// <param name="logNdtrX">Log normal CDF evaluated at the estimate before this step.</param>
+    /// <returns>True if the absolute correction is below 1e-8 times the magnitude of the updated estimate.</returns>
     [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
     private static bool NewtonStep(ref double x, double z, double logNdtrX)
     {
@@ -287,6 +320,13 @@ internal static class TruncNorm
         => LogGaussMass(a, b, result, forceLargeErf: false);
 
     // Deduplicating bounds must not switch the error-function formula.
+    /// <summary>Computes log normal masses with the error-function branch selected for the original batch.</summary>
+    /// <param name="a">Lower bounds in standardized coordinates.</param>
+    /// <param name="b">Matching upper bounds.</param>
+    /// <param name="result">Destination for one log mass per interval.</param>
+    /// <param name="forceLargeErf">
+    ///     True to keep the large-array error function after repeated intervals have been removed.
+    /// </param>
     private static void LogGaussMass(ReadOnlySpan<double> a, ReadOnlySpan<double> b, Span<double> result, bool forceLargeErf)
     {
         int n = a.Length;
@@ -534,6 +574,9 @@ internal static class TruncNorm
         }
     }
 
+    /// <summary>Inverts log normal probabilities using scalar Newton steps and restores reflected tails.</summary>
+    /// <param name="y">Log cumulative probabilities in input order.</param>
+    /// <param name="x">Destination with one slot for each standard normal quantile.</param>
     internal static void NdtriExpScalar(ReadOnlySpan<double> y, Span<double> x)
     {
         int n = y.Length;
@@ -570,6 +613,17 @@ internal static class TruncNorm
         }
     }
 
+    /// <summary>
+    ///     Evaluates repeated kernel bounds once per distinct kernel and dimension, then restores candidate
+    ///     order.
+    /// </summary>
+    /// <param name="a">Standardized lower bounds grouped by dimension.</param>
+    /// <param name="b">Standardized upper bounds in the same order.</param>
+    /// <param name="kernels">Kernel selected by each candidate, repeated implicitly for every dimension.</param>
+    /// <param name="mass">Destination for each interval's log probability mass.</param>
+    /// <param name="logCdf">Destination for the log CDF at the lower bound or the reflected upper bound.</param>
+    /// <param name="low">Scratch space for distinct lower bounds in first-occurrence order.</param>
+    /// <param name="high">Scratch space for the corresponding distinct upper bounds.</param>
     private static void RepeatedKernelBounds(
         ReadOnlySpan<double> a, ReadOnlySpan<double> b, ReadOnlySpan<int> kernels,
         Span<double> mass, Span<double> logCdf, Span<double> low, Span<double> high)

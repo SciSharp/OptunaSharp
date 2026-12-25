@@ -46,10 +46,19 @@ internal static class Direct
     // into the partition. Keep the score and order buffers for the entire run.
     private sealed class SplitBuffer
     {
+        /// <summary>
+        ///     Candidate cuts along the current rectangle's longest sides, including both sampled centers.
+        /// </summary>
         internal readonly Split[] Cuts;
+        /// <summary>Indices into the populated cuts, sorted to determine the sequence of trisections.</summary>
         internal readonly int[] Order;
+        /// <summary>Compares two cut indices by the better of each cut's two objective values.</summary>
         internal readonly Comparison<int> ByScore;
 
+        /// <summary>Allocates reusable storage for splitting any rectangle in the partition.</summary>
+        /// <param name="dimensions">
+        ///     Number of search dimensions and hence the maximum number of simultaneous longest sides.
+        /// </param>
         internal SplitBuffer(int dimensions)
         {
             Cuts = new Split[dimensions];
@@ -69,6 +78,7 @@ internal static class Direct
         internal double F;
         /// <summary>The half-diagonal size measure <c>½·√Σ 3^(−2·Level[d])</c> (Jones' rectangle "size").</summary>
         internal double Size;
+        /// <summary>Group shared by rectangles with the same rounded size.</summary>
         internal required SizeGroup Group;
     }
 
@@ -76,8 +86,13 @@ internal static class Direct
     // then, keeping the unrounded size on the rectangle for the slope comparisons.
     private sealed class SizeGroup
     {
+        /// <summary>Index of this group's representative during selection, or minus one outside that pass.</summary>
         internal int Slot = -1;
 
+        /// <summary>Looks up or creates the group for a rectangle's rounded size.</summary>
+        /// <param name="groups">Size groups retained throughout the partitioning run.</param>
+        /// <param name="size">Rectangle size before rounding to ten decimal places.</param>
+        /// <returns>The shared group for the rounded size.</returns>
         internal static SizeGroup For(Dictionary<double, SizeGroup> groups, double size)
         {
             double key = Math.Round(size, 10);
@@ -246,6 +261,9 @@ internal static class Direct
     /// <param name="idx">The index of the rectangle to divide.</param>
     /// <param name="eval">The unit-cube objective evaluator (returns the value at a unit-cube center).</param>
     /// <param name="groups">The size groups for this minimization.</param>
+    /// <param name="buffer">
+    ///     Reusable cut records and score ordering for this division. Only the longest sides occupy entries.
+    /// </param>
     /// <returns>The number of objective evaluations performed (two per long dimension).</returns>
     private static int Divide(List<Rect> rects, int idx, Func<double[], double> eval,
         Dictionary<double, SizeGroup> groups, SplitBuffer buffer)

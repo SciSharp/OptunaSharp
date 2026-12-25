@@ -11,11 +11,16 @@ namespace OptunaSharp.Internal;
 ///     learned state intact. Taking it removes it from the cache. After Tell, only a
 ///     snapshot of the new, successfully persisted state may be published.
 /// </summary>
+/// <typeparam name="T">Optimizer type whose learned state is represented by the persisted text.</typeparam>
 internal sealed class OptimizerSnapshot<T> where T : class
 {
     private readonly string _text;
+    /// <summary>The restored optimizer owned by this snapshot until the sampler takes it.</summary>
     internal T Optimizer { get; }
 
+    /// <summary>Pairs the exact persisted text with the optimizer it represents.</summary>
+    /// <param name="text">Tagged optimizer state read from or written to trial attributes.</param>
+    /// <param name="optimizer">Optimizer in the state described by the text.</param>
     private OptimizerSnapshot(string text, T optimizer)
     {
         _text = text;
@@ -24,9 +29,22 @@ internal sealed class OptimizerSnapshot<T> where T : class
 
     // For optimizers whose entire learned state round-trips unchanged. Named
     // NaN literals lose their payload, so those states must be read back.
+    /// <summary>Decides whether a successfully persisted optimizer can be reused without deserialization.</summary>
+    /// <param name="text">Exact state text stored on the trial.</param>
+    /// <param name="optimizer">Optimizer that produced the persisted state.</param>
+    /// <returns>A snapshot, or null if a named NaN could lose its payload during serialization.</returns>
     internal static OptimizerSnapshot<T>? FromPersisted(string text, T optimizer)
         => text.Contains("\"NaN\"", StringComparison.Ordinal) ? null : new(text, optimizer);
 
+    /// <summary>Atomically empties the cache and restores the state of the selected trial.</summary>
+    /// <param name="cache">Single-use snapshot slot, cleared even when there is no holder.</param>
+    /// <param name="holder">Trial carrying the optimizer chunks, or null when no state exists.</param>
+    /// <param name="prefix">System attribute prefix for this optimizer.</param>
+    /// <param name="deserialize">Restores an optimizer when the stored text differs from the cached state.</param>
+    /// <returns>The matching snapshot or a newly restored one, or null if there is no holder.</returns>
+    /// <exception cref="System.Exception">
+    ///     Failures while reading the chunks or deserializing the optimizer propagate.
+    /// </exception>
     internal static OptimizerSnapshot<T>? Take(ref OptimizerSnapshot<T>? cache,
         FrozenTrial? holder, string prefix, Func<string, T> deserialize)
     {
@@ -67,6 +85,13 @@ internal sealed class OptimizerSnapshot<T> where T : class
 internal static class OptimizerStateJson
 {
     /// <summary>Write each chunk directly, in numeric order, under RDBStorage's 2046-character limit.</summary>
+    /// <param name="storage">Storage receiving the trial system attributes.</param>
+    /// <param name="trialId">Storage identifier of the trial that carries the state.</param>
+    /// <param name="prefix">Key stem followed by a colon and the zero-based chunk number.</param>
+    /// <param name="text">Tagged optimizer state to split into consecutive chunks.</param>
+    /// <exception cref="System.Exception">
+    ///     A storage write failed. Earlier chunks may already have been written.
+    /// </exception>
     internal static void WriteChunks(Storages.BaseStorage storage, int trialId, string prefix, string text)
     {
         const int chunkSize = 2045;
@@ -80,6 +105,11 @@ internal static class OptimizerStateJson
     // The usual case is a second ask from the same generation. Check both
     // keys and contents without building another set of strings. Reordered or
     // malformed chunks still go through the general reader and its validation.
+    /// <summary>Checks whether matching attributes already form the cached text in numeric chunk order.</summary>
+    /// <param name="attrs">Trial system attributes in insertion order.</param>
+    /// <param name="prefix">Key stem identifying the state chunks.</param>
+    /// <param name="text">Previously assembled state to compare against.</param>
+    /// <returns>True only when the keys and their values cover the complete text in order.</returns>
     private static bool EqualsInOrder(OrderedDict<string, object?> attrs, string prefix, string text)
     {
         Span<char> digits = stackalloc char[10];
@@ -102,6 +132,14 @@ internal static class OptimizerStateJson
     ///     Reassemble tagged optimizer text in numeric order. Validate every matching value
     ///     before indexing so corrupt attributes fail in the same order as the dictionary copy.
     /// </summary>
+    /// <param name="holder">Trial that owns the saved state.</param>
+    /// <param name="prefix">Key stem identifying the numbered chunks.</param>
+    /// <param name="previous">Prior state string that can be reused when its contents match exactly.</param>
+    /// <returns>Concatenated state text in chunk order, or the empty string when no chunks match.</returns>
+    /// <exception cref="System.InvalidCastException">A matching non-null attribute is not a string.</exception>
+    /// <exception cref="System.Collections.Generic.KeyNotFoundException">
+    ///     The matching attributes omit an expected chunk number.
+    /// </exception>
     internal static string ReadChunks(FrozenTrial holder, string prefix, string? previous = null)
     {
         var attrs = holder.SystemAttrs;

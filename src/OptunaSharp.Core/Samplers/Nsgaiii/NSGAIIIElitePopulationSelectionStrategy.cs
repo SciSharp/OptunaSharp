@@ -375,6 +375,10 @@ public class NSGAIIIElitePopulationSelectionStrategy
         return (closest, distances);
     }
 
+    /// <summary>Associates each objective vector with the nearest reference line using NumSharp norms.</summary>
+    /// <param name="objectiveMatrix">Objective coordinates with one row per candidate.</param>
+    /// <param name="referencePoints">Directions defining lines through the origin, one direction per row.</param>
+    /// <returns>The closest reference index and perpendicular distance for each candidate in input order.</returns>
     private static (int[] Closest, double[] Distance) AssociateWithNumSharp(
         double[,] objectiveMatrix, double[,] referencePoints)
     {

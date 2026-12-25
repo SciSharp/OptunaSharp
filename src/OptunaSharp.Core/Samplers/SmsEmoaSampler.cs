@@ -94,6 +94,9 @@ public class SmsEmoaSampler : BaseSampler
 
         // Scratch rows for one μ + 1 survival step. Only used under _stateLock and
         // overwritten from the current snapshot on every step. No trials are retained.
+        /// <summary>
+        ///     Reusable rows of minimization losses for the current survivors followed by the incoming offspring.
+        /// </summary>
         public double[][] Losses = Array.Empty<double[]>();
 
         /// <summary>The next trial number to fold into the population.</summary>

@@ -320,6 +320,12 @@ internal static class PyFloat
         return TryConvertOther(value, out result);
     }
 
+    /// <summary>Converts scalar types outside the double and signed 64-bit integer fast paths.</summary>
+    /// <param name="value">A numeric value, Boolean, string or wrapped categorical choice.</param>
+    /// <param name="result">The converted value on success. Ignore this output on failure.</param>
+    /// <returns>
+    ///     True if Python-compatible float conversion succeeds, including for supported non-finite values.
+    /// </returns>
     private static bool TryConvertOther(object? value, out double result)
     {
         switch (value)

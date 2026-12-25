@@ -121,6 +121,23 @@ public class JournalFileBackend : BaseJournalBackend
     public override IEnumerable<OrderedDict<string, object?>> ReadLogs(int logNumberFrom)
         => ReadFromFile(null, logNumberFrom);
 
+    /// <summary>
+    ///     Enumerates records from the nearest known line boundary up to the file size observed when enumeration
+    ///     starts.
+    /// </summary>
+    /// <param name="appendHandle">
+    ///     Optional open handle for positional reads. Without it each enumeration opens its own reader.
+    /// </param>
+    /// <param name="logNumberFrom">Zero-based number of the first record to return.</param>
+    /// <param name="payload">Complete encoded append including the line feed, used to verify a private record.</param>
+    /// <param name="privateRecord">
+    ///     Optional private record reusable only when its bytes match the sole unread line at the cursor.
+    /// </param>
+    /// <returns>Decoded records in file order. A malformed final line is left for a subsequent read.</returns>
+    /// <exception cref="System.IO.IOException">Reading the journal or querying its size fails.</exception>
+    /// <exception cref="System.UnauthorizedAccessException">The journal cannot be opened for reading.</exception>
+    /// <exception cref="NumSharp.ValueError">A malformed record is followed by another line.</exception>
+    /// <exception cref="System.InvalidCastException">A decoded non-null record is not a JSON object.</exception>
     private IEnumerable<OrderedDict<string, object?>> ReadFromFile(SafeFileHandle? appendHandle, int logNumberFrom,
         byte[]? payload = null, OrderedDict<string, object?>? privateRecord = null)
     {
@@ -351,9 +368,28 @@ public class JournalFileBackend : BaseJournalBackend
         }
     }
 
+    /// <summary>
+    ///     Whether this non-Windows backend uses the built-in file and default lock protocols for byte-verified
+    ///     replay.
+    /// </summary>
     internal bool CanVerifyRecord => !OperatingSystem.IsWindows() && GetType() == typeof(JournalFileBackend)
         && _lock is JournalFileDefaultLock;
 
+    /// <summary>
+    ///     Appends and flushes a private record under the file lock, then returns a deferred read that verifies
+    ///     its bytes.
+    /// </summary>
+    /// <param name="log">
+    ///     Private record whose values survive JSON serialization unchanged. Keep it intact until replay finishes.
+    /// </param>
+    /// <param name="cursor">Number of the first journal entry the caller has yet to apply.</param>
+    /// <returns>Records starting at the cursor, reopening the journal on each enumeration.</returns>
+    /// <exception cref="System.IO.IOException">Opening, writing, flushing or reading the journal fails.</exception>
+    /// <exception cref="System.UnauthorizedAccessException">Access to the journal or lock file is denied.</exception>
+    /// <exception cref="NumSharp.RuntimeError">The acquired file lock cannot be released.</exception>
+    /// <exception cref="NumSharp.ValueError">
+    ///     Replay encounters a malformed record followed by another line.
+    /// </exception>
     internal IEnumerable<OrderedDict<string, object?>> AppendAndVerifyRecord(
         OrderedDict<string, object?> log, int cursor)
     {
@@ -371,12 +407,19 @@ public class JournalFileBackend : BaseJournalBackend
 
     // PyJson escapes non-ASCII characters (ensure_ascii=True). Each character
     // therefore takes one UTF-8 byte. Add the final LF directly to the buffer.
+    /// <summary>Encodes an ASCII-escaped JSON payload as UTF-8 and appends one line feed.</summary>
+    /// <param name="payload">Serialized record with non-ASCII characters already escaped.</param>
+    /// <param name="bytes">Destination with space for the payload and its trailing byte.</param>
     private static void EncodePayload(string payload, Span<byte> bytes)
     {
         Encoding.UTF8.GetBytes(payload, bytes[..payload.Length]);
         bytes[payload.Length] = (byte)'\n';
     }
 
+    /// <summary>Opens the resolved journal path for appending while permitting other readers and writers.</summary>
+    /// <returns>An append stream owned by the caller, creating the file if necessary.</returns>
+    /// <exception cref="System.IO.IOException">The journal cannot be opened or created.</exception>
+    /// <exception cref="System.UnauthorizedAccessException">The process lacks write access to the journal.</exception>
     private FileStream OpenAppend()
         => new(JournalFilePath.Resolve(_filePath, ref _resolved), FileMode.Append, FileAccess.Write, FileShare.ReadWrite, bufferSize: 1);
 
@@ -385,8 +428,26 @@ public class JournalFileBackend : BaseJournalBackend
     // both operations, but release the interprocess lock before replay as usual.
     // Only the default lock or a built-in open lock for this very file
     // qualifies. Custom backends and locks keep the public append/read sequence.
+    /// <summary>
+    ///     Whether the Windows backend and its lock allow a single open file handle to span append and replay.
+    /// </summary>
     internal bool CanReuseHandle { get; }
 
+    /// <summary>
+    ///     Appends a record on enumeration and replays the unread journal after releasing the writer lock.
+    /// </summary>
+    /// <param name="log">Record to encode and flush before replay.</param>
+    /// <param name="cursor">Number of the first unread journal entry.</param>
+    /// <param name="reuseParameter">
+    ///     True when the new record contains only private parameter data safe to reuse without decoding.
+    /// </param>
+    /// <returns>Unread records in order. Enumerate once because each enumeration performs the append.</returns>
+    /// <exception cref="System.IO.IOException">Opening, writing, flushing or reading the journal fails.</exception>
+    /// <exception cref="System.UnauthorizedAccessException">Access to the journal or lock file is denied.</exception>
+    /// <exception cref="NumSharp.RuntimeError">Releasing the writer lock fails.</exception>
+    /// <exception cref="NumSharp.ValueError">
+    ///     A malformed journal record precedes another line during replay.
+    /// </exception>
     internal IEnumerable<OrderedDict<string, object?>> AppendAndRead(OrderedDict<string, object?> log, int cursor,
         bool reuseParameter = false)
     {
@@ -439,6 +500,15 @@ public class JournalFileBackend : BaseJournalBackend
         }
     }
 
+    /// <summary>
+    ///     Advances the line checkpoint only when the append starts at the exact unread cursor and replay
+    ///     succeeds.
+    /// </summary>
+    /// <param name="cursor">Number of the first unread record.</param>
+    /// <param name="start">Byte offset at which the new line was written.</param>
+    /// <param name="line">Complete UTF-8 record including its trailing line feed.</param>
+    /// <param name="parameter">Optional private parameter record that can be reused directly.</param>
+    /// <returns>The reusable or decoded record, or null to request ordinary file replay.</returns>
     private OrderedDict<string, object?>? TryReplayLine(int cursor, long start, ReadOnlySpan<byte> line,
         OrderedDict<string, object?>? parameter)
     {
@@ -473,6 +543,10 @@ public class JournalFileBackend : BaseJournalBackend
         return decoded;
     }
 
+    /// <summary>Writes a complete record and flushes it to disk before releasing the journal lock.</summary>
+    /// <param name="file">Open journal stream positioned at the append offset.</param>
+    /// <param name="bytes">Encoded record including the line ending.</param>
+    /// <exception cref="System.IO.IOException">Writing or flushing the record fails.</exception>
     private static void WriteAndFlush(FileStream file, ReadOnlySpan<byte> bytes)
     {
         file.Write(bytes);
@@ -624,6 +698,19 @@ public class JournalFileSymlinkLock : BaseJournalFileLock
         return true;
     }
 
+    /// <summary>Attempts one atomic symbolic-link creation without waiting for a competing writer.</summary>
+    /// <returns>
+    ///     True if the lock was acquired, false if the lock path already exists or another writer won the race.
+    /// </returns>
+    /// <exception cref="System.IO.IOException">
+    ///     Creating the symbolic link fails for a reason other than contention.
+    /// </exception>
+    /// <exception cref="System.UnauthorizedAccessException">
+    ///     The process lacks permission to create the link.
+    /// </exception>
+    /// <exception cref="System.PlatformNotSupportedException">
+    ///     The platform does not support symbolic links.
+    /// </exception>
     private bool TryAcquire()
     {
         string lockFile = JournalFilePath.Resolve(_lockFile, ref _resolved);
@@ -663,6 +750,9 @@ public class JournalFileOpenLock : BaseJournalFileLock
     private JournalFilePath? _resolved;
 
     // Checked once at backend construction. An alias can safely miss this fast path.
+    /// <summary>Checks whether this lock was configured for the exact journal path supplied.</summary>
+    /// <param name="filePath">Journal path as passed to the backend constructor.</param>
+    /// <returns>True if appending the lock suffix produces the stored lock path. Aliases are not resolved.</returns>
     internal bool Protects(string filePath) => _lockFile == filePath + JournalFileBackend.LockFileSuffix;
 
     /// <summary>Grace period before an existing lock is forcibly released.</summary>
@@ -924,17 +1014,29 @@ internal sealed class JournalFileDefaultLock : BaseJournalFileLock
 // Each slot belongs to a single immutable journal or lock filename. Resolve
 // relative paths at the point of use, including retries and deferred reads.
 // Publish the directory and the absolute filename together for shared backends.
+/// <summary>
+///     Caches the absolute Linux path of a journal or lock file relative to a particular working directory.
+/// </summary>
 internal sealed class JournalFilePath
 {
     private readonly string _directory;
     private readonly string _absolute;
 
+    /// <summary>Resolves a relative file name against one snapshot of the working directory.</summary>
+    /// <param name="directory">Absolute directory used as the resolution base.</param>
+    /// <param name="path">Journal or lock file path relative to that base.</param>
     private JournalFilePath(string directory, string path)
     {
         _directory = directory;
         _absolute = Path.GetFullPath(path, directory);
     }
 
+    /// <summary>Resolves a relative Linux path again when the process working directory changes.</summary>
+    /// <param name="path">File name associated with this cache slot.</param>
+    /// <param name="slot">Cache dedicated to this path, published atomically for concurrent readers.</param>
+    /// <returns>The resolved absolute path on Linux, or the original path if no resolution is needed.</returns>
+    /// <exception cref="System.ArgumentException">A relative Linux path contains a null character.</exception>
+    /// <exception cref="System.IO.IOException">The current working directory cannot be read.</exception>
     internal static string Resolve(string path, ref JournalFilePath? slot)
     {
         if (!OperatingSystem.IsLinux() || Path.IsPathFullyQualified(path))

@@ -162,6 +162,7 @@ internal static class JanusMetric
     /// <summary>Column standardization in observation order, with the JANUS or JANUS-MOO scale rule.</summary>
     /// <param name="x">One observation per row.</param>
     /// <param name="minimumStd">JANUS-MOO replaces smaller deviations by one. JANUS adds 1e-9 instead.</param>
+    /// <returns>The matrix of centered and scaled observations and the divisor used for each column.</returns>
     internal static (double[,] Z, double[] Sd) Standardize(double[,] x, double? minimumStd = null)
     {
         int n = x.GetLength(0), d = x.GetLength(1);

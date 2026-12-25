@@ -76,6 +76,14 @@ internal sealed class TpeObservationCache
         private readonly string _name;
         private readonly BaseDistribution? _numericDistribution;
 
+        /// <summary>
+        ///     Creates a parameter column and records whether its distribution supports reference matching.
+        /// </summary>
+        /// <param name="name">Parameter name used to identify the column.</param>
+        /// <param name="distribution">
+        ///     Distribution for converting observations. Only built-in float and integer distributions qualify
+        ///     for identity matching.
+        /// </param>
         internal Column(string name, BaseDistribution distribution)
         {
             _name = name;
@@ -85,14 +93,26 @@ internal sealed class TpeObservationCache
                 _numericDistribution = distribution;
         }
 
+        /// <summary>Tests the shortcut for reusing a previously resolved numeric column.</summary>
+        /// <param name="name">Requested parameter name.</param>
+        /// <param name="distribution">Distribution instance used by the current fit.</param>
+        /// <returns>True when the name matches and the built-in numeric distribution is the same object.</returns>
         internal bool Matches(string name, BaseDistribution distribution)
             => _numericDistribution is not null && ReferenceEquals(distribution, _numericDistribution) && name == _name;
 
         // Rows can arrive out of order (below before above) or have holes.
         // Only the consecutive, present prefix is safe to read without probing.
+        /// <summary>
+        ///     Number of consecutive trial numbers starting at zero with a known, present value in this column.
+        /// </summary>
         internal int PresentPrefix { get; private set; }
 
         // The caller has checked each trial number against every column's prefix.
+        /// <summary>Gathers values in the caller's trial order from a verified complete prefix.</summary>
+        /// <param name="numbers">
+        ///     Trial numbers already checked against every participating column's present prefix.
+        /// </param>
+        /// <param name="destination">Buffer for one internal parameter value per requested trial.</param>
         internal void CopySelected(ReadOnlySpan<int> numbers, Span<double> destination)
         {
             var values = _values;
@@ -114,6 +134,10 @@ internal sealed class TpeObservationCache
 
         // Only a consecutive run of present values can be copied at once.
         // Never read the unwritten slots of a conditional column.
+        /// <summary>Copies a consecutive range only after verifying that every observation is present.</summary>
+        /// <param name="start">First trial number to read.</param>
+        /// <param name="destination">Target span whose length determines the requested range.</param>
+        /// <returns>True if the entire range was copied. On failure the destination is untouched.</returns>
         internal bool TryCopy(int start, Span<double> destination)
         {
             if ((uint)start > (uint)_states.Length || destination.Length > _states.Length - start
@@ -287,6 +311,12 @@ internal sealed class TpeObservationCache
         return true;
     }
 
+    /// <summary>Checks whether a trial is compatible with the cached identity at its trial number.</summary>
+    /// <param name="trial">Trial from the current history snapshot.</param>
+    /// <returns>
+    ///     False if a recorded identifier differs or two known start times disagree. An unrecorded row is
+    ///     compatible.
+    /// </returns>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private bool RowMatches(FrozenTrial trial)
     {

@@ -49,6 +49,14 @@ internal static class EsSampling
     ///     the requested row. Preserve the polar generator's cached value
     ///     and the position after the last row, even for the first candidate.
     /// </summary>
+    /// <param name="rng">Generator advanced through all coordinates of the matrix.</param>
+    /// <param name="rows">Total number of rows to draw.</param>
+    /// <param name="cols">Number of normal variates in each row.</param>
+    /// <param name="row">Zero-based index of the row to keep.</param>
+    /// <returns>A new array containing the selected row in draw order.</returns>
+    /// <exception cref="System.OverflowException">
+    ///     The total element count or row offset exceeds the integer range.
+    /// </exception>
     internal static double[] StandardNormalRow(NumPyRandom rng, int rows, int cols, int row)
     {
         int length = checked(rows * cols);

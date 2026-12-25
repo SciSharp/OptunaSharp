@@ -573,6 +573,14 @@ public class TPESampler : BaseSampler
     // Gather the split's indices once, then copy one column at a time. The
     // first uncached, absent or running row goes through the original loop
     // along with everything after it, retaining conversion and error order.
+    /// <summary>
+    ///     Copies consecutive rows while every column has a cached value for each finished trial.
+    ///     A subclass of <see cref="FrozenTrial" /> requires an individual lookup and ends the run.
+    /// </summary>
+    /// <param name="trials">Trials in the order required by this fit.</param>
+    /// <param name="cached">Resolved parameter columns in search-space order.</param>
+    /// <param name="columns">Destination columns, each filled from row zero.</param>
+    /// <returns>Number of rows copied before the first trial requiring an individual lookup.</returns>
     private static int CopyCachedRows(ReadOnlySpan<FrozenTrial> trials,
         ReadOnlySpan<TpeObservationCache.Column> cached, double[][] columns)
     {
@@ -762,7 +770,24 @@ public class TPESampler : BaseSampler
         return result;
     }
 
-    /// <summary>Python <c>_build_parzen_estimator</c>.</summary>
+    /// <summary>
+    ///     Fits one side of the TPE split using trials that contain every requested parameter.
+    ///     Corresponds to Optuna's <c>_build_parzen_estimator</c>.
+    /// </summary>
+    /// <param name="study">Study used to identify cached observations and determine the objective count.</param>
+    /// <param name="names">Parameter names in the order used by the candidate matrix.</param>
+    /// <param name="distributions">Distribution corresponding to each name.</param>
+    /// <param name="trials">Trials on the selected side of the TPE split.</param>
+    /// <param name="columns">
+    ///     Reusable centers and widths reserved for this fit, including a slot for the prior.
+    /// </param>
+    /// <param name="handleBelow">
+    ///     True for the preferred trials, which receive unit weights in a multi-objective study.
+    /// </param>
+    /// <returns>
+    ///     The fitted product mixture backed by the supplied columns. Keep them reserved while the mixture is in
+    ///     use.
+    /// </returns>
     private MixtureOfProductDistribution BuildParzenEstimator(
         Study study, string[] names, BaseDistribution[] distributions, IReadOnlyList<FrozenTrial> trials,
         KernelColumns columns, bool handleBelow)
@@ -782,13 +807,19 @@ public class TPESampler : BaseSampler
     // contributing prefix and its prior are read, even in conditional spaces.
     private sealed class KernelColumns
     {
+        /// <summary>One buffer per parameter for the observed centers and the prior.</summary>
         internal readonly double[][] Centers;
+        /// <summary>Kernel widths by parameter. Numerical parameters acquire buffers as needed.</summary>
         internal readonly double[][] Widths;
         private readonly int _capacity;
 
         // Bound retention to 8 MiB per fit (two double matrices).
+        /// <summary>This workspace if the two dense matrices fit the retention budget, otherwise null.</summary>
         internal KernelColumns? Reusable => (long)_capacity * Centers.Length <= 512 * 1024 ? this : null;
 
+        /// <summary>Allocates center columns and leaves width storage to the numerical parameters.</summary>
+        /// <param name="dimensions">Number of parameters in the fitted space.</param>
+        /// <param name="capacity">Slots per column including room for the prior.</param>
         private KernelColumns(int dimensions, int capacity)
         {
             _capacity = capacity;
@@ -798,6 +829,13 @@ public class TPESampler : BaseSampler
                 Centers[i] = new double[capacity];
         }
 
+        /// <summary>Takes exclusive ownership of a cached workspace or creates one large enough for the fit.</summary>
+        /// <param name="slot">Cache slot cleared atomically before any buffer is used.</param>
+        /// <param name="distributions">
+        ///     Distributions that determine the column count and which columns need widths.
+        /// </param>
+        /// <param name="observations">Maximum observation count before adding the prior.</param>
+        /// <returns>A workspace with sufficient capacity and width buffers for all numerical parameters.</returns>
         internal static KernelColumns Take(ref KernelColumns? slot, BaseDistribution[] distributions, int observations)
         {
             var buffer = System.Threading.Interlocked.Exchange(ref slot, null);

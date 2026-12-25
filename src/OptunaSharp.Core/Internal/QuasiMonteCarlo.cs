@@ -76,6 +76,12 @@ internal static class QuasiMonteCarlo
         return point;
     }
 
+    /// <summary>Checks that the direction table and the configured bit depth cover a requested Sobol point.</summary>
+    /// <param name="dim">Number of coordinates requested.</param>
+    /// <param name="n">Zero-based point index.</param>
+    /// <exception cref="NumSharp.ValueError">
+    ///     The dimension is unsupported or the index is past the last available point.
+    /// </exception>
     private static void ValidateSobol(int dim, ulong n)
     {
         if (dim < 1 || dim > SobolDirectionNumbers.MaxDim)
@@ -86,6 +92,12 @@ internal static class QuasiMonteCarlo
                 $"Sobol' point index must be below 2**{Bits}={Capacity}, got {n}."));
     }
 
+    /// <summary>Writes an unscrambled Sobol point directly at the requested index.</summary>
+    /// <param name="point">Destination whose length sets the dimension.</param>
+    /// <param name="n">Zero-based sequence index, with zero selecting the origin.</param>
+    /// <exception cref="NumSharp.ValueError">
+    ///     The dimension or index is outside the supported Sobol sequence.
+    /// </exception>
     internal static void FillSobolPoint(Span<double> point, ulong n)
     {
         int dim = point.Length;
@@ -95,6 +107,12 @@ internal static class QuasiMonteCarlo
 
     // A set Gray-code bit selects a contiguous row of unsigned directions.
     // XOR is exact. Widen before conversion so no coordinate goes through float.
+    /// <summary>Combines direction numbers selected by the Gray code of the point index.</summary>
+    /// <param name="point">Destination for the coordinates in dimension order.</param>
+    /// <param name="index">Zero-based index within the direction table's bit capacity.</param>
+    /// <param name="byBit">Direction numbers grouped by bit position, then by dimension.</param>
+    /// <param name="shift">Digital shift for each dimension, or an empty span for no shift.</param>
+    /// <param name="scale">Factor converting the unsigned coordinates to fractions of the unit interval.</param>
     internal static void FillFromDirections(Span<double> point, ulong index, uint[][] byBit,
         ReadOnlySpan<uint> shift, double scale)
     {
@@ -130,6 +148,10 @@ internal static class QuasiMonteCarlo
         }
     }
 
+    /// <summary>Widens and scales one vector of Sobol coordinates without reordering its lanes.</summary>
+    /// <param name="bits">Unsigned direction bits for consecutive dimensions.</param>
+    /// <param name="scale">Unit-interval scale for the configured bit depth.</param>
+    /// <param name="coordinates">Destination for both halves of the widened vector.</param>
     internal static void StoreCoordinates(Vector<uint> bits, double scale, Span<double> coordinates)
     {
         Vector.Widen(bits, out var low, out var high);
@@ -205,6 +227,11 @@ internal static class QuasiMonteCarlo
         return point;
     }
 
+    /// <summary>Checks that the prime table supplies a base for each Halton coordinate.</summary>
+    /// <param name="dim">Requested number of coordinates.</param>
+    /// <exception cref="NumSharp.ValueError">
+    ///     The dimension is zero, negative or above the supported maximum.
+    /// </exception>
     private static void ValidateHalton(int dim)
     {
         if (dim < 1 || dim > SobolDirectionNumbers.MaxDim)
@@ -212,6 +239,12 @@ internal static class QuasiMonteCarlo
                 $"Halton dimension must be in 1..={SobolDirectionNumbers.MaxDim}, got {dim}."));
     }
 
+    /// <summary>Writes the radical inverse of the point index in each successive prime base.</summary>
+    /// <param name="point">Destination whose length sets the dimension.</param>
+    /// <param name="n">Zero-based Halton sequence index.</param>
+    /// <exception cref="NumSharp.ValueError">
+    ///     The destination length is outside the supported range of dimensions.
+    /// </exception>
     internal static void FillHaltonPoint(Span<double> point, ulong n)
     {
         int dim = point.Length;

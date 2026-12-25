@@ -608,6 +608,9 @@ internal sealed class GPRegressor
     ///     <paramref name="x2" /> laid out by dimension (<c>[d * nn + j]</c>, the same values) for the vector path, or empty
     ///     for the scalar path alone.
     /// </param>
+    /// <param name="upperOnly">
+    ///     True for a symmetric kernel when the caller fills the lower triangle by reflection.
+    /// </param>
     /// <remarks>
     ///     <b>Vector path (2026-12-07 perf pass).</b> One lane per training point: each lane's distance is accumulated as the
     ///     scalar loop accumulates it (<c>acc = 0.0</c>, then <c>acc += sq * w[d]</c> in dimension order, the categorical
@@ -1163,7 +1166,11 @@ internal sealed class GPRegressor
 
         /// <summary>The covariance C = s·M(S) + ν·I.</summary>
         internal readonly double[,] C;
+        /// <summary>Scratch vector for the training targets after solving the lower triangular system.</summary>
         internal readonly double[] Solved;
+        /// <summary>
+        ///     Optional NumSharp views of the current covariance and targets, owned by the fit operation.
+        /// </summary>
         [NumSharp.NDBorrowed] // FitInner owns and disposes the views.
         internal LinAlg.CovarianceViews? Views;
 

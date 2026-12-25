@@ -105,6 +105,9 @@ internal static class TurboMOptimizer
     /// </summary>
     /// <param name="regions">The ready regions' payloads, supplied in a fixed slot order; each is sampled once, in that order.</param>
     /// <param name="rng">The per-trial MT19937 stream (already advanced by the per-region candidate generation).</param>
+    /// <param name="consumeCovariances">
+    ///     True when the caller relinquishes the region covariance matrices so jitter can be applied in place.
+    /// </param>
     /// <returns>The index (into <paramref name="regions" />) of the winning region and the winning candidate row within it.</returns>
     /// <exception cref="System.ArgumentException"><paramref name="regions" /> is empty (there is nothing to compete).</exception>
     internal static (int RegionIndex, int Candidate) SelectAcrossTrustRegions(

@@ -579,17 +579,28 @@ internal sealed class ParzenEstimator
 
     private struct Bin
     {
+        /// <summary>Smallest and largest observation in the bin, stored in lanes zero and one.</summary>
         internal Vector128<double> Bounds;
+        /// <summary>Original observation indices associated with the minimum and maximum lanes.</summary>
         internal Vector128<long> Positions;
+        /// <summary>Smallest value accumulated in this bin.</summary>
         internal readonly double Min => Bounds.GetElement(0);
+        /// <summary>Largest value accumulated in this bin.</summary>
         internal readonly double Max => Bounds.GetElement(1);
+        /// <summary>Index of the first occurrence of the minimum in observation order.</summary>
         internal readonly int First => (int)Positions.GetElement(0);
+        /// <summary>Index of the last occurrence of the maximum in observation order.</summary>
         internal readonly int Last => (int)Positions.GetElement(1);
     }
 
     // The minimum keeps the first equal center and the maximum takes the last.
     // The input range check has excluded NaNs, so !(v < max) equals v >= max.
     // Apply the same mask to values and positions, preserving signed zeros.
+    /// <summary>Updates a bin's extrema, retaining the first minimum and the last maximum when values tie.</summary>
+    /// <param name="v">Observation to insert.</param>
+    /// <param name="bin">Index of the bin receiving the observation.</param>
+    /// <param name="index">Position in the original observation sequence.</param>
+    /// <param name="extrema">Per-bin bounds and positions to update in place.</param>
     [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
     private static void AddToBin(double v, int bin, int index, Span<Bin> extrema)
     {

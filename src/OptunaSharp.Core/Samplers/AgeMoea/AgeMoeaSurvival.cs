@@ -36,6 +36,11 @@ internal partial class AgeMoeaSurvival
         return d;
     }
 
+    /// <summary>Computes squared perpendicular distances to the infinite line through two points.</summary>
+    /// <param name="p">Points to measure, one per row.</param>
+    /// <param name="a">First point on the line.</param>
+    /// <param name="b">Second point defining the direction from the first.</param>
+    /// <param name="d">Destination for the squared distances in row order.</param>
     private static void PointToLineDistanceInto(double[][] p, ReadOnlySpan<double> a,
         ReadOnlySpan<double> b, Span<double> d)
     {

@@ -96,6 +96,11 @@ internal static class ScrambledHalton
         private readonly int[] _bases;
         private readonly double[][] _terms;
 
+        /// <summary>Binds the prime bases and digit contributions for a scrambled Halton sequence.</summary>
+        /// <param name="bases">Prime radix for each coordinate.</param>
+        /// <param name="terms">
+        ///     Precomputed contributions of the permuted digits for each dimension and position.
+        /// </param>
         internal Engine(int[] bases, double[][] terms)
         {
             _bases = bases;
@@ -114,6 +119,9 @@ internal static class ScrambledHalton
             return point;
         }
 
+        /// <summary>Evaluates the scrambled radical inverse in each configured base.</summary>
+        /// <param name="n">Zero-based sequence index.</param>
+        /// <param name="point">Destination with room for every dimension of this engine.</param>
         internal void FillPoint(ulong n, Span<double> point)
         {
             for (int d = 0; d < _bases.Length; d++)

@@ -271,6 +271,10 @@ public class InMemoryStorage : BaseStorage
     }
 
     /// <summary>Read one attribute without handing out the dictionary that owns it.</summary>
+    /// <param name="studyId">Identifier of the study that owns the attribute.</param>
+    /// <param name="key">System attribute name to look up.</param>
+    /// <returns>The stored value, or null when the key is absent.</returns>
+    /// <exception cref="NumSharp.KeyError">The study identifier is unknown.</exception>
     internal object? ReadStudySystemAttr(int studyId, string key)
     {
         lock (_lock)
@@ -327,6 +331,11 @@ public class InMemoryStorage : BaseStorage
     // In the usual empty-queue case Ask can create and detach the record in
     // one critical section. The caller starts sampler hooks after the lock
     // has been released. Queued records still follow the normal claim path.
+    /// <summary>Creates a running trial and its private working copy under one lock when the queue is empty.</summary>
+    /// <param name="studyId">Study receiving the trial.</param>
+    /// <param name="random">Whether random sampling permits deferred dictionaries when compaction is disabled.</param>
+    /// <returns>The stored record and working copy, or null if a queued trial must be claimed first.</returns>
+    /// <exception cref="NumSharp.KeyError">The study identifier is unknown.</exception>
     internal (FrozenTrial Stored, FrozenTrial Copy)? TryCreateForAsk(int studyId, bool random)
     {
         lock (_lock)
@@ -339,6 +348,14 @@ public class InMemoryStorage : BaseStorage
         }
     }
 
+    /// <summary>
+    ///     Creates an unnumbered running trial using the latest record to estimate dictionary capacities.
+    /// </summary>
+    /// <param name="study">Study whose latest trial and parameter registry supply the layout.</param>
+    /// <param name="deferFields">
+    ///     Whether eligible small or predictable wide layouts may defer dictionary allocation.
+    /// </param>
+    /// <returns>A new running record with no stored parameters.</returns>
     private static FrozenTrial NewRunningTrial(StudyInfo study, bool deferFields)
     {
         var latest = study.Trials.Count > 0 ? study.Trials[^1] : null;
@@ -356,6 +373,14 @@ public class InMemoryStorage : BaseStorage
         return CreateRunningTrial(latest);
     }
 
+    /// <summary>
+    ///     Assigns both trial identifiers, appends the record and updates storage caches while the caller holds
+    ///     the lock.
+    /// </summary>
+    /// <param name="studyId">Storage identifier of the owning study.</param>
+    /// <param name="study">Study record associated with that identifier.</param>
+    /// <param name="trial">Private trial record to number and store.</param>
+    /// <returns>The inserted record with its storage identifier and study-local number assigned.</returns>
     private FrozenTrial AddTrialUnlocked(int studyId, StudyInfo study, FrozenTrial trial)
     {
         int trialId = ++_maxTrialId;
@@ -513,6 +538,13 @@ public class InMemoryStorage : BaseStorage
         return WritableTrialUnlocked(trialId, group, trial);
     }
 
+    /// <summary>Prepares a trial for a dictionary write while preserving versions already handed to readers.</summary>
+    /// <param name="trialId">Storage identifier of the record being updated.</param>
+    /// <param name="group">Field group whose write count must advance.</param>
+    /// <param name="trial">Current record read under the storage lock.</param>
+    /// <returns>
+    ///     The exclusive record to mutate, either the original or a new version with detached dictionaries.
+    /// </returns>
     private FrozenTrial WritableTrialUnlocked(int trialId, TrialRecordGroups group, FrozenTrial trial)
     {
         if (trial.StorageExclusive)
@@ -845,6 +877,11 @@ public class InMemoryStorage : BaseStorage
     }
 
     /// <summary>Read a single stamp without exposing the running record or its dictionary.</summary>
+    /// <param name="trialId">Storage identifier of the trial.</param>
+    /// <param name="key">System attribute name to find.</param>
+    /// <param name="value">The stored value when present, otherwise null.</param>
+    /// <returns>True when the key exists, including when its stored value is null.</returns>
+    /// <exception cref="NumSharp.KeyError">The trial identifier is unknown.</exception>
     internal bool TryReadTrialSystemAttr(int trialId, string key, out object? value)
     {
         lock (_lock)
@@ -854,6 +891,7 @@ public class InMemoryStorage : BaseStorage
     /// <param name="trialId">Storage identifier of the trial; distinct from its per-study trial number.</param>
     /// <param name="trial">Trial record or active trial on which the operation acts.</param>
     /// <summary>Replaces a stored trial snapshot while the caller holds the storage lock.</summary>
+    /// <returns>The owning study and the study-local position where the new version was installed.</returns>
     private (StudyInfo Study, int Number) SetTrial(int trialId, FrozenTrial trial)
     {
         if (trialId == _latestLocation.Id && _latestLocation.Study is { } latest)
@@ -924,6 +962,11 @@ public class InMemoryStorage : BaseStorage
     ///     the finished prefix. Read the remaining complete and running records under
     ///     one lock so a concurrent tell cannot fall between two separate reads.
     /// </summary>
+    /// <param name="studyId">Study whose trials are inspected.</param>
+    /// <param name="start">First trial number after the already indexed prefix.</param>
+    /// <param name="currentId">Storage identifier of the requesting trial to exclude.</param>
+    /// <returns>Other complete and running trials at or after the offset, in trial-number order.</returns>
+    /// <exception cref="NumSharp.KeyError">The study identifier is unknown.</exception>
     internal IReadOnlyList<FrozenTrial> OtherCompleteOrRunningSince(int studyId, int start, int currentId)
     {
         lock (_lock)
@@ -946,6 +989,14 @@ public class InMemoryStorage : BaseStorage
     }
 
     /// <param name="studyId">Storage identifier of the study; distinct from its name.</param>
+    /// <summary>
+    ///     Captures a sampler view with a stable finished prefix and one trailing running trial when possible.
+    /// </summary>
+    /// <returns>
+    ///     A fixed-length view for a single trailing runner, or a snapshot of the full history for any other
+    ///     layout.
+    /// </returns>
+    /// <exception cref="NumSharp.KeyError">The study identifier is unknown.</exception>
     internal IReadOnlyList<FrozenTrial> ReadSamplerHistory(int studyId)
     {
         lock (_lock)
@@ -967,6 +1018,13 @@ public class InMemoryStorage : BaseStorage
     // Constant-liar TPE takes a fresh snapshot on every suggestion. If the
     // current trial is the only unfinished one, the entire preceding prefix
     // is immutable and needs neither a scan nor a handout of the running trial.
+    /// <summary>Attempts to expose the complete and pruned trials preceding a constant-liar TPE request.</summary>
+    /// <param name="studyId">Study whose history is being sampled.</param>
+    /// <param name="currentNumber">Study-local number of the trial excluded from the view.</param>
+    /// <returns>
+    ///     The finished prefix if the current trial is last and all earlier trials qualify, otherwise null.
+    /// </returns>
+    /// <exception cref="NumSharp.KeyError">The study identifier is unknown.</exception>
     internal SamplerHistory? TryReadTpePrefix(int studyId, int currentNumber)
     {
         lock (_lock)
@@ -981,6 +1039,11 @@ public class InMemoryStorage : BaseStorage
         }
     }
 
+    /// <summary>
+    ///     Extends the contiguous finished prefix and records the states encountered in the new portion.
+    /// </summary>
+    /// <param name="study">Study whose trial list and prefix metadata are protected by the storage lock.</param>
+    /// <returns>The first unfinished position, or the trial count when the entire list is finished.</returns>
     private static int AdvanceFinishedPrefix(StudyInfo study)
     {
         int start = study.FinishedPrefixLength;
@@ -994,14 +1057,32 @@ public class InMemoryStorage : BaseStorage
 
     // The study list only grows. Finished positions are never replaced.
     // Both views are contiguous, so a trial number is also its index.
+    /// <summary>
+    ///     Presents an immutable prefix of the growing trial list with an optional running record captured
+    ///     separately.
+    /// </summary>
+    /// <param name="trials">Study trials in number order. Finished slots retain their identities.</param>
+    /// <param name="finished">Number of finished entries exposed at the start of the list.</param>
+    /// <param name="states">Bit mask of states observed within that prefix.</param>
+    /// <param name="running">Optional snapshot at the position immediately following the prefix.</param>
     internal sealed class SamplerHistory(List<FrozenTrial> trials, int finished, int states, FrozenTrial? running)
         : IReadOnlyList<FrozenTrial>
     {
+        /// <summary>Bit mask with one bit for each trial state represented in the finished prefix.</summary>
         internal int FinishedStates => states;
+        /// <summary>Snapshot following the finished prefix, or null for a view of finished trials alone.</summary>
         internal FrozenTrial? Running { get; private set; } = running;
+        /// <summary>Creates a view limited to the finished part of this history.</summary>
+        /// <returns>A view sharing the same trial list and state mask without the running snapshot.</returns>
         internal SamplerHistory Finished() => new(trials, finished, states, null);
+        /// <summary>Number of visible trials, including the optional trailing running record.</summary>
         public int Count { get; } = finished + (running is null ? 0 : 1);
 
+        /// <summary>Replaces the running snapshot in this view with a working copy of the same trial number.</summary>
+        /// <param name="copy">Working record to expose at the end of the view.</param>
+        /// <exception cref="System.InvalidOperationException">
+        ///     The view has no running entry or the copy has a different trial number.
+        /// </exception>
         internal void MirrorRunning(FrozenTrial copy)
         {
             if (copy.Number != finished || Running is null)
@@ -1009,6 +1090,10 @@ public class InMemoryStorage : BaseStorage
             Running = copy;
         }
 
+        /// <summary>Reads a visible record by its study-local trial number.</summary>
+        /// <param name="index">Zero-based position in the captured history.</param>
+        /// <returns>The finished record at that position or the trailing running snapshot.</returns>
+        /// <exception cref="System.ArgumentOutOfRangeException">The position falls outside this view.</exception>
         public FrozenTrial this[int index]
         {
             get
@@ -1018,12 +1103,16 @@ public class InMemoryStorage : BaseStorage
             }
         }
 
+        /// <summary>Enumerates the captured prefix followed by the optional running snapshot.</summary>
+        /// <returns>An enumerator over the visible records in trial-number order.</returns>
         public IEnumerator<FrozenTrial> GetEnumerator()
         {
             for (int i = 0; i < finished; i++) yield return trials[i];
             if (Running is not null) yield return Running;
         }
 
+        /// <summary>Provides the same trial order through the nongeneric collection interface.</summary>
+        /// <returns>An enumerator over the finished prefix and optional running record.</returns>
         System.Collections.IEnumerator System.Collections.IEnumerable.GetEnumerator() => GetEnumerator();
     }
     /// <param name="studyId">Storage identifier of the study; distinct from its name.</param>
@@ -1089,6 +1178,10 @@ public class InMemoryStorage : BaseStorage
 
     // Ask normally finds an empty queue. Avoid both the state filter and an
     // empty List allocation, retaining the same snapshot when work is queued.
+    /// <summary>Collects queued records and marks them as shared before releasing the storage lock.</summary>
+    /// <param name="studyId">Study whose queue is being read.</param>
+    /// <returns>Waiting trials in number order, or null if the queue is empty.</returns>
+    /// <exception cref="NumSharp.KeyError">The study identifier is unknown.</exception>
     internal List<FrozenTrial>? ReadWaitingTrials(int studyId)
     {
         lock (_lock)
@@ -1101,6 +1194,9 @@ public class InMemoryStorage : BaseStorage
         }
     }
 
+    /// <summary>Advances the cached queue position past records that are no longer waiting.</summary>
+    /// <param name="study">Study whose queue the caller holds locked.</param>
+    /// <returns>Index of the first waiting trial, or the trial count if none is waiting.</returns>
     private static int FindWaitingTrial(StudyInfo study)
     {
         var trials = study.Trials;
@@ -1110,6 +1206,9 @@ public class InMemoryStorage : BaseStorage
         return study.NextWaiting = i;
     }
 
+    /// <summary>Collects the remaining waiting trials while the caller holds the storage lock.</summary>
+    /// <param name="study">Study containing the queue to scan.</param>
+    /// <returns>Waiting records in trial-number order, or null when there are none.</returns>
     private static List<FrozenTrial>? WaitingTrialsUnlocked(StudyInfo study)
     {
         var trials = study.Trials;
@@ -1128,6 +1227,7 @@ public class InMemoryStorage : BaseStorage
 
     /// <param name="studyId">Storage identifier of the study; distinct from its name.</param>
     /// <summary>Rejects identifiers that are absent from this storage instance.</summary>
+    /// <returns>Study metadata associated with the supplied identifier.</returns>
     /// <exception cref="NumSharp.KeyError">The identifier does not exist.</exception>
     private StudyInfo CheckStudyId(int studyId)
     {
@@ -1139,6 +1239,7 @@ public class InMemoryStorage : BaseStorage
 
     /// <param name="trialId">Storage identifier of the trial; distinct from its per-study trial number.</param>
     /// <summary>Rejects identifiers that are absent from this storage instance.</summary>
+    /// <returns>The owning study and the trial's zero-based number within that study.</returns>
     /// <exception cref="NumSharp.KeyError">The identifier does not exist.</exception>
     private (StudyInfo Study, int Number) GetTrialLocation(int trialId)
     {
@@ -1167,6 +1268,7 @@ public class InMemoryStorage : BaseStorage
         internal int NextWaiting;
         /// <summary>Contiguous finished records seen by previous full snapshots, under the storage lock.</summary>
         internal int FinishedPrefixLength;
+        /// <summary>Union of trial-state bits observed while advancing the contiguous finished prefix.</summary>
         internal int FinishedStates;
         /// <summary>Canonical name string and most recently recorded distribution per parameter (plan 13, S7).</summary>
         internal Dictionary<string, (string Name, BaseDistribution Distribution)> Parameters { get; } = new();
@@ -1174,6 +1276,10 @@ public class InMemoryStorage : BaseStorage
         internal OrderedDict<string, object?> UserAttrs { get; set; } = new();
         /// <summary>Copy-on-write internal attributes for the study.</summary>
         internal OrderedDict<string, object?> SystemAttrs { get; set; } = new();
+        /// <summary>
+        ///     Whether a reader holds the current system attribute dictionary, requiring a copy before the next
+        ///     write.
+        /// </summary>
         internal bool SystemAttrsShared;
         /// <summary>Registered study name.</summary>
         internal string Name { get; }

@@ -320,6 +320,12 @@ internal sealed class MixtureOfProductDistribution
         return ret;
     }
 
+    /// <summary>Samples one categorical column using the selected kernels and a uniform draw per candidate.</summary>
+    /// <param name="cat">Choice probabilities by kernel and category.</param>
+    /// <param name="rng">Generator used for the batch of uniform quantiles.</param>
+    /// <param name="activeIndices">Kernel index for each candidate row.</param>
+    /// <param name="result">Candidate matrix receiving the zero-based choice indices.</param>
+    /// <param name="column">Parameter column to populate.</param>
     private static void SampleCategorical(BatchedCategoricalDistributions cat, LazyRandomState rng,
         ReadOnlySpan<int> activeIndices, double[,] result, int column)
     {
@@ -395,6 +401,9 @@ internal sealed class MixtureOfProductDistribution
     }
 
     /// <summary>First maximum of logBelow - LogPdf(x), including NumPy's first-NaN rule.</summary>
+    /// <param name="x">Candidate rows in the mixture's internal coordinate order.</param>
+    /// <param name="logBelow">Log density of each candidate under the below mixture.</param>
+    /// <returns>Index of the first maximum, or the first NaN score if any occur.</returns>
     /// <exception cref="NumSharp.ValueError">There are no candidates or the density count differs from the row count.</exception>
     internal int BestCandidate(double[,] x, Span<double> logBelow)
     {
@@ -409,6 +418,12 @@ internal sealed class MixtureOfProductDistribution
     }
 
     /// <summary>Keep the below densities local to the two evaluations that select the winning row.</summary>
+    /// <param name="samples">Candidate matrix with one parameter per column.</param>
+    /// <param name="below">
+    ///     Mixture fitted to the preferred trials, supplying the numerator of the density ratio.
+    /// </param>
+    /// <returns>Index of the row selected by the below-to-above log density ratio.</returns>
+    /// <exception cref="NumSharp.ValueError">The candidate matrix has no elements.</exception>
     internal int SelectCandidate(double[,] samples, MixtureOfProductDistribution below)
     {
         int count = samples.GetLength(0);
@@ -419,6 +434,20 @@ internal sealed class MixtureOfProductDistribution
 
     // In density mode, fill every row of values. In selection mode, values holds
     // the exact below log densities and the caller only needs the winning index.
+    /// <summary>Evaluates mixture log densities or selects the best density ratio against this mixture.</summary>
+    /// <param name="x">Candidate coordinates with one row per sample.</param>
+    /// <param name="values">
+    ///     Destination for log densities in evaluation mode, or the below log densities in selection mode.
+    /// </param>
+    /// <param name="select">True to select a winner while allowing bounds to rule out losing candidates.</param>
+    /// <returns>The winning row index in selection mode, otherwise zero.</returns>
+    /// <exception cref="System.InvalidOperationException">
+    ///     A column has an unknown batched distribution type.
+    /// </exception>
+    /// <exception cref="System.IndexOutOfRangeException">A categorical index is outside its choice table.</exception>
+    /// <exception cref="System.OverflowException">
+    ///     The candidate and kernel counts overflow the workspace size.
+    /// </exception>
     private int Evaluate(double[,] x, Span<double> values, bool select)
     {
         int nSamples = x.GetLength(0);
@@ -535,6 +564,15 @@ internal sealed class MixtureOfProductDistribution
     // Group candidates with the same choice and apply one column of log
     // weights to all of them. A row still receives exactly one addition
     // per dimension in the original order, including zero weights.
+    /// <summary>Groups candidates by category so each selected log weight is computed once per kernel.</summary>
+    /// <param name="x">Candidate coordinates in internal representation.</param>
+    /// <param name="column">Column containing the category indices.</param>
+    /// <param name="weights">Choice probabilities indexed by kernel and category.</param>
+    /// <param name="weightedLogPdf">Row-major candidate-by-kernel log totals to update.</param>
+    /// <param name="nKernels">Number of active kernels per row.</param>
+    /// <exception cref="System.IndexOutOfRangeException">
+    ///     A candidate's choice index is outside the weight table.
+    /// </exception>
     private static void AddCategoricalLogPdf(double[,] x, int column, double[,] weights,
         double[] weightedLogPdf, int nKernels)
     {
@@ -573,6 +611,10 @@ internal sealed class MixtureOfProductDistribution
     }
 
     // Each lane updates one kernel. Preserve the order across dimensions.
+    /// <summary>Combines one row of log contributions with the running kernel totals.</summary>
+    /// <param name="row">Log totals to update in kernel order.</param>
+    /// <param name="terms">Contributions in the same order as the destination.</param>
+    /// <param name="subtract">True to subtract each contribution, false to add it.</param>
     private static void AccumulateLogRow(Span<double> row, ReadOnlySpan<double> terms, bool subtract = false)
     {
         int i = 0;
@@ -591,6 +633,15 @@ internal sealed class MixtureOfProductDistribution
 
     // Use two divisions per kernel. A reciprocal can round differently at a
     // bin boundary.
+    /// <summary>Converts a shared interval to standardized bounds for every kernel.</summary>
+    /// <param name="low">Lower endpoint in the kernel coordinate system.</param>
+    /// <param name="high">Upper endpoint in the same coordinate system.</param>
+    /// <param name="mu">Kernel centers.</param>
+    /// <param name="sigma">Corresponding standard deviations.</param>
+    /// <param name="a">Destination for standardized lower endpoints.</param>
+    /// <param name="b">Destination for standardized upper endpoints.</param>
+    /// <param name="checkInterior">Whether to verify positive scales and strictly ordered standardized bounds.</param>
+    /// <returns>True if checks were disabled or every kernel passed both tests.</returns>
     private static bool StandardizeBounds(double low, double high, ReadOnlySpan<double> mu,
         ReadOnlySpan<double> sigma, Span<double> a, Span<double> b, bool checkInterior = false)
     {
@@ -771,6 +822,16 @@ internal sealed class MixtureOfProductDistribution
     // Every full row contains its term, the maximum is at least that term, and the
     // sum of exponentials includes exp(0) = 1. Subtracting this term from the below
     // log density therefore gives an upper bound on the acquisition score.
+    /// <summary>Uses the prior kernel to bound candidate scores before evaluating potential winners in full.</summary>
+    /// <param name="source">Continuous density terms for candidates known to be within bounds.</param>
+    /// <param name="dimensions">Number of continuous coordinates per candidate.</param>
+    /// <param name="below">Log densities under the preferred mixture in candidate order.</param>
+    /// <param name="row">Scratch row for the current candidate's weighted kernel terms.</param>
+    /// <param name="kernelRows">Two rows of storage holding log weights followed by space for exponentials.</param>
+    /// <returns>
+    ///     The winning input index with ties resolved in input order, or minus one to request a full evaluation
+    ///     when a bound is nonfinite.
+    /// </returns>
     private static int SelectContinuous(in ContinuousTermSource source, int dimensions, ReadOnlySpan<double> below,
         Span<double> row, double[] kernelRows)
     {
@@ -813,6 +874,20 @@ internal sealed class MixtureOfProductDistribution
     // Each weighted kernel alone bounds the acquisition score, just like the
     // prior. Reject a row as soon as any block rules it out. Keep the subtraction
     // in score order and let ties through. Only rows written in full reach exp.
+    /// <summary>
+    ///     Builds a weighted kernel row until a single kernel proves the candidate cannot match the incumbent.
+    /// </summary>
+    /// <param name="source">Validated continuous density operands.</param>
+    /// <param name="sample">Candidate index to score.</param>
+    /// <param name="dimensions">Number of coordinates in the reduction.</param>
+    /// <param name="row">Destination for weighted log terms, complete only when the method succeeds.</param>
+    /// <param name="logWeights">Logarithm of each mixture weight in kernel order.</param>
+    /// <param name="below">Candidate's log density in the preferred mixture.</param>
+    /// <param name="bestScore">Highest acquisition score already evaluated in full.</param>
+    /// <param name="max">Maximum weighted log term on success. Ignore this output on rejection.</param>
+    /// <returns>
+    ///     True if every kernel was evaluated and the row is ready for log-sum-exp. Tied bounds remain eligible.
+    /// </returns>
     private static bool TryScoreRow(in ContinuousTermSource source, int sample, int dimensions,
         Span<double> row, ReadOnlySpan<double> logWeights, double below, double bestScore, out double max)
     {
@@ -847,6 +922,11 @@ internal sealed class MixtureOfProductDistribution
     // Require ordinary finite normalization constants before reordering candidates.
     // With positive finite widths and noncollapsed intervals the centers are finite.
     // Squaring can still overflow, producing a valid -infinity term, never a NaN.
+    /// <summary>Checks that normalization logs lie in the range allowed for candidate screening.</summary>
+    /// <param name="values">Log values to test.</param>
+    /// <returns>
+    ///     True if every absolute value is strictly below 1024, which also excludes infinities and NaNs.
+    /// </returns>
     private static bool FiniteLogs(ReadOnlySpan<double> values)
     {
         int i = 0;
@@ -885,6 +965,10 @@ internal sealed class MixtureOfProductDistribution
     ///     (n_samples, n_kernels) row-major and at least that long; each candidate's sum per kernel is added in place.
     /// </param>
     /// <param name="nKernels">The number of kernels.</param>
+    /// <param name="interior">
+    ///     True when all coordinates are within their bounds and every kernel has a positive width and a
+    ///     noncollapsed standardized interval.
+    /// </param>
     /// <exception cref="ArgumentException">
     ///     A grid, <paramref name="xCont" /> or <paramref name="weightedLogPdf" /> is shorter than the sizes imply; nothing
     ///     is read or written then.
@@ -940,6 +1024,15 @@ internal sealed class MixtureOfProductDistribution
     // A pure interior mixture has at least one full vector of kernels and starts
     // from +0. Overwrite its rented rows directly, including an overlapping final
     // vector. Mixed rows have earlier contributions and must add each term once.
+    /// <summary>Reduces continuous log density terms across dimensions in the scalar pairwise order.</summary>
+    /// <param name="source">Operand views for the continuous coordinates and kernels.</param>
+    /// <param name="nSamples">Number of candidate rows.</param>
+    /// <param name="nCont">Number of continuous coordinates per candidate.</param>
+    /// <param name="weightedLogPdf">Row-major candidate-by-kernel totals to write or update.</param>
+    /// <param name="nKernels">Number of active kernels in each row.</param>
+    /// <param name="initialize">
+    ///     True to start each total at zero. False preserves earlier categorical or discrete contributions.
+    /// </param>
     private static void AddContinuousSumsCore(in ContinuousTermSource source, int nSamples, int nCont,
         Span<double> weightedLogPdf, int nKernels, bool initialize)
     {
@@ -967,6 +1060,11 @@ internal sealed class MixtureOfProductDistribution
         }
     }
 
+    /// <summary>Stores a block of continuous sums with the same zero additions as the scalar reduction.</summary>
+    /// <param name="target">Reference to the first element of the destination buffer.</param>
+    /// <param name="at">Element offset of the first kernel in the block.</param>
+    /// <param name="sum">One reduced log contribution per lane.</param>
+    /// <param name="initialize">True to start from positive zero, false to add to existing totals.</param>
     [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
     private static void StoreSums(ref double target, int at, Vector<double> sum, bool initialize)
     {
@@ -1238,6 +1336,10 @@ internal sealed class MixtureOfProductDistribution
         /// <param name="logGaussMass">The log Gaussian masses.</param>
         /// <param name="logSigma">The kernels' <c>log(sigma)</c>.</param>
         /// <param name="nKernels">The number of kernels.</param>
+        /// <param name="interior">
+        ///     True when the caller has verified the bounds and widths so individual interval checks can be
+        ///     omitted.
+        /// </param>
         internal ContinuousTermSource(
             ReadOnlySpan<double> xCont, int nCont, ReadOnlySpan<double> mu, ReadOnlySpan<double> sigma,
             ReadOnlySpan<double> a, ReadOnlySpan<double> b, ReadOnlySpan<double> logGaussMass, ReadOnlySpan<double> logSigma,
@@ -1257,6 +1359,16 @@ internal sealed class MixtureOfProductDistribution
 
         // Four independent candidates share the same kernel coefficients. The caller checks
         // nSamples is a multiple of four. Return the first kernel outside a complete vector.
+        /// <summary>
+        ///     Accumulates short continuous sums for groups of four interior candidates sharing kernel
+        ///     coefficients.
+        /// </summary>
+        /// <param name="nSamples">Number of candidates, required to be a multiple of four.</param>
+        /// <param name="destination">Row-major candidate-by-kernel totals.</param>
+        /// <param name="initialize">True to start from zero and permit overlapping stores of the final block.</param>
+        /// <returns>
+        ///     Index of the first kernel needing scalar processing, or the kernel count when the row is complete.
+        /// </returns>
         internal int AddShortInteriorSums(int nSamples, Span<double> destination, bool initialize)
         {
             int width = Vector<double>.Count;
@@ -1295,6 +1407,10 @@ internal sealed class MixtureOfProductDistribution
 
         // Selection scores one candidate at a time. The short reduction is a
         // left-to-right sum from +0, with no interval checks for interior rows.
+        /// <summary>Sums an interior candidate's short sequence of continuous log terms from left to right.</summary>
+        /// <param name="sample">Candidate index.</param>
+        /// <param name="kernel">Index of the first kernel in a complete vector block.</param>
+        /// <returns>One sum per consecutive kernel in the block.</returns>
         internal Vector<double> ShortInteriorSum(int sample, int kernel)
         {
             var sum = Vector<double>.Zero;
@@ -1311,6 +1427,13 @@ internal sealed class MixtureOfProductDistribution
             return sum;
         }
 
+        /// <summary>Evaluates one interior coordinate's normalized log density for a block of kernels.</summary>
+        /// <param name="x">Candidate coordinate shared by all lanes.</param>
+        /// <param name="mu">Kernel centers.</param>
+        /// <param name="sigma">Kernel standard deviations.</param>
+        /// <param name="mass">Log probability mass of each kernel's truncation interval.</param>
+        /// <param name="logSigma">Natural logarithm of each standard deviation.</param>
+        /// <returns>One truncated normal log density per kernel in lane order.</returns>
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
         private static Vector<double> Term(double x, Vector<double> mu, Vector<double> sigma,
             Vector<double> mass, Vector<double> logSigma)
@@ -1443,6 +1566,14 @@ internal sealed class MixtureOfProductDistribution
     internal static void AddDiscreteLogPdf(double[,] x, int column, BatchedNumericalDistributions dtn, double[] weightedLogPdf)
         => AddDiscreteLogPdf(x, column, dtn, weightedLogPdf, dtn.Mu.Length);
 
+    /// <summary>
+    ///     Adds the log probability of each discrete bin, reusing calculations for repeated values and kernels.
+    /// </summary>
+    /// <param name="x">Candidate matrix in internal coordinates.</param>
+    /// <param name="column">Index of the discrete numerical column.</param>
+    /// <param name="dtn">Kernel parameters, step size, bounds and scale for this column.</param>
+    /// <param name="weightedLogPdf">Row-major candidate-by-kernel log totals to update.</param>
+    /// <param name="nKernels">Number of active kernels, excluding any unused buffer capacity.</param>
     private static void AddDiscreteLogPdf(double[,] x, int column, BatchedNumericalDistributions dtn,
         double[] weightedLogPdf, int nKernels)
     {

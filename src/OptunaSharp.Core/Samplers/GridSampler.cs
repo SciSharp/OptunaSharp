@@ -216,6 +216,15 @@ public class GridSampler : BaseSampler
         return SampleGridValue(paramName, paramDistribution, found, stamped);
     }
 
+    /// <summary>Reads the assigned grid coordinate, warning if it falls outside the requested distribution.</summary>
+    /// <param name="paramName">Name of the parameter column in the grid.</param>
+    /// <param name="paramDistribution">Trial distribution used to validate the grid value.</param>
+    /// <param name="found">Whether the trial carries a grid identifier.</param>
+    /// <param name="stamped">Stored grid identifier selecting the row.</param>
+    /// <returns>The original grid value, including an out-of-range value after the warning.</returns>
+    /// <exception cref="NumSharp.ValueError">
+    ///     The trial lacks a grid assignment or the parameter is absent from the grid.
+    /// </exception>
     internal object? SampleGridValue(string paramName, BaseDistribution paramDistribution, bool found, object? stamped)
     {
         if (!found)
@@ -269,6 +278,11 @@ public class GridSampler : BaseSampler
 
     // BeforeTrial indexes CPython's set order. The stopping checks only need the size and,
     // for a singleton, its one member. Mark each grid id once even if several trials share it.
+    /// <summary>
+    ///     Counts available grid points, reconsidering running points when every unfinished point is in use.
+    /// </summary>
+    /// <param name="study">Study whose finished and running trials mark the grid.</param>
+    /// <returns>Number of available points and the highest available index, or minus one if none remain.</returns>
     private (int Count, int Last) CountUnvisitedGrids(Study study)
     {
         byte[]? rented = null;
@@ -313,6 +327,10 @@ public class GridSampler : BaseSampler
         }
     }
 
+    /// <summary>Checks whether a trial has an assignment for the current grid definition.</summary>
+    /// <param name="trial">Trial whose recorded search space and grid identifier are inspected.</param>
+    /// <param name="id">Stored identifier on success. Its range is checked by the caller.</param>
+    /// <returns>True if the trial has an identifier and its saved search space matches this grid.</returns>
     private bool TryGetGridId(FrozenTrial trial, out int id)
     {
         var attrs = trial.SystemAttrs;

@@ -74,6 +74,18 @@ internal static class LinAlg
     // A normal product is the only nonzero term of its dot product. If any
     // entry is zero, subnormal or non-finite, keep the original BLAS treatment
     // of signed zeros, underflow and infinities multiplied by off-diagonal zeros.
+    /// <summary>Scales eigenvector columns and optionally multiplies the result by a final matrix.</summary>
+    /// <param name="b">Square matrix of eigenvectors arranged by column.</param>
+    /// <param name="diagonal">One multiplier per column.</param>
+    /// <param name="right">Optional right operand applied after the diagonal product.</param>
+    /// <returns>The scaled matrix or its product with the right operand.</returns>
+    /// <exception cref="System.ArgumentException">
+    ///     The eigenvector matrix is not square with the diagonal's length.
+    /// </exception>
+    /// <remarks>
+    ///     A zero, subnormal or nonfinite product triggers full matrix multiplication so that the
+    ///     off-diagonal zeros participate in the calculation.
+    /// </remarks>
     internal static double[,] DotDiagonal(double[,] b, ReadOnlySpan<double> diagonal, double[,]? right = null)
     {
         int n = diagonal.Length;
@@ -99,6 +111,10 @@ internal static class LinAlg
     }
 
     /// <summary>Two consecutive matrix products, retaining the C-order intermediate in NumSharp.</summary>
+    /// <param name="a">Leftmost factor.</param>
+    /// <param name="b">Middle factor multiplied with the left operand first.</param>
+    /// <param name="c">Rightmost factor.</param>
+    /// <returns>The matrix product <c>(a * b) * c</c> in that evaluation order.</returns>
     internal static double[,] DotChain(double[,] a, double[,] b, double[,] c)
     {
         using var left = np.array(a, copy: false);
@@ -158,6 +174,15 @@ internal static class LinAlg
     ///     Each dot accumulates in ascending column order. Independent results can
     ///     occupy SIMD lanes, but reducing a single dot across lanes would change bits.
     /// </summary>
+    /// <param name="covariance">Covariance block updated in place.</param>
+    /// <param name="left">Rows indexed by the first covariance axis.</param>
+    /// <param name="right">
+    ///     Rows indexed by the second covariance axis, with the same column count as the left rows.
+    /// </param>
+    /// <exception cref="ArgumentException">
+    ///     The operands have different column counts or their row counts do not match the covariance dimensions.
+    /// </exception>
+    /// <exception cref="OverflowException">The SIMD scratch panel requires more than <see cref="int.MaxValue" /> elements.</exception>
     internal static void SubtractRowProducts(double[,] covariance, double[,] left, double[,] right)
     {
         int rows = left.GetLength(0), n = left.GetLength(1), columns = right.GetLength(0);
@@ -302,6 +327,10 @@ internal static class LinAlg
     ///     calls as Cholesky followed by Dot. A contiguous factor is already in
     ///     the required layout, so it need not cross into a managed matrix.
     /// </summary>
+    /// <param name="a">Symmetric positive definite covariance matrix.</param>
+    /// <param name="z">Vector to transform by the lower triangular factor.</param>
+    /// <returns>The product of the lower Cholesky factor and the input vector.</returns>
+    /// <exception cref="NumSharp.LinAlgError">The covariance is not numerically positive definite.</exception>
     internal static double[] CholeskyMultiply(double[,] a, double[] z)
     {
         using NDArray input = np.array(a, copy: false);
@@ -342,10 +371,17 @@ internal static class LinAlg
     /// </summary>
     internal sealed class CovarianceViews : IDisposable
     {
+        /// <summary>Managed covariance storage whose current entries are visible through the NumSharp view.</summary>
         internal readonly double[,] Matrix;
         private readonly NDArray _matrix;
         private readonly NDArray _targets;
 
+        /// <summary>Creates reusable NumSharp views over the managed covariance and training targets.</summary>
+        /// <param name="matrix">Square covariance buffer updated during fitting.</param>
+        /// <param name="targets">Training responses in the same order as the matrix rows.</param>
+        /// <remarks>
+        ///     If creating the target view fails, the matrix view is disposed before the exception propagates.
+        /// </remarks>
         internal CovarianceViews(double[,] matrix, double[] targets)
         {
             Matrix = matrix;
@@ -354,6 +390,13 @@ internal static class LinAlg
             catch { _matrix.Dispose(); throw; }
         }
 
+        /// <summary>Factors the current covariance and copies its lower Cholesky factor into caller storage.</summary>
+        /// <param name="destination">Square output buffer with the same order as the covariance.</param>
+        /// <returns>The supplied destination containing the factor.</returns>
+        /// <exception cref="NumSharp.LinAlgError">The covariance is not numerically positive definite.</exception>
+        /// <exception cref="System.ArgumentException">
+        ///     The destination dimensions do not match the covariance order.
+        /// </exception>
         internal double[,] Factor(double[,] destination)
         {
             int n = Matrix.GetLength(0);
@@ -364,12 +407,15 @@ internal static class LinAlg
             return destination;
         }
 
+        /// <summary>Multiplies the current matrix contents by the training targets.</summary>
+        /// <returns>A new managed vector containing the matrix-vector product.</returns>
         internal double[] MultiplyTargets()
         {
             using var product = np.dot(_matrix, _targets);
             return product.ToArray<double>();
         }
 
+        /// <summary>Releases the target and matrix views while leaving their managed arrays with the caller.</summary>
         public void Dispose()
         {
             _targets.Dispose();
@@ -464,6 +510,10 @@ internal static class LinAlg
     ///     Solve in the caller's vector. Each row reads its right-hand side before storing its
     ///     solution, then reads only solved entries. This also holds for the paired forward rows.
     /// </summary>
+    /// <param name="a">Triangular coefficient matrix.</param>
+    /// <param name="values">Right-hand side on entry and solution on return.</param>
+    /// <param name="upper">True to read the upper triangle, false to read the lower triangle.</param>
+    /// <param name="transposeA">True to solve with the transpose of the specified triangle.</param>
     internal static void SolveTriangularInPlace(double[,] a, Span<double> values, bool upper, bool transposeA = false)
         => TriSolveVec(a, values, values, upper, transposeA);
 

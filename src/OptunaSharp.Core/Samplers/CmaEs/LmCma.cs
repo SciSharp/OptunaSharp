@@ -516,13 +516,18 @@ internal sealed class LmCma : ICmaOptimizer
 
     // ---- helpers ------------------------------------------------------------------------------
 
-    // Each row is contiguous. Use its actual width so a malformed state cannot
-    // extend a span past the row. LM-CMA always has at least two dimensions.
+    /// <summary>Exposes one stored direction for reading or updating in place.</summary>
+    /// <param name="matrix">Matrix of evolution paths or their inverse transforms.</param>
+    /// <param name="row">Physical slot of the stored direction.</param>
+    /// <returns>A writable span limited to the actual column count of the matrix.</returns>
+    /// <exception cref="IndexOutOfRangeException">The slot is outside the matrix or the row has no columns.</exception>
     private static Span<double> Row(double[,] matrix, int row)
         => MemoryMarshal.CreateSpan(ref matrix[row, 0], matrix.GetLength(1));
 
-    // Keep the dot product sequential. Only the subsequent updates of independent
-    // coordinates can share a vector. Both products round before the add or subtract.
+    /// <summary>Computes a dot product in coordinate order to preserve scalar rounding.</summary>
+    /// <param name="row">Stored direction with one entry per coordinate.</param>
+    /// <param name="x">Vector whose length determines the number of products.</param>
+    /// <returns>The sum of <c>row[i] * x[i]</c> accumulated from left to right.</returns>
     private static double Dot(ReadOnlySpan<double> row, ReadOnlySpan<double> x)
     {
         double sum = 0.0;
@@ -530,6 +535,13 @@ internal sealed class LmCma : ICmaOptimizer
         return sum;
     }
 
+    /// <summary>Scales the current vector in place and adds or subtracts a weighted direction.</summary>
+    /// <param name="x">Vector to update.</param>
+    /// <param name="scale">Multiplier for each original coordinate of <paramref name="x" />.</param>
+    /// <param name="weight">Coefficient of the stored direction.</param>
+    /// <param name="direction">Evolution path for a forward update, or the transformed path for an inverse update.</param>
+    /// <param name="subtract">True for the inverse update, false for the forward update.</param>
+    /// <remarks>Each product rounds separately before the addition or subtraction, even in SIMD lanes.</remarks>
     private static void UpdateDirection(Span<double> x, double scale, double weight,
         ReadOnlySpan<double> direction, bool subtract)
     {

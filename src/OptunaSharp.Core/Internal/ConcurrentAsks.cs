@@ -65,6 +65,15 @@ internal static class ConcurrentAsks
     ///     completed members. The fresh read includes every trial that could have
     ///     finished or received a stamp since then, including any newly added trial.
     /// </summary>
+    /// <param name="study">Study containing the competing trials.</param>
+    /// <param name="current">Trial requesting a slot, excluded from the live read.</param>
+    /// <param name="generation">Generation whose occupied slots are being checked.</param>
+    /// <param name="populationSize">Number of target or particle slots available.</param>
+    /// <param name="finished">Completed members already identified in the generation snapshot.</param>
+    /// <param name="finishedPrefix">Length of the stable finished prefix that in-memory storage may skip.</param>
+    /// <param name="generationKey">System attribute recording the generation number.</param>
+    /// <param name="indexKey">System attribute recording a trial's slot within the generation.</param>
+    /// <returns>The smallest unoccupied zero-based index, or null when every slot is held.</returns>
     internal static int? FirstFreeTarget(Study study, FrozenTrial current, int generation, int populationSize,
         List<FrozenTrial> finished, int finishedPrefix, string generationKey, string indexKey)
     {
@@ -168,6 +177,18 @@ internal sealed class HandedOutPoints
     ///     that point in this generation. A static draw function takes the optimizer and
     ///     its slot by value, so a sequential trial allocates no closure or redraw list.
     /// </summary>
+    /// <param name="study">Study whose workers share the reservations.</param>
+    /// <param name="trial">Trial that will hold the accepted point.</param>
+    /// <param name="generation">Generation within which duplicate points are rejected.</param>
+    /// <param name="state">State passed unchanged to each draw attempt.</param>
+    /// <param name="draw">Callback that draws one candidate from the supplied state.</param>
+    /// <typeparam name="TState">
+    ///     Type carrying the optimizer and any slot information needed by the callback.
+    /// </typeparam>
+    /// <returns>The reserved point, or null if the redraw limit is exhausted.</returns>
+    /// <exception cref="System.Exception">
+    ///     An exception from the draw callback or storage read propagates to the caller.
+    /// </exception>
     internal double[]? Claim<TState>(Study study, FrozenTrial trial, int generation, TState state, Func<TState, double[]> draw)
     {
         double[] candidate = Clamp(draw(state));
@@ -200,6 +221,9 @@ internal sealed class HandedOutPoints
     /// <param name="current">The trial being sampled; never its own holder.</param>
     /// <param name="generation">The current generation; points of earlier generations no longer matter.</param>
     /// <param name="handedOut">This study's outstanding points, keyed by trial number.</param>
+    /// <returns>
+    ///     Points held by other running trials in the requested generation after stale reservations are removed.
+    /// </returns>
     private static List<double[]> HeldByOtherRunningTrials(Study study, FrozenTrial current, int generation,
         Dictionary<int, (int Generation, double[] Point)> handedOut)
     {

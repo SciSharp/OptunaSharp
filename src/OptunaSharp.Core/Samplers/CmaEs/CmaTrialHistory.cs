@@ -77,11 +77,21 @@ internal sealed class CmaTrialHistory
     private readonly List<FrozenTrial> _tail = new();
 
     /// <summary>Accept completed trials and optionally the last value reported by pruned trials.</summary>
+    /// <param name="generationKey">System attribute identifying the generation of a solution.</param>
+    /// <param name="optimizerKeyPrefix">Key prefix used to locate persisted optimizer chunks.</param>
+    /// <param name="considerPrunedTrials">True to include pruned trials that reported an intermediate value.</param>
     internal CmaTrialHistory(string generationKey, string optimizerKeyPrefix, bool considerPrunedTrials = false)
         : this(t => AsSamplerTrial(t, considerPrunedTrials), generationKey, optimizerKeyPrefix)
     {
     }
 
+    /// <summary>Selects the observation to contribute to the optimizer history.</summary>
+    /// <param name="t">Stored trial to inspect.</param>
+    /// <param name="considerPrunedTrials">Whether a pruned trial may contribute its latest report.</param>
+    /// <returns>
+    ///     The completed trial, a copy with the last reported value for an eligible pruned trial, or null to skip
+    ///     it.
+    /// </returns>
     private static FrozenTrial? AsSamplerTrial(FrozenTrial t, bool considerPrunedTrials)
     {
         if (t.State == TrialState.Complete)
@@ -100,6 +110,8 @@ internal sealed class CmaTrialHistory
     ///     Refresh from the same per-ask snapshot that population samplers use for startup.
     ///     Keep this separate from the live read of concurrently held indices.
     /// </summary>
+    /// <param name="study">Study whose current sampling snapshot supplies the history.</param>
+    /// <returns>The full snapshot used for the refresh, including trials the optimizer may skip.</returns>
     internal IReadOnlyList<FrozenTrial> RefreshFromCache(Study study)
     {
         var trials = study.GetSamplerHistory();
@@ -236,6 +248,11 @@ internal sealed class CmaTrialHistory
 
     // Only for immediate indexed reads while holding the sampler lock.
     // A late completion outside the folded prefix still needs the merged list.
+    /// <summary>
+    ///     Reads eligible trials for one generation, reusing the stored list when no tail remains to merge.
+    /// </summary>
+    /// <param name="generation">Generation number to look up.</param>
+    /// <returns>Trials in history order, or an empty sequence when none qualify.</returns>
     internal IReadOnlyList<FrozenTrial> ReadGeneration(int generation)
     {
         if (_tail.Count != 0) return SolutionTrials(generation);
@@ -244,6 +261,11 @@ internal sealed class CmaTrialHistory
     }
 
     /// <summary>DE and PSO pair candidates by target index, with trial order breaking ties.</summary>
+    /// <param name="generation">Generation whose completed solutions are required.</param>
+    /// <param name="indexKey">System attribute recording the target or particle index.</param>
+    /// <returns>
+    ///     Solutions sorted by index with missing indices treated as minus one and ties kept in trial order.
+    /// </returns>
     internal List<FrozenTrial> SolutionTrials(int generation, string indexKey)
     {
         var trials = SolutionTrials(generation);

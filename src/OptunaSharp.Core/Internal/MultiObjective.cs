@@ -364,6 +364,16 @@ internal static class MultiObjective
     ///     that front. These minima are nondecreasing by rank, so one upper-bound search
     ///     finds the first front that would accept each row.
     /// </summary>
+    /// <param name="rows">Unique two-objective rows in lexicographic order.</param>
+    /// <param name="ranks">
+    ///     Destination for one zero-based rank per row. Discard partial output if the method returns false.
+    /// </param>
+    /// <param name="below">
+    ///     Number of points to cover with complete fronts before collapsing all remaining ranks.
+    /// </param>
+    /// <returns>
+    ///     False when a NaN in the second coordinate requires the general ranking algorithm, otherwise true.
+    /// </returns>
     private static bool TryRank2d(double[][] rows, Span<int> ranks, int below)
     {
         int n = rows.Length;

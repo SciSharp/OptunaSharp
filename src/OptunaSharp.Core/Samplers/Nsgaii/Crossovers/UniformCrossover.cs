@@ -10,14 +10,17 @@ namespace OptunaSharp.Samplers.Nsgaii;
 ///     Uniform Crossover operation used by <see cref="NSGAIISampler" />. Port of
 ///     <c>optuna/samplers/nsgaii/_crossovers/_uniform.py: UniformCrossover</c>.
 ///
-///     Select each parameter with equal probability from the two parent individuals.
+///     Selects a parent independently for each coordinate. By default, both parents are equally likely.
 /// </summary>
 public class UniformCrossover : BaseCrossover
 {
     private readonly double _swappingProb;
 
-    /// <param name="swappingProb">Probability of swapping each parameter of the parents during crossover.</param>
-    /// <summary>Configures the probability that an offspring coordinate comes from the second parent.</summary>
+    /// <summary>Configures how each coordinate is inherited from the two parents.</summary>
+    /// <param name="swappingProb">
+    ///     Probability of choosing the first parent for each coordinate. A draw equal to or above
+    ///     this threshold selects the second parent. The default gives each parent an equal chance.
+    /// </param>
     /// <exception cref="NumSharp.ValueError">The swapping probability is outside [0, 1].</exception>
     public UniformCrossover(double swappingProb = 0.5)
     {
@@ -50,7 +53,11 @@ public class UniformCrossover : BaseCrossover
         return child;
     }
 
-    /// <summary>Uniform crossover into a caller-owned row, using that row for the mask first.</summary>
+    /// <summary>Fills the child with uniform draws, then replaces each draw with the selected coordinate.</summary>
+    /// <param name="first">First parent's coordinates, one per child coordinate.</param>
+    /// <param name="second">Second parent's coordinates, one per child coordinate.</param>
+    /// <param name="rng">Generator advanced by one uniform draw per child coordinate, in order.</param>
+    /// <param name="child">Destination buffer, separate from both parents.</param>
     internal void Combine(ReadOnlySpan<double> first, ReadOnlySpan<double> second,
         NumPyRandom rng, Span<double> child)
     {
@@ -58,6 +65,14 @@ public class UniformCrossover : BaseCrossover
         SelectParents(first, second, child, _swappingProb, child);
     }
 
+    /// <summary>Selects the second parent when <c>draw &gt;= probability</c> and the first otherwise.</summary>
+    /// <param name="first">Coordinates used for draws below the threshold and for NaN draws.</param>
+    /// <param name="second">Coordinates used for draws at or above the threshold.</param>
+    /// <param name="draws">One draw per child coordinate, in coordinate order.</param>
+    /// <param name="probability">Threshold in [0, 1] for choosing between the parents.</param>
+    /// <param name="child">Destination span. It may be the same span as <paramref name="draws" />.</param>
+    /// <exception cref="ArgumentOutOfRangeException">A vectorized input span is shorter than the child.</exception>
+    /// <exception cref="IndexOutOfRangeException">A scalar read exceeds the draw span or the selected parent.</exception>
     internal static void SelectParents(ReadOnlySpan<double> first, ReadOnlySpan<double> second,
         ReadOnlySpan<double> draws, double probability, Span<double> child)
     {

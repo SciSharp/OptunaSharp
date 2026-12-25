@@ -136,6 +136,22 @@ public class Trial : BaseTrial
     {
     }
 
+    /// <summary>
+    ///     Initializes an active trial from a stored record and its private working copy, fetching both when
+    ///     needed.
+    /// </summary>
+    /// <param name="study">Study supplying storage, sampling and pruning behavior.</param>
+    /// <param name="trialId">Storage identifier of the running trial.</param>
+    /// <param name="stored">
+    ///     Optional record identity captured during creation under the in-memory storage lock.
+    /// </param>
+    /// <param name="copy">
+    ///     Private working copy captured with the stored record, or null when both must be read.
+    /// </param>
+    /// <exception cref="NumSharp.KeyError">The requested trial cannot be found in storage.</exception>
+    /// <exception cref="System.Exception">
+    ///     Storage, study filtering and sampler initialization failures propagate.
+    /// </exception>
     internal Trial(Study study, int trialId, FrozenTrial? stored, FrozenTrial? copy)
     {
         Study = study;
@@ -221,6 +237,15 @@ public class Trial : BaseTrial
         }
     }
 
+    /// <summary>
+    ///     Infers the relative search space and samples it once while the caller holds the trial monitor.
+    /// </summary>
+    /// <returns>
+    ///     The cached relative parameters, or an empty map when the sampler has no relative suggestions.
+    /// </returns>
+    /// <exception cref="System.Exception">
+    ///     Study filtering, search-space inference and relative sampling failures propagate.
+    /// </exception>
     private OrderedDict<string, object?> GetRelativeParamsUnderLock()
     {
         if (_relativeParams is null)
@@ -267,6 +292,11 @@ public class Trial : BaseTrial
     internal static FrozenTrial DetachedCopy(FrozenTrial stored)
         => DetachedCopy(stored, stored, TrialRecordGroups.All);
 
+    /// <summary>Copies a stored record while detaching each mutable dictionary from its source.</summary>
+    /// <param name="stored">Record supplying identity, scalar fields and any unshared dictionary groups.</param>
+    /// <param name="current">Working trial supplying the groups that still share the stored version's lineage.</param>
+    /// <param name="shares">Flags selecting which groups to copy from the working trial.</param>
+    /// <returns>A trial with its own dictionaries and the original contained objects.</returns>
     private static FrozenTrial DetachedCopy(FrozenTrial stored, FrozenTrial current, TrialRecordGroups shares)
     {
         var copy = stored.ShallowCopy();
@@ -551,6 +581,20 @@ public class Trial : BaseTrial
     // Only a repeated suggestion can disagree with the distribution on record. Return the first
     // distribution from the lookup under the trial monitor so a numeric suggestion needn't enter
     // it again. The caller still emits any warning outside the monitor, after the int conversion.
+    /// <summary>
+    ///     Reuses an existing suggestion or resolves a new one in fixed, singleton, relative and independent
+    ///     order.
+    /// </summary>
+    /// <param name="name">Parameter name used for the lookup and any storage write.</param>
+    /// <param name="distribution">
+    ///     Requested distribution, checked against any previously recorded distribution.
+    /// </param>
+    /// <param name="previous">The recorded distribution for a repeated suggestion, otherwise null.</param>
+    /// <returns>The external parameter value, including fixed values accepted with a warning.</returns>
+    /// <exception cref="NumSharp.ValueError">
+    ///     The value cannot be represented or the distributions are incompatible.
+    /// </exception>
+    /// <exception cref="System.Exception">Storage, pruning and sampler failures propagate to the caller.</exception>
     private object? Suggest(string name, BaseDistribution distribution, out BaseDistribution? previous)
     {
         var storage = Storage;
@@ -752,6 +796,8 @@ public class Trial : BaseTrial
             return GetLatestTrialUnderLock();
     }
 
+    /// <summary>Builds a view of the cached trial while the caller holds the trial monitor.</summary>
+    /// <returns>A shallow copy with a lazy loader that fetches current system attributes from storage.</returns>
     private FrozenTrial GetLatestTrialUnderLock()
     {
         var latestTrial = _cachedFrozenTrial.ShallowCopy();

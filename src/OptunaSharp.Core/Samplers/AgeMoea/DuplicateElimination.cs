@@ -53,6 +53,10 @@ internal sealed class DuplicateElimination
         return pop;
     }
 
+    /// <summary>Applies the population's Euclidean duplicate test to a pair of candidates.</summary>
+    /// <param name="a">First candidate's coordinates.</param>
+    /// <param name="b">Second candidate in the same coordinate order.</param>
+    /// <returns>True if their Euclidean distance is at most the duplicate tolerance.</returns>
     private static bool AreDuplicates(double[] a, double[] b)
     {
         // One well-separated coordinate rules out a duplicate. Leave a factor

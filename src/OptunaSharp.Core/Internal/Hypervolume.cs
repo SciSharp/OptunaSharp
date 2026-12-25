@@ -121,6 +121,11 @@ internal static class Hypervolume
         return double.IsFinite(hv) ? hv : double.PositiveInfinity;
     }
 
+    /// <summary>Decomposes a sorted two-objective front into nonoverlapping rectangles.</summary>
+    /// <param name="rows">Unique Pareto points ordered by increasing first objective.</param>
+    /// <param name="reference">Corner that bounds the dominated area.</param>
+    /// <param name="edgeX">Widths from each point to the reference along the first axis.</param>
+    /// <param name="edgeY">Heights up to the preceding point, using the reference for the first point.</param>
     private static void Fill2d(double[][] rows, double[] reference, double[] edgeX, double[] edgeY)
     {
         for (int i = 0; i < rows.Length; i++)
@@ -160,6 +165,9 @@ internal static class Hypervolume
         return Volume(z, y, x);
     }
 
+    /// <summary>Orders the front by its second objective for the three-dimensional sweep.</summary>
+    /// <param name="rows">Pareto points in first-objective order.</param>
+    /// <returns>Row indices in ascending second-objective order, preserving input order for ties.</returns>
     private static int[] OrderByY(double[][] rows)
     {
         var values = new double[rows.Length];
@@ -168,6 +176,17 @@ internal static class Hypervolume
         return StableArgsort(values);
     }
 
+    /// <summary>Builds the grid of dominated heights and the widths of its cells.</summary>
+    /// <param name="rows">Three-objective Pareto points ordered by the first objective.</param>
+    /// <param name="reference">Upper corner of the dominated region.</param>
+    /// <param name="yOrder">Row indices sorted by the second objective.</param>
+    /// <param name="zDelta">
+    ///     Zero-initialized grid that receives the maximum dominated height through each cell.
+    /// </param>
+    /// <param name="xDelta">Widths between successive first coordinates and the final reference boundary.</param>
+    /// <param name="yDelta">
+    ///     Widths between successive ordered second coordinates and the final reference boundary.
+    /// </param>
     private static void Fill3d(double[][] rows, double[] reference, int[] yOrder,
         double[,] zDelta, double[] xDelta, double[] yDelta)
     {
@@ -190,6 +209,13 @@ internal static class Hypervolume
                 zDelta[r, c] = Math.Max(zDelta[r, c], zDelta[r, c - 1]);
     }
 
+    /// <summary>Contracts the precomputed widths and optional height grid using NumSharp dot products.</summary>
+    /// <param name="z">Dominated heights for three objectives, or null for rectangles.</param>
+    /// <param name="y">Second-axis widths.</param>
+    /// <param name="x">First-axis widths.</param>
+    /// <returns>
+    ///     Dominated area or volume in the same reduction order as an individual hypervolume calculation.
+    /// </returns>
     private static double Volume(NDArray? z, NDArray y, NDArray x)
     {
         // Keep the dgemv result in NumSharp for ddot. Both operands retain
@@ -201,6 +227,9 @@ internal static class Hypervolume
     }
 
     /// <summary>Volumes after removing each row of a unique, sorted 2-D or 3-D Pareto front.</summary>
+    /// <param name="sorted">Unique nondominated rows sorted by the first objective.</param>
+    /// <param name="reference">Reference point that bounds the dominated region.</param>
+    /// <returns>One hypervolume per input row with that row omitted. Removing the sole row gives zero.</returns>
     internal static double[] LeaveOneOut(double[][] sorted, double[] reference)
     {
         var volumes = new double[sorted.Length];

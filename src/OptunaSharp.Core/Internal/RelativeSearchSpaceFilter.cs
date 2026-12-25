@@ -30,6 +30,11 @@ internal static class RelativeSearchSpaceFilter
     ///     operating on a numerical box. Test each distribution once, copying the
     ///     retained prefix only if we encounter an entry that needs to be excluded.
     /// </summary>
+    /// <param name="calculated">Calculated search space in parameter order.</param>
+    /// <param name="numericOnly">True to exclude categorical parameters as well as constant distributions.</param>
+    /// <returns>
+    ///     The original dictionary if every entry qualifies, otherwise a filtered copy in the same order.
+    /// </returns>
     internal static OrderedDict<string, BaseDistribution> MultiValued(
         OrderedDict<string, BaseDistribution> calculated, bool numericOnly = false)
     {

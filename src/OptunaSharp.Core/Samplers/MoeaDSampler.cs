@@ -156,7 +156,9 @@ public class MoeaDSampler : BaseSampler
 
         /// <summary>Trial numbers of offspring already folded into the population.</summary>
         public HashSet<int>? FoldedNumbers;
+        /// <summary>Length of the contiguous completed history already inspected for offspring assignments.</summary>
         public int CountedPrefix;
+        /// <summary>Number of completed offspring with subproblem stamps within the counted prefix.</summary>
         public int StampsInPrefix;
 
         /// <summary>
@@ -428,6 +430,9 @@ public class MoeaDSampler : BaseSampler
     /// <param name="study">Study supplying trial history, objective directions, and storage.</param>
     /// <param name="completed">Completed trial snapshots available for harvesting.</param>
     /// <param name="signs">One multiplier per objective: +1 for minimization and -1 for maximization.</param>
+    /// <param name="offspringCompleted">
+    ///     Total number of stamped offspring in the completed history, including those previously counted.
+    /// </param>
     /// <returns>The incumbent trial population reconstructed from persisted replacement history.</returns>
     /// <exception cref="System.FormatException">A stored subproblem stamp cannot be parsed as an integer.</exception>
     /// <exception cref="System.InvalidCastException">A stored subproblem stamp does not support integer conversion.</exception>
@@ -545,6 +550,11 @@ public class MoeaDSampler : BaseSampler
                 $"The given key '{number}' was not present in the dictionary."));
 
     /// <summary>Convert the trial's objectives into minimization losses in the caller's scratch space.</summary>
+    /// <param name="trial">Trial whose objective vector supplies the losses.</param>
+    /// <param name="signs">
+    ///     One multiplier per objective, positive one for minimization and negative one for maximization.
+    /// </param>
+    /// <param name="loss">Destination for the signed objective values in study order.</param>
     private static void FillLoss(FrozenTrial trial, ReadOnlySpan<double> signs, Span<double> loss)
     {
         var values = trial.Values!;

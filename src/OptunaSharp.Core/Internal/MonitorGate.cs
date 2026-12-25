@@ -117,6 +117,16 @@ internal static class MonitorGate
 
     // A bridge may throw after acquiring the monitor. Keep the recovery
     // handler off the ordinary Monitor.Enter path.
+    /// <summary>
+    ///     Acquires the monitor through the installed hook and releases it if acquisition throws after taking the
+    ///     lock.
+    /// </summary>
+    /// <param name="monitor">Object whose monitor guards the operation.</param>
+    /// <param name="hook">Acquisition callback that records whether it took the monitor.</param>
+    /// <returns>A scope that releases the monitor on disposal.</returns>
+    /// <exception cref="System.Exception">
+    ///     The hook's exception propagates after any acquired lock is released.
+    /// </exception>
     private static MonitorScope EnterWithHook(object monitor, EnterHook hook)
     {
         bool taken = false;

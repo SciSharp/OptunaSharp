@@ -163,6 +163,17 @@ internal static class ScrambledSobol
             return point;
         }
 
+        /// <summary>
+        ///     Writes the indexed Sobol point with this engine's scrambled directions and digital shift.
+        /// </summary>
+        /// <param name="index">Zero-based position in the finite sequence.</param>
+        /// <param name="point">Destination with at least one slot per configured dimension.</param>
+        /// <exception cref="NumSharp.ValueError">
+        ///     The index reaches or exceeds the number of points available at this bit depth.
+        /// </exception>
+        /// <exception cref="System.ArgumentOutOfRangeException">
+        ///     The destination is shorter than the dimension count.
+        /// </exception>
         internal void FillPoint(ulong index, Span<double> point)
         {
             // The stepping form would index past the direction numbers here; scipy refuses to draw past 2^bits too.

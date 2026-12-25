@@ -282,6 +282,9 @@ public abstract class EvolutionStrategySampler : BaseSampler
     /// <param name="study">Study supplying trial history; its per-trial snapshot is read, as for the finished members.</param>
     /// <param name="trial">The trial being sampled; it carries no generation stamp yet and is excluded regardless.</param>
     /// <param name="generation">Zero-based generation whose running members are counted.</param>
+    /// <param name="finishedPrefix">
+    ///     Length of the stable finished prefix that can be skipped when checking for running members.
+    /// </param>
     /// <returns>The number of running trials, other than <paramref name="trial" />, stamped with the generation.</returns>
     /// <exception cref="System.FormatException">A stored generation stamp cannot be parsed as an integer.</exception>
     /// <exception cref="System.InvalidCastException">A stored generation stamp does not support integer conversion.</exception>

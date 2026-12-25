@@ -8,14 +8,21 @@ namespace OptunaSharp.Internal;
 /// <summary>Numerical operations that preserve the scalar order of floating-point arithmetic.</summary>
 internal static class VectorMath
 {
-    // Rectangular CLR arrays are contiguous in their last dimension. Limit the
-    // view to a single checked row, including the zero-column case.
+    /// <summary>Exposes a matrix row without copying its coordinates.</summary>
+    /// <param name="matrix">Matrix whose rows occupy contiguous storage.</param>
+    /// <param name="row">Zero-based row index. A matrix with no columns skips the index check.</param>
+    /// <returns>A writable view of the row, or an empty span if the matrix has no columns.</returns>
+    /// <exception cref="IndexOutOfRangeException">The matrix has columns and the row index is invalid.</exception>
     internal static Span<double> Row(double[,] matrix, int row)
     {
         int columns = matrix.GetLength(1);
         return columns == 0 ? Span<double>.Empty : MemoryMarshal.CreateSpan(ref matrix[row, 0], columns);
     }
 
+    /// <summary>Divides each input directly by a common divisor to preserve scalar rounding.</summary>
+    /// <param name="x">Coordinates to divide.</param>
+    /// <param name="divisor">Divisor shared by all coordinates.</param>
+    /// <param name="result">Destination for the quotients, with space for every input.</param>
     internal static void Divide(ReadOnlySpan<double> x, double divisor, Span<double> result)
     {
         int i = 0;
@@ -31,8 +38,11 @@ internal static class VectorMath
         for (; i < x.Length; i++) result[i] = x[i] / divisor;
     }
 
-    // Match two successive strict comparisons. Min/Max can replace a signed
-    // zero or a NaN even when neither bound should change the coordinate.
+    /// <summary>Clamps each row in place, applying the lower bound before the upper bound.</summary>
+    /// <param name="rows">Rows to update. Each must cover all bounded coordinates.</param>
+    /// <param name="lower">Lower bounds. Their count determines how many coordinates to visit.</param>
+    /// <param name="upper">Upper bounds in the same coordinate order.</param>
+    /// <remarks>Strict comparisons preserve NaN inputs and the sign of a zero equal to a bound.</remarks>
     internal static void ClampRows(double[][] rows, double[] lower, double[] upper)
     {
         foreach (var row in rows)
@@ -57,8 +67,12 @@ internal static class VectorMath
         }
     }
 
-    // Keep the division in the same position as in the scalar sampling code.
-    // A precomputed reciprocal changes the rounding of some coordinates.
+    /// <summary>Computes <c>(x[i] - mean[i]) / sigma</c> with a shared scale.</summary>
+    /// <param name="x">Coordinates to standardize.</param>
+    /// <param name="mean">Center of each coordinate.</param>
+    /// <param name="sigma">Scale shared by all coordinates.</param>
+    /// <param name="result">Destination whose length determines the number of coordinates to process.</param>
+    /// <remarks>Multiplying by a precomputed reciprocal can change the last bit of a quotient.</remarks>
     internal static void Standardize(ReadOnlySpan<double> x, ReadOnlySpan<double> mean,
         double sigma, Span<double> result)
     {
@@ -76,6 +90,11 @@ internal static class VectorMath
         for (; i < result.Length; i++) result[i] = (x[i] - mean[i]) / sigma;
     }
 
+    /// <summary>Computes <c>(x[i] - mean[i]) / sigma[i]</c> with a separate scale for each coordinate.</summary>
+    /// <param name="x">Coordinates to standardize.</param>
+    /// <param name="mean">Center of each coordinate.</param>
+    /// <param name="sigma">Scale of each coordinate.</param>
+    /// <param name="result">Destination whose length determines the number of coordinates to process.</param>
     internal static void Standardize(ReadOnlySpan<double> x, ReadOnlySpan<double> mean,
         ReadOnlySpan<double> sigma, Span<double> result)
     {
@@ -93,8 +112,10 @@ internal static class VectorMath
         for (; i < result.Length; i++) result[i] = (x[i] - mean[i]) / sigma[i];
     }
 
-    // A lane always belongs to one coordinate. Callers visit the population in
-    // the original order and each product rounds before the addition.
+    /// <summary>Adds one weighted vector to the running sum, rounding each product before addition.</summary>
+    /// <param name="result">Running sum to update in place.</param>
+    /// <param name="weight">Weight of this population member.</param>
+    /// <param name="x">Member coordinates in the same order as the running sum.</param>
     internal static void AddScaled(Span<double> result, double weight, ReadOnlySpan<double> x)
     {
         int i = 0;
@@ -112,6 +133,13 @@ internal static class VectorMath
 
     // The .NET 8 x64 JIT needs a call boundary to extract all four lanes
     // before the native Math.Exp calls. Inlining is faster on .NET 10.
+    /// <summary>Evaluates <see cref="Math.Exp(double)" /> independently for four double-precision lanes.</summary>
+    /// <param name="a">Exponent for lane 0.</param>
+    /// <param name="b">Exponent for lane 1.</param>
+    /// <param name="c">Exponent for lane 2.</param>
+    /// <param name="d">Exponent for lane 3.</param>
+    /// <returns>The four exponential values in argument order.</returns>
+    /// <remarks>Call only when <c>Vector&lt;double&gt;.Count == 4</c>.</remarks>
 #if NET10_0_OR_GREATER
     [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
 #else
@@ -122,6 +150,9 @@ internal static class VectorMath
 
     // Preserve scalar negation and Math.Exp, including signed zero and NaNs.
     // Fixed lane indices avoid repeated spills when extracting each value.
+    /// <summary>Negates each lane before evaluating its exponential.</summary>
+    /// <param name="u">Input vector in coordinate order.</param>
+    /// <returns>A vector with <c>Math.Exp(-u[i])</c> in lane <c>i</c>.</returns>
     internal static Vector<double> ExpOfNegatedLanes(Vector<double> u)
     {
         if (Vector256.IsHardwareAccelerated && Vector<double>.Count == 4)
@@ -133,7 +164,7 @@ internal static class VectorMath
         return new Vector<double>(result);
     }
 
-    // Below -746, Math.Exp is +0 even when subnormals are supported.
+    /// <summary>Cutoff below which <see cref="Math.Exp(double)" /> rounds to positive zero.</summary>
     internal const double ExpIsZeroBelow = -746.0;
 
     /// <summary>
@@ -141,6 +172,9 @@ internal static class VectorMath
     ///     Used only to rule out candidates. Every potential winner gets the full
     ///     <see cref="LogSumExp"/> in the default summation order.
     /// </summary>
+    /// <param name="row">Log contributions for one candidate, including at least one finite value.</param>
+    /// <param name="max">Finite maximum of <paramref name="row" />.</param>
+    /// <returns>A lower bound on the log of the sum of the exponentials.</returns>
     /// <remarks>
     ///     For z = value - max ≤ 0, max(0, 1 + z/64)^64 ≤ exp(z) by 1 + t ≤ exp(t).
     ///     Six squarings give a cheap lower bound. The maximum contributes exactly 1.
@@ -189,10 +223,14 @@ internal static class VectorMath
     }
 
     /// <summary>
-    ///     The reference log-sum-exp. Subtract the maximum before calling Math.Exp.
-    ///     Underflowed terms still occupy their original positions in the sum.
-    ///     Scratch holds at least two rows. The first held the log weights.
+    ///     Computes log-sum-exp with pairwise summation. Terms that underflow to zero
+    ///     keep their original positions so the remaining terms round in the same order.
     /// </summary>
+    /// <param name="row">Log contributions for one candidate, in kernel order.</param>
+    /// <param name="max">Maximum of the row, used to shift the exponents.</param>
+    /// <param name="scratch">Space for two rows. Only the second row is overwritten.</param>
+    /// <returns>The log of the sum of the exponentials. If all inputs are negative infinity, so is the result.</returns>
+    /// <exception cref="ArgumentOutOfRangeException">The buffer holds fewer than two rows.</exception>
     internal static double LogSumExp(ReadOnlySpan<double> row, double max, double[] scratch)
     {
         if (double.IsNegativeInfinity(max))

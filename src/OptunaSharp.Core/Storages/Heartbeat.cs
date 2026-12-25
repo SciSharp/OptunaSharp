@@ -209,6 +209,10 @@ public static class HeartbeatHelpers
         => CreateActiveHeartbeatThread(trialId, storage) ?? new NullHeartbeatThread();
 
     // Optimize can skip the placeholder. Public callers always receive a worker.
+    /// <summary>Creates a heartbeat worker only for storage that has heartbeat reporting enabled.</summary>
+    /// <param name="trialId">Storage identifier of the trial whose heartbeat will be recorded.</param>
+    /// <param name="storage">Backend to inspect for heartbeat support and a configured interval.</param>
+    /// <returns>An unstarted worker, or null if heartbeat reporting is disabled.</returns>
     internal static BaseHeartbeatThread? CreateActiveHeartbeatThread(int trialId, BaseStorage storage)
         => IsHeartbeatEnabled(storage) ? new HeartbeatThread(trialId, (IBaseHeartbeat)storage) : null;
 

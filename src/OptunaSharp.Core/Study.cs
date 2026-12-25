@@ -41,7 +41,9 @@ public class Study
         // One entry per worker for repeated numerical domains. Only unstepped
         // floats and unit-step integers qualify, so constructing them never
         // adjusts an endpoint or raises a warning. No trial or name is retained.
+        /// <summary>Most recent unstepped floating-point distribution available for reuse by this worker.</summary>
         internal FloatDistribution? LastContinuous;
+        /// <summary>Most recent unit-step integer distribution available for reuse by this worker.</summary>
         internal IntDistribution? LastUnitStepInteger;
 
         /// <summary>Whether this thread is currently executing an objective or its callbacks.</summary>
@@ -73,6 +75,10 @@ public class Study
 
         // List callers must see the same running record as earlier read-only
         // callers. Materializing the same snapshot keeps the filtered memo valid.
+        /// <summary>
+        ///     Materializes the current thread's cached trial snapshot as a list without reading storage again.
+        /// </summary>
+        /// <returns>The cached list, retaining the same trial objects as the original view.</returns>
         internal List<FrozenTrial> AsList()
         {
             if (_cachedAllTrials is List<FrozenTrial> list) return list;
@@ -315,6 +321,9 @@ public class Study
 
     // Unlike the live prefix view this also pins unfinished records for the
     // lifetime of the per-ask cache, including writes mirrored by Trial.
+    /// <summary>Captures the current worker's sampler history on first use and reuses it until invalidation.</summary>
+    /// <returns>Trials in study order, using a fixed-length view when in-memory storage can supply one.</returns>
+    /// <exception cref="System.Exception">A failure while reading the storage history propagates.</exception>
     internal IReadOnlyList<FrozenTrial> GetSamplerHistory() =>
         ThreadLocal.CachedAllTrials ??= Storage.GetType() == typeof(InMemoryStorage)
             ? ((InMemoryStorage)Storage).ReadSamplerHistory(StudyId)

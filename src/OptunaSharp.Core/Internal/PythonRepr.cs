@@ -58,9 +58,18 @@ internal static class PythonRepr
 
     // A round-trip double has at most 17 significant digits. Both invariant
     // "R" and Python's signed, padded exponent fit in 32 characters.
+    /// <summary>
+    ///     Character capacity reserved for the round-trip digits, sign, decimal point and exponent of a double.
+    /// </summary>
     internal const int FloatBufferLength = 32;
 
     /// <summary>Write a finite double using Python's repr cutoffs, including signed zero.</summary>
+    /// <param name="value">Finite value to represent, including either sign of zero.</param>
+    /// <param name="text">Destination with at least <see cref="FloatBufferLength" /> characters of space.</param>
+    /// <returns>Number of characters written at the start of the destination.</returns>
+    /// <exception cref="System.InvalidOperationException">
+    ///     The round-trip digits do not fit the internal scratch buffer.
+    /// </exception>
     internal static int FormatFinite(double value, Span<char> text)
     {
         Span<char> scratch = stackalloc char[FloatBufferLength];

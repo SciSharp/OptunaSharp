@@ -251,12 +251,19 @@ internal static class Erf
     ///     The same polynomial and operations as <see cref="Compute"/> in its
     ///     2^-28 ≤ |x| &lt; 0.84375 branch. The caller checks all lanes first.
     /// </summary>
+    /// <param name="x">Arguments whose magnitudes lie in the small polynomial interval.</param>
+    /// <returns>The scalar error function result for each input lane in order.</returns>
     internal static System.Numerics.Vector<double> ComputeSmallVector(System.Numerics.Vector<double> x)
         => x + x * SmallRatio(x);
 
     // Both the erf and erfc branches below 0.84375 use the same rational
     // function. Their final additions round differently. Inline both vector
     // polynomials to keep intermediate vectors in the Newton loop's registers.
+    /// <summary>Evaluates the rational correction used by the small-argument error function.</summary>
+    /// <param name="x">Arguments in the small polynomial interval.</param>
+    /// <returns>
+    ///     The ratio of the two polynomials in the squared argument, before multiplication by the input.
+    /// </returns>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal static System.Numerics.Vector<double> SmallRatio(System.Numerics.Vector<double> x)
     {
@@ -271,10 +278,16 @@ internal static class Erf
 
     // Positive arguments in [0.84375, 1.25). Use the same constants and
     // evaluation order as Erfc, including the first subtraction.
+    /// <summary>Evaluates the complementary error function near one using the scalar subtraction order.</summary>
+    /// <param name="a">Nonnegative argument magnitudes in the near-one interval.</param>
+    /// <returns>One minus the fixed approximation constant minus the rational correction in each lane.</returns>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal static System.Numerics.Vector<double> ErfcNearOne(System.Numerics.Vector<double> a)
         => new System.Numerics.Vector<double>(1.0 - Erx) - NearOneRatio(a);
 
+    /// <summary>Evaluates the rational correction around one for both error functions.</summary>
+    /// <param name="a">Argument magnitudes in the near-one interval.</param>
+    /// <returns>The polynomial ratio evaluated at each magnitude minus one.</returns>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static System.Numerics.Vector<double> NearOneRatio(System.Numerics.Vector<double> a)
     {
@@ -336,6 +349,9 @@ internal static class Erf
     ///     Apply the large-array formula even if a caller has already handled some entries.
     ///     Each vector or scalar is loaded before its store, so the input can also be the destination.
     /// </summary>
+    /// <param name="x">Arguments in evaluation order.</param>
+    /// <param name="result">Destination with room for all inputs. It may be the input span itself.</param>
+    /// <exception cref="IndexOutOfRangeException">The destination is shorter than the input.</exception>
     internal static void ComputeLargeArray(ReadOnlySpan<double> x, Span<double> result)
     {
         if (System.Numerics.Vector.IsHardwareAccelerated && System.Numerics.Vector<double>.Count == 4 && x.Length >= 16)

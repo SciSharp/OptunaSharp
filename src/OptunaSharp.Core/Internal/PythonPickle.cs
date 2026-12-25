@@ -753,6 +753,11 @@ internal static class PythonPickle
 
         // The scalar's two-element tuple is emitted synchronously, so the
         // eight-byte payload can stay in the caller's stack frame.
+        /// <summary>
+        ///     Emits the dtype and raw value bytes as the two arguments to the NumPy scalar constructor.
+        /// </summary>
+        /// <param name="dtype">NumPy data type describing the scalar.</param>
+        /// <param name="bytes">Scalar representation in the byte order declared by the dtype.</param>
         private void SaveScalarTuple(NpDtype dtype, ReadOnlySpan<byte> bytes)
         {
             Boundary();
@@ -1042,6 +1047,11 @@ internal static class PythonPickle
             } while (batch == 1000);
         }
 
+        /// <summary>
+        ///     Writes the array payload in pickle byte order, using the backing span directly when its layout
+        ///     matches.
+        /// </summary>
+        /// <param name="array">Array whose numeric storage supplies the serialized bytes.</param>
         private void SaveArrayBytes(NpArray array)
         {
             // SaveBytes copies into the pickle frame immediately. Native

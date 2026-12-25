@@ -203,12 +203,27 @@ public class JournalStorage : BaseStorage
 
     // Reserve the header before constructing the payload so every field retains
     // its Python JSON position. The worker belongs to the locked replay state.
+    /// <summary>Reserves a journal record with the operation and worker keys first in serialization order.</summary>
+    /// <param name="opCode">Operation code consumed by the replay handler.</param>
+    /// <param name="fields">Number of operation-specific fields beyond the two reserved keys.</param>
+    /// <returns>A new ordered record whose worker identifier will be assigned under the replay lock.</returns>
     private static OrderedDict<string, object?> NewLog(JournalOperation opCode, int fields) => new(fields + 2)
     {
         ["op_code"] = (int)opCode,
         ["worker_id"] = null,
     };
 
+    /// <summary>
+    ///     Stamps the current worker, appends one operation and applies all unread records in journal order.
+    /// </summary>
+    /// <param name="log">Operation with its payload already populated.</param>
+    /// <param name="reuseRecord">
+    ///     Whether the backend may reuse this private record when it can verify the unread append.
+    /// </param>
+    /// <exception cref="System.Exception">
+    ///     Backend, serialization and replay failures propagate. An append may have completed before replay
+    ///     failed.
+    /// </exception>
     private void AppendAndSync(OrderedDict<string, object?> log, bool reuseRecord = false)
     {
         log["worker_id"] = _replayResult.WorkerId;
@@ -559,6 +574,12 @@ public class JournalStorage : BaseStorage
         }
     }
 
+    /// <summary>Checks whether a copied objective vector can be replayed without a JSON round trip.</summary>
+    /// <param name="source">Original objective values, or null for a state change without values.</param>
+    /// <param name="copy">Private boxed copy corresponding to the source.</param>
+    /// <returns>
+    ///     True for absent values or a built-in array or list whose copied entries are all finite doubles.
+    /// </returns>
     private static bool CanReuseValues(IReadOnlyList<double>? source, List<object?>? copy)
     {
         if (source is null)

@@ -321,6 +321,9 @@ internal sealed class TurboOptimizer
     /// <param name="mean">The joint posterior mean at the candidates (maximization-oriented), length n.</param>
     /// <param name="cov">The joint posterior covariance at the candidates, <c>n × n</c> (symmetric PSD).</param>
     /// <param name="rng">The per-trial MT19937 stream (continues after the candidate generation).</param>
+    /// <param name="consumeCovariance">
+    ///     True to allow jitter to modify the covariance diagonal in place. False preserves the supplied matrix.
+    /// </param>
     /// <returns>The index of the argmax of the Thompson sample.</returns>
     /// <exception cref="System.ArgumentException">The covariance is not square or its size differs from the mean length.</exception>
     internal static int ThompsonArgmax(double[] mean, double[,] cov, NumPyRandom rng, bool consumeCovariance = false)
@@ -342,6 +345,13 @@ internal sealed class TurboOptimizer
     }
 
     /// <summary>Sample the posterior, using the mean if every factorization fails.</summary>
+    /// <param name="mean">Posterior means in candidate order.</param>
+    /// <param name="cov">Joint covariance in the same order as the means.</param>
+    /// <param name="z">Standard normal draw reused across all jitter attempts.</param>
+    /// <param name="consumeCovariance">Whether the caller allows the covariance diagonal to be overwritten.</param>
+    /// <returns>
+    ///     The correlated posterior draw, or the original mean array if no jitter level permits factorization.
+    /// </returns>
     internal static double[] ThompsonSample(double[] mean, double[,] cov, double[] z, bool consumeCovariance)
     {
         // The sampler owns the fresh posterior and can reuse it. Other callers

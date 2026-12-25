@@ -114,6 +114,16 @@ internal static class NsgaiiCrossover
         return childParams;
     }
 
+    /// <summary>
+    ///     Encodes one parent's numerical coordinates, applying the log transform where requested by the
+    ///     distribution.
+    /// </summary>
+    /// <param name="parameters">Parent's parameter values in external representation.</param>
+    /// <param name="space">Numerical distributions in crossover order.</param>
+    /// <param name="row">Destination with one coordinate per numerical parameter.</param>
+    /// <exception cref="System.ArgumentException">
+    ///     The parent lacks a parameter required by the numerical search space.
+    /// </exception>
     private static void ReadNumericalRow(IReadOnlyDictionary<string, object?> parameters,
         OrderedDict<string, BaseDistribution> space, Span<double> row)
     {
@@ -186,6 +196,8 @@ internal static class NsgaiiCrossover
     }
 
     /// <summary>Keep numerical coordinates and categorical names in their respective search-space orders.</summary>
+    /// <param name="searchSpace">Full search space in parameter insertion order.</param>
+    /// <returns>An ordered numerical search space and the names of the categorical parameters.</returns>
     internal static (OrderedDict<string, BaseDistribution> Numerical, string[] Categorical) SplitSearchSpace(
         OrderedDict<string, BaseDistribution> searchSpace)
     {
@@ -212,6 +224,16 @@ internal static class NsgaiiCrossover
     }
 
     /// <summary>Optuna's uniform categorical crossover between the first and last parents.</summary>
+    /// <param name="parents">Ordered parents supplying the two source rows.</param>
+    /// <param name="keys">Categorical names in draw order.</param>
+    /// <param name="rng">Generator advanced once per key after both parents have been read.</param>
+    /// <param name="swappingProb">
+    ///     Draws below this threshold keep the first parent's value. Other draws select the last parent's value.
+    /// </param>
+    /// <param name="child">Destination for inherited categorical values.</param>
+    /// <exception cref="System.Collections.Generic.KeyNotFoundException">
+    ///     A selected parent lacks a required key. The generator has not yet advanced.
+    /// </exception>
     internal static void InheritCategoricals(List<FrozenTrial> parents, string[] keys, NumPyRandom rng,
         double swappingProb, OrderedDict<string, object?> child)
     {

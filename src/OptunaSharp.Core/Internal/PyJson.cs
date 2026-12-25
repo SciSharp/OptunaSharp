@@ -119,6 +119,10 @@ internal static class PyJson
     }
 
     /// <summary>Writes one compact journal record, including the trailing line feed.</summary>
+    /// <param name="value">Journal record to serialize using compact JSON separators.</param>
+    /// <returns>ASCII-compatible JSON bytes followed by a single line feed.</returns>
+    /// <exception cref="NumSharp.TypeError">The record contains an unsupported value.</exception>
+    /// <exception cref="NumSharp.RuntimeError">The record exceeds the supported nesting depth.</exception>
     internal static byte[] DumpCompactLine(object? value)
     {
         var sb = TakeWriter();
@@ -135,6 +139,8 @@ internal static class PyJson
         return line;
     }
 
+    /// <summary>Detaches the cached builder so a nested serialization cannot overwrite an active record.</summary>
+    /// <returns>An empty builder for exclusive use until the caller returns it.</returns>
     private static StringBuilder TakeWriter()
     {
         var sb = _writer ?? new StringBuilder();
@@ -144,6 +150,8 @@ internal static class PyJson
         return sb;
     }
 
+    /// <summary>Clears and caches a builder only if its capacity is small enough for reuse.</summary>
+    /// <param name="sb">Builder whose serialized output the caller has finished reading.</param>
     private static void ReturnWriter(StringBuilder sb)
     {
         if (sb.Capacity <= 8192)

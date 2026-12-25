@@ -54,6 +54,10 @@ internal sealed class SearchSpaceTransform
     public NDArray Bounds => np.array(BoundsValues());
 
     /// <summary>Fresh managed bounds for optimizers that retain their own box.</summary>
+    /// <returns>
+    ///     A new matrix with one lower and upper bound per encoded coordinate, using the unit interval when
+    ///     normalization is enabled.
+    /// </returns>
     internal double[,] BoundsValues()
     {
         if (!_transform01)
@@ -67,6 +71,7 @@ internal sealed class SearchSpaceTransform
     }
 
     /// <summary>Coordinate-wise bounds for optimizers that clamp their own candidates.</summary>
+    /// <returns>Separate lower and upper arrays in encoded coordinate order, including any one-hot columns.</returns>
     internal (double[] Lower, double[] Upper) BoundsVectors()
     {
         int n = _rawBounds.GetLength(0);
@@ -95,6 +100,10 @@ internal sealed class SearchSpaceTransform
     public long[] EncodedColumnToColumn =>
         LazyInitializer.EnsureInitialized(ref _encodedColumnToColumn, BuildColumnIndices);
 
+    /// <summary>Groups the encoded coordinates belonging to each original parameter.</summary>
+    /// <returns>
+    ///     One array per parameter in search-space order, with consecutive indices for categorical choices.
+    /// </returns>
     private long[][] BuildColumnGroups()
     {
         var groups = new long[_widths?.Length ?? _rawBounds.GetLength(0)][];
@@ -109,6 +118,10 @@ internal sealed class SearchSpaceTransform
         return groups;
     }
 
+    /// <summary>Builds the reverse mapping from encoded coordinates to original parameters.</summary>
+    /// <returns>
+    ///     An original column index for every encoded coordinate. One-hot choices share their parameter's index.
+    /// </returns>
     private long[] BuildColumnIndices()
     {
         var indices = new long[_rawBounds.GetLength(0)];
@@ -156,6 +169,11 @@ internal sealed class SearchSpaceTransform
     }
 
     /// <summary>Fill a row of encoded coordinates in the same order as <see cref="TransformValues"/>.</summary>
+    /// <param name="parameters">External values for every parameter in the search space.</param>
+    /// <param name="transParams">
+    ///     Destination with exactly one slot per encoded coordinate, including every categorical choice.
+    /// </param>
+    /// <exception cref="System.ArgumentException">A parameter required by the search space is missing.</exception>
     internal void TransformInto(IReadOnlyDictionary<string, object?> parameters, Span<double> transParams)
     {
         int n = _rawBounds.GetLength(0);
@@ -236,6 +254,8 @@ internal sealed class SearchSpaceTransform
     }
 
     /// <summary>Append the decoded columns to a child that may already hold its categorical parameters.</summary>
+    /// <param name="transParams">One encoded coordinate per bound, including any one-hot columns.</param>
+    /// <param name="parameters">Destination for decoded values keyed by the original parameter names.</param>
     internal void UntransformInto(ReadOnlySpan<double> transParams, OrderedDict<string, object?> parameters)
     {
         System.Diagnostics.Debug.Assert(transParams.Length == _rawBounds.GetLength(0));
@@ -269,11 +289,24 @@ internal sealed class SearchSpaceTransform
         }
     }
 
+    /// <summary>Reverses unit-interval normalization for one encoded coordinate.</summary>
+    /// <param name="value">Coordinate before decoding the distribution.</param>
+    /// <param name="index">Row of the original bounds matrix.</param>
+    /// <returns>
+    ///     The coordinate mapped back to its bounds, or the input unchanged if normalization is disabled.
+    /// </returns>
     private double Unscale(double value, int index) => _transform01
         ? _rawBounds[index, 0] + value * (_rawBounds[index, 1] - _rawBounds[index, 0])
         : value;
 
     /// <summary>Python <c>_transform_search_space</c>. All widths are one unless a categorical expands.</summary>
+    /// <param name="searchSpace">Distributions in the order in which the optimizer will see their coordinates.</param>
+    /// <param name="transformLog">Whether to express logarithmic distributions in log space.</param>
+    /// <param name="transformStep">Whether to extend discrete bounds by the corresponding half steps.</param>
+    /// <returns>
+    ///     Encoded lower and upper bounds and the width of each parameter, with null widths when all parameters
+    ///     use one column.
+    /// </returns>
     private static (double[,] Bounds, int[]? Widths) TransformSearchSpace(
         OrderedDict<string, BaseDistribution> searchSpace, bool transformLog, bool transformStep)
     {

@@ -299,6 +299,16 @@ public abstract class BaseGASampler : BaseSampler
     // generation callbacks must always receive a list they may change.
     private protected bool HasCustomChildGeneration { get; init; }
 
+    /// <summary>
+    ///     Resolves a generation's parents from the local cache, saved trial identifiers or a new selection.
+    /// </summary>
+    /// <param name="study">Study whose history and system attributes supply the parent population.</param>
+    /// <param name="generation">Generation that will use these parents. Generation zero has no parents.</param>
+    /// <param name="copy">True to return a shallow list copy. Treat a borrowed list as read-only.</param>
+    /// <returns>The selected trial records, or an empty list for the initial generation.</returns>
+    /// <exception cref="System.Exception">
+    ///     Exceptions from storage operations or the parent selection strategy propagate.
+    /// </exception>
     private protected List<FrozenTrial> ReadParents(Study study, int generation, bool copy)
     {
         if (generation == 0)

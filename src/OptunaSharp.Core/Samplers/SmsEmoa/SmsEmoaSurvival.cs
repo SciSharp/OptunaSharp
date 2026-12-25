@@ -121,6 +121,9 @@ internal static class SmsEmoaSurvival
     }
 
     /// <summary>Compute each leave-one-out volume in the original tie-breaking order.</summary>
+    /// <param name="rows">Objective vectors in the original front order.</param>
+    /// <param name="reference">Reference point used for both the full and reduced fronts.</param>
+    /// <returns>Index of the first row with the smallest loss of hypervolume on removal.</returns>
     private static int LeastContributor(double[][] rows, double[] reference)
     {
         // A strict staircase stays sorted and nondominated after any deletion.

@@ -11,6 +11,13 @@ namespace OptunaSharp.Internal;
 internal static class MathUtil
 {
     /// <summary>Rank a population by score, breaking ties in original trial order.</summary>
+    /// <param name="solutions">Candidate vectors and scores in original trial order.</param>
+    /// <param name="order">
+    ///     Destination for sorted score and index pairs. Its length selects the population prefix to rank.
+    /// </param>
+    /// <param name="nanLast">
+    ///     True to treat NaN as positive infinity before sorting. Otherwise the original scores are compared.
+    /// </param>
     internal static void OrderByFitness(IReadOnlyList<(double[] X, double Value)> solutions,
         Span<(double Value, int Index)> order, bool nanLast = false)
     {
@@ -325,6 +332,9 @@ internal static class MathUtil
     /// <returns>The sum using NumPy's contiguous float64 pairwise accumulation order.</returns>
     internal static double PairwiseSum(double[] a) => PairwiseSum(a, 0, a.Length);
 
+    /// <summary>Sums a span in the same pairwise reduction order as the array overload.</summary>
+    /// <param name="values">Values to accumulate in input order.</param>
+    /// <returns>The pairwise sum, or zero for an empty span.</returns>
     internal static double PairwiseSum(ReadOnlySpan<double> values)
         => PairwiseSum(values, 0, values.Length);
 
@@ -341,6 +351,12 @@ internal static class MathUtil
     internal static double PairwiseSum(double[] a, int offset, int n)
         => PairwiseSum(a.AsSpan(), offset, n);
 
+    /// <summary>Reduces a contiguous range using NumPy's block sizes and split points.</summary>
+    /// <param name="a">Span containing the range.</param>
+    /// <param name="offset">Index of the first term.</param>
+    /// <param name="n">Number of terms to sum.</param>
+    /// <returns>The sum with the same grouping of additions as the equivalent array range.</returns>
+    /// <exception cref="IndexOutOfRangeException">The requested terms extend outside the input span.</exception>
     private static double PairwiseSum(ReadOnlySpan<double> a, int offset, int n)
     {
         if (n < 8)
@@ -469,6 +485,8 @@ internal static class MathUtil
     internal static double Std(double[] a) => Math.Sqrt(Variance(a));
 
     /// <summary>NumPy's population variance, with the same pairwise order in both reductions.</summary>
+    /// <param name="a">Population whose variance is required.</param>
+    /// <returns>Mean squared deviation from the population mean, or NaN for an empty array.</returns>
     internal static double Variance(double[] a)
     {
         int n = a.Length;
