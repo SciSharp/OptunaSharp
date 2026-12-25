@@ -163,7 +163,7 @@ internal sealed class Pso
         double[] pbest = _pbestPos[target];
         var candidate = new double[_nDim];
         int i = 0;
-        if (Vector.IsHardwareAccelerated && _nDim >= Vector<double>.Count)
+        if (Vector.IsHardwareAccelerated && Vector<double>.Count >= 4 && _nDim >= Vector<double>.Count)
         {
             var inertia = new Vector<double>(w);
             var cognitive = new Vector<double>(_c1);

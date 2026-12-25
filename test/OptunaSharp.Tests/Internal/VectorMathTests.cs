@@ -1,4 +1,5 @@
 using System;
+using System.Numerics;
 using OptunaSharp.Internal;
 
 namespace OptunaSharp.Tests.Internal;
@@ -6,6 +7,54 @@ namespace OptunaSharp.Tests.Internal;
 [TestClass]
 public class VectorMathTests
 {
+    [TestMethod]
+    public void ExpOfNegatedLanes_MatchesScalarMathExpInEveryLane()
+    {
+        double[] values = { -0.0, 0.0, -1.7, 0.13, -710, 709.5, 745, 746, double.PositiveInfinity,
+            double.NegativeInfinity, BitConverter.Int64BitsToDouble(0x7ff8000000001234L) };
+        var input = new double[Vector<double>.Count];
+        for (int start = 0; start < values.Length; start++)
+        {
+            for (int i = 0; i < input.Length; i++) input[i] = values[(start + i) % values.Length];
+            var actual = VectorMath.ExpOfNegatedLanes(new Vector<double>(input));
+            for (int i = 0; i < input.Length; i++)
+                Assert.AreEqual(BitConverter.DoubleToInt64Bits(Math.Exp(-input[i])),
+                    BitConverter.DoubleToInt64Bits(actual[i]), $"start {start}, lane {i}");
+        }
+    }
+
+    [TestMethod]
+    public void LargeArrayErf_MatchesSingleElementFormulaInPlaceAndOutOfPlace()
+    {
+        double[] values = { -0.0, 0.0, double.Epsilon, -Math.BitDecrement(Erf.TinyBound), Erf.TinyBound,
+            -0.5, Math.BitDecrement(0.84375), -0.84375, 1.0, Math.BitDecrement(1.25), -1.25,
+            1.75, -Math.BitDecrement(1 / 0.35), 1 / 0.35, -Math.BitDecrement(6), 6, -7,
+            double.NegativeInfinity, double.PositiveInfinity, BitConverter.Int64BitsToDouble(0x7ff8000000001234L) };
+        foreach (int n in new[] { 0, 1, 4, 15, 16, 17, 18, 19, 20, 21, 1999, 2000, 2001, 2002, 2003 })
+        {
+            var input = new double[n + 2];
+            var output = new double[n + 2];
+            var expected = new double[n + 2];
+            input[0] = output[0] = expected[0] = 42;
+            input[^1] = output[^1] = expected[^1] = -42;
+            for (int i = 1; i <= n; i++)
+            {
+                input[i] = values[(i + n) % values.Length];
+                // One element selects the scalar loop with the same large-array formula.
+                Erf.ComputeLargeArray(input.AsSpan(i, 1), expected.AsSpan(i, 1));
+            }
+            var slice = input.AsSpan(1, n);
+            Erf.ComputeLargeArray(slice, output.AsSpan(1, n));
+            Erf.ComputeLargeArray(slice, slice);
+            for (int i = 0; i < expected.Length; i++)
+            {
+                long bits = BitConverter.DoubleToInt64Bits(expected[i]);
+                Assert.AreEqual(bits, BitConverter.DoubleToInt64Bits(output[i]), $"out of place, n={n}, i={i}");
+                Assert.AreEqual(bits, BitConverter.DoubleToInt64Bits(input[i]), $"in place, n={n}, i={i}");
+            }
+        }
+    }
+
     [TestMethod]
     public void ScreeningBound_SumsInScalarOrderForEveryVectorWidth()
     {

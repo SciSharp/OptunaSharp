@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Numerics;
+using System.Runtime.Intrinsics;
 
 namespace OptunaSharp.Internal;
 
@@ -113,76 +114,131 @@ internal static class TruncNorm
         ? -Math.Sqrt(-2.0 * (z + NormPdfLogC))
         : -NdtriExpApproxC * Math.Log(MathUtil.Expm1(-z));
 
-    // Each quantile takes the same Newton steps as in the scalar loop. Group likely
-    // central elements to evaluate the small-argument erf polynomial in SIMD.
-    // The grouping is just a hint. Check the actual arguments on every step.
-    private static void NdtriExpVectorized(ReadOnlySpan<double> y, Span<double> x)
+    // Return the length of the prefix that can use an ordinary logarithm.
+    private static int ComputeCdfPrefix(ReadOnlySpan<double> x, Span<double> cdfs)
+    {
+        int i = 0;
+        for (; i <= cdfs.Length - Vector<double>.Count; i += Vector<double>.Count)
+        {
+            var current = new Vector<double>(x[i..]);
+            var scaled = current / new Vector<double>(Sqrt2);
+            var abs = Vector.Abs(scaled);
+            var half = new Vector<double>(0.5);
+            Vector<double> cdf;
+            if (Vector.LessThanAll(abs, new Vector<double>(0.84375))
+                && Vector.GreaterThanOrEqualAll(abs, new Vector<double>(Erf.TinyBound)))
+            {
+                var ratio = Erf.SmallRatio(scaled);
+                cdf = half + half * (scaled + scaled * ratio);
+                // NdtrSingle switches to erfc at -1 (exclusive) and
+                // +1 (inclusive). Preserve erfc's subtraction order.
+                var cutoff = new Vector<double>(1.0 / Sqrt2);
+                if (!Vector.LessThanAll(abs, cutoff))
+                {
+                    var tailCdf = half * (half - (abs * ratio + (abs - half)));
+                    cdf = Vector.ConditionalSelect(Vector.LessThan(scaled, -cutoff), tailCdf, cdf);
+                    cdf = Vector.ConditionalSelect(Vector.GreaterThanOrEqual(scaled, cutoff),
+                        Vector<double>.One - tailCdf, cdf);
+                }
+            }
+            else if (Vector.GreaterThanOrEqualAll(abs, new Vector<double>(0.84375))
+                     && Vector.LessThanAll(abs, new Vector<double>(1.25)))
+            {
+                var tailCdf = half * Erf.ErfcNearOne(abs);
+                cdf = Vector.ConditionalSelect(Vector.LessThan(scaled, Vector<double>.Zero),
+                    tailCdf, Vector<double>.One - tailCdf);
+            }
+            else
+            {
+                // Mixed lanes and tails can still share the log pass when LogNdtrSingle
+                // uses Log(NdtrSingle(x)). Leave all other cases to the scalar loop.
+                if (!Vector.GreaterThanAll(current, new Vector<double>(-20.0))
+                    || !Vector.LessThanOrEqualAll(current, new Vector<double>(6.0)))
+                    break;
+                for (int lane = 0; lane < Vector<double>.Count; lane++)
+                    cdfs[i + lane] = NdtrSingle(current[lane]);
+                continue;
+            }
+            cdf.CopyTo(cdfs[i..]);
+        }
+        return i;
+    }
+
+    // The two likely polynomial ranges are only grouping hints. Recheck
+    // the actual scaled arguments on every Newton step.
+    private static void NdtriExpVectorized(ReadOnlySpan<double> y, Span<double> x,
+        Span<double> z, Span<double> cdfs, Span<int> order)
     {
         int n = y.Length;
-        var values = System.Buffers.ArrayPool<double>.Shared.Rent(n);
-        var order = System.Buffers.ArrayPool<int>.Shared.Rent(n);
-        try
+        int center = 0, tail = n;
+        for (int i = 0; i < n; i++)
         {
-            var z = values.AsSpan(0, n);
-            int center = 0, tail = n;
-            for (int i = 0; i < n; i++)
-            {
-                double p = StableLogProbability(y[i]);
-                // Just inside log Φ(-1) and log Φ(1), the two CDF branch boundaries.
-                int j = p is > -1.8 and < -0.18 ? center++ : --tail;
-                order[j] = i;
-                z[j] = p;
-                x[j] = InitialQuantile(p);
-            }
+            double p = StableLogProbability(y[i]);
+            int j = p is > -2.1 and < -0.13 ? center++ : --tail;
+            order[j] = i;
+            z[j] = p;
+            x[j] = InitialQuantile(p);
+        }
 
-            for (int iter = 0; iter < 100; iter++)
+        // Group arguments near |x / sqrt(2)| = 1 in the remaining
+        // region. Each permutation carries the original destination.
+        int nearOne = center;
+        for (int j = center; j < n; j++)
+        {
+            if (z[j] is not (> -3.2 and < -2.22 or > -0.115 and < -0.04))
+                continue;
+            (order[j], order[nearOne]) = (order[nearOne], order[j]);
+            (z[j], z[nearOne]) = (z[nearOne], z[j]);
+            (x[j], x[nearOne]) = (x[nearOne], x[j]);
+            nearOne++;
+        }
+
+        for (int iter = 0; iter < 100; iter++)
+        {
+            bool converged = true;
+            // Keep the polynomial evaluation independent of the scalar Log and Exp
+            // calls so the CPU can evaluate multiple vectors concurrently.
+            int prefixLength = ComputeCdfPrefix(x, cdfs);
+            for (int j = 0; j < prefixLength; j++)
+                cdfs[j] = Math.Log(cdfs[j]);
+
+            int i = 0;
+            for (; i < prefixLength; i += Vector<double>.Count)
             {
-                bool converged = true;
-                int i = 0;
-                for (; i <= center - Vector<double>.Count; i += Vector<double>.Count)
+                if (Vector<double>.Count is 2 or 4)
                 {
-                    var current = new Vector<double>(x.Slice(i));
-                    var scaled = current / new Vector<double>(Sqrt2);
-                    var abs = Vector.Abs(scaled);
-                    if (!Vector.LessThanAll(abs, new Vector<double>(1.0 / Sqrt2))
-                        || !Vector.GreaterThanOrEqualAll(abs, new Vector<double>(Erf.TinyBound)))
-                    {
-                        for (int lane = 0; lane < Vector<double>.Count; lane++)
-                            converged &= NewtonStep(ref x[i + lane], z[i + lane], LogNdtrSingle(x[i + lane]));
-                        continue;
-                    }
-                    var cdf = new Vector<double>(0.5) + 0.5 * Erf.ComputeSmallVector(scaled);
-                    if (Vector<double>.Count == 4)
-                    {
-                        converged &= NewtonStep(ref x[i], z[i], Math.Log(cdf[0]));
-                        converged &= NewtonStep(ref x[i + 1], z[i + 1], Math.Log(cdf[1]));
-                        converged &= NewtonStep(ref x[i + 2], z[i + 2], Math.Log(cdf[2]));
-                        converged &= NewtonStep(ref x[i + 3], z[i + 3], Math.Log(cdf[3]));
-                    }
-                    else
-                    {
-                        for (int lane = 0; lane < Vector<double>.Count; lane++)
-                            converged &= NewtonStep(ref x[i + lane], z[i + lane], Math.Log(cdf[lane]));
-                    }
+                    // Keep the platform's scalar Log and Exp. Vectorize the
+                    // independent Newton updates at the hardware's native width.
+                    var current = new Vector<double>(x[i..]);
+                    var logs = new Vector<double>(cdfs[i..]);
+                    var density = -0.5 * (current * current) - new Vector<double>(NormPdfLogC);
+                    var exponent = logs - density;
+                    var factor = Vector<double>.Count == 2
+                        ? Vector128.Create(Math.Exp(exponent[0]), Math.Exp(exponent[1])).AsVector()
+                        : VectorMath.ExpFour(exponent[0], exponent[1], exponent[2], exponent[3]);
+                    var step = (logs - new Vector<double>(z[i..])) * factor;
+                    var next = current - step;
+                    next.CopyTo(x[i..]);
+                    converged &= Vector.LessThanAll(Vector.Abs(step), 1e-8 * Vector.Abs(next));
                 }
-                for (; i < n; i++)
-                    converged &= NewtonStep(ref x[i], z[i], LogNdtrSingle(x[i]));
-                if (converged)
-                    break;
+                else
+                {
+                    for (int lane = 0; lane < Vector<double>.Count; lane++)
+                        converged &= NewtonStep(ref x[i + lane], z[i + lane], cdfs[i + lane]);
+                }
             }
+            for (; i < n; i++)
+                converged &= NewtonStep(ref x[i], z[i], LogNdtrSingle(x[i]));
+            if (converged)
+                break;
+        }
 
-            for (int i = 0; i < n; i++)
-            {
-                int j = order[i];
-                z[j] = y[j] > FlipThreshold ? -x[i] : x[i];
-            }
-            z.CopyTo(x);
-        }
-        finally
+        for (int i = 0; i < n; i++)
         {
-            System.Buffers.ArrayPool<int>.Shared.Return(order);
-            System.Buffers.ArrayPool<double>.Shared.Return(values);
+            int j = order[i];
+            z[j] = y[j] > FlipThreshold ? -x[i] : x[i];
         }
+        z.CopyTo(x);
     }
 
     [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
@@ -458,10 +514,24 @@ internal static class TruncNorm
     /// </remarks>
     internal static void NdtriExp(ReadOnlySpan<double> y, Span<double> x)
     {
-        if (y.Length >= 16 && Vector.IsHardwareAccelerated)
-            NdtriExpVectorized(y, x);
-        else
+        int n = y.Length;
+        if (!Vector.IsHardwareAccelerated || n < 16 || n > Array.MaxLength / 2)
+        {
             NdtriExpScalar(y, x);
+            return;
+        }
+
+        var values = System.Buffers.ArrayPool<double>.Shared.Rent(2 * n);
+        var order = System.Buffers.ArrayPool<int>.Shared.Rent(n);
+        try
+        {
+            NdtriExpVectorized(y, x, values.AsSpan(0, n), values.AsSpan(n, n), order.AsSpan(0, n));
+        }
+        finally
+        {
+            System.Buffers.ArrayPool<int>.Shared.Return(order);
+            System.Buffers.ArrayPool<double>.Shared.Return(values);
+        }
     }
 
     internal static void NdtriExpScalar(ReadOnlySpan<double> y, Span<double> x)
@@ -605,25 +675,40 @@ internal static class TruncNorm
             }
             else
                 LogGaussMass(a[..n], b[..n], logMass);
+            // For ordinary continuous kernels every lower bound is negative.
+            // In that case the left batch is already contiguous and its result
+            // can go straight to the output. Keep the original batch boundaries.
             int leftCount = 0, rightCount = 0;
             for (int i = 0; i < n; i++)
             {
-                if (a[i] < 0.0)
-                    leftIdx[leftCount++] = i;
-                else
+                if (!(a[i] < 0.0))
                     rightIdx[rightCount++] = i;
             }
 
-            if (leftCount > 0)
+            if (rightCount == 0 && n > 0 && outArr.Length >= n)
             {
-                // ppf_left: _ndtri_exp(_log_sum(_log_ndtr(a), log(q) + log_mass)).
-                var arg = new Span<double>(work, rent, leftCount);
-                var res = new Span<double>(work, 2 * rent, leftCount);
-                for (int k = 0; k < leftCount; k++)
+                var arg = work.AsSpan(rent, n);
+                for (int i = 0; i < n; i++)
+                    arg[i] = MathUtil.LogAddExp(reuse ? outArr[i] : LogNdtrSingle(a[i]), Math.Log(q[i]) + logMass[i]);
+                // With no right batch, all log masses have now been consumed.
+                // Reuse that grid, the idle result grid and the left indices for
+                // the solver. The middle grid still holds its input arguments.
+                if (n >= 16 && Vector.IsHardwareAccelerated)
+                    NdtriExpVectorized(arg, outArr[..n], logMass, work.AsSpan(2 * rent, n), leftIdx.AsSpan(0, n));
+                else
+                    NdtriExpScalar(arg, outArr[..n]);
+            }
+            else if (rightCount < n)
+            {
+                var arg = work.AsSpan(rent, n - rightCount);
+                for (int i = 0; i < n; i++)
                 {
-                    int i = leftIdx[k];
-                    arg[k] = MathUtil.LogAddExp(reuse ? outArr[i] : LogNdtrSingle(a[i]), Math.Log(q[i]) + logMass[i]);
+                    if (!(a[i] < 0.0))
+                        continue;
+                    leftIdx[leftCount] = i;
+                    arg[leftCount++] = MathUtil.LogAddExp(reuse ? outArr[i] : LogNdtrSingle(a[i]), Math.Log(q[i]) + logMass[i]);
                 }
+                var res = work.AsSpan(2 * rent, leftCount);
                 NdtriExp(arg, res);
                 for (int k = 0; k < leftCount; k++)
                     outArr[leftIdx[k]] = res[k];

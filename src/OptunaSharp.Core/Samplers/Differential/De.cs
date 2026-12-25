@@ -196,7 +196,7 @@ internal sealed class De
         double[] tgt = _pop[target];
         var child = new double[_nDim];
         int i = 0;
-        if (Vector.IsHardwareAccelerated && _nDim >= Vector<double>.Count)
+        if (Vector.IsHardwareAccelerated && Vector<double>.Count >= 4 && _nDim >= Vector<double>.Count)
         {
             var scale = new Vector<double>(_f);
             var rate = new Vector<double>(_cr);

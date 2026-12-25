@@ -1,5 +1,4 @@
 using System;
-using System.Numerics;
 
 namespace OptunaSharp.Samplers.AgeMoea;
 
@@ -60,12 +59,7 @@ internal sealed class DuplicateElimination
         // of two for rounding near epsilon and keep the original sum and sqrt
         // for every close pair. A later NaN also makes the pair distinct.
         const double separated = 2 * Epsilon;
-        if (Vector.IsHardwareAccelerated && a.Length >= Vector<double>.Count)
-        {
-            var delta = new Vector<double>(a) - new Vector<double>(b);
-            if (Vector.GreaterThanAny(Vector.Abs(delta), new Vector<double>(separated))) return false;
-        }
-        else if (a.Length != 0 && Math.Abs(a[0] - b[0]) > separated)
+        if (a.Length != 0 && Math.Abs(a[0] - b[0]) > separated)
             return false;
 
         double s = 0.0;

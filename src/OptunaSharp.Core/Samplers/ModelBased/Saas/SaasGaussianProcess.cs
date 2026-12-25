@@ -161,8 +161,18 @@ internal sealed class SaasGaussianProcess
                     var sums = Vector<double>.Zero;
                     for (int d = 0; d < _dim; d++)
                         sums += Vector.LoadUnsafe(ref _squaredXDiff[d, i, j]) * rho[d];
-                    for (int lane = 0; lane < Vector<double>.Count; lane++)
-                        Store(i, j + lane, sums[lane]);
+                    if (Vector<double>.Count == 4)
+                    {
+                        var terms = -0.5 * sums;
+                        var values = VectorMath.ExpFour(terms[0], terms[1], terms[2], terms[3]);
+                        for (int lane = 0; lane < 4; lane++)
+                            Store(i, j + lane, values[lane]);
+                    }
+                    else
+                    {
+                        for (int lane = 0; lane < Vector<double>.Count; lane++)
+                            Store(i, j + lane, Math.Exp(-0.5 * sums[lane]));
+                    }
                 }
             }
             for (; j < _n; j++)
@@ -170,13 +180,12 @@ internal sealed class SaasGaussianProcess
                 double sum = 0;
                 for (int d = 0; d < _dim; d++)
                     sum += _squaredXDiff[d, i, j] * rho[d];
-                Store(i, j, sum);
+                Store(i, j, Math.Exp(-0.5 * sum));
             }
         }
 
-        void Store(int i, int j, double sum)
+        void Store(int i, int j, double value)
         {
-            double value = Math.Exp(-0.5 * sum);
             if (kernel is not null)
                 kernel[i, j] = kernel[j, i] = value;
             c[i, j] = c[j, i] = variance * value + (i == j ? _noiseVar : 0.0);
@@ -280,13 +289,14 @@ internal sealed class SaasGaussianProcess
         {
             var squares = MemoryMarshal.CreateReadOnlySpan(ref _squaredXDiff[d, 0, 0], terms.Length);
             int offset = 0;
-            if (Vector.IsHardwareAccelerated)
+            if (Vector.IsHardwareAccelerated && terms.Length >= 16)
             {
-                for (; offset <= terms.Length - Vector<double>.Count; offset += Vector<double>.Count)
-                {
-                    var row = new Vector<double>(factors[offset..]);
-                    (row * new Vector<double>(squares[offset..])).CopyTo(terms, offset);
-                }
+                var target = MemoryMarshal.Cast<double, Vector<double>>(terms.AsSpan());
+                var fs = MemoryMarshal.Cast<double, Vector<double>>(factors);
+                var xs = MemoryMarshal.Cast<double, Vector<double>>(squares);
+                for (int v = 0; v < target.Length; v++)
+                    target[v] = fs[v] * xs[v];
+                offset = target.Length * Vector<double>.Count;
             }
             for (; offset < terms.Length; offset++)
                 terms[offset] = factors[offset] * squares[offset];

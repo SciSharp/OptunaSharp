@@ -129,7 +129,7 @@ internal static class ScrambledSobol
             {
                 var directions = _byBit[LowZeroBit((uint)(k - 1)) - 1];
                 int j = 0;
-                if (Vector.IsHardwareAccelerated && d >= Vector<uint>.Count)
+                if (Vector.IsHardwareAccelerated && d >= 8)
                 {
                     var row = VectorMath.Row(sample, k);
                     for (; j <= d - Vector<uint>.Count; j += Vector<uint>.Count)

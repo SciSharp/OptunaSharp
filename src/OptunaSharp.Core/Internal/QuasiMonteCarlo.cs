@@ -99,6 +99,16 @@ internal static class QuasiMonteCarlo
         ReadOnlySpan<uint> shift, double scale)
     {
         ulong gray = index ^ (index >> 1);
+        // The first point has no direction rows to XOR. On a two-lane
+        // runtime, converting the shift directly is cheaper than widening it.
+        if (gray == 0 && (shift.IsEmpty || Vector<uint>.Count == 4))
+        {
+            if (shift.IsEmpty)
+                point.Fill(0.0 * scale);
+            else
+                for (int k = 0; k < point.Length; k++) point[k] = shift[k] * scale;
+            return;
+        }
         int j = 0;
         if (Vector.IsHardwareAccelerated && point.Length >= Vector<uint>.Count)
         {

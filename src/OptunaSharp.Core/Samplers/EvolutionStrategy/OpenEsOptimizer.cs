@@ -219,7 +219,7 @@ internal sealed class OpenEsOptimizer : IEvolutionStrategyOptimizer
             // Reconstruct the perturbation with the current (pre-annealing) sigma.
             var candidate = solutions[i].X;
             int j = 0;
-            if (Vector.IsHardwareAccelerated && _nDim >= Vector<double>.Count)
+            if (Vector.IsHardwareAccelerated && Vector<double>.Count >= 4 && _nDim >= 16)
             {
                 var weight = new Vector<double>(reward[i]);
                 var sigma = new Vector<double>(_sigma);

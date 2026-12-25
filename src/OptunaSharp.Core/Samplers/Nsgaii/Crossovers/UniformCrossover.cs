@@ -1,5 +1,6 @@
 using System;
 using System.Numerics;
+using System.Runtime.InteropServices;
 using NumSharp;
 using OptunaSharp.Internal;
 
@@ -60,18 +61,33 @@ public class UniformCrossover : BaseCrossover
     internal static void SelectParents(ReadOnlySpan<double> first, ReadOnlySpan<double> second,
         ReadOnlySpan<double> draws, double probability, Span<double> child)
     {
-        int i = 0;
         if (Vector.IsHardwareAccelerated && child.Length >= Vector<double>.Count)
         {
+            // Check all input lengths once. Every vector starts at or before
+            // last, so the loads and stores stay within these spans.
+            int n = child.Length;
+            ref double firstStart = ref MemoryMarshal.GetReference(first[..n]);
+            ref double secondStart = ref MemoryMarshal.GetReference(second[..n]);
+            ref double drawsStart = ref MemoryMarshal.GetReference(draws[..n]);
+            ref double output = ref MemoryMarshal.GetReference(child);
+            nuint last = (nuint)(n - Vector<double>.Count);
             var threshold = new Vector<double>(probability);
-            for (; i <= child.Length - Vector<double>.Count; i += Vector<double>.Count)
+
+            // The child initially holds the draws. Save the last block before
+            // any overlapping store can overwrite its inputs.
+            var tailMask = Vector.GreaterThanOrEqual(Vector.LoadUnsafe(ref drawsStart, last), threshold);
+            var tail = Vector.ConditionalSelect(tailMask,
+                Vector.LoadUnsafe(ref secondStart, last), Vector.LoadUnsafe(ref firstStart, last));
+            for (nuint i = 0; i < last; i += (nuint)Vector<double>.Count)
             {
-                var mask = Vector.GreaterThanOrEqual(new Vector<double>(draws[i..]), threshold);
-                Vector.ConditionalSelect(mask, new Vector<double>(second[i..]), new Vector<double>(first[i..]))
-                    .CopyTo(child[i..]);
+                var mask = Vector.GreaterThanOrEqual(Vector.LoadUnsafe(ref drawsStart, i), threshold);
+                Vector.ConditionalSelect(mask, Vector.LoadUnsafe(ref secondStart, i), Vector.LoadUnsafe(ref firstStart, i))
+                    .StoreUnsafe(ref output, i);
             }
+            tail.StoreUnsafe(ref output, last);
+            return;
         }
-        for (; i < child.Length; i++)
+        for (int i = 0; i < child.Length; i++)
             child[i] = draws[i] >= probability ? second[i] : first[i];
     }
 }

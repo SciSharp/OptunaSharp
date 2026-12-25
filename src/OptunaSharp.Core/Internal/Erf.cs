@@ -1,4 +1,5 @@
 using System;
+using System.Runtime.CompilerServices;
 
 namespace OptunaSharp.Internal;
 
@@ -251,6 +252,13 @@ internal static class Erf
     ///     2^-28 ≤ |x| &lt; 0.84375 branch. The caller checks all lanes first.
     /// </summary>
     internal static System.Numerics.Vector<double> ComputeSmallVector(System.Numerics.Vector<double> x)
+        => x + x * SmallRatio(x);
+
+    // Both the erf and erfc branches below 0.84375 use the same rational
+    // function. Their final additions round differently. Inline both vector
+    // polynomials to keep intermediate vectors in the Newton loop's registers.
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static System.Numerics.Vector<double> SmallRatio(System.Numerics.Vector<double> x)
     {
         System.Numerics.Vector<double> z = x * x;
         System.Numerics.Vector<double> r = new System.Numerics.Vector<double>(PP0) + z * (new System.Numerics.Vector<double>(PP1)
@@ -258,7 +266,28 @@ internal static class Erf
         System.Numerics.Vector<double> s = System.Numerics.Vector<double>.One + z * (new System.Numerics.Vector<double>(QQ1)
             + z * (new System.Numerics.Vector<double>(QQ2) + z * (new System.Numerics.Vector<double>(QQ3)
                 + z * (new System.Numerics.Vector<double>(QQ4) + z * new System.Numerics.Vector<double>(QQ5)))));
-        return x + x * (r / s);
+        return r / s;
+    }
+
+    // Positive arguments in [0.84375, 1.25). Use the same constants and
+    // evaluation order as Erfc, including the first subtraction.
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static System.Numerics.Vector<double> ErfcNearOne(System.Numerics.Vector<double> a)
+        => new System.Numerics.Vector<double>(1.0 - Erx) - NearOneRatio(a);
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static System.Numerics.Vector<double> NearOneRatio(System.Numerics.Vector<double> a)
+    {
+        System.Numerics.Vector<double> s = a - System.Numerics.Vector<double>.One;
+        System.Numerics.Vector<double> p = new System.Numerics.Vector<double>(PA0) + s * (new System.Numerics.Vector<double>(PA1)
+            + s * (new System.Numerics.Vector<double>(PA2) + s * (new System.Numerics.Vector<double>(PA3)
+            + s * (new System.Numerics.Vector<double>(PA4) + s * (new System.Numerics.Vector<double>(PA5)
+            + s * new System.Numerics.Vector<double>(PA6))))));
+        System.Numerics.Vector<double> q = new System.Numerics.Vector<double>(1.0) + s * (new System.Numerics.Vector<double>(QA1)
+            + s * (new System.Numerics.Vector<double>(QA2) + s * (new System.Numerics.Vector<double>(QA3)
+            + s * (new System.Numerics.Vector<double>(QA4) + s * (new System.Numerics.Vector<double>(QA5)
+            + s * new System.Numerics.Vector<double>(QA6))))));
+        return p / q;
     }
 
     /// <summary>
@@ -287,9 +316,9 @@ internal static class Erf
     /// <param name="result">Receives one value per element of <paramref name="x" />; at least as long, and not overlapping it.</param>
     /// <exception cref="IndexOutOfRangeException"><paramref name="result" /> is shorter than <paramref name="x" />.</exception>
     /// <remarks>
-    ///     The vectorized (2000+ element) path runs a <see cref="System.Numerics.Vector{T}" /> of elements at a time where the
-    ///     hardware has vectors (2026-12-08 perf pass, <see cref="LowAccuracyVector" />), with every element's bits the scalar
-    ///     loop's; the elements after the last whole vector take the scalar loop.
+    ///     The 2000-element cutoff selects the formula independently of hardware.
+    ///     <see cref="ComputeLargeArray" /> can evaluate that formula four elements at a time
+    ///     with the same output bits, including a final overlapping group for partial vectors.
     /// </remarks>
     internal static void ComputeArray(ReadOnlySpan<double> x, Span<double> result)
     {
@@ -309,21 +338,21 @@ internal static class Erf
     /// </summary>
     internal static void ComputeLargeArray(ReadOnlySpan<double> x, Span<double> result)
     {
-        int start = 0;
-        if (System.Numerics.Vector.IsHardwareAccelerated && x.Length >= System.Numerics.Vector<double>.Count)
+        if (System.Numerics.Vector.IsHardwareAccelerated && System.Numerics.Vector<double>.Count == 4 && x.Length >= 16)
         {
             if (result.Length < x.Length)
                 throw new IndexOutOfRangeException("The erf result buffer is shorter than its input.");
-            // Vector path: whole vectors; the scalar loop below takes the rest.
-            int width = System.Numerics.Vector<double>.Count;
-            ref double source = ref System.Runtime.InteropServices.MemoryMarshal.GetReference(x);
-            ref double target = ref System.Runtime.InteropServices.MemoryMarshal.GetReference(result);
-            for (; start <= x.Length - width; start += width)
-                System.Numerics.Vector.StoreUnsafe(
-                    LowAccuracyVector(System.Numerics.Vector.LoadUnsafe(ref source, (nuint)start)), ref target, (nuint)start);
+            // Save the last input before writing, including when x aliases
+            // result. A partial final block reuses lanes of the previous one.
+            int last = x.Length - System.Numerics.Vector<double>.Count;
+            var tail = new System.Numerics.Vector<double>(x[last..]);
+            for (int i = 0; i < last; i += System.Numerics.Vector<double>.Count)
+                LowAccuracyVector(new System.Numerics.Vector<double>(x[i..])).CopyTo(result[i..]);
+            LowAccuracyVector(tail).CopyTo(result[last..]);
+            return;
         }
 
-        for (int i = start; i < x.Length; i++)
+        for (int i = 0; i < x.Length; i++)
         {
             double v = x[i];
             if (double.IsNaN(v))
@@ -337,7 +366,7 @@ internal static class Erf
             {
                 outVal = 1.0;
             }
-            else if (a < Math.Pow(2, -28))
+            else if (a < TinyBound)
             {
                 outVal = (1 + Efx) * a;
             }
@@ -392,13 +421,9 @@ internal static class Erf
     ///         lane-wise with the same folded constants, Horner order and operation order (IEEE operations round once each
     ///         and the JIT fuses nothing), then selected into the lanes that took that branch. A branch no lane takes is not
     ///         evaluated. The two tail branches share <c>z = a²</c> and <c>s = 1/z</c>; each lane's <c>r</c> and <c>sd</c>
-    ///         come from its own branch's coefficients, and the exponential is <see cref="Math.Exp" /> per lane, only for the
-    ///         lanes in those branches, as the scalar loop calls it. The sign multiplies as <c>(double)Math.Sign(v)</c> does
+    ///         come from its own branch's coefficients. The four scalar <see cref="Math.Exp" /> calls use zero for
+    ///         inactive lanes, whose results are discarded. The sign multiplies as <c>(double)Math.Sign(v)</c> does
     ///         (+1, -1, or 0 for both zeros), and a NaN lane gets <see cref="double.NaN" />, the constant the loop stores.
-    ///     </para>
-    ///     <para>
-    ///         The scalar loop's branches are data-dependent, so a mix of arguments (TPE's standardized kernel bounds) cost a
-    ///         branch misprediction per element; the vector form has none outside the exponential's lane loop.
     ///     </para>
     /// </remarks>
     private static System.Numerics.Vector<double> LowAccuracyVector(System.Numerics.Vector<double> v)
@@ -435,16 +460,7 @@ internal static class Erf
         }
         if (b2Lanes != System.Numerics.Vector<long>.Zero)
         {
-            System.Numerics.Vector<double> s = a - System.Numerics.Vector<double>.One;
-            System.Numerics.Vector<double> p = new System.Numerics.Vector<double>(PA0) + s * (new System.Numerics.Vector<double>(PA1)
-                + s * (new System.Numerics.Vector<double>(PA2) + s * (new System.Numerics.Vector<double>(PA3)
-                + s * (new System.Numerics.Vector<double>(PA4) + s * (new System.Numerics.Vector<double>(PA5)
-                + s * new System.Numerics.Vector<double>(PA6))))));
-            System.Numerics.Vector<double> q = new System.Numerics.Vector<double>(1.0) + s * (new System.Numerics.Vector<double>(QA1)
-                + s * (new System.Numerics.Vector<double>(QA2) + s * (new System.Numerics.Vector<double>(QA3)
-                + s * (new System.Numerics.Vector<double>(QA4) + s * (new System.Numerics.Vector<double>(QA5)
-                + s * new System.Numerics.Vector<double>(QA6))))));
-            outVal = System.Numerics.Vector.ConditionalSelect(b2Lanes, new System.Numerics.Vector<double>(Erx) + p / q, outVal);
+            outVal = System.Numerics.Vector.ConditionalSelect(b2Lanes, new System.Numerics.Vector<double>(Erx) + NearOneRatio(a), outVal);
         }
         System.Numerics.Vector<long> tailLanes = b3Lanes | b4Lanes;
         if (tailLanes != System.Numerics.Vector<long>.Zero)
@@ -483,10 +499,8 @@ internal static class Erf
             // -z - 0.5625 + r / sd, evaluated as ((-z) - 0.5625) + (r / sd); z > 0 in these lanes, so 0 - z is -z exactly.
             System.Numerics.Vector<double> arg = ((System.Numerics.Vector<double>.Zero - z) - new System.Numerics.Vector<double>(0.5625))
                                                  + r / sd;
-            System.Runtime.CompilerServices.Unsafe.SkipInit(out System.Numerics.Vector<double> e);
-            ref double e0 = ref System.Runtime.CompilerServices.Unsafe.As<System.Numerics.Vector<double>, double>(ref e);
-            for (int lane = 0; lane < System.Numerics.Vector<double>.Count; lane++)
-                System.Runtime.CompilerServices.Unsafe.Add(ref e0, lane) = tailLanes[lane] != 0 ? Math.Exp(arg[lane]) : 0.0;
+            var e = VectorMath.ExpFour(tailLanes[0] != 0 ? arg[0] : 0, tailLanes[1] != 0 ? arg[1] : 0,
+                tailLanes[2] != 0 ? arg[2] : 0, tailLanes[3] != 0 ? arg[3] : 0);
             outVal = System.Numerics.Vector.ConditionalSelect(tailLanes, System.Numerics.Vector<double>.One - e / a, outVal);
         }
 

@@ -19,11 +19,14 @@ internal static class VectorMath
     internal static void Divide(ReadOnlySpan<double> x, double divisor, Span<double> result)
     {
         int i = 0;
-        if (Vector.IsHardwareAccelerated && x.Length >= Vector<double>.Count)
+        if (Vector.IsHardwareAccelerated && x.Length >= 8)
         {
             var scale = new Vector<double>(divisor);
-            for (; i <= x.Length - Vector<double>.Count; i += Vector<double>.Count)
-                (new Vector<double>(x[i..]) / scale).CopyTo(result[i..]);
+            var inputs = MemoryMarshal.Cast<double, Vector<double>>(x);
+            var outputs = MemoryMarshal.Cast<double, Vector<double>>(result);
+            for (int v = 0; v < inputs.Length; v++)
+                outputs[v] = inputs[v] / scale;
+            i = inputs.Length * Vector<double>.Count;
         }
         for (; i < x.Length; i++) result[i] = x[i] / divisor;
     }
@@ -60,14 +63,15 @@ internal static class VectorMath
         double sigma, Span<double> result)
     {
         int i = 0;
-        if (Vector.IsHardwareAccelerated && result.Length >= Vector<double>.Count)
+        if (Vector.IsHardwareAccelerated && result.Length >= 8)
         {
             var scale = new Vector<double>(sigma);
-            for (; i <= result.Length - Vector<double>.Count; i += Vector<double>.Count)
-            {
-                var delta = new Vector<double>(x[i..]) - new Vector<double>(mean[i..]);
-                (delta / scale).CopyTo(result[i..]);
-            }
+            var inputs = MemoryMarshal.Cast<double, Vector<double>>(x);
+            var means = MemoryMarshal.Cast<double, Vector<double>>(mean);
+            var outputs = MemoryMarshal.Cast<double, Vector<double>>(result);
+            for (int v = 0; v < outputs.Length; v++)
+                outputs[v] = (inputs[v] - means[v]) / scale;
+            i = outputs.Length * Vector<double>.Count;
         }
         for (; i < result.Length; i++) result[i] = (x[i] - mean[i]) / sigma;
     }
@@ -76,13 +80,15 @@ internal static class VectorMath
         ReadOnlySpan<double> sigma, Span<double> result)
     {
         int i = 0;
-        if (Vector.IsHardwareAccelerated)
+        if (Vector.IsHardwareAccelerated && result.Length >= 12)
         {
-            for (; i <= result.Length - Vector<double>.Count; i += Vector<double>.Count)
-            {
-                var delta = new Vector<double>(x[i..]) - new Vector<double>(mean[i..]);
-                (delta / new Vector<double>(sigma[i..])).CopyTo(result[i..]);
-            }
+            var inputs = MemoryMarshal.Cast<double, Vector<double>>(x);
+            var means = MemoryMarshal.Cast<double, Vector<double>>(mean);
+            var outputs = MemoryMarshal.Cast<double, Vector<double>>(result);
+            var scales = MemoryMarshal.Cast<double, Vector<double>>(sigma);
+            for (int v = 0; v < outputs.Length; v++)
+                outputs[v] = (inputs[v] - means[v]) / scales[v];
+            i = outputs.Length * Vector<double>.Count;
         }
         for (; i < result.Length; i++) result[i] = (x[i] - mean[i]) / sigma[i];
     }
@@ -92,7 +98,7 @@ internal static class VectorMath
     internal static void AddScaled(Span<double> result, double weight, ReadOnlySpan<double> x)
     {
         int i = 0;
-        if (Vector.IsHardwareAccelerated && result.Length >= Vector<double>.Count)
+        if (Vector.IsHardwareAccelerated && result.Length >= 12)
         {
             var scale = new Vector<double>(weight);
             var target = MemoryMarshal.Cast<double, Vector<double>>(result);
@@ -104,12 +110,22 @@ internal static class VectorMath
         for (; i < result.Length; i++) result[i] += weight * x[i];
     }
 
+    // The .NET 8 x64 JIT needs a call boundary to extract all four lanes
+    // before the native Math.Exp calls. Inlining is faster on .NET 10.
+#if NET10_0_OR_GREATER
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
+#else
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+#endif
+    internal static Vector<double> ExpFour(double a, double b, double c, double d)
+        => Vector256.Create(Math.Exp(a), Math.Exp(b), Math.Exp(c), Math.Exp(d)).AsVector();
+
     // Preserve scalar negation and Math.Exp, including signed zero and NaNs.
     // Fixed lane indices avoid repeated spills when extracting each value.
     internal static Vector<double> ExpOfNegatedLanes(Vector<double> u)
     {
         if (Vector256.IsHardwareAccelerated && Vector<double>.Count == 4)
-            return Vector256.Create(Math.Exp(-u[0]), Math.Exp(-u[1]), Math.Exp(-u[2]), Math.Exp(-u[3])).AsVector();
+            return ExpFour(-u[0], -u[1], -u[2], -u[3]);
         if (Vector128.IsHardwareAccelerated && Vector<double>.Count == 2)
             return Vector128.Create(Math.Exp(-u[0]), Math.Exp(-u[1])).AsVector();
         Span<double> result = stackalloc double[Vector<double>.Count];
@@ -174,7 +190,7 @@ internal static class VectorMath
 
     /// <summary>
     ///     The reference log-sum-exp. Subtract the maximum before calling Math.Exp.
-    ///     Whole underflowed vectors still occupy their original positions in the sum.
+    ///     Underflowed terms still occupy their original positions in the sum.
     ///     Scratch holds at least two rows. The first held the log weights.
     /// </summary>
     internal static double LogSumExp(ReadOnlySpan<double> row, double max, double[] scratch)
@@ -183,39 +199,11 @@ internal static class VectorMath
             max = 0.0;
         int n = row.Length;
         var terms = scratch.AsSpan(n, n);
-        int k = 0;
-        if (Vector.IsHardwareAccelerated)
+        for (int k = 0; k < n; k++)
         {
-            int width = Vector<double>.Count;
-            var shift = new Vector<double>(max);
-            var bound = new Vector<double>(ExpIsZeroBelow);
-            for (; k <= n - width; k += width)
-            {
-                var z = Vector.LoadUnsafe(ref MemoryMarshal.GetReference(row), (nuint)k) - shift;
-                if (Vector.LessThanAll(z, bound))
-                {
-                    Vector.StoreUnsafe(Vector<double>.Zero, ref MemoryMarshal.GetReference(terms), (nuint)k);
-                    continue;
-                }
-                // Constant indices avoid spilling and reloading the whole vector
-                // for every scalar exponential on 256-bit hosts.
-                if (Vector<double>.Count == 4)
-                {
-                    terms[k] = ExpTerm(z[0]);
-                    terms[k + 1] = ExpTerm(z[1]);
-                    terms[k + 2] = ExpTerm(z[2]);
-                    terms[k + 3] = ExpTerm(z[3]);
-                }
-                else
-                {
-                    for (int lane = 0; lane < width; lane++)
-                        terms[k + lane] = ExpTerm(z[lane]);
-                }
-            }
+            double z = row[k] - max;
+            terms[k] = z < ExpIsZeroBelow ? 0.0 : Math.Exp(z);
         }
-        for (; k < n; k++) terms[k] = ExpTerm(row[k] - max);
         return Math.Log(MathUtil.PairwiseSum(scratch, n, n)) + max;
-
-        static double ExpTerm(double z) => z < ExpIsZeroBelow ? 0.0 : Math.Exp(z);
     }
 }

@@ -24,7 +24,7 @@ public class VectorCandidateTests
     public void DifferentialEvolution_PreservesDonorsForcedCoordinateAndFollowingDraws()
     {
         var rng = np.random.RandomState();
-        foreach (int dim in new[] { 3, 4, 5, 8, 17, 129 })
+        foreach (int dim in new[] { 3, 4, 5, 6, 7, 8, 11, 12, 17, 129 })
         foreach (var strategy in new[] { DeStrategy.Rand1Bin, DeStrategy.Best1Bin })
         foreach (double cr in new[] { 0.0, 0.47, 1.0 })
         {
@@ -61,7 +61,7 @@ public class VectorCandidateTests
     {
         var rng = np.random.RandomState();
         var reference = np.random.RandomState();
-        foreach (int dim in new[] { 3, 4, 5, 8, 17, 129 })
+        foreach (int dim in new[] { 3, 4, 5, 6, 7, 8, 11, 12, 17, 129 })
         {
             var x = PopulationRows(dim);
             var pso = new Pso(x, new double[] { 0, 1, 2, 3, 4, 5 }, seed: 71);
@@ -87,6 +87,79 @@ public class VectorCandidateTests
                 var draws = NumPyDraws.Rand(reference, dim);
                 for (int j = 0; j < dim; j++) SameBits(x[draws[j] >= p ? 1 : 0][j], child[j]);
             }
+        }
+    }
+
+    [TestMethod]
+    public void UniformCrossover_OverlappingLastBlockUsesOriginalDraws()
+    {
+        double nan = BitConverter.Int64BitsToDouble(0x7ff8000000001234L);
+        double[] draws = { 0.5, Math.BitDecrement(0.5), double.NaN, 0.8 };
+        for (int n = 0; n <= 33; n++)
+        {
+            var first = new double[n];
+            var second = new double[n];
+            var buffer = new double[n + 2];
+            buffer[0] = 42;
+            buffer[^1] = -42;
+            var child = buffer.AsSpan(1, n);
+            for (int j = 0; j < n; j++)
+            {
+                // Reusing an already written value as a draw flips the selection.
+                first[j] = j % 2 == 0 ? 1.0 : double.PositiveInfinity;
+                second[j] = j % 2 == 0 ? -0.0 : nan;
+                child[j] = draws[j % draws.Length];
+            }
+            UniformCrossover.SelectParents(first, second, child, 0.5, child);
+            for (int j = 0; j < n; j++)
+                SameBits(draws[j % draws.Length] >= 0.5 ? second[j] : first[j], child[j]);
+            SameBits(42, buffer[0]);
+            SameBits(-42, buffer[^1]);
+        }
+    }
+
+    [TestMethod]
+    public void UniformCrossover_SeparateOffsetSpansMatchScalarSelection()
+    {
+        var rng = new Random(7103);
+        var first = new double[132];
+        var second = new double[132];
+        var draws = new double[132];
+        for (int i = 0; i < draws.Length; i++)
+        {
+            first[i] = -rng.NextDouble();
+            second[i] = rng.NextDouble();
+            draws[i] = i % 5 == 0 ? 0.5 : rng.NextDouble();
+        }
+        for (int n = 0; n <= 129; n++)
+        {
+            var output = new double[n + 2];
+            output[0] = 42;
+            output[^1] = -42;
+            UniformCrossover.SelectParents(first.AsSpan(1), second.AsSpan(2), draws.AsSpan(3), 0.5,
+                output.AsSpan(1, n));
+            for (int j = 0; j < n; j++)
+                SameBits(draws[j + 3] >= 0.5 ? second[j + 2] : first[j + 1], output[j + 1]);
+            SameBits(42, output[0]);
+            SameBits(-42, output[^1]);
+        }
+    }
+
+    [TestMethod]
+    public void UniformCrossover_RejectsShortInputsEvenWithExtraBackingStorage()
+    {
+        const int n = 9;
+        var input = new double[n];
+        var child = new double[n];
+        for (int shortInput = 0; shortInput < 3; shortInput++)
+        {
+            // Select the short parent on the scalar path as well.
+            double probability = shortInput == 1 ? 0.0 : 1.0;
+            var error = Assert.Throws<Exception>(() => UniformCrossover.SelectParents(
+                input.AsSpan(0, shortInput == 0 ? n - 1 : n),
+                input.AsSpan(0, shortInput == 1 ? n - 1 : n),
+                input.AsSpan(0, shortInput == 2 ? n - 1 : n), probability, child));
+            Assert.IsTrue(error is ArgumentOutOfRangeException or IndexOutOfRangeException);
         }
     }
 

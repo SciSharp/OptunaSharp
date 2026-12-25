@@ -267,7 +267,7 @@ internal static class MathUtil
     {
         int n = values.Length;
         int width = System.Numerics.Vector<double>.Count;
-        if (System.Numerics.Vector.IsHardwareAccelerated && n >= 2 * width)
+        if (System.Numerics.Vector.IsHardwareAccelerated && n >= Math.Max(8, 2 * width))
         {
             // Vector path: per-lane maxima in two accumulators, and a lane mask of every NaN seen.
             ref double v0 = ref System.Runtime.InteropServices.MemoryMarshal.GetReference(values);
@@ -353,6 +353,18 @@ internal static class MathUtil
 
         if (n <= 128)
         {
+            if (offset < 0 || n > a.Length - offset)
+                throw new IndexOutOfRangeException("The pairwise-sum slice lies outside the array.");
+            if (n < 16)
+            {
+                // There is only one complete block. Reduce the first eight
+                // terms in NumPy order before adding the remaining values.
+                var x = a.Slice(offset, n);
+                double sum = (x[0] + x[1] + (x[2] + x[3])) + (x[4] + x[5] + (x[6] + x[7]));
+                for (int i = 8; i < n; i++)
+                    sum += x[i];
+                return sum;
+            }
             if (System.Runtime.Intrinsics.Vector256.IsHardwareAccelerated)
             {
                 // Vector path (2026-12-07 perf pass): NumPy's eight accumulators are two four-lane vectors, r0..r3 in the
@@ -360,8 +372,6 @@ internal static class MathUtil
                 // in the same order, with an IEEE lane-wise addition, so every accumulator has the scalar loop's bits; the
                 // combination and the remainder below are the scalar statements. Every read is unchecked, so the slice is
                 // checked first, with the exception the scalar indexing throws.
-                if (offset < 0 || n > a.Length - offset)
-                    throw new IndexOutOfRangeException("The pairwise-sum slice lies outside the array.");
                 ref double first = ref System.Runtime.InteropServices.MemoryMarshal.GetReference(a[offset..]);
                 var low = System.Runtime.Intrinsics.Vector256.LoadUnsafe(ref first);
                 var high = System.Runtime.Intrinsics.Vector256.LoadUnsafe(ref first, 4);
@@ -467,7 +477,7 @@ internal static class MathUtil
         double mean = PairwiseSum(a) / n;
         var sq = new double[n];
         int i = 0;
-        if (Vector.IsHardwareAccelerated && n >= Vector<double>.Count)
+        if (Vector.IsHardwareAccelerated && Vector<double>.Count >= 4 && n >= 8)
         {
             var center = new Vector<double>(mean);
             for (; i <= n - Vector<double>.Count; i += Vector<double>.Count)

@@ -14,7 +14,7 @@ public class CoordinateMathTests
     public void CoordinateUpdates_PreserveRoundingAndRowBoundaries()
     {
         var rng = new Random(710);
-        foreach (int n in new[] { 0, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 127, 129 })
+        foreach (int n in new[] { 0, 1, 2, 3, 4, 5, 7, 8, 9, 11, 12, 13, 15, 16, 17, 127, 129 })
         {
             var rows = new double[3, n];
             var x = new double[n];

@@ -1,6 +1,8 @@
 using System;
 using System.Globalization;
 using System.Linq;
+using System.Runtime.Intrinsics;
+using System.Runtime.Intrinsics.X86;
 using NumSharp;
 using OptunaSharp.Distributions;
 using OptunaSharp.Internal;
@@ -411,13 +413,8 @@ internal sealed class ParzenEstimator
     /// <remarks>
     ///     <para>Every check that can refuse runs before the first write, so a refusal leaves the buffer as it was.</para>
     ///     <para>
-    ///         <b>Vectorized and branch-free since the 2026-12-08 perf pass</b>, with the same bins, extremes and widths: where
-    ///         the hardware has vectors, the domain test and each center's bin are taken a whole vector of centers at a time
-    ///         (the same IEEE subtraction, division, floor, minimum and exact conversion per lane), and every center then
-    ///         updates its bin's extremes through <see cref="AddToBin" />, which selects by masks instead of branching. The
-    ///         branches mispredicted about half the time on scattered centers: on the i9 the loop took about 20 ns per
-    ///         center, about a tenth of a 1,000-trial, 40-parameter TPE study, and that study runs 2 % faster on worker2's
-    ///         Xeon without them.
+    ///         Whole blocks classify centers together. Short inputs and remaining centers use
+    ///         scalar classification. Both update extrema in input order with <see cref="AddToBin" />.
     ///     </para>
     /// </remarks>
     internal static bool BinnedRawSigmas(
@@ -428,17 +425,24 @@ internal sealed class ParzenEstimator
         if (n < 2 || nBins < 1 || nBins > 100 || !(high > low) || !(minsigma > 0) || !double.IsFinite(minsigma))
             return false;
 
-        // Per bin: the smallest center and its first index, the largest and its last index (stable-sort positions).
-        Span<double> binMin = stackalloc double[nBins];
-        Span<double> binMax = stackalloc double[nBins];
-        Span<int> binMinIndex = stackalloc int[nBins];
-        Span<int> binMaxIndex = stackalloc int[nBins];
-        binMin.Fill(double.PositiveInfinity);
-        binMax.Fill(double.NegativeInfinity);
-        binMinIndex.Fill(-1);
-        binMaxIndex.Fill(-1);
+        // Keep each pair of extrema beside its two stable-sort positions.
+        Span<Bin> extrema = stackalloc Bin[nBins];
+        extrema.Fill(new Bin
+        {
+            Bounds = Vector128.Create(double.PositiveInfinity, double.NegativeInfinity),
+            Positions = Vector128.Create(-1L)
+        });
         int center = 0;
-        if (System.Numerics.Vector.IsHardwareAccelerated && n >= System.Numerics.Vector<double>.Count)
+        // Two-wide classification needs a longer row on .NET 8. AVX
+        // without AVX2 can also process four centers per instruction.
+#if NET10_0_OR_GREATER
+        const int minCenters = 8;
+        const int minAvxCenters = 16;
+#else
+        int minCenters = System.Numerics.Vector<double>.Count == 2 ? 32 : 8;
+        const int minAvxCenters = 1024;
+#endif
+        if (System.Numerics.Vector.IsHardwareAccelerated && n >= minCenters)
         {
             // Vector path: the domain test and the bins of a whole vector of centers at once. Each lane's bin is the
             // scalar expression's: one IEEE subtraction, one division by the positive bin width, floor, the same minimum
@@ -452,16 +456,53 @@ internal sealed class ParzenEstimator
             var binWidth = new System.Numerics.Vector<double>(minsigma);
             var highestBin = new System.Numerics.Vector<double>(nBins - 1);
             ref double source = ref System.Runtime.InteropServices.MemoryMarshal.GetReference(mus);
+            if (width == 2 && Avx.IsSupported && n >= minAvxCenters && double.IsFinite(low) && double.IsFinite(high))
+            {
+                var lo = Vector256.Create(low);
+                var hi = Vector256.Create(high);
+                var step = Vector256.Create(minsigma);
+                var last = Vector256.Create((double)(nBins - 1));
+                for (; center <= n - 4; center += 4)
+                {
+                    var values = Vector256.LoadUnsafe(ref source, (nuint)center);
+                    var inRange = Avx.And(Avx.CompareGreaterThanOrEqual(values, lo), Avx.CompareLessThanOrEqual(values, hi));
+                    if (Avx.MoveMask(inRange) != 0b1111)
+                        return false;
+                    var bins = Avx.Min(Avx.Divide(Avx.Subtract(values, lo), step), last);
+                    var indices = Avx.ConvertToVector128Int32WithTruncation(bins);
+                    AddToBin(values.GetElement(0), indices.GetElement(0), center, extrema);
+                    AddToBin(values.GetElement(1), indices.GetElement(1), center + 1, extrema);
+                    AddToBin(values.GetElement(2), indices.GetElement(2), center + 2, extrema);
+                    AddToBin(values.GetElement(3), indices.GetElement(3), center + 3, extrema);
+                }
+            }
             for (; center <= n - width; center += width)
             {
                 System.Numerics.Vector<double> v = System.Numerics.Vector.LoadUnsafe(ref source, (nuint)center);
                 if (!(System.Numerics.Vector.GreaterThanOrEqualAll(v, lowVector)
                       && System.Numerics.Vector.LessThanOrEqualAll(v, highVector)))
                     return false;
-                System.Numerics.Vector<long> bins = System.Numerics.Vector.ConvertToInt64(
-                    System.Numerics.Vector.Min(System.Numerics.Vector.Floor((v - lowVector) / binWidth), highestBin));
+                // Quotients are nonnegative and bin indices fit in int32.
+                // Truncation is floor here. Avoid emulated int64 conversions
+                // and update the extrema in input order, including tied centers.
+                var bounded = System.Numerics.Vector.Min((v - lowVector) / binWidth, highestBin);
+                if ((width == 4 && Avx.IsSupported) || (width == 2 && Sse2.IsSupported))
+                {
+                    var indices = width == 4
+                        ? Avx.ConvertToVector128Int32WithTruncation(bounded.AsVector256())
+                        : Sse2.ConvertToVector128Int32WithTruncation(bounded.AsVector128());
+                    AddToBin(v[0], indices.GetElement(0), center, extrema);
+                    AddToBin(v[1], indices.GetElement(1), center + 1, extrema);
+                    if (width == 4)
+                    {
+                        AddToBin(v[2], indices.GetElement(2), center + 2, extrema);
+                        AddToBin(v[3], indices.GetElement(3), center + 3, extrema);
+                    }
+                    continue;
+                }
+                System.Numerics.Vector<long> bins = System.Numerics.Vector.ConvertToInt64(System.Numerics.Vector.Floor(bounded));
                 for (int lane = 0; lane < width; lane++)
-                    AddToBin(v[lane], (int)bins[lane], center + lane, binMin, binMinIndex, binMax, binMaxIndex);
+                    AddToBin(v[lane], (int)bins[lane], center + lane, extrema);
             }
         }
         // Scalar path: the centers after the last whole vector, or every center.
@@ -472,14 +513,34 @@ internal sealed class ParzenEstimator
             if (!(v >= low && v <= high))
                 return false;
             int bin = (int)Math.Min(Math.Floor((v - low) / minsigma), nBins - 1);
-            AddToBin(v, bin, center, binMin, binMinIndex, binMax, binMaxIndex);
+            AddToBin(v, bin, center, extrema);
         }
 
         // The proof's condition: every in-bin neighbor distance is at most minsigma, which holds when each bin's span is.
-        for (int b = 0; b < nBins; b++)
+        // Empty bins have span -infinity from their sentinel bounds. They pass
+        // this check without a separate, hard-to-predict occupancy branch.
+        bool dense = n > 3 * nBins;
+        if (n >= 16 && n < 2 * nBins)
         {
-            if (binMinIndex[b] >= 0 && !(binMax[b] - binMin[b] <= minsigma))
-                return false;
+            // With few centers per bin the occupancy branch is unpredictable.
+            // Pack occupied bins in order as we check them. The destination
+            // never overtakes the source, and stable center indices stay intact.
+            int occupied = 0;
+            for (int b = 0; b < nBins; b++)
+            {
+                var bin = extrema[b];
+                if (!(bin.Max - bin.Min <= minsigma))
+                    return false;
+                extrema[occupied] = bin;
+                occupied += bin.First >= 0 ? 1 : 0;
+            }
+            nBins = occupied;
+        }
+        else
+        {
+            for (int b = 0; b < nBins; b++)
+                if (!(extrema[b].Max - extrema[b].Min <= minsigma))
+                    return false;
         }
 
         // Every center not at its bin's extremes clips to minsigma; start everyone there and raise the extremes.
@@ -492,59 +553,63 @@ internal sealed class ParzenEstimator
         double previousMax = low;
         for (int b = 0; b < nBins; b++)
         {
-            int i = binMinIndex[b];
+            int i = extrema[b].First;
             if (i < 0)
                 continue;
-            double gap = binMin[b] - previousMax;
-            if (previousIndex >= 0)
-                sigmas[previousIndex] = Math.Max(sigmas[previousIndex], gap);
-            if (previousIndex >= 0 || considerEndpoints)
-                sigmas[i] = Math.Max(sigmas[i], gap);
-            previousIndex = binMaxIndex[b];
-            previousMax = binMax[b];
+            double gap = extrema[b].Min - previousMax;
+            // In dense histories most gaps cannot raise either width. Both
+            // destinations already hold at least minsigma after the fill.
+            if (!dense || !(gap <= minsigma))
+            {
+                if (previousIndex >= 0)
+                    sigmas[previousIndex] = Math.Max(sigmas[previousIndex], gap);
+                if (previousIndex >= 0 || considerEndpoints)
+                    sigmas[i] = Math.Max(sigmas[i], gap);
+            }
+            previousIndex = extrema[b].Last;
+            previousMax = extrema[b].Max;
         }
         if (considerEndpoints && previousIndex >= 0)
             sigmas[previousIndex] = Math.Max(sigmas[previousIndex], high - previousMax);
         return true;
     }
 
-    /// <summary>
-    ///     Records center <paramref name="index" /> with value <paramref name="v" /> in bin <paramref name="bin" />: a
-    ///     strictly smaller value becomes the bin's smallest center (so among equal values the first index stays), and an
-    ///     equal or larger value becomes its largest (so among equal values the last index wins), the positions a stable
-    ///     sort gives equal values.
-    /// </summary>
-    /// <param name="v">The center's value, inside the domain (not NaN).</param>
-    /// <param name="bin">The center's bin, a valid index of every bin span.</param>
-    /// <param name="index">The center's position among the centers.</param>
-    /// <param name="binMin">Each bin's smallest center so far (+infinity while empty).</param>
-    /// <param name="binMinIndex">The position of each bin's smallest center (-1 while empty).</param>
-    /// <param name="binMax">Each bin's largest center so far (-infinity while empty).</param>
-    /// <param name="binMaxIndex">The position of each bin's largest center (-1 while empty).</param>
-    /// <exception cref="IndexOutOfRangeException"><paramref name="bin" /> is outside a bin span.</exception>
-    /// <remarks>
-    ///     Branch-free (2026-12-08 perf pass): for scattered centers whether a center replaces an extreme is close to a coin
-    ///     toss, so the two branches of the former loop mispredicted about half the time and were most of its cost. Each
-    ///     comparison (the same IEEE <c>&lt;</c> and <c>&gt;=</c> as before) becomes a mask of all ones or all zeros that
-    ///     selects, bit for bit, between the new value and index and the old ones, so every bin ends with the same values,
-    ///     bit patterns included, and the same indices.
-    /// </remarks>
-    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
-    private static void AddToBin(
-        double v, int bin, int index, Span<double> binMin, Span<int> binMinIndex, Span<double> binMax, Span<int> binMaxIndex)
+    private struct Bin
     {
-        long valueBits = BitConverter.DoubleToInt64Bits(v);
-        ref double minSlot = ref binMin[bin];
-        ref int minIndexSlot = ref binMinIndex[bin];
-        // -1 (every bit set) when the center replaces the smallest, 0 when it does not.
-        long takeMin = -(long)System.Runtime.CompilerServices.Unsafe.BitCast<bool, byte>(v < minSlot);
-        minSlot = BitConverter.Int64BitsToDouble((valueBits & takeMin) | (BitConverter.DoubleToInt64Bits(minSlot) & ~takeMin));
-        minIndexSlot = (index & (int)takeMin) | (minIndexSlot & ~(int)takeMin);
-        ref double maxSlot = ref binMax[bin];
-        ref int maxIndexSlot = ref binMaxIndex[bin];
-        long takeMax = -(long)System.Runtime.CompilerServices.Unsafe.BitCast<bool, byte>(v >= maxSlot);
-        maxSlot = BitConverter.Int64BitsToDouble((valueBits & takeMax) | (BitConverter.DoubleToInt64Bits(maxSlot) & ~takeMax));
-        maxIndexSlot = (index & (int)takeMax) | (maxIndexSlot & ~(int)takeMax);
+        internal Vector128<double> Bounds;
+        internal Vector128<long> Positions;
+        internal readonly double Min => Bounds.GetElement(0);
+        internal readonly double Max => Bounds.GetElement(1);
+        internal readonly int First => (int)Positions.GetElement(0);
+        internal readonly int Last => (int)Positions.GetElement(1);
+    }
+
+    // The minimum keeps the first equal center and the maximum takes the last.
+    // The input range check has excluded NaNs, so !(v < max) equals v >= max.
+    // Apply the same mask to values and positions, preserving signed zeros.
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
+    private static void AddToBin(double v, int bin, int index, Span<Bin> extrema)
+    {
+        ref Bin slot = ref extrema[bin];
+        if (Vector128.IsHardwareAccelerated)
+        {
+            var values = Vector128.Create(v);
+            var take = Vector128.LessThan(values, slot.Bounds).AsInt64() ^ Vector128.Create(0L, -1L);
+            slot.Bounds = Vector128.ConditionalSelect(take.AsDouble(), values, slot.Bounds);
+            slot.Positions = Vector128.ConditionalSelect(take, Vector128.Create((long)index), slot.Positions);
+            return;
+        }
+
+        if (v < slot.Min)
+        {
+            slot.Bounds = slot.Bounds.WithElement(0, v);
+            slot.Positions = slot.Positions.WithElement(0, index);
+        }
+        if (v >= slot.Max)
+        {
+            slot.Bounds = slot.Bounds.WithElement(1, v);
+            slot.Positions = slot.Positions.WithElement(1, index);
+        }
     }
 
     /// <summary>

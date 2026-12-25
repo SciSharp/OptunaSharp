@@ -419,11 +419,13 @@ internal sealed class MixtureOfProductDistribution
         int nKernels = Weights.Length;
         // weighted_log_pdf, (n_samples, n_kernels) row-major in a rented buffer (plan 13, item S6): at TPE's 24 candidates
         // and a thousand kernels it is 192 KB, a large-object-heap allocation per call, which kept background GCs busy
-        // and made the sampler wait for them. Every element is cleared, then accumulated in the same order as before.
+        // and made the sampler wait for them. Clear immediately before the first
+        // accumulation. Continuous screening overwrites one row and needs no clear.
         double[] weightedLogPdf = System.Buffers.ArrayPool<double>.Shared.Rent(Math.Max(checked(nSamples * nKernels), 1));
         try
         {
-            Array.Clear(weightedLogPdf, 0, nSamples * nKernels);
+            if (dim == 0)
+                Array.Clear(weightedLogPdf, 0, nSamples * nKernels);
 
             Span<int> contCols = dim <= 128 ? stackalloc int[dim] : new int[dim];
             int continuous = 0;
@@ -433,6 +435,8 @@ internal sealed class MixtureOfProductDistribution
                 switch (Distributions[i])
                 {
                     case BatchedCategoricalDistributions cat:
+                        if (continuous == i)
+                            Array.Clear(weightedLogPdf, 0, nSamples * nKernels);
                         AddCategoricalLogPdf(x, i, cat.Weights, weightedLogPdf, nKernels);
                         break;
 
@@ -441,6 +445,8 @@ internal sealed class MixtureOfProductDistribution
                         break;
                     case BatchedNumericalDistributions dtn:
                         // Discrete kind (truncated normal or log-normal).
+                        if (continuous == i)
+                            Array.Clear(weightedLogPdf, 0, nSamples * nKernels);
                         AddDiscreteLogPdf(x, i, dtn, weightedLogPdf);
                         break;
 
@@ -449,8 +455,6 @@ internal sealed class MixtureOfProductDistribution
                 }
             }
 
-            if (continuous > 0)
-                AddContinuousLogPdf(x, weightedLogPdf, contCols[..continuous]);
 
             // The kernels' log weights (first n_kernels) and one candidate's exp terms (next n_kernels) share one rented
             // buffer (2026-12-07 perf pass: two history-sized arrays per call before). Both are fully written before they
@@ -464,6 +468,14 @@ internal sealed class MixtureOfProductDistribution
                 var logWeights = new Span<double>(kernelRows, 0, nKernels);
                 for (int k = 0; k < nKernels; k++)
                     logWeights[k] = Math.Log(Weights[k]);
+
+                if (continuous > 0)
+                {
+                    int winner = AddContinuousLogPdf(x, weightedLogPdf, contCols[..continuous],
+                        select && continuous == dim ? values : default, kernelRows);
+                    if (winner >= 0)
+                        return winner;
+                }
 
                 // np.log(np.exp(weighted_log_pdf - max_[:, None]).sum(axis=1)) + max_, with -inf max_ -> 0.
                 int best = 0;
@@ -572,27 +584,39 @@ internal sealed class MixtureOfProductDistribution
 
     // Use two divisions per kernel. A reciprocal can round differently at a
     // bin boundary.
-    private static void StandardizeBounds(double low, double high, ReadOnlySpan<double> mu,
-        ReadOnlySpan<double> sigma, Span<double> a, Span<double> b)
+    private static bool StandardizeBounds(double low, double high, ReadOnlySpan<double> mu,
+        ReadOnlySpan<double> sigma, Span<double> a, Span<double> b, bool checkInterior = false)
     {
         int i = 0;
-        if (Vector.IsHardwareAccelerated && mu.Length >= Vector<double>.Count)
+        bool valid = true;
+        if (Vector.IsHardwareAccelerated && mu.Length >= (Vector<double>.Count == 2 ? 16 : 8))
         {
             var lo = new Vector<double>(low);
             var hi = new Vector<double>(high);
-            for (; i <= mu.Length - Vector<double>.Count; i += Vector<double>.Count)
+            var centers = MemoryMarshal.Cast<double, Vector<double>>(mu);
+            var scales = MemoryMarshal.Cast<double, Vector<double>>(sigma);
+            var lows = MemoryMarshal.Cast<double, Vector<double>>(a);
+            var highs = MemoryMarshal.Cast<double, Vector<double>>(b);
+            for (int j = 0; j < centers.Length; j++)
             {
-                var center = new Vector<double>(mu[i..]);
-                var width = new Vector<double>(sigma[i..]);
-                ((lo - center) / width).CopyTo(a[i..]);
-                ((hi - center) / width).CopyTo(b[i..]);
+                var width = scales[j];
+                var lower = (lo - centers[j]) / width;
+                var upper = (hi - centers[j]) / width;
+                lows[j] = lower;
+                highs[j] = upper;
+                if (checkInterior)
+                    valid &= Vector.GreaterThanAll(width, Vector<double>.Zero) & Vector.LessThanAll(lower, upper);
             }
+            i = centers.Length * Vector<double>.Count;
         }
         for (; i < mu.Length; i++)
         {
             a[i] = (low - mu[i]) / sigma[i];
             b[i] = (high - mu[i]) / sigma[i];
+            if (checkInterior)
+                valid &= sigma[i] > 0.0 && a[i] < b[i];
         }
+        return valid;
     }
 
     /// <summary>
@@ -607,6 +631,9 @@ internal sealed class MixtureOfProductDistribution
     ///     n_samples × n_kernels long (a rented buffer may be longer).
     /// </param>
     /// <param name="contCols">Original coordinate indices of continuous numerical distributions.</param>
+    /// <param name="below">Below log densities for purely continuous selection, otherwise empty.</param>
+    /// <param name="kernelRows">The log weights followed by scratch for the exponential terms.</param>
+    /// <returns>The winning candidate when selected here, or -1 after accumulating the full matrix.</returns>
     /// <remarks>
     ///     <para>
     ///         <b>Fused, same bits (Rustuna plan 13, item S6).</b> Everything that depends only on a (kernel, dim)
@@ -626,9 +653,9 @@ internal sealed class MixtureOfProductDistribution
     ///         NumPy's pairwise <c>np.sum(axis=-1)</c> order, in registers (QA-84, see there).
     ///     </para>
     /// </remarks>
-    private void AddContinuousLogPdf(
+    private int AddContinuousLogPdf(
         double[,] x, double[] weightedLogPdf,
-        ReadOnlySpan<int> contCols)
+        ReadOnlySpan<int> contCols, ReadOnlySpan<double> below, double[] kernelRows)
     {
         int nSamples = x.GetLength(0);
         int nKernels = Weights.Length;
@@ -670,6 +697,8 @@ internal sealed class MixtureOfProductDistribution
                 }
                 double[] mu = nd.Mu, sigma = nd.Sigma;
                 int row = c * nKernels;
+                interior &= StandardizeBounds(adaptedLow, adaptedHigh, mu.AsSpan(0, nKernels), sigma.AsSpan(0, nKernels),
+                    aGrid.Slice(row, nKernels), bGrid.Slice(row, nKernels), checkInterior: interior);
                 // log(sigma) through a two-entry cache keyed by the exact bits (2026-12-08 perf pass): with the magic clip
                 // most kernels' widths are the same clipped minsigma, so most of the logarithms repeat one value, and
                 // Math.Log of the same bits returns the same bits. A width seen as one of the last two distinct widths reuses
@@ -681,9 +710,6 @@ internal sealed class MixtureOfProductDistribution
                 for (int k = 0; k < nKernels; k++)
                 {
                     double sg = sigma[k];
-                    aGrid[row + k] = (adaptedLow - mu[k]) / sg;
-                    bGrid[row + k] = (adaptedHigh - mu[k]) / sg;
-                    interior &= sg > 0.0 && aGrid[row + k] < bGrid[row + k];
                     long bits = BitConverter.DoubleToInt64Bits(sg);
                     double logOfSigma;
                     if (hasRecent && bits == recentBits)
@@ -715,27 +741,136 @@ internal sealed class MixtureOfProductDistribution
                 sigma.AsSpan(0, nKernels).CopyTo(sigmaGrid.Slice(row, nKernels));
             }
             TruncNorm.LogGaussMass(aGrid, bGrid, logGaussMass);
+            var source = new ContinuousTermSource(xCont, nCont, muGrid, sigmaGrid, aGrid, bGrid,
+                logGaussMass, logSigma, nKernels, interior);
 
+            // Interior requires positive sigma and a < b. An infinite sigma could only
+            // produce signed zeros or NaNs for a and b, so sigma is also finite.
+            // Every positive finite double has |log(sigma)| < 1024.
+            if (interior && nCont >= 6 && nKernels >= 16 && below.Length is >= 4 and <= 128
+                && FiniteLogs(kernelRows.AsSpan(0, nKernels)) && FiniteLogs(logGaussMass))
+            {
+                int winner = SelectContinuous(in source, nCont, below, weightedLogPdf.AsSpan(0, nKernels), kernelRows);
+                if (winner >= 0)
+                    return winner;
+            }
+
+            // If all columns are continuous there is no earlier categorical
+            // or discrete accumulation. This also covers failed screening.
+            bool initialize = interior && nCont == x.GetLength(1);
+            if (!interior && nCont == x.GetLength(1))
+                Array.Clear(weightedLogPdf, 0, nSamples * nKernels);
             if (interior && nCont < 8 && nSamples % 4 == 0)
             {
                 // Subtraction and division by a positive width are monotone. Every candidate
                 // lies in the original bounds and no standardized interval collapsed, so all
                 // per-lane interval checks would pass. Below eight columns NumPy sums in order.
-                var source = new ContinuousTermSource(xCont, nCont, muGrid, sigmaGrid, aGrid, bGrid,
-                    logGaussMass, logSigma, nKernels);
-                int k = source.AddShortInteriorSums(nSamples, weightedLogPdf);
+                int k = source.AddShortInteriorSums(nSamples, weightedLogPdf, initialize);
                 AddContinuousSumsScalar(in source, nSamples, nCont, weightedLogPdf, nKernels, k);
             }
             else
             {
-                AddContinuousSums(
-                    xCont, nSamples, nCont, muGrid, sigmaGrid, aGrid, bGrid, logGaussMass, logSigma, weightedLogPdf, nKernels, interior);
+                AddContinuousSumsCore(in source, nSamples, nCont, weightedLogPdf, nKernels, initialize);
             }
+            return -1;
         }
         finally
         {
             System.Buffers.ArrayPool<double>.Shared.Return(gridBuffer);
         }
+    }
+
+    // The last kernel (the prior for TPE) gives a lower bound on the log density.
+    // Every full row contains its term, the maximum is at least that term, and the
+    // sum of exponentials includes exp(0) = 1. Subtracting this term from the below
+    // log density therefore gives an upper bound on the acquisition score.
+    private static int SelectContinuous(in ContinuousTermSource source, int dimensions, ReadOnlySpan<double> below,
+        Span<double> row, double[] kernelRows)
+    {
+        int kernels = row.Length;
+        var logWeights = kernelRows.AsSpan(0, kernels);
+        Span<double> upper = stackalloc double[below.Length];
+        for (int s = 0; s < below.Length; s++)
+        {
+            double prior = 0.0 + (0.0 + PairwiseTermSumScalar(in source, s, kernels - 1, 0, dimensions));
+            upper[s] = below[s] - (prior + logWeights[^1]);
+            if (!double.IsFinite(upper[s]))
+                return -1;
+        }
+
+        int best = -1;
+        double bestScore = double.NegativeInfinity;
+        while (true)
+        {
+            int s = 0;
+            for (int i = 1; i < upper.Length; i++)
+                if (upper[i] > upper[s])
+                    s = i;
+            if (upper[s] < bestScore || double.IsNegativeInfinity(upper[s]))
+                return best;
+            upper[s] = double.NegativeInfinity;
+
+            // Evaluate contenders with the same pairwise reduction and log-sum-exp
+            // as the full matrix. Evaluation order changes, so break ties by index.
+            if (!TryScoreRow(in source, s, dimensions, row, logWeights, below[s], bestScore, out double max))
+                continue;
+            double score = below[s] - VectorMath.LogSumExp(row, max, kernelRows);
+            if (best < 0 || score > bestScore || (score == bestScore && s < best))
+            {
+                bestScore = score;
+                best = s;
+            }
+        }
+    }
+
+    // Each weighted kernel alone bounds the acquisition score, just like the
+    // prior. Reject a row as soon as any block rules it out. Keep the subtraction
+    // in score order and let ties through. Only rows written in full reach exp.
+    private static bool TryScoreRow(in ContinuousTermSource source, int sample, int dimensions,
+        Span<double> row, ReadOnlySpan<double> logWeights, double below, double bestScore, out double max)
+    {
+        var numerator = new Vector<double>(below);
+        var incumbent = new Vector<double>(bestScore);
+        var maxima = new Vector<double>(double.NegativeInfinity);
+        max = double.NegativeInfinity;
+        int width = Vector<double>.Count;
+        for (int start = 0; start < row.Length; start += width)
+        {
+            // The last block may overlap its predecessor. Each lane overwrites
+            // its own kernel from immutable inputs, including the log weight.
+            int k = Math.Min(start, row.Length - width);
+            var sum = dimensions < 8 ? source.ShortInteriorSum(sample, k)
+                : PairwiseTermSum(in source, sample, k, 0, dimensions);
+            var weighted = (Vector<double>.Zero + (Vector<double>.Zero + sum)) + new Vector<double>(logWeights[k..]);
+            if (Vector.LessThanAny(numerator - weighted, incumbent))
+                return false;
+            weighted.CopyTo(row[k..]);
+            maxima = Vector.Max(maxima, weighted);
+        }
+
+        // Screening excludes NaNs. Resolve a signed-zero tie in the same order
+        // as a full density evaluation.
+        for (int i = 0; i < width; i++)
+            max = Math.Max(max, maxima[i]);
+        if (max == 0.0)
+            max = MathUtil.MaxFromNegativeInfinity(row);
+        return true;
+    }
+
+    // Require ordinary finite normalization constants before reordering candidates.
+    // With positive finite widths and noncollapsed intervals the centers are finite.
+    // Squaring can still overflow, producing a valid -infinity term, never a NaN.
+    private static bool FiniteLogs(ReadOnlySpan<double> values)
+    {
+        int i = 0;
+        var limit = new Vector<double>(1024.0);
+        for (; i <= values.Length - Vector<double>.Count; i += Vector<double>.Count)
+            if (!Vector.LessThanAll(Vector.Abs(new Vector<double>(values[i..])), limit))
+                return false;
+        for (; i < values.Length; i++)
+            if (!(Math.Abs(values[i]) < 1024.0))
+                return false;
+        return true;
     }
 
     /// <summary>
@@ -812,31 +947,44 @@ internal sealed class MixtureOfProductDistribution
             return;   // no (candidate, kernel) entry to add to
 
         var source = new ContinuousTermSource(xCont, nCont, muGrid, sigmaGrid, aGrid, bGrid, logGaussMass, logSigma, nKernels, interior);
+        AddContinuousSumsCore(in source, nSamples, nCont, weightedLogPdf, nKernels, initialize: false);
+    }
+
+    // A pure interior mixture has at least one full vector of kernels and starts
+    // from +0. Overwrite its rented rows directly, including an overlapping final
+    // vector. Mixed rows have earlier contributions and must add each term once.
+    private static void AddContinuousSumsCore(in ContinuousTermSource source, int nSamples, int nCont,
+        Span<double> weightedLogPdf, int nKernels, bool initialize)
+    {
         if (System.Numerics.Vector.IsHardwareAccelerated && nKernels >= System.Numerics.Vector<double>.Count)
         {
-            // Vector path: whole vector-wide kernel blocks, one lane per kernel, then the kernels after the last whole block
-            // on the scalar path. The block is the outer loop so a block's grid columns stay in cache across the candidates.
+            // Keep the block in cache across candidates.
             int width = System.Numerics.Vector<double>.Count;
             ref double w0 = ref System.Runtime.InteropServices.MemoryMarshal.GetReference(weightedLogPdf);
-            int k = 0;
-            for (; k <= nKernels - width; k += width)
+            int limit = initialize ? nKernels : nKernels - nKernels % width;
+            for (int start = 0; start < limit; start += width)
             {
+                int k = Math.Min(start, nKernels - width);
                 for (int s = 0; s < nSamples; s++)
                 {
                     System.Numerics.Vector<double> rowSums = PairwiseTermSum(in source, s, k, 0, nCont);
-                    nuint at = (nuint)s * (nuint)nKernels + (nuint)k;
-                    // weighted_log_pdf += (0.0 + pairwise_sum(row)): NumPy's reduction output starts at the add identity.
-                    var updated = System.Numerics.Vector.LoadUnsafe(ref w0, at) + (System.Numerics.Vector<double>.Zero + rowSums);
-                    System.Numerics.Vector.StoreUnsafe(updated, ref w0, at);
+                    StoreSums(ref w0, s * nKernels + k, rowSums, initialize);
                 }
             }
-            AddContinuousSumsScalar(in source, nSamples, nCont, weightedLogPdf, nKernels, k);
+            AddContinuousSumsScalar(in source, nSamples, nCont, weightedLogPdf, nKernels, limit);
         }
         else
         {
             // Scalar path: no vector hardware, or fewer kernels than one vector holds.
             AddContinuousSumsScalar(in source, nSamples, nCont, weightedLogPdf, nKernels, 0);
         }
+    }
+
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
+    private static void StoreSums(ref double target, int at, Vector<double> sum, bool initialize)
+    {
+        var previous = initialize ? Vector<double>.Zero : Vector.LoadUnsafe(ref target, (nuint)at);
+        Vector.StoreUnsafe(previous + (Vector<double>.Zero + sum), ref target, (nuint)at);
     }
 
     /// <summary>
@@ -1122,12 +1270,14 @@ internal sealed class MixtureOfProductDistribution
 
         // Four independent candidates share the same kernel coefficients. The caller checks
         // nSamples is a multiple of four. Return the first kernel outside a complete vector.
-        internal int AddShortInteriorSums(int nSamples, Span<double> destination)
+        internal int AddShortInteriorSums(int nSamples, Span<double> destination, bool initialize)
         {
-            int k = 0, width = Vector<double>.Count;
+            int width = Vector<double>.Count;
+            int limit = initialize ? _nKernels : _nKernels - _nKernels % width;
             ref double target = ref MemoryMarshal.GetReference(destination);
-            for (; k <= _nKernels - width; k += width)
+            for (int start = 0; start < limit; start += width)
             {
+                int k = Math.Min(start, _nKernels - width);
                 for (int s = 0; s < nSamples; s += 4)
                 {
                     var r0 = Vector<double>.Zero;
@@ -1147,23 +1297,39 @@ internal sealed class MixtureOfProductDistribution
                         r2 += Term(_xCont[i + 2 * _nCont], mu, sigma, mass, logSigma);
                         r3 += Term(_xCont[i + 3 * _nCont], mu, sigma, mass, logSigma);
                     }
-                    Store(ref target, s * _nKernels + k, r0);
-                    Store(ref target, (s + 1) * _nKernels + k, r1);
-                    Store(ref target, (s + 2) * _nKernels + k, r2);
-                    Store(ref target, (s + 3) * _nKernels + k, r3);
+                    StoreSums(ref target, s * _nKernels + k, r0, initialize);
+                    StoreSums(ref target, (s + 1) * _nKernels + k, r1, initialize);
+                    StoreSums(ref target, (s + 2) * _nKernels + k, r2, initialize);
+                    StoreSums(ref target, (s + 3) * _nKernels + k, r3, initialize);
                 }
             }
-            return k;
+            return limit;
+        }
 
-            static Vector<double> Term(double x, Vector<double> mu, Vector<double> sigma,
-                Vector<double> mass, Vector<double> logSigma)
+        // Selection scores one candidate at a time. The short reduction is a
+        // left-to-right sum from +0, with no interval checks for interior rows.
+        internal Vector<double> ShortInteriorSum(int sample, int kernel)
+        {
+            var sum = Vector<double>.Zero;
+            int x = sample * _nCont;
+            nuint g = (nuint)kernel;
+            for (int c = 0; c < _nCont; c++, g += (nuint)_nKernels)
             {
-                var z = (new Vector<double>(x) - mu) / sigma;
-                return -(z * z) * 0.5 - new Vector<double>(TruncNorm.NormPdfLogC) - mass - logSigma;
+                sum += Term(_xCont[x + c],
+                    Vector.LoadUnsafe(ref MemoryMarshal.GetReference(_mu), g),
+                    Vector.LoadUnsafe(ref MemoryMarshal.GetReference(_sigma), g),
+                    Vector.LoadUnsafe(ref MemoryMarshal.GetReference(_logGaussMass), g),
+                    Vector.LoadUnsafe(ref MemoryMarshal.GetReference(_logSigma), g));
             }
+            return sum;
+        }
 
-            static void Store(ref double target, int at, Vector<double> sum)
-                => Vector.StoreUnsafe(Vector.LoadUnsafe(ref target, (nuint)at) + (Vector<double>.Zero + sum), ref target, (nuint)at);
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
+        private static Vector<double> Term(double x, Vector<double> mu, Vector<double> sigma,
+            Vector<double> mass, Vector<double> logSigma)
+        {
+            var z = (new Vector<double>(x) - mu) / sigma;
+            return -(z * z) * 0.5 - new Vector<double>(TruncNorm.NormPdfLogC) - mass - logSigma;
         }
 
         /// <summary>The term of candidate <paramref name="s" />, dimension <paramref name="c" />, under kernel <paramref name="k" />.</summary>
@@ -1177,6 +1343,8 @@ internal sealed class MixtureOfProductDistribution
             int g = c * _nKernels + k;
             double xstd = (_xCont[s * _nCont + c] - _mu[g]) / _sigma[g];
             double val = TruncNorm.NormLogPdf(xstd) - _logGaussMass[g] - _logSigma[g];
+            if (_interior)
+                return val;
             if (_a[g] == _b[g])
                 val = double.NaN;
             else if (xstd < _a[g] || xstd > _b[g])

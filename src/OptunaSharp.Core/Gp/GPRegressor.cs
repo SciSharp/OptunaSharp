@@ -347,7 +347,7 @@ internal sealed class GPRegressor
         double scale = KernelScale;
         var k = new double[_n, _n];
         int lanes = System.Numerics.Vector<double>.Count;
-        bool vectorPairs = System.Numerics.Vector.IsHardwareAccelerated;
+        bool vectorPairs = System.Numerics.Vector.IsHardwareAccelerated && _n >= 12;
         var scaleVector = new System.Numerics.Vector<double>(scale);
         for (int i = 0; i < _n; i++)
         {
@@ -939,7 +939,7 @@ internal sealed class GPRegressor
         // lane (the first lane of the row's first vector) and 0.0 elsewhere, the scalar expression lane-wise, and each lane
         // is written to its mirrored entry too. The pairs after a row's last whole vector take the scalar loop.
         int lanes = System.Numerics.Vector<double>.Count;
-        bool vectorPairs = System.Numerics.Vector.IsHardwareAccelerated;
+        bool vectorPairs = System.Numerics.Vector.IsHardwareAccelerated && _n >= 8;
         var scaleVector = new System.Numerics.Vector<double>(s);
         System.Numerics.Vector<double> diagonalAddend = FirstLaneOnly(nv);
         for (int i = 0; i < _n; i++)

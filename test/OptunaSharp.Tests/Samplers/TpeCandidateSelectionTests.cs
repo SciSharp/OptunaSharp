@@ -58,7 +58,50 @@ public class TpeCandidateSelectionTests
     }
 
     [TestMethod]
+    [DataRow(6, 16)]
+    [DataRow(6, 17)]
+    [DataRow(7, 18)]
+    [DataRow(8, 19)]
+    [DataRow(12, 33)]
+    [DataRow(100, 129)]
+    [DataRow(135, 37)]
+    public void ContinuousBounds_RespectFirstTiesOneBitChangesAndInvalidRows(int dimensions, int kernels)
+    {
+        const int count = 24;
+        var rng = new Random(79);
+        var samples = new double[count, dimensions];
+        var columns = new BatchedDistributions[dimensions];
+        for (int d = 0; d < dimensions; d++)
+        {
+            for (int i = 0; i < count; i++)
+                samples[i, d] = rng.NextDouble() * 2 - 1;
+            var centers = Enumerable.Range(0, kernels).Select(_ => rng.NextDouble() - 0.5).ToArray();
+            var widths = Enumerable.Range(0, kernels).Select(_ => 0.02 + rng.NextDouble()).ToArray();
+            centers[^1] = 0;
+            widths[^1] = 2;
+            columns[d] = new BatchedTruncNormDistributions(centers, widths, -1, 1);
+        }
+        var weights = Enumerable.Repeat(1.0 / kernels, kernels).ToArray();
+        var mixture = new MixtureOfProductDistribution(weights, columns);
+        var logs = mixture.LogPdf(samples);
+        Assert.AreEqual(0, mixture.BestCandidate(samples, logs));
+        for (int i = 0; i < count; i++)
+        {
+            var below = (double[])logs.Clone();
+            below[i] = Math.BitIncrement(below[i]);
+            Assert.AreEqual(i, mixture.BestCandidate(samples, below));
+        }
+        logs[12] = double.NaN;
+        Assert.AreEqual(12, mixture.BestCandidate(samples, logs));
+        samples[5, 1] = double.NaN;
+        Assert.AreEqual(5, mixture.BestCandidate(samples, logs));
+        weights[^1] = 0;
+        Assert.AreEqual(5, mixture.BestCandidate(samples, logs));
+    }
+
+    [TestMethod]
     [DataRow(1, 1)]
+    [DataRow(6, 24)]
     [DataRow(7, 24)]
     [DataRow(8, 23)]
     [DataRow(40, 24)]

@@ -132,7 +132,7 @@ internal sealed class SnesOptimizer : IEvolutionStrategyOptimizer
             // The mean and scale stay fixed until every ranked row has contributed.
             var candidate = solutions[order[r].Index].X;
             int j = 0;
-            if (Vector.IsHardwareAccelerated && _nDim >= Vector<double>.Count)
+            if (Vector.IsHardwareAccelerated && Vector<double>.Count >= 4 && _nDim >= Vector<double>.Count)
             {
                 var weight = new Vector<double>(u);
                 for (; j <= _nDim - Vector<double>.Count; j += Vector<double>.Count)

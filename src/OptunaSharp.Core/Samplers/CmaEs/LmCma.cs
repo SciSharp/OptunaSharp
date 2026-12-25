@@ -253,11 +253,14 @@ internal sealed class LmCma : ICmaOptimizer
         if (first != _nStored)
             ApplyDirections(x, first);
         int i = 0;
-        if (Vector.IsHardwareAccelerated)
+        if (Vector.IsHardwareAccelerated && Vector<double>.Count >= 4 && _nDim >= 8)
         {
             var scale = new Vector<double>(_sigma);
-            for (; i <= _nDim - Vector<double>.Count; i += Vector<double>.Count)
-                (new Vector<double>(_mean, i) + scale * new Vector<double>(x, i)).CopyTo(x, i);
+            var means = MemoryMarshal.Cast<double, Vector<double>>(_mean.AsSpan());
+            var values = MemoryMarshal.Cast<double, Vector<double>>(x.AsSpan());
+            for (int v = 0; v < values.Length; v++)
+                values[v] = means[v] + scale * values[v];
+            i = values.Length * Vector<double>.Count;
         }
         for (; i < _nDim; i++) x[i] = _mean[i] + _sigma * x[i];
         return x;
@@ -361,7 +364,7 @@ internal sealed class LmCma : ICmaOptimizer
             double[] parent = solutions[order[i].Index].X;
             double weight = _weights[i];
             int j = 0;
-            if (Vector.IsHardwareAccelerated)
+            if (Vector.IsHardwareAccelerated && Vector<double>.Count >= 4 && _nDim >= 8)
             {
                 var w = new Vector<double>(weight);
                 for (; j <= _nDim - Vector<double>.Count; j += Vector<double>.Count)
@@ -531,7 +534,7 @@ internal sealed class LmCma : ICmaOptimizer
         ReadOnlySpan<double> direction, bool subtract)
     {
         int i = 0;
-        if (Vector.IsHardwareAccelerated && x.Length >= Vector<double>.Count)
+        if (Vector.IsHardwareAccelerated && Vector<double>.Count >= 4 && x.Length >= 8)
         {
             var a = new Vector<double>(scale);
             var b = new Vector<double>(weight);

@@ -23,10 +23,13 @@ public class TpeExactKernelTests
     [DataRow(6)]
     [DataRow(7)]
     [DataRow(8)]
+    [DataRow(40)]
+    [DataRow(100)]
+    [DataRow(129)]
     public void ContinuousLogPdf_InteriorBlocksAndRemainders_MatchScalarBits(int dimensions)
     {
         var rng = new Random(173 + dimensions);
-        foreach (int kernels in new[] { 3, 4, 17, 96 })
+        foreach (int kernels in new[] { 3, 4, 17, 18, 19, 96 })
         {
             var mixture = RandomMixture(rng, kernels, dimensions, logEvery: 2);
             foreach (int samples in new[] { 4, 23, 24, 25 })
@@ -37,6 +40,60 @@ public class TpeExactKernelTests
                 AssertSameBits(mixture, x);
             }
         }
+    }
+
+    [TestMethod]
+    public void ContinuousLogPdf_RepeatedUnitWidthsAndOneCollapsedKernel_MatchScalarBits()
+    {
+        int kernels = 2 * System.Numerics.Vector<double>.Count + 1;
+        var centers = new double[kernels];
+        var widths = Enumerable.Range(0, kernels).Select(i => i % 3 == 1 ? 0.125 : 1.0).ToArray();
+        var mixture = new MixtureOfProductDistribution(Fill(kernels, 1.0 / kernels),
+            new BatchedDistributions[] { new BatchedTruncNormDistributions(centers, widths, -1, 1) });
+        var samples = new double[,] { { -1 }, { -0.25 }, { 0 }, { 1 } };
+        AssertSameBits(mixture, samples);
+
+        // Both bounds round to -1 for exactly one kernel. Exercise each SIMD
+        // lane and the scalar suffix while all candidates remain in the domain.
+        for (int k = 0; k < kernels; k++)
+        {
+            double original = widths[k];
+            centers[k] = widths[k] = 1e20;
+            AssertSameBits(mixture, samples);
+            centers[k] = 0;
+            widths[k] = original;
+        }
+    }
+
+    [TestMethod]
+    [DataRow(6)]
+    [DataRow(12)]
+    public void MixedLogPdf_PreservesEarlierTermsAndAddsEachKernelOnlyOnce(int dimensions)
+    {
+        const int count = 24;
+        int kernels = 2 * System.Numerics.Vector<double>.Count + 1;
+        var rng = new Random(963);
+        var continuous = RandomMixture(rng, kernels, dimensions, logEvery: 3);
+        var x = RandomCandidates(rng, count, dimensions, 0);
+        var expected = ReferenceLogPdf(continuous, x);
+        var weights = new double[kernels, 2];
+        for (int k = 0; k < kernels; k++)
+            weights[k, 1] = 1;
+        var mixed = new MixtureOfProductDistribution(continuous.Weights,
+            continuous.Distributions.Append(new BatchedCategoricalDistributions(weights)).ToArray());
+        var samples = new double[count, dimensions + 1];
+        for (int s = 0; s < count; s++)
+        {
+            for (int c = 0; c < dimensions; c++)
+                samples[s, c] = x[s, c];
+            samples[s, dimensions] = s % 2;
+        }
+
+        // Choice 0 rules out all kernels. Choice 1 adds log(1) = +0.
+        double[] actual = mixed.LogPdf(samples);
+        for (int s = 0; s < count; s++)
+            Assert.AreEqual(BitConverter.DoubleToInt64Bits(s % 2 == 0 ? double.NegativeInfinity : expected[s]),
+                BitConverter.DoubleToInt64Bits(actual[s]), $"sample {s}");
     }
 
     [TestMethod]
