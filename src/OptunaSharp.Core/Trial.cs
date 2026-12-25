@@ -59,6 +59,10 @@ public class Trial : BaseTrial
     private readonly FrozenTrial _cachedFrozenTrial;
     private OrderedDict<string, BaseDistribution>? _relativeSearchSpace;
     private OrderedDict<string, object?>? _relativeParams;
+    // The exact random sampler always produces two empty maps. Keep private
+    // markers until a caller asks for a mutable map owned by this trial.
+    private static readonly OrderedDict<string, BaseDistribution> EmptyRandomSpace = new();
+    private static readonly OrderedDict<string, object?> EmptyRandomParams = new();
     private readonly OrderedDict<string, object?>? _fixedParams;
 
     // Serializes this trial's operations (suggest, report, prune check, attributes, constraint) when several
@@ -128,14 +132,24 @@ public class Trial : BaseTrial
     ///     was a data race on its dictionaries.
     /// </remarks>
     public Trial(Study study, int trialId)
+        : this(study, trialId, null, null)
+    {
+    }
+
+    internal Trial(Study study, int trialId, FrozenTrial? stored, FrozenTrial? copy)
     {
         Study = study;
         TrialId = trialId;
 
         Storage = study.Storage;
 
-        FrozenTrial stored;
-        if (Storage.GetType() == typeof(InMemoryStorage))
+        if (stored is not null)
+        {
+            // Fresh from TryCreateForAsk. The copy was taken at version zero
+            // under the storage lock. The stored object is only an identity.
+            _cachedFrozenTrial = copy!;
+        }
+        else if (Storage.GetType() == typeof(InMemoryStorage))
         {
             // Read and copied under the storage's lock, without handing the record out: the storage keeps writing it in
             // place, so this trial's first suggestion no longer copies the whole record (2026-12-07 perf pass). The write
@@ -161,20 +175,35 @@ public class Trial : BaseTrial
         // Sampler monitors are entered through the sampler's EnterMonitor, so a Python-bridged sampler can release the
         // GIL while it waits: an objective that holds Py.GIL() must never block on the monitor (P3-1).
         var sampler = CurrentSampler;
-        // The arguments travel as a value tuple to a static lambda (2026-12-07 perf pass): the capturing lambda allocated a
-        // closure and a delegate for every trial. Same monitor, same call.
-        sampler.Locked((sampler, filteredStudy, trial: _cachedFrozenTrial),
-            static s => s.sampler.BeforeTrial(s.filteredStudy, s.trial));
+        // Exact RandomSampler inherits the empty hook. Keep the normal entry
+        // when a runtime has installed a monitor hook, and for all subclasses.
+        if (sampler.GetType() != typeof(RandomSampler) || MonitorGate.Hook is not null)
+            sampler.Locked((sampler, filteredStudy, trial: _cachedFrozenTrial),
+                static s => s.sampler.BeforeTrial(s.filteredStudy, s.trial));
 
         // NOTE(not522): Evaluate it lazily to get as latest search as possible.
         _relativeSearchSpace = null;
         _relativeParams = null;
-        _fixedParams = _cachedFrozenTrial.SystemAttrsDict.GetValueOrDefault("fixed_params")
-            as OrderedDict<string, object?>;
+        _fixedParams = _cachedFrozenTrial.HasDeferredFields ? null
+            : _cachedFrozenTrial.SystemAttrsDict.GetValueOrDefault("fixed_params") as OrderedDict<string, object?>;
     }
 
     /// <summary>Gets the inferred relative search space, or null before lazy sampling begins.</summary>
-    internal OrderedDict<string, BaseDistribution>? RelativeSearchSpace => _relativeSearchSpace;
+    internal OrderedDict<string, BaseDistribution>? RelativeSearchSpace
+    {
+        get
+        {
+            var space = _relativeSearchSpace;
+            if (!ReferenceEquals(space, EmptyRandomSpace))
+                return space;
+            using (MonitorGate.Scope(_syncRoot))
+            {
+                if (ReferenceEquals(_relativeSearchSpace, EmptyRandomSpace))
+                    _relativeSearchSpace = new();
+                return _relativeSearchSpace;
+            }
+        }
+    }
 
     /// <summary>Gets and lazily computes the jointly sampled parameter values.</summary>
     /// <exception cref="System.Exception">The configured sampler fails while inferring or sampling its relative search space.</exception>
@@ -183,7 +212,12 @@ public class Trial : BaseTrial
         get
         {
             using (MonitorGate.Scope(_syncRoot))
-                return GetRelativeParamsUnderLock();
+            {
+                var values = GetRelativeParamsUnderLock();
+                if (ReferenceEquals(values, EmptyRandomParams))
+                    _relativeParams = values = new();
+                return values;
+            }
         }
     }
 
@@ -195,10 +229,25 @@ public class Trial : BaseTrial
             // Inference and sampling form one sampler call, as in Python: a concurrent trial must not
             // change the sampler's state between the two.
             var sampler = CurrentSampler;
+            // The exact random sampler has no relative state. Both markers
+            // belong to this trial, whose monitor the caller already holds.
+            if (sampler.GetType() == typeof(RandomSampler) && MonitorGate.Hook is null)
+            {
+                _relativeSearchSpace = EmptyRandomSpace;
+                return _relativeParams = EmptyRandomParams;
+            }
             using (MonitorGate.Scope(sampler.SyncRoot))
             {
-                _relativeSearchSpace = sampler.InferRelativeSearchSpace(study, _cachedFrozenTrial);
-                _relativeParams = sampler.SampleRelative(study, _cachedFrozenTrial, _relativeSearchSpace);
+                if (sampler.GetType() == typeof(RandomSampler))
+                {
+                    _relativeSearchSpace = EmptyRandomSpace;
+                    _relativeParams = EmptyRandomParams;
+                }
+                else
+                {
+                    _relativeSearchSpace = sampler.InferRelativeSearchSpace(study, _cachedFrozenTrial);
+                    _relativeParams = sampler.SampleRelative(study, _cachedFrozenTrial, _relativeSearchSpace);
+                }
             }
         }
         return _relativeParams;
@@ -215,7 +264,7 @@ public class Trial : BaseTrial
     ///     trial: the parameters this trial suggests then go in without reallocating (2026-12-07 perf pass). Capacity is
     ///     not observable; the entries and their order are the stored record's.
     /// </remarks>
-    private static FrozenTrial DetachedCopy(FrozenTrial stored)
+    internal static FrozenTrial DetachedCopy(FrozenTrial stored)
         => DetachedCopy(stored, stored, TrialRecordGroups.All);
 
     private static FrozenTrial DetachedCopy(FrozenTrial stored, FrozenTrial current, TrialRecordGroups shares)
@@ -518,10 +567,12 @@ public class Trial : BaseTrial
             var cached = _cachedFrozenTrial;
 
             object? paramValue;
-            if (cached.DistributionsDict.TryGetValue(name, out previous))
+            bool deferred = cached.HasDeferredFields;
+            if (deferred ? cached.HasBufferedParameter(name, out previous)
+                         : cached.DistributionsDict.TryGetValue(name, out previous))
             {
                 // No need to sample if already suggested.
-                Distribution.CheckDistributionCompatibility(previous, distribution);
+                Distribution.CheckDistributionCompatibility(previous!, distribution);
                 paramValue = cached.ParamsDict[name];
             }
             else
@@ -538,7 +589,8 @@ public class Trial : BaseTrial
                 {
                     paramValue = Distribution.GetSingleValue(distribution);
                 }
-                else if (TryGetRelativeParam(name, distribution, out var relativeValue, out validatedValue))
+                else if (_relativeParams is not { Count: 0 }
+                         && TryGetRelativeParam(name, distribution, out var relativeValue, out validatedValue))
                 {
                     paramValue = relativeValue;
                     // Only repeat conversions that may run custom distribution or value code.
@@ -601,8 +653,11 @@ public class Trial : BaseTrial
                 }
 
                 object? externalValue = paramValue is CategoricalChoice choice ? choice.Value : paramValue;
-                _cachedFrozenTrial.DistributionsDict[name] = distribution;
-                _cachedFrozenTrial.ParamsDict[name] = externalValue;
+                if (!deferred || !cached.TryBufferParameter(name, externalValue, distribution))
+                {
+                    cached.DistributionsDict[name] = distribution;
+                    cached.ParamsDict[name] = externalValue;
+                }
                 MirrorIntoThreadCache(TrialRecordGroups.Params, (name, distribution, externalValue), static (t, s) =>
                 {
                     t.DistributionsDict[s.name] = s.distribution;

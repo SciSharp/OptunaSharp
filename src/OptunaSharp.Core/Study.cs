@@ -712,9 +712,10 @@ public class Study
         if (!ThreadLocal.InOptimizeLoop && HeartbeatHelpers.IsHeartbeatEnabled(Storage))
             OptunaWarnings.Warn("Heartbeat of storage is supposed to be used with Study.optimize.");
 
-        var converted = new OrderedDict<string, BaseDistribution>();
+        OrderedDict<string, BaseDistribution>? converted = null;
         if (fixedDistributions is not null)
         {
+            converted = new(fixedDistributions.Count);
             foreach (var (key, dist) in fixedDistributions)
                 converted[key] = Distribution.ConvertOldDistributionToNewDistribution(dist);
         }
@@ -722,12 +723,17 @@ public class Study
         // Sync storage once every trial.
         ThreadLocal.CachedAllTrials = null;
 
-        int? trialId = PopWaitingTrialId();
-        trialId ??= Storage.CreateNewTrial(StudyId);
-        var trial = new Trial(this, trialId.Value);
+        Trial trial;
+        if (Storage.GetType() == typeof(InMemoryStorage)
+            && ((InMemoryStorage)Storage).TryCreateForAsk(StudyId, SamplerForCurrentThread.GetType() == typeof(RandomSampler))
+                is { } fresh)
+            trial = new Trial(this, fresh.Copy.TrialId, fresh.Stored, fresh.Copy);
+        else
+            trial = new Trial(this, PopWaitingTrialId() ?? Storage.CreateNewTrial(StudyId));
 
-        foreach (var (name, param) in converted)
-            trial.Suggest(name, param);
+        if (converted is not null)
+            foreach (var (name, param) in converted)
+                trial.Suggest(name, param);
 
         return trial;
     }
@@ -1017,8 +1023,12 @@ public class Study
     /// <returns>Identifier of the first waiting trial successfully claimed, or null when none can be claimed.</returns>
     internal int? PopWaitingTrialId()
     {
-        foreach (var trial in Storage.GetAllTrials(
-            StudyId, deepcopy: false, states: new[] { TrialState.Waiting }))
+        var waiting = Storage.GetType() == typeof(InMemoryStorage)
+            ? ((InMemoryStorage)Storage).ReadWaitingTrials(StudyId)
+            : Storage.GetAllTrials(StudyId, deepcopy: false, states: new[] { TrialState.Waiting });
+        if (waiting is null)
+            return null;
+        foreach (var trial in waiting)
         {
             // Attempt to set the state to RUNNING.
             // - If another process or thread has already changed the state to RUNNING,

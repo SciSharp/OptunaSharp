@@ -12,6 +12,35 @@ namespace OptunaSharp.Tests.Samplers;
 public class TpeCandidateSelectionTests
 {
     [TestMethod]
+    public void CandidateBuffer_OverwritesEveryColumnAndRejectsWrongShapes()
+    {
+        var mixture = new MixtureOfProductDistribution(new[] { 1.0 }, new BatchedDistributions[]
+        {
+            new BatchedTruncNormDistributions(new[] { 0.0 }, new[] { 1.0 }, -3, 3),
+            new BatchedCategoricalDistributions(new double[,] { { 0.3, 0.7 } }),
+            new BatchedDiscreteTruncNormDistributions(new[] { 2.0 }, new[] { 1.0 }, 0, 5, 1),
+            new BatchedTruncLogNormDistributions(new[] { 0.0 }, new[] { 1.0 }, 0.1, 5)
+        });
+        var buffer = new double[24, 4];
+        var rng = new LazyRandomState(42);
+        var reference = new LazyRandomState(42);
+        for (int pass = 0; pass < 3; pass++)
+        {
+            for (int i = 0; i < 24; i++)
+                for (int d = 0; d < 4; d++)
+                    buffer[i, d] = double.NaN;
+            var expected = mixture.Sample(reference, 24);
+            var actual = mixture.Sample(rng, 24, buffer);
+            Assert.AreSame(buffer, actual);
+            for (int i = 0; i < 24; i++)
+                for (int d = 0; d < 4; d++)
+                    Assert.AreEqual(BitConverter.DoubleToInt64Bits(expected[i, d]), BitConverter.DoubleToInt64Bits(actual[i, d]));
+        }
+        Assert.AreEqual(23, mixture.Sample(rng, 23, buffer).GetLength(0));
+        Assert.AreEqual(4, mixture.Sample(rng, 24, new double[24, 3]).GetLength(1));
+    }
+
+    [TestMethod]
     public void NoCandidates_RetainsTheSamplerError()
     {
         var sampler = new TPESampler(seed: 0, nStartupTrials: 0, nEiCandidates: 0, multivariate: false);

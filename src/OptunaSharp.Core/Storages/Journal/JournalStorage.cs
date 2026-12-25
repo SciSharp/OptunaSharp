@@ -80,6 +80,7 @@ public class JournalStorage : BaseStorage
     private readonly object _threadLock = new();
     private readonly int _snapshotInterval;
     private JournalStorageReplayResult _replayResult;
+    private (BaseDistribution Distribution, string Json)? _lastNumericDistribution;
 
     /// <summary>Restores an optional snapshot and replays the journal to initialize a synchronized storage view.</summary>
     /// <param name="logStorage">Shared process-safe journal backend; its lifetime belongs to the caller.</param>
@@ -200,21 +201,30 @@ public class JournalStorage : BaseStorage
         _replayResult = r;
     }
 
-    /// <summary>Adds the current worker identity and appends one operation to the journal.</summary>
-    /// <param name="opCode">Stable on-disk operation code.</param>
-    /// <param name="extraFields">Operation payload fields merged after the operation code and worker identifier.</param>
-    /// <exception cref="System.Exception">The configured backend cannot append the record.</exception>
-    private void WriteLog(JournalOperation opCode, OrderedDict<string, object?> extraFields)
+    // Reserve the header before constructing the payload so every field retains
+    // its Python JSON position. The worker belongs to the locked replay state.
+    private static OrderedDict<string, object?> NewLog(JournalOperation opCode, int fields) => new(fields + 2)
     {
-        string workerId = _replayResult.WorkerId;
-        var log = new OrderedDict<string, object?>
+        ["op_code"] = (int)opCode,
+        ["worker_id"] = null,
+    };
+
+    private void AppendAndSync(OrderedDict<string, object?> log, bool reuseRecord = false)
+    {
+        log["worker_id"] = _replayResult.WorkerId;
+        if (_backend is JournalFileBackend { CanReuseHandle: true } file)
         {
-            ["op_code"] = (int)opCode,
-            ["worker_id"] = workerId,
-        };
-        foreach (var (key, value) in extraFields)
-            log[key] = value;
-        _backend.AppendLogs(new[] { log });
+            _replayResult.ApplyLogs(file.AppendAndRead(log, _replayResult.LogNumberRead, reuseRecord));
+        }
+        else if (reuseRecord && _backend is JournalFileBackend { CanVerifyRecord: true } journal)
+        {
+            _replayResult.ApplyLogs(journal.AppendAndVerifyRecord(log, _replayResult.LogNumberRead));
+        }
+        else
+        {
+            _backend.AppendLogs(new[] { log });
+            SyncWithBackend();
+        }
     }
 
     /// <summary>Replays records after the current cursor; callers serialize access with the storage lock.</summary>
@@ -234,12 +244,10 @@ public class JournalStorage : BaseStorage
 
         lock (_threadLock)
         {
-            WriteLog(JournalOperation.CreateStudy, new OrderedDict<string, object?>
-            {
-                ["study_name"] = studyName,
-                ["directions"] = directions.Select(d => (object?)(int)d).ToList(),
-            });
-            SyncWithBackend();
+            var log = NewLog(JournalOperation.CreateStudy, 2);
+            log["study_name"] = studyName;
+            log["directions"] = directions.Select(d => (object?)(int)d).ToList();
+            AppendAndSync(log);
 
             foreach (var frozenStudy in _replayResult.GetAllStudies())
             {
@@ -269,8 +277,9 @@ public class JournalStorage : BaseStorage
     {
         lock (_threadLock)
         {
-            WriteLog(JournalOperation.DeleteStudy, new OrderedDict<string, object?> { ["study_id"] = studyId });
-            SyncWithBackend();
+            var log = NewLog(JournalOperation.DeleteStudy, 1);
+            log["study_id"] = studyId;
+            AppendAndSync(log);
         }
     }
 
@@ -280,15 +289,12 @@ public class JournalStorage : BaseStorage
     /// <inheritdoc />
     public override void SetStudyUserAttr(int studyId, string key, object? value)
     {
-        var log = new OrderedDict<string, object?>
-        {
-            ["study_id"] = studyId,
-            ["user_attr"] = new OrderedDict<string, object?> { [key] = value },
-        };
+        var log = NewLog(JournalOperation.SetStudyUserAttr, 2);
+        log["study_id"] = studyId;
+        log["user_attr"] = new OrderedDict<string, object?> { [key] = value };
         lock (_threadLock)
         {
-            WriteLog(JournalOperation.SetStudyUserAttr, log);
-            SyncWithBackend();
+            AppendAndSync(log);
         }
     }
 
@@ -298,15 +304,12 @@ public class JournalStorage : BaseStorage
     /// <inheritdoc />
     public override void SetStudySystemAttr(int studyId, string key, object? value)
     {
-        var log = new OrderedDict<string, object?>
-        {
-            ["study_id"] = studyId,
-            ["system_attr"] = new OrderedDict<string, object?> { [key] = value },
-        };
+        var log = NewLog(JournalOperation.SetStudySystemAttr, 2);
+        log["study_id"] = studyId;
+        log["system_attr"] = new OrderedDict<string, object?> { [key] = value };
         lock (_threadLock)
         {
-            WriteLog(JournalOperation.SetStudySystemAttr, log);
-            SyncWithBackend();
+            AppendAndSync(log);
         }
     }
 
@@ -403,11 +406,9 @@ public class JournalStorage : BaseStorage
     public override int CreateNewTrial(int studyId, FrozenTrial? templateTrial = null)
     {
         var datetimeStart = DateTime.UtcNow;
-        var log = new OrderedDict<string, object?>
-        {
-            ["study_id"] = studyId,
-            ["datetime_start"] = JournalDatetime.ToIsoUtc(datetimeStart),
-        };
+        var log = NewLog(JournalOperation.CreateTrial, templateTrial is null ? 2 : 11);
+        log["study_id"] = studyId;
+        log["datetime_start"] = JournalDatetime.ToIsoUtc(datetimeStart);
 
         if (templateTrial is not null)
         {
@@ -446,8 +447,9 @@ public class JournalStorage : BaseStorage
 
         lock (_threadLock)
         {
-            WriteLog(JournalOperation.CreateTrial, log);
-            SyncWithBackend();
+            // A plain creation record contains only IDs and the formatted
+            // timestamp. Templates may carry arbitrary user-owned values.
+            AppendAndSync(log, reuseRecord: !OperatingSystem.IsWindows() && templateTrial is null);
             int trialId = _replayResult.LastCreatedTrialIdByThisProcess;
 
             // Dump snapshot here.
@@ -469,23 +471,33 @@ public class JournalStorage : BaseStorage
     public override void SetTrialParam(
         int trialId, string paramName, double paramValueInternal, BaseDistribution distribution)
     {
-        var log = new OrderedDict<string, object?>
-        {
-            ["trial_id"] = trialId,
-            ["param_name"] = paramName,
-            // Python's CategoricalDistribution.to_internal_repr returns a raw int index (despite
-            // the float annotation), so its json.dumps emits `0`, not `0.0` — byte-compat follows.
-            // The (object) cast stops the conditional from unifying long back to double.
-            ["param_value_internal"] = distribution is CategoricalDistribution
-                ? (object)(long)paramValueInternal
-                : paramValueInternal,
-            ["distribution"] = Distribution.ToJson(distribution),
-        };
+        // Keep custom serialization outside the lock. Only the exact built-in
+        // types below have a fixed representation for the lifetime of a draw.
+        bool reusable = (distribution is FloatDistribution { Step: null } && distribution.GetType() == typeof(FloatDistribution))
+            || (distribution is IntDistribution && distribution.GetType() == typeof(IntDistribution));
+        string? json = reusable ? null : Distribution.ToJson(distribution);
 
         lock (_threadLock)
         {
-            WriteLog(JournalOperation.SetTrialParam, log);
-            SyncWithBackend();
+            if (reusable)
+            {
+                if (_lastNumericDistribution is not { } cached || !ReferenceEquals(cached.Distribution, distribution))
+                    _lastNumericDistribution = (distribution, Distribution.ToJson(distribution));
+                json = _lastNumericDistribution.Value.Json;
+            }
+            // Build the final record directly. A categorical index must be
+            // boxed as an integer so the JSON contains 0 rather than 0.0.
+            var log = NewLog(JournalOperation.SetTrialParam, 4);
+            log["trial_id"] = trialId;
+            log["param_name"] = paramName;
+            log["param_value_internal"] = distribution is CategoricalDistribution
+                ? (object)(long)paramValueInternal : paramValueInternal;
+            log["distribution"] = json;
+            // This private record has only immutable scalars. The distribution is
+            // already JSON text, ids are read through ToInt, and a finite double
+            // round-trips exactly (including negative zero). Keep the decoder for
+            // nonfinite inputs, in particular NaNs with noncanonical payloads.
+            AppendAndSync(log, reuseRecord: double.IsFinite(paramValueInternal));
         }
     }
 
@@ -511,12 +523,11 @@ public class JournalStorage : BaseStorage
     /// <inheritdoc />
     public override bool SetTrialStateValues(int trialId, TrialState state, IReadOnlyList<double>? values = null)
     {
-        var log = new OrderedDict<string, object?>
-        {
-            ["trial_id"] = trialId,
-            ["state"] = (int)state,
-            ["values"] = values?.Cast<object?>().ToList(),
-        };
+        var log = NewLog(JournalOperation.SetTrialStateValues, 4);
+        log["trial_id"] = trialId;
+        log["state"] = (int)state;
+        var boxedValues = values?.Cast<object?>().ToList();
+        log["values"] = boxedValues;
 
         if (state == TrialState.Running)
             log["datetime_start"] = JournalDatetime.ToIsoUtc(DateTime.UtcNow);
@@ -543,10 +554,23 @@ public class JournalStorage : BaseStorage
                     return false;
                 }
             }
-            WriteLog(JournalOperation.SetTrialStateValues, log);
-            SyncWithBackend();
+            AppendAndSync(log, reuseRecord: !OperatingSystem.IsWindows() && CanReuseValues(values, boxedValues));
             return state != TrialState.Running || trialId == _replayResult.OwnedTrialId;
         }
+    }
+
+    private static bool CanReuseValues(IReadOnlyList<double>? source, List<object?>? copy)
+    {
+        if (source is null)
+            return true;
+        // Custom collections can implement a second enumeration or retain
+        // the target of CopyTo. Only trust private copies of built-in inputs.
+        if (source is not double[] && source.GetType() != typeof(List<double>))
+            return false;
+        foreach (var value in copy!)
+            if (value is not double number || !double.IsFinite(number))
+                return false;
+        return true;
     }
 
     /// <param name="trialId">Storage identifier of the trial; distinct from its per-study trial number.</param>
@@ -555,17 +579,14 @@ public class JournalStorage : BaseStorage
     /// <param name="intermediateValue">Intermediate objective observation to store at the reporting step.</param>
     public override void SetTrialIntermediateValue(int trialId, long step, double intermediateValue)
     {
-        var log = new OrderedDict<string, object?>
-        {
-            ["trial_id"] = trialId,
-            ["step"] = step,
-            ["intermediate_value"] = intermediateValue,
-        };
+        var log = NewLog(JournalOperation.SetTrialIntermediateValue, 3);
+        log["trial_id"] = trialId;
+        log["step"] = step;
+        log["intermediate_value"] = intermediateValue;
 
         lock (_threadLock)
         {
-            WriteLog(JournalOperation.SetTrialIntermediateValue, log);
-            SyncWithBackend();
+            AppendAndSync(log);
         }
     }
 
@@ -575,16 +596,13 @@ public class JournalStorage : BaseStorage
     /// <inheritdoc />
     public override void SetTrialUserAttr(int trialId, string key, object? value)
     {
-        var log = new OrderedDict<string, object?>
-        {
-            ["trial_id"] = trialId,
-            ["user_attr"] = new OrderedDict<string, object?> { [key] = value },
-        };
+        var log = NewLog(JournalOperation.SetTrialUserAttr, 2);
+        log["trial_id"] = trialId;
+        log["user_attr"] = new OrderedDict<string, object?> { [key] = value };
 
         lock (_threadLock)
         {
-            WriteLog(JournalOperation.SetTrialUserAttr, log);
-            SyncWithBackend();
+            AppendAndSync(log);
         }
     }
 
@@ -594,16 +612,13 @@ public class JournalStorage : BaseStorage
     /// <inheritdoc />
     public override void SetTrialSystemAttr(int trialId, string key, object? value)
     {
-        var log = new OrderedDict<string, object?>
-        {
-            ["trial_id"] = trialId,
-            ["system_attr"] = new OrderedDict<string, object?> { [key] = value },
-        };
+        var log = NewLog(JournalOperation.SetTrialSystemAttr, 2);
+        log["trial_id"] = trialId;
+        log["system_attr"] = new OrderedDict<string, object?> { [key] = value };
 
         lock (_threadLock)
         {
-            WriteLog(JournalOperation.SetTrialSystemAttr, log);
-            SyncWithBackend();
+            AppendAndSync(log);
         }
     }
 
@@ -675,13 +690,10 @@ public class JournalStorage : BaseStorage
         var logs = new List<OrderedDict<string, object?>>(attrs.Count);
         foreach (var (key, value) in attrs)
         {
-            logs.Add(new OrderedDict<string, object?>
-            {
-                ["op_code"] = (int)opCode,
-                ["worker_id"] = null,  // filled under the lock: the worker id belongs to the replay state
-                [idField] = id,
-                [attrField] = new OrderedDict<string, object?> { [key] = value },
-            });
+            var log = NewLog(opCode, 2);
+            log[idField] = id;
+            log[attrField] = new OrderedDict<string, object?> { [key] = value };
+            logs.Add(log);
         }
 
         lock (_threadLock)
@@ -789,7 +801,7 @@ internal static class JournalDatetime
     /// <param name="utc">UTC timestamp; the caller must convert to UTC before calling.</param>
     /// <returns>ISO-8601 timestamp with six fractional digits and an explicit +00:00 suffix.</returns>
     internal static string ToIsoUtc(DateTime utc)
-        => utc.ToString("yyyy-MM-dd'T'HH:mm:ss.ffffff", CultureInfo.InvariantCulture) + "+00:00";
+        => utc.ToString("yyyy-MM-dd'T'HH:mm:ss.ffffff'+00:00'", CultureInfo.InvariantCulture);
 
     /// <summary>Python <c>datetime.fromisoformat(s).astimezone().replace(tzinfo=None)</c>: to naive local time.</summary>
     /// <param name="iso">ISO-8601 timestamp, normally including an offset.</param>
@@ -812,6 +824,7 @@ internal sealed partial class JournalStorageReplayResult
     /// <summary>Number of log records already consumed by replay.</summary>
     internal int LogNumberRead;
     private string _workerIdPrefix;
+    private (int ThreadId, string Id)? _lastWorker;
 
     // Python's `self._studies: dict[int, FrozenStudy]`: creation order across deletions, as a dict appends new keys, where
     // a Dictionary<int, ...> lists the next study in a deleted one's freed slot (QA-67; `optuna studies` on a journal file
@@ -821,6 +834,9 @@ internal sealed partial class JournalStorageReplayResult
 
     private readonly Dictionary<int, List<int>> _studyIdToTrialIds = new();
     private readonly Dictionary<int, int> _trialIdToStudyId = new();
+    // Trial ids are appended in study order. Ask can skip the prefix already
+    // observed to contain no waiting trials. A restored snapshot starts at zero.
+    private readonly Dictionary<int, int> _nextWaitingByStudy = new();
     private int _nextStudyId;
     private Dictionary<string, int> _workerIdToOwnedTrialId = new();
 
@@ -843,6 +859,7 @@ internal sealed partial class JournalStorageReplayResult
     internal void ResetWorkerState(string workerIdPrefix)
     {
         _workerIdPrefix = workerIdPrefix;
+        _lastWorker = null;
         _workerIdToOwnedTrialId = new Dictionary<string, int>();
         LastCreatedTrialIdByThisProcess = -1;
     }
@@ -952,8 +969,25 @@ internal sealed partial class JournalStorageReplayResult
         if (!_studies.ContainsKey(studyId))
             throw new KeyError(JournalStorage.NotFoundMsg);
 
-        var frozenTrials = new List<FrozenTrial>();
-        foreach (int trialId in _studyIdToTrialIds[studyId])
+        var ids = _studyIdToTrialIds[studyId];
+        if (states is TrialState[] { Length: 1 } filter && filter[0] == TrialState.Waiting)
+        {
+            int first = _nextWaitingByStudy.GetValueOrDefault(studyId);
+            while (first < ids.Count && _trials[ids[first]].State != TrialState.Waiting)
+                first++;
+            _nextWaitingByStudy[studyId] = first;
+            var waiting = new List<FrozenTrial>();
+            for (int i = first; i < ids.Count; i++)
+            {
+                var trial = _trials[ids[i]];
+                if (trial.State == TrialState.Waiting)
+                    waiting.Add(trial);
+            }
+            return waiting;
+        }
+
+        var frozenTrials = states is null ? new List<FrozenTrial>(ids.Count) : new List<FrozenTrial>();
+        foreach (int trialId in ids)
         {
             var trial = _trials[trialId];
             if (states is null || states.Contains(trial.State))
@@ -963,7 +997,20 @@ internal sealed partial class JournalStorageReplayResult
     }
 
     /// <summary>Current process prefix combined with the managed thread identifier.</summary>
-    internal string WorkerId => _workerIdPrefix + Environment.CurrentManagedThreadId.ToString(CultureInfo.InvariantCulture);
+    internal string WorkerId
+    {
+        get
+        {
+            // Access is serialized by JournalStorage. Keep only the last worker
+            // so switching threads never grows a table of former callers.
+            int threadId = Environment.CurrentManagedThreadId;
+            if (_lastWorker is { } cached && cached.ThreadId == threadId)
+                return cached.Id;
+            string id = _workerIdPrefix + threadId.ToString(CultureInfo.InvariantCulture);
+            _lastWorker = (threadId, id);
+            return id;
+        }
+    }
 
     /// <summary>Trial claimed by this worker, or null before a successful claim.</summary>
     internal int? OwnedTrialId
@@ -1038,6 +1085,7 @@ internal sealed partial class JournalStorageReplayResult
         {
             var fs = _studies[studyId];
             _studies.Remove(studyId);
+            _nextWaitingByStudy.Remove(studyId);
             System.Diagnostics.Debug.Assert(fs.StudyId == studyId);
         }
     }
@@ -1199,10 +1247,10 @@ internal sealed partial class JournalStorageReplayResult
         }
 
         var trial = _trials[trialId].ShallowCopy();
-        var @params = trial.ParamsDict.ShallowClone();
+        var @params = trial.ParamsDict.ShallowClone(trial.ParamsDict.Count + 1);
         @params[paramName] = distribution.ToExternalRepr(paramValueInternal);
         trial.ParamsDict = @params;
-        var distributions = trial.DistributionsDict.ShallowClone();
+        var distributions = trial.DistributionsDict.ShallowClone(trial.DistributionsDict.Count + 1);
         distributions[paramName] = distribution;
         trial.DistributionsDict = distributions;
         // The new version no longer shares the parameter group with a Trial created before it (QA-105).
@@ -1243,6 +1291,10 @@ internal sealed partial class JournalStorageReplayResult
             trial.SetValues(values.Select(v => ToDouble(v)));
 
         _trials[trialId] = trial;
+        // An existing running trial may re-enter the queue before our cursor,
+        // including through a different worker's record.
+        if (state == TrialState.Waiting)
+            _nextWaitingByStudy.Remove(_trialIdToStudyId[trialId]);
     }
 
     /// <param name="log">Decoded journal operation, including its payload and originating worker identifier.</param>

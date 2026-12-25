@@ -76,18 +76,20 @@ internal sealed class ParzenEstimator
     /// <param name="searchSpace">Distributions in column order.</param>
     /// <param name="parameters">Kernel construction and observation-weight configuration.</param>
     /// <param name="predeterminedWeights">Optional precomputed observation weights replacing the configured callback.</param>
+    /// <param name="observationCount">Valid prefix before the prior when the columns have spare capacity.</param>
+    /// <param name="widths">Optional numerical bandwidth buffers with the same lifetime as the centers.</param>
     /// <exception cref="NumSharp.ValueError">The prior weight is negative, or the configured weight callback returns negative, non-finite, or all-zero weights.</exception>
     internal ParzenEstimator(
         double[][] observations, BaseDistribution[] searchSpace,
         ParzenEstimatorParameters parameters,
-        double[]? predeterminedWeights = null)
+        double[]? predeterminedWeights = null, int? observationCount = null, double[][]? widths = null)
     {
         if (parameters.PriorWeight < 0)
             throw new ValueError(
                 "A non-negative value must be specified for prior_weight, " +
                 $"but got {PythonRepr.FloatRepr(parameters.PriorWeight)}.");
 
-        int nObs = observations.Length == 0 ? 0 : observations[0].Length - 1;
+        int nObs = observations.Length == 0 ? 0 : observationCount ?? (observations[0].Length - 1);
         System.Diagnostics.Debug.Assert(predeterminedWeights is null || nObs == predeterminedWeights.Length);
         double[] weights = predeterminedWeights ?? CallWeightsFunc(parameters.Weights, nObs);
 
@@ -109,12 +111,12 @@ internal sealed class ParzenEstimator
         var dists = new BatchedDistributions[searchSpace.Length];
         for (int i = 0; i < dists.Length; i++)
         {
-            System.Diagnostics.Debug.Assert(observations[i].Length == nObs + 1);
+            System.Diagnostics.Debug.Assert(observations[i].Length >= nObs + 1);
             dists[i] = searchSpace[i] is CategoricalDistribution cat
                 ? CalculateCategoricalDistributions(observations[i].AsSpan(0, nObs), cat, parameters)
-                : CalculateNumericalDistributions(observations[i], searchSpace[i], parameters);
+                : CalculateNumericalDistributions(observations[i], searchSpace[i], parameters, nObs, widths?[i]);
         }
-        MixtureDistribution = new MixtureOfProductDistribution(weights, dists);
+        MixtureDistribution = new MixtureOfProductDistribution(weights, dists, nObs + 1);
     }
 
     /// <summary>Python <c>_calculate_categorical_distributions</c>.</summary>
@@ -172,10 +174,12 @@ internal sealed class ParzenEstimator
     /// <param name="observations">Historical numeric values before any logarithmic transformation.</param>
     /// <param name="searchSpace">Float or integer distribution defining bounds, logarithmic scale, and quantization.</param>
     /// <param name="parameters">Kernel construction and observation-weight configuration.</param>
+    /// <param name="n">Number of observations excluding the prior.</param>
+    /// <param name="widths">Optional bandwidth buffer with room for the prior.</param>
     /// <returns>Numerical kernels with centers, bandwidths, and truncation bounds.</returns>
     /// <exception cref="System.ArgumentException">The supplied distribution is not a supported float or integer distribution.</exception>
     private static BatchedDistributions CalculateNumericalDistributions(
-        double[] observations, BaseDistribution searchSpace, ParzenEstimatorParameters parameters)
+        double[] observations, BaseDistribution searchSpace, ParzenEstimatorParameters parameters, int n, double[]? widths)
     {
         double low, high;
         bool log;
@@ -207,7 +211,6 @@ internal sealed class ParzenEstimator
         // The observation cache already has its own copy of each untransformed value. Use
         // the estimator's column in place, excluding the reserved prior from the width fit.
         var musWithPrior = observations;
-        int n = musWithPrior.Length - 1;
         if (log)
         {
             for (int i = 0; i < n; i++)
@@ -217,11 +220,11 @@ internal sealed class ParzenEstimator
         }
         ReadOnlySpan<double> mus = musWithPrior.AsSpan(0, n);
 
-        var sigmasWithPrior = new double[n + 1];
+        var sigmasWithPrior = widths ?? new double[n + 1];
         ComputeSigmas(mus, low, high, n, parameters, sigmasWithPrior.AsSpan(0, n));
 
-        musWithPrior[^1] = 0.5 * (low + high);
-        sigmasWithPrior[^1] = high - low;
+        musWithPrior[n] = 0.5 * (low + high);
+        sigmasWithPrior[n] = high - low;
 
         // The original (pre-log, pre-step-widen) low/high/step drive the batched kind.
         double origLow = searchSpace is IntDistribution il ? il.Low : ((FloatDistribution)searchSpace).Low;

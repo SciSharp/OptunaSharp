@@ -206,11 +206,11 @@ public static class HeartbeatHelpers
     /// <param name="storage">Storage backend holding study and trial records.</param>
     /// <returns>An unstarted real or no-op worker; call Start before disposing the returned scope.</returns>
     public static BaseHeartbeatThread GetHeartbeatThread(int trialId, BaseStorage storage)
-    {
-        if (IsHeartbeatEnabled(storage))
-            return new HeartbeatThread(trialId, (IBaseHeartbeat)storage);
-        return new NullHeartbeatThread();
-    }
+        => CreateActiveHeartbeatThread(trialId, storage) ?? new NullHeartbeatThread();
+
+    // Optimize can skip the placeholder. Public callers always receive a worker.
+    internal static BaseHeartbeatThread? CreateActiveHeartbeatThread(int trialId, BaseStorage storage)
+        => IsHeartbeatEnabled(storage) ? new HeartbeatThread(trialId, (IBaseHeartbeat)storage) : null;
 
     /// <summary>
     ///     Fail stale trials and run their failure callbacks (Python <c>fail_stale_trials</c>,

@@ -451,8 +451,9 @@ internal static class OptimizeLoop
         IReadOnlyList<double>? valueOrValues = null;
         Exception? funcErr = null;
 
-        var heartbeatThread = HeartbeatHelpers.GetHeartbeatThread(trial.TrialId, study.Storage);
-        heartbeatThread.Start();
+        // Ask may change the heartbeat interval. Create the worker only after it returns.
+        var heartbeatThread = HeartbeatHelpers.CreateActiveHeartbeatThread(trial.TrialId, study.Storage);
+        heartbeatThread?.Start();
         try
         {
             try
@@ -475,7 +476,7 @@ internal static class OptimizeLoop
         {
             // The heartbeat must finish before Tell changes the trial state, including when the
             // objective throws, so the worker cannot keep advertising a finalized trial as running.
-            heartbeatThread.Join();
+            heartbeatThread?.Join();
         }
 
         // TellWithWarning may raise during trial post-processing.

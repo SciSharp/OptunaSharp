@@ -642,8 +642,22 @@ internal sealed class TpeSplitCache
         {
             var (below, above) = TpeTrialSplit.SplitTrials(study, trials, nBelow);
             // Stored only after the split succeeded, so a throwing split leaves the previous entry consistent.
-            StoreKey(trials);
-            _finishedPrefix = trials as Storages.InMemoryStorage.SamplerHistory;
+            if (trials is Storages.InMemoryStorage.SamplerHistory { Running: null } prefix)
+            {
+                // The prefix itself is an immutable key. Release any references
+                // from the last mutable snapshot when switching representations.
+                if (_finishedPrefix is null)
+                    Array.Clear(_trials, 0, _trialCount);
+                _finishedPrefix = prefix;
+                _trialCount = prefix.Count;
+            }
+            else
+            {
+                if (_finishedPrefix is not null)
+                    _trialCount = 0;
+                StoreKey(trials);
+                _finishedPrefix = null;
+            }
             _storage = study.Storage;
             _studyId = study.StudyId;
             _nBelow = nBelow;
@@ -685,11 +699,12 @@ internal sealed class TpeSplitCache
             return false;
         // Each parameter of independent TPE sees the same immutable prefix.
         // Other callers can supply a mutable list, which must still be checked.
-        if (_finishedPrefix is { Running: null } && ReferenceEquals(_finishedPrefix, trials))
+        if (_finishedPrefix is not null && ReferenceEquals(_finishedPrefix, trials))
             return true;
         for (int i = 0; i < _trialCount; i++)
         {
-            if (!ReferenceEquals(_trials[i], trials[i]))
+            FrozenTrial previous = _finishedPrefix is null ? _trials[i] : _finishedPrefix[i];
+            if (!ReferenceEquals(previous, trials[i]))
                 return false;
         }
         return true;

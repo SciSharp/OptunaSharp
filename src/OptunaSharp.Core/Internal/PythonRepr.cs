@@ -79,6 +79,15 @@ internal static class PythonRepr
             digits = digits[..e];
         }
         int dot = digits.IndexOf('.');
+        // A shortest fixed-point token with a fractional part is already
+        // Python's spelling inside its exponent cutoffs. Keep the normalizer
+        // for integers, signed zero, scientific notation and trailing zeros.
+        if (e < 0 && dot is > 0 and <= 16 && digits[^1] != '0'
+            && !digits.StartsWith("0.0000") && text.Length >= written)
+        {
+            scratch[..written].CopyTo(text);
+            return written;
+        }
         int decpt = (dot < 0 ? digits.Length : dot) + exponent;
         if (dot >= 0)
         {

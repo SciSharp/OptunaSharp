@@ -572,11 +572,29 @@ internal static class TruncNorm
 
     private static void RepeatedKernelBounds(
         ReadOnlySpan<double> a, ReadOnlySpan<double> b, ReadOnlySpan<int> kernels,
-        Span<double> mass, Span<double> logCdf, Span<double> low, Span<double> high, Span<int> index)
+        Span<double> mass, Span<double> logCdf, Span<double> low, Span<double> high)
     {
-        Span<int> first = stackalloc int[kernels.Length];
-        for (int j = 0; j < first.Length; j++)
-            first[j] = kernels[..j].IndexOf(kernels[j]);
+        // The same candidate selects the same kernel in every dimension.
+        // Keep the first occurrence order, using at most 128 entries per map.
+        int width = kernels.Length;
+        Span<int> selected = stackalloc int[width];
+        Span<int> slot = stackalloc int[width];
+        int distinct = 0;
+        for (int j = 0; j < width; j++)
+        {
+            int first = kernels[..j].IndexOf(kernels[j]);
+            slot[j] = first < 0 ? distinct : slot[first];
+            if (first < 0)
+                selected[distinct++] = j;
+        }
+
+        if (distinct == width)
+        {
+            for (int i = 0; i < a.Length; i++)
+                logCdf[i] = LogNdtrSingle(a[i] < 0.0 ? a[i] : -b[i]);
+            LogGaussMass(a, b, mass);
+            return;
+        }
 
         int n = a.Length;
         int central = 0;
@@ -586,17 +604,11 @@ internal static class TruncNorm
                     central++;
 
         int count = 0;
-        for (int d = 0; d < n; d += kernels.Length)
+        for (int d = 0; d < n; d += width)
         {
-            for (int j = 0; j < kernels.Length; j++)
+            for (int j = 0; j < distinct; j++)
             {
-                int i = d + j;
-                if (first[j] >= 0)
-                {
-                    index[i] = index[d + first[j]];
-                    continue;
-                }
-                index[i] = count;
+                int i = d + selected[j];
                 low[count] = a[i];
                 high[count] = b[i];
                 logCdf[count] = LogNdtrSingle(a[i] < 0.0 ? a[i] : -b[i]);
@@ -604,12 +616,17 @@ internal static class TruncNorm
             }
         }
         LogGaussMass(low[..count], high[..count], mass, central >= Erf.VectorizedThreshold);
-        // A first occurrence is always at or after its compacted index. Expand backwards
-        // so neither compacted array is overwritten before its final use.
-        for (int i = n - 1; i >= 0; i--)
+        // Expand from the end. Each source precedes or equals its destination,
+        // so neither compact array is overwritten before its last read.
+        for (int d = n - width; d >= 0; d -= width)
         {
-            mass[i] = mass[index[i]];
-            logCdf[i] = logCdf[index[i]];
+            count -= distinct;
+            for (int j = width - 1; j >= 0; j--)
+            {
+                int source = count + slot[j];
+                mass[d + j] = mass[source];
+                logCdf[d + j] = logCdf[source];
+            }
         }
     }
 
@@ -668,10 +685,10 @@ internal static class TruncNorm
             bool reuse = kernels.Length is > 0 and <= 128 && n % kernels.Length == 0;
             if (reuse)
             {
-                // The argument, result and index buffers are idle until the two solves.
+                // The argument and result buffers are idle until the two solves.
                 // Keep each log CDF in its output slot until replaced by its quantile.
                 RepeatedKernelBounds(a[..n], b[..n], kernels, logMass, outArr,
-                    work.AsSpan(rent, n), work.AsSpan(2 * rent, n), leftIdx);
+                    work.AsSpan(rent, n), work.AsSpan(2 * rent, n));
             }
             else
                 LogGaussMass(a[..n], b[..n], logMass);

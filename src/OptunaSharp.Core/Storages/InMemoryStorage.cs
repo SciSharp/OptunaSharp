@@ -41,7 +41,6 @@ public class InMemoryStorage : BaseStorage
     private int _maxTrialId = -1;
 
     private readonly object _lock = new();
-    private readonly Dictionary<int, int> _prevWaitingTrialNumber = new();
     private readonly bool _compactFinishedTrials;
 
     /// <summary>Creates an empty storage that keeps every trial's dictionaries as Optuna's in-memory storage does.</summary>
@@ -110,7 +109,6 @@ public class InMemoryStorage : BaseStorage
 
             _studies[studyId] = new StudyInfo(studyName, directions.ToList());
             _studyNameToId[studyName] = studyId;
-            _prevWaitingTrialNumber[studyId] = 0;
 
             _logger.Info($"A new study created in memory with name: {studyName}");
 
@@ -133,7 +131,6 @@ public class InMemoryStorage : BaseStorage
             string studyName = _studies[studyId].Name;
             _studyNameToId.Remove(studyName);
             _studies.Remove(studyId);
-            _prevWaitingTrialNumber.Remove(studyId);
         }
     }
 
@@ -318,33 +315,61 @@ public class InMemoryStorage : BaseStorage
     {
         lock (_lock)
         {
-            CheckStudyId(studyId);
-
-            // A new running record is sized like the study's latest record (see CreateRunningTrial): its trial will most
-            // likely suggest as many parameters and stamp as many attributes, and then never reallocates while it does.
-            List<FrozenTrial> studyTrials = _studies[studyId].Trials;
-            FrozenTrial trial = templateTrial is null
-                ? CreateRunningTrial(studyTrials.Count > 0 ? studyTrials[^1] : null)
-                : templateTrial.DeepCopy();
-
-            int trialId = _maxTrialId + 1;
-            _maxTrialId += 1;
-            trial.SetNumber(_studies[studyId].Trials.Count);
-            trial.TrialId = trialId;
-            // Both branches built a record with dictionaries nobody else holds, so its writes may go in place until a
-            // reader receives it (see FrozenTrial.StorageExclusive).
-            trial.StorageExclusive = true;
-            // A trial added already finished (Study.AddTrial) is compacted as one finishing here would be; it is never
-            // written again, so the exclusive flag above stays unused for it.
-            if (_compactFinishedTrials && trial.State.IsFinished())
-                trial.CompactFinished(SchemasOf(studyId));
-            _trialIdToStudyIdAndNumber[trialId] = (studyId, trial.Number);
-            var study = _studies[studyId];
-            study.Trials.Add(trial);
-            _latestLocation = (trialId, study, trial.Number);
-            UpdateCache(trialId, study, trial);
-            return trialId;
+            var study = CheckStudyId(studyId);
+            // A template's deep copy can run user code and re-enter storage.
+            var trial = templateTrial?.DeepCopy();
+            if (trial is not null)
+                study = _studies[studyId];
+            return AddTrialUnlocked(studyId, study, trial ?? NewRunningTrial(study, false)).TrialId;
         }
+    }
+
+    // In the usual empty-queue case Ask can create and detach the record in
+    // one critical section. The caller starts sampler hooks after the lock
+    // has been released. Queued records still follow the normal claim path.
+    internal (FrozenTrial Stored, FrozenTrial Copy)? TryCreateForAsk(int studyId, bool random)
+    {
+        lock (_lock)
+        {
+            var study = CheckStudyId(studyId);
+            if (FindWaitingTrial(study) < study.Trials.Count)
+                return null;
+            var trial = AddTrialUnlocked(studyId, study, NewRunningTrial(study, random && !_compactFinishedTrials));
+            return (trial, trial.CopyEmptyForTrial() ?? Trial.DetachedCopy(trial));
+        }
+    }
+
+    private static FrozenTrial NewRunningTrial(StudyInfo study, bool deferFields)
+    {
+        var latest = study.Trials.Count > 0 ? study.Trials[^1] : null;
+        // Small records allow bounded linear lookups. Large records can
+        // predict a full layout, falling back to maps at the first mismatch.
+        if (deferFields && latest is not null)
+        {
+            int count = latest.StoredParameterCount;
+            if (count is > 0 and <= 12)
+                return latest.CreateDeferredSuccessor(count);
+            if (count >= FrozenTrial.WideLayoutThreshold && count == study.Parameters.Count
+                && latest.CanDeferWideSuccessor(count))
+                return latest.CreateDeferredSuccessor(count, study.Parameters);
+        }
+        return CreateRunningTrial(latest);
+    }
+
+    private FrozenTrial AddTrialUnlocked(int studyId, StudyInfo study, FrozenTrial trial)
+    {
+        int trialId = ++_maxTrialId;
+        trial.SetNumber(study.Trials.Count);
+        trial.TrialId = trialId;
+        // Nobody holds its dictionaries yet, so writes may go in place until a reader receives it.
+        trial.StorageExclusive = true;
+        if (_compactFinishedTrials && trial.State.IsFinished())
+            trial.CompactFinished(SchemasOf(studyId));
+        _trialIdToStudyIdAndNumber[trialId] = (studyId, trial.Number);
+        study.Trials.Add(trial);
+        _latestLocation = (trialId, study, trial.Number);
+        UpdateCache(trial.Number, study, trial);
+        return trial;
     }
 
     /// <summary>Creates an empty running record before storage assigns its identifiers.</summary>
@@ -447,6 +472,8 @@ public class InMemoryStorage : BaseStorage
             // Re-read the slot after the virtual checks in case a hook replaced the record.
             var trial = WritableTrialUnlocked(trialId, TrialRecordGroups.Params, study.Trials[number]);
             // The caller's box when it has one: the same double ToExternalRepr would box (see the internal overload).
+            if (trial.HasDeferredFields && boxedExternal is not null && trial.TryBufferParameter(name, boxedExternal, distribution))
+                return;
             trial.ParamsDict[name] = boxedExternal ?? distribution.ToExternalRepr(paramValueInternal);
             trial.DistributionsDict[name] = distribution;
         }
@@ -544,7 +571,7 @@ public class InMemoryStorage : BaseStorage
         lock (_lock)
         {
             FrozenTrial stored = GetTrialUnlocked(trialId);
-            return (stored, copy(stored), stored.StorageWriteVersion);
+            return (stored, stored.CopyEmptyForTrial() ?? copy(stored), stored.StorageWriteVersion);
         }
     }
 
@@ -607,16 +634,13 @@ public class InMemoryStorage : BaseStorage
     {
         lock (_lock)
         {
-            CheckStudyId(studyId);
-
-            int? bestTrialId = _studies[studyId].BestTrialId;
-
-            if (bestTrialId is null)
+            var study = CheckStudyId(studyId);
+            if (study.BestTrialNumber is not int best)
                 throw new ValueError("No trials are completed yet.");
-            if (_studies[studyId].Directions.Count > 1)
+            if (study.Directions.Count > 1)
                 throw new RuntimeError("Best trial can be obtained only for single-objective optimization.");
             // A completed record is never written again, but handing it out keeps the rule uniform.
-            return HandOut(GetTrialUnlocked(bestTrialId.Value));
+            return HandOut(study.Trials[best]);
         }
     }
 
@@ -650,7 +674,7 @@ public class InMemoryStorage : BaseStorage
     {
         lock (_lock)
         {
-            var trial = GetTrialUnlocked(trialId).ShallowCopy();
+            var trial = GetTrialUnlocked(trialId).CopyForStateChange();
             CheckTrialIsUpdatable(trialId, trial.State);
 
             // The lock makes claiming WAITING work atomic: only one worker can transition a queued
@@ -668,13 +692,12 @@ public class InMemoryStorage : BaseStorage
             if (state.IsFinished())
             {
                 trial.DatetimeComplete = DateTime.Now;
-                int studyId = _trialIdToStudyIdAndNumber[trialId].StudyId;
                 // Compact the new record before it is published: no reader can see this object yet, and the
                 // dictionaries it shares with the record it replaces are only read (FrozenTrial.CompactFinished).
                 if (_compactFinishedTrials)
-                    trial.CompactFinished(SchemasOf(studyId));
-                SetTrial(trialId, trial);
-                UpdateCache(trialId, _studies[studyId], trial);
+                    trial.CompactFinished(SchemasOf(_trialIdToStudyIdAndNumber[trialId].StudyId));
+                var (study, number) = SetTrial(trialId, trial);
+                UpdateCache(number, study, trial);
             }
             else
             {
@@ -685,19 +708,18 @@ public class InMemoryStorage : BaseStorage
         }
     }
 
-    /// <param name="trialId">Storage identifier of the trial; distinct from its per-study trial number.</param>
+    /// <param name="number">Index of the trial in this study's append-only trial list.</param>
     /// <param name="study">Study owning the trial.</param>
     /// <param name="trial">The just-published record.</param>
-    /// <summary>Updates the best-trial identifier after inserting or completing a trial; requires the storage lock.</summary>
-    private void UpdateCache(int trialId, StudyInfo study, FrozenTrial trial)
+    /// <summary>Updates the best-trial index after inserting or completing a trial; requires the storage lock.</summary>
+    private static void UpdateCache(int number, StudyInfo study, FrozenTrial trial)
     {
         if (trial.State != TrialState.Complete)
             return;
 
-        int? bestTrialId = study.BestTrialId;
-        if (bestTrialId is null)
+        if (study.BestTrialNumber is not int best)
         {
-            study.BestTrialId = trialId;
+            study.BestTrialNumber = number;
             return;
         }
 
@@ -706,26 +728,24 @@ public class InMemoryStorage : BaseStorage
             return;
         var direction = directions[0];
 
-        var bestTrial = GetTrialUnlocked(bestTrialId.Value);
-        if (bestTrial.Value is null)
+        if (study.Trials[best].Value is not double bestValue)
         {
-            study.BestTrialId = trialId;
+            study.BestTrialNumber = number;
             return;
         }
         // Complete trials do not have `null` values.
         System.Diagnostics.Debug.Assert(trial.Value is not null);
-        double bestValue = bestTrial.Value.Value;
         double newValue = trial.Value!.Value;
 
         if (direction == StudyDirection.Maximize)
         {
             if (bestValue < newValue)
-                study.BestTrialId = trialId;
+                study.BestTrialNumber = number;
         }
         else
         {
             if (bestValue > newValue)
-                study.BestTrialId = trialId;
+                study.BestTrialNumber = number;
         }
     }
 
@@ -834,10 +854,19 @@ public class InMemoryStorage : BaseStorage
     /// <param name="trialId">Storage identifier of the trial; distinct from its per-study trial number.</param>
     /// <param name="trial">Trial record or active trial on which the operation acts.</param>
     /// <summary>Replaces a stored trial snapshot while the caller holds the storage lock.</summary>
-    private void SetTrial(int trialId, FrozenTrial trial)
+    private (StudyInfo Study, int Number) SetTrial(int trialId, FrozenTrial trial)
     {
-        var (studyId, trialNumber) = _trialIdToStudyIdAndNumber[trialId];
-        _studies[studyId].Trials[trialNumber] = trial;
+        if (trialId == _latestLocation.Id && _latestLocation.Study is { } latest)
+        {
+            latest.Trials[_latestLocation.Number] = trial;
+            return (latest, _latestLocation.Number);
+        }
+        // Re-read after virtual checks and user-supplied values, which can
+        // re-enter the storage and even delete the owning study.
+        var (studyId, number) = _trialIdToStudyIdAndNumber[trialId];
+        var study = _studies[studyId];
+        study.Trials[number] = trial;
+        return (study, number);
     }
 
     /// <param name="studyId">Storage identifier of the study; distinct from its name.</param>
@@ -935,6 +964,23 @@ public class InMemoryStorage : BaseStorage
         }
     }
 
+    // Constant-liar TPE takes a fresh snapshot on every suggestion. If the
+    // current trial is the only unfinished one, the entire preceding prefix
+    // is immutable and needs neither a scan nor a handout of the running trial.
+    internal SamplerHistory? TryReadTpePrefix(int studyId, int currentNumber)
+    {
+        lock (_lock)
+        {
+            CheckStudyId(studyId);
+            var study = _studies[studyId];
+            const int included = (1 << (int)TrialState.Complete) | (1 << (int)TrialState.Pruned);
+            if (currentNumber != study.Trials.Count - 1 || currentNumber < 0
+                || AdvanceFinishedPrefix(study) != currentNumber || (study.FinishedStates & ~included) != 0)
+                return null;
+            return new SamplerHistory(study.Trials, currentNumber, study.FinishedStates, null);
+        }
+    }
+
     private static int AdvanceFinishedPrefix(StudyInfo study)
     {
         int start = study.FinishedPrefixLength;
@@ -997,20 +1043,7 @@ public class InMemoryStorage : BaseStorage
             // for the call, `GetAllTrials(states: new[] { TrialState.Waiting })`.
             if (states is { Count: 1 } && states.Contains(TrialState.Waiting))
             {
-                trials = new List<FrozenTrial>();
-                var studyTrials = _studies[studyId].Trials;
-                for (int i = _prevWaitingTrialNumber[studyId]; i < studyTrials.Count; i++)
-                {
-                    var trial = studyTrials[i];
-                    if (trial.State == TrialState.Waiting)
-                    {
-                        if (trials.Count == 0)
-                            _prevWaitingTrialNumber[studyId] = trial.Number;
-                        trials.Add(trial);
-                    }
-                }
-                if (trials.Count == 0)
-                    _prevWaitingTrialNumber[studyId] = _studies[studyId].Trials.Count;
+                trials = WaitingTrialsUnlocked(_studies[studyId]) ?? new List<FrozenTrial>();
             }
             else if (states is null)
             {
@@ -1054,14 +1087,54 @@ public class InMemoryStorage : BaseStorage
         }
     }
 
+    // Ask normally finds an empty queue. Avoid both the state filter and an
+    // empty List allocation, retaining the same snapshot when work is queued.
+    internal List<FrozenTrial>? ReadWaitingTrials(int studyId)
+    {
+        lock (_lock)
+        {
+            var waiting = WaitingTrialsUnlocked(CheckStudyId(studyId));
+            if (waiting is not null)
+                foreach (var trial in waiting)
+                    HandOut(trial);
+            return waiting;
+        }
+    }
+
+    private static int FindWaitingTrial(StudyInfo study)
+    {
+        var trials = study.Trials;
+        int i = study.NextWaiting;
+        while (i < trials.Count && trials[i].State != TrialState.Waiting)
+            i++;
+        return study.NextWaiting = i;
+    }
+
+    private static List<FrozenTrial>? WaitingTrialsUnlocked(StudyInfo study)
+    {
+        var trials = study.Trials;
+        int first = FindWaitingTrial(study);
+        if (first == trials.Count)
+            return null;
+        var waiting = new List<FrozenTrial> { trials[first] };
+        for (int i = first + 1; i < trials.Count; i++)
+        {
+            var trial = trials[i];
+            if (trial.State == TrialState.Waiting)
+                waiting.Add(trial);
+        }
+        return waiting;
+    }
+
     /// <param name="studyId">Storage identifier of the study; distinct from its name.</param>
     /// <summary>Rejects identifiers that are absent from this storage instance.</summary>
     /// <exception cref="NumSharp.KeyError">The identifier does not exist.</exception>
-    private void CheckStudyId(int studyId)
+    private StudyInfo CheckStudyId(int studyId)
     {
-        if (!_studies.ContainsKey(studyId))
+        if (!_studies.TryGetValue(studyId, out var study))
             throw new KeyError(string.Create(CultureInfo.InvariantCulture,
                 $"No study with study_id {studyId} exists."));
+        return study;
     }
 
     /// <param name="trialId">Storage identifier of the trial; distinct from its per-study trial number.</param>
@@ -1090,6 +1163,8 @@ public class InMemoryStorage : BaseStorage
 
         /// <summary>Cached trials keyed by their per-study number.</summary>
         internal List<FrozenTrial> Trials { get; } = new();
+        /// <summary>First index that may still contain queued work, under the storage lock.</summary>
+        internal int NextWaiting;
         /// <summary>Contiguous finished records seen by previous full snapshots, under the storage lock.</summary>
         internal int FinishedPrefixLength;
         internal int FinishedStates;
@@ -1104,8 +1179,8 @@ public class InMemoryStorage : BaseStorage
         internal string Name { get; }
         /// <summary>Study directions in objective order.</summary>
         internal List<StudyDirection> Directions { get; }
-        /// <summary>Identifier of the best completed trial cached for single-objective lookup.</summary>
-        internal int? BestTrialId { get; set; }
+        /// <summary>Stable list index of the best completed trial, local to this study.</summary>
+        internal int? BestTrialNumber { get; set; }
 
         /// <summary>
         ///     The study's parameter schemas for compact finished trials (plan 13, item S12); created by the first trial

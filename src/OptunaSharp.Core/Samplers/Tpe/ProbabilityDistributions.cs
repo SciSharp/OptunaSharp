@@ -186,11 +186,16 @@ internal sealed class MixtureOfProductDistribution
     /// <summary>Retains mixture weights and the coordinate distributions sharing each kernel index.</summary>
     /// <param name="weights">Nonnegative weights aligned with mixture components.</param>
     /// <param name="distributions">Coordinate distributions sharing the same mixture component ordering.</param>
-    internal MixtureOfProductDistribution(double[] weights, IReadOnlyList<BatchedDistributions> distributions)
+    /// <param name="kernelCount">Logical length of fitted columns, including the prior, independent of custom weight length.</param>
+    internal MixtureOfProductDistribution(double[] weights, IReadOnlyList<BatchedDistributions> distributions,
+        int? kernelCount = null)
     {
         Weights = weights;
         Distributions = distributions;
+        _kernelCount = kernelCount;
     }
+
+    private readonly int? _kernelCount;
 
     /// <summary>
     ///     Python <c>_MixtureOfProductDistribution.sample(rng, batch_size)</c> — returns a
@@ -202,15 +207,17 @@ internal sealed class MixtureOfProductDistribution
     /// </summary>
     /// <param name="rng">Random stream whose draw order is shared with the reference algorithm.</param>
     /// <param name="batchSize">Number of candidate vectors to draw from the mixture.</param>
+    /// <param name="buffer">Optional private matrix. Every entry is overwritten before use.</param>
     /// <returns>A sample-by-parameter matrix in internal distribution representation, with logarithms undone and discrete bins snapped.</returns>
-    internal double[,] Sample(LazyRandomState rng, int batchSize)
+    internal double[,] Sample(LazyRandomState rng, int batchSize, double[,]? buffer = null)
     {
         int nDim = Distributions.Count;
         if (batchSize < 0)
             throw new NumSharp.ValueError("negative dimensions are not allowed");
         Span<int> activeIndices = batchSize <= 128 ? stackalloc int[batchSize] : new int[batchSize];
         Choice(rng, Weights, activeIndices);
-        var ret = new double[batchSize, nDim];
+        var ret = buffer is not null && buffer.GetLength(0) == batchSize && buffer.GetLength(1) == nDim
+            ? buffer : new double[batchSize, nDim];
 
         // Store column numbers only. The distributions already own the
         // ordered numerical bounds, log flags and step sizes.
@@ -447,7 +454,7 @@ internal sealed class MixtureOfProductDistribution
                         // Discrete kind (truncated normal or log-normal).
                         if (continuous == i)
                             Array.Clear(weightedLogPdf, 0, nSamples * nKernels);
-                        AddDiscreteLogPdf(x, i, dtn, weightedLogPdf);
+                        AddDiscreteLogPdf(x, i, dtn, weightedLogPdf, _kernelCount ?? dtn.Mu.Length);
                         break;
 
                     default:
@@ -699,43 +706,23 @@ internal sealed class MixtureOfProductDistribution
                 int row = c * nKernels;
                 interior &= StandardizeBounds(adaptedLow, adaptedHigh, mu.AsSpan(0, nKernels), sigma.AsSpan(0, nKernels),
                     aGrid.Slice(row, nKernels), bGrid.Slice(row, nKernels), checkInterior: interior);
-                // log(sigma) through a two-entry cache keyed by the exact bits (2026-12-08 perf pass): with the magic clip
-                // most kernels' widths are the same clipped minsigma, so most of the logarithms repeat one value, and
-                // Math.Log of the same bits returns the same bits. A width seen as one of the last two distinct widths reuses
-                // its logarithm; any other is computed. The cache starts empty, so no sentinel bit pattern can be mistaken
-                // for a width (NaN widths included).
-                bool hasRecent = false, hasPrevious = false;
-                long recentBits = 0, previousBits = 0;
+                // Most clipped kernels share a width. Seed both slots with
+                // log(1) = +0 and compare bits so signed zeros and NaNs stay distinct.
+                long recentBits = BitConverter.DoubleToInt64Bits(1.0), previousBits = recentBits;
                 double recentLog = 0.0, previousLog = 0.0;
                 for (int k = 0; k < nKernels; k++)
                 {
                     double sg = sigma[k];
                     long bits = BitConverter.DoubleToInt64Bits(sg);
-                    double logOfSigma;
-                    if (hasRecent && bits == recentBits)
+                    if (bits != recentBits)
                     {
-                        logOfSigma = recentLog;
-                    }
-                    else if (hasPrevious && bits == previousBits)
-                    {
-                        // Swap, so the width seen last is the first one tested next.
-                        logOfSigma = previousLog;
+                        double logOfSigma = bits == previousBits ? previousLog : Math.Log(sg);
                         previousBits = recentBits;
                         previousLog = recentLog;
                         recentBits = bits;
                         recentLog = logOfSigma;
                     }
-                    else
-                    {
-                        logOfSigma = Math.Log(sg);
-                        previousBits = recentBits;
-                        previousLog = recentLog;
-                        hasPrevious = hasRecent;
-                        recentBits = bits;
-                        recentLog = logOfSigma;
-                        hasRecent = true;
-                    }
-                    logSigma[row + k] = logOfSigma;
+                    logSigma[row + k] = recentLog;
                 }
                 mu.AsSpan(0, nKernels).CopyTo(muGrid.Slice(row, nKernels));
                 sigma.AsSpan(0, nKernels).CopyTo(sigmaGrid.Slice(row, nKernels));
@@ -1454,10 +1441,14 @@ internal sealed class MixtureOfProductDistribution
     ///     </para>
     /// </remarks>
     internal static void AddDiscreteLogPdf(double[,] x, int column, BatchedNumericalDistributions dtn, double[] weightedLogPdf)
+        => AddDiscreteLogPdf(x, column, dtn, weightedLogPdf, dtn.Mu.Length);
+
+    private static void AddDiscreteLogPdf(double[,] x, int column, BatchedNumericalDistributions dtn,
+        double[] weightedLogPdf, int nKernels)
     {
         int nSamples = x.GetLength(0);
-        double[] mu = dtn.Mu, sigma = dtn.Sigma;
-        int nKernels = mu.Length;
+        var mu = dtn.Mu.AsSpan(0, nKernels);
+        var sigma = dtn.Sigma.AsSpan(0, nKernels);
         bool isLog = dtn.IsLog;
         double step = dtn.Step;
         // AdaptedLow / AdaptedHigh recompute a logarithm per access on the log kinds: the same value every time.

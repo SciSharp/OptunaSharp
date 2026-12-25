@@ -1,9 +1,11 @@
 using System;
+using System.Buffers;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
 using System.Text;
 using System.Threading;
+using Microsoft.Win32.SafeHandles;
 using NumSharp;
 using OptunaSharp.Collections;
 using OptunaSharp.Internal;
@@ -28,6 +30,7 @@ public class JournalFileBackend : BaseJournalBackend
     internal const string RenameFileSuffix = ".rename";
 
     private readonly string _filePath;
+    private JournalFilePath? _resolved;
     private readonly BaseJournalFileLock _lock;
 
     /// <summary>
@@ -91,6 +94,10 @@ public class JournalFileBackend : BaseJournalBackend
     {
         _filePath = filePath;
         _lock = lockObj ?? new JournalFileDefaultLock(_filePath);
+        CanReuseHandle = OperatingSystem.IsWindows() && GetType() == typeof(JournalFileBackend)
+            && (_lock is JournalFileDefaultLock
+                || _lock is JournalFileOpenLock open && open.GetType() == typeof(JournalFileOpenLock)
+                    && open.Protects(_filePath));
         if (!File.Exists(_filePath))
         {
             // Create a file if it does not exist.
@@ -112,10 +119,18 @@ public class JournalFileBackend : BaseJournalBackend
     ///     for the next read (see the size snapshot below).
     /// </remarks>
     public override IEnumerable<OrderedDict<string, object?>> ReadLogs(int logNumberFrom)
+        => ReadFromFile(null, logNumberFrom);
+
+    private IEnumerable<OrderedDict<string, object?>> ReadFromFile(SafeFileHandle? appendHandle, int logNumberFrom,
+        byte[]? payload = null, OrderedDict<string, object?>? privateRecord = null)
     {
-        using var f = new FileStream(_filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
-        // Maintain remaining_log_size to allow writing by another process while reading the log.
-        long remainingLogSize = new FileInfo(_filePath).Length;
+        // Open lazily for each enumeration, unless the caller already owns a
+        // pinned append handle. Offset reads leave that handle's position alone.
+        using var reader = appendHandle is null
+            ? File.OpenHandle(JournalFilePath.Resolve(_filePath, ref _resolved), FileMode.Open, FileAccess.Read, FileShare.ReadWrite)
+            : null;
+        SafeFileHandle file = appendHandle ?? reader!;
+        long remainingLogSize = RandomAccess.GetLength(file);
         // Byte offset of the line being read. Python reads `_log_number_offset[log_number]` for it, but that entry
         // can be missing here while another reader of this backend is still recording it, so the position is
         // carried by this enumeration instead; it equals the recorded offset whenever both exist.
@@ -126,15 +141,13 @@ public class JournalFileBackend : BaseJournalBackend
         long position;
         lock (_offsetLock)
             (logNumberStart, position) = ReadStart(logNumberFrom);
-        if (position > 0)
-        {
-            f.Seek(position, SeekOrigin.Begin);
-            remainingLogSize -= position;
-        }
+        remainingLogSize -= position;
+        if (remainingLogSize <= 0)
+            yield break;
 
         Exception? lastDecodeError = null;
         int logNumber = logNumberStart;
-        foreach (var (lineBytes, endsWithNewline) in ReadRawLines(f))
+        foreach (var lineBytes in ReadRawLines(file, position, remainingLogSize))
         {
             long byteLen = lineBytes.Length;
             remainingLogSize -= byteLen;
@@ -144,7 +157,7 @@ public class JournalFileBackend : BaseJournalBackend
                 throw lastDecodeError;
 
             // Ensure that each line ends with line separators (\n, \r\n).
-            if (!endsWithNewline)
+            if (lineBytes.Span[^1] != (byte)'\n')
             {
                 lastDecodeError = new ValueError("Invalid log format.");
                 logNumber++;
@@ -165,9 +178,13 @@ public class JournalFileBackend : BaseJournalBackend
             OrderedDict<string, object?>? parsed = null;
             try
             {
-                // The UTF-8 reader gives PyJson's value or error for the line's bytes (plan 10, item 2.7), without
-                // decoding the line to a string first.
-                parsed = (OrderedDict<string, object?>)PyJsonUtf8.Loads(lineBytes)!;
+                // A reopened Unix path can name a different file. Only the exact
+                // ASCII payload and LF at the cursor can stand in for decoding
+                // a private record that round-trips exactly.
+                parsed = privateRecord is not null && logNumber == logNumberFrom && remainingLogSize == 0
+                    && lineBytes.Span.SequenceEqual(payload)
+                    ? privateRecord
+                    : (OrderedDict<string, object?>)PyJsonUtf8.Loads(lineBytes.Span)!;
             }
             catch (ValueError err)
             {
@@ -230,52 +247,68 @@ public class JournalFileBackend : BaseJournalBackend
     ///     Streams raw lines (including the <c>\n</c> terminator, like Python's binary-file line
     ///     iteration) so byte lengths match the offsets Python would compute.
     /// </summary>
-    /// <param name="stream">Caller-owned readable stream; this iterator does not close it.</param>
-    /// <returns>Raw line bytes plus whether each line ends with newline.</returns>
-    /// <exception cref="System.IO.IOException">Reading from the input stream fails.</exception>
-    /// <exception cref="System.ObjectDisposedException">The stream is closed.</exception>
+    /// <param name="file">The readable handle owned by the caller.</param>
+    /// <param name="position">The first byte to read.</param>
+    /// <param name="remaining">Positive byte count left in the reader's file-size snapshot.</param>
+    /// <returns>Raw line bytes, valid until the next iteration. The caller decodes each line before advancing.</returns>
+    /// <exception cref="System.IO.IOException">Reading from the input file fails.</exception>
+    /// <exception cref="System.ObjectDisposedException">The file handle is closed.</exception>
     /// <remarks>
-    ///     Reads <see cref="LineChunkSize" /> bytes at a time and cuts each chunk at its <c>\n</c> bytes, which yields the
-    ///     lines reading byte by byte did, at a fraction of the cost (plan 10, item 2.7: a 17 MB journal's cold start).
-    ///     Like the byte-by-byte read, it reads to the end of the file as the file is when each chunk is read; the
-    ///     caller stops at the size it saw first, so a record another process is still appending is left for the next
-    ///     read either way.
+    ///     Size the chunk to the snapshot. Read an unterminated line to its end
+    ///     so the caller can reject a line that grew beyond the snapshot.
     /// </remarks>
-    private static IEnumerable<(byte[] Line, bool EndsWithNewline)> ReadRawLines(Stream stream)
+    private static IEnumerable<ReadOnlyMemory<byte>> ReadRawLines(SafeFileHandle file, long position, long remaining)
     {
-        byte[] chunk = new byte[LineChunkSize];
-        // A line that runs past the end of a chunk: its first part, until the chunk that holds its '\n' is read.
-        byte[] pending = Array.Empty<byte>();
-        int pendingLength = 0;
-        int read;
-        while ((read = stream.Read(chunk, 0, chunk.Length)) > 0)
+        // The pool can return a larger array. Keep the original read size so
+        // a partial line at the end of the snapshot has the same boundary.
+        int size = (int)Math.Min(LineChunkSize, remaining);
+        byte[] chunk = ArrayPool<byte>.Shared.Rent(size);
+        try
         {
-            int start = 0;
-            while (start < read)
+            // A line that runs past the end of a chunk: its first part, until the chunk that holds its '\n' is read.
+            byte[] pending = Array.Empty<byte>();
+            int pendingLength = 0;
+            int read;
+            while ((read = RandomAccess.Read(file, chunk.AsSpan(0, size), position)) > 0)
             {
-                int newline = Array.IndexOf(chunk, (byte)'\n', start, read - start);
-                if (newline < 0)
+                position += read;
+                remaining -= read;
+                int start = 0;
+                while (start < read)
                 {
-                    // No terminator in the rest of the chunk: keep it, the line continues in the next chunk.
-                    int tail = read - start;
-                    if (pendingLength + tail > pending.Length)
-                        Array.Resize(ref pending, Math.Max(pendingLength + tail, Math.Max(256, pending.Length * 2)));
-                    Buffer.BlockCopy(chunk, start, pending, pendingLength, tail);
-                    pendingLength += tail;
-                    break;
+                    int newline = Array.IndexOf(chunk, (byte)'\n', start, read - start);
+                    int end = newline < 0 ? read : newline + 1;
+                    int length = end - start;
+                    if (newline >= 0 && pendingLength == 0)
+                    {
+                        // Most lines lie entirely inside this chunk. Decode in place without a per-line copy.
+                        yield return chunk.AsMemory(start, length);
+                    }
+                    else
+                    {
+                        int needed = checked(pendingLength + length);
+                        if (needed > pending.Length)
+                            Array.Resize(ref pending, Math.Max(needed, Math.Max(256, pending.Length * 2)));
+                        Buffer.BlockCopy(chunk, start, pending, pendingLength, length);
+                        pendingLength = needed;
+                        if (newline >= 0)
+                        {
+                            yield return pending.AsMemory(0, pendingLength);
+                            pendingLength = 0;
+                        }
+                    }
+                    start = end;
                 }
-
-                int length = newline + 1 - start;
-                var line = new byte[pendingLength + length];
-                Buffer.BlockCopy(pending, 0, line, 0, pendingLength);
-                Buffer.BlockCopy(chunk, start, line, pendingLength, length);
-                pendingLength = 0;
-                start = newline + 1;
-                yield return (line, true);
+                if (remaining == 0 && pendingLength == 0)
+                    yield break;
             }
+            if (pendingLength > 0)
+                yield return pending.AsMemory(0, pendingLength);
         }
-        if (pendingLength > 0)
-            yield return (pending.AsSpan(0, pendingLength).ToArray(), false);
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(chunk, clearArray: true);
+        }
     }
 
     /// <summary>
@@ -293,20 +326,157 @@ public class JournalFileBackend : BaseJournalBackend
     {
         using (JournalFileLockScope.Acquire(_lock))
         {
-            var sb = new StringBuilder();
-            for (int i = 0; i < logs.Count; i++)
+            string payload;
+            if (logs.Count == 1)
             {
-                if (i > 0)
-                    sb.Append('\n');
-                sb.Append(PyJson.DumpsCompact(logs[i]));
+                payload = PyJson.DumpsCompact(logs[0]);
             }
-            sb.Append('\n');
+            else
+            {
+                var sb = new StringBuilder();
+                for (int i = 0; i < logs.Count; i++)
+                {
+                    if (i > 0)
+                        sb.Append('\n');
+                    sb.Append(PyJson.DumpsCompact(logs[i]));
+                }
+                payload = sb.ToString();
+            }
 
-            using var f = new FileStream(_filePath, FileMode.Append, FileAccess.Write, FileShare.ReadWrite);
-            var bytes = Encoding.UTF8.GetBytes(sb.ToString());
-            f.Write(bytes, 0, bytes.Length);
-            f.Flush(flushToDisk: true);  // Python: f.flush() + os.fsync(f.fileno()).
+            using var f = OpenAppend();
+            int size = checked(payload.Length + 1);
+            Span<byte> bytes = size <= 1024 ? stackalloc byte[size] : new byte[size];
+            EncodePayload(payload, bytes);
+            WriteAndFlush(f, bytes);
         }
+    }
+
+    internal bool CanVerifyRecord => !OperatingSystem.IsWindows() && GetType() == typeof(JournalFileBackend)
+        && _lock is JournalFileDefaultLock;
+
+    internal IEnumerable<OrderedDict<string, object?>> AppendAndVerifyRecord(
+        OrderedDict<string, object?> log, int cursor)
+    {
+        // The append must finish before the caller starts replay. An owned
+        // line stays valid across delayed or repeated enumeration.
+        byte[] line;
+        using (JournalFileLockScope.Acquire(_lock))
+        {
+            line = PyJson.DumpCompactLine(log);
+            using var file = OpenAppend();
+            WriteAndFlush(file, line);
+        }
+        return ReadFromFile(null, cursor, line, log);
+    }
+
+    // PyJson escapes non-ASCII characters (ensure_ascii=True). Each character
+    // therefore takes one UTF-8 byte. Add the final LF directly to the buffer.
+    private static void EncodePayload(string payload, Span<byte> bytes)
+    {
+        Encoding.UTF8.GetBytes(payload, bytes[..payload.Length]);
+        bytes[payload.Length] = (byte)'\n';
+    }
+
+    private FileStream OpenAppend()
+        => new(JournalFilePath.Resolve(_filePath, ref _resolved), FileMode.Append, FileAccess.Write, FileShare.ReadWrite, bufferSize: 1);
+
+    // A storage sync immediately follows a single write. On Windows the open
+    // handle pins the journal path until replay finishes. Keep that handle for
+    // both operations, but release the interprocess lock before replay as usual.
+    // Only the default lock or a built-in open lock for this very file
+    // qualifies. Custom backends and locks keep the public append/read sequence.
+    internal bool CanReuseHandle { get; }
+
+    internal IEnumerable<OrderedDict<string, object?>> AppendAndRead(OrderedDict<string, object?> log, int cursor,
+        bool reuseParameter = false)
+    {
+        FileStream? file = null;
+        byte[]? line = null;
+        try
+        {
+            int length;
+            long start = -1;
+            using (JournalFileLockScope.Acquire(_lock))
+            {
+                string payload = PyJson.DumpsCompact(log);
+                length = checked(payload.Length + 1);
+                line = ArrayPool<byte>.Shared.Rent(length);
+                EncodePayload(payload, line);
+                try
+                {
+                    file = new FileStream(_filePath, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite, bufferSize: 1);
+                }
+                catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+                {
+                    // A missing journal or a write-only grant must still get the
+                    // original append semantics. A read failure follows the write.
+                    using var append = OpenAppend();
+                    WriteAndFlush(append, line.AsSpan(0, length));
+                }
+                if (file is not null)
+                {
+                    start = file.Seek(0, SeekOrigin.End);
+                    WriteAndFlush(file, line.AsSpan(0, length));
+                }
+            }
+            // The just-flushed bytes are the entire unread snapshot only if
+            // both ends match. A lagging cursor, an incomplete tail or another
+            // writer on either side of our append needs the normal file read.
+            if (file is not null && file.Length == start + length
+                && TryReplayLine(cursor, start, line.AsSpan(0, length), reuseParameter ? log : null) is { } record)
+            {
+                yield return record;
+                yield break;
+            }
+            foreach (var entry in file is null ? ReadLogs(cursor) : ReadFromFile(file.SafeFileHandle, cursor))
+                yield return entry;
+        }
+        finally
+        {
+            if (line is not null)
+                ArrayPool<byte>.Shared.Return(line);
+            file?.Dispose();
+        }
+    }
+
+    private OrderedDict<string, object?>? TryReplayLine(int cursor, long start, ReadOnlySpan<byte> line,
+        OrderedDict<string, object?>? parameter)
+    {
+        lock (_offsetLock)
+        {
+            if (_latestLogNumber != cursor || _latestLogOffset != start)
+                return null;
+            if (parameter is not null)
+            {
+                // Only a private, scalar SetTrialParam record can arrive here.
+                // The caller still applies the ordinary distribution and state checks.
+                RecordLineStart(cursor + 1, start + line.Length);
+                return parameter;
+            }
+        }
+        // Other records may contain caller-owned containers or need JSON
+        // number conversion. Always decode those from the actual UTF-8 bytes.
+        OrderedDict<string, object?>? decoded;
+        try
+        {
+            decoded = (OrderedDict<string, object?>?)PyJsonUtf8.Loads(line);
+        }
+        catch (ValueError)
+        {
+            return null;
+        }
+        if (decoded is not null)
+        {
+            lock (_offsetLock)
+                RecordLineStart(cursor + 1, start + line.Length);
+        }
+        return decoded;
+    }
+
+    private static void WriteAndFlush(FileStream file, ReadOnlySpan<byte> bytes)
+    {
+        file.Write(bytes);
+        file.Flush(flushToDisk: true);
     }
 }
 
@@ -367,6 +537,7 @@ public class JournalFileSymlinkLock : BaseJournalFileLock
 
     private readonly string _lockTargetFile;
     private readonly string _lockFile;
+    private JournalFilePath? _resolved;
 
     /// <summary>Grace period before an existing lock is forcibly released.</summary>
     public int? GracePeriod { get; }
@@ -402,92 +573,78 @@ public class JournalFileSymlinkLock : BaseJournalFileLock
         long lastUpdateTimestamp = Environment.TickCount64;
         long lastWarningTimestamp = Environment.TickCount64;
         DateTime? mtime = null;
-        while (true)
+        while (!TryAcquire())
         {
-            try
+            if ((Environment.TickCount64 - lastWarningTimestamp) / 1000.0 > warningInterval)
             {
-                // A cheap fast path for a held lock. It carries Windows' ERROR_FILE_EXISTS code on every OS, which
-                // JournalFileLockProtocol.IsAlreadyExists accepts everywhere for exactly this reason; the symlink call
-                // below stays the atomic test when the path appears in between.
-                if (File.Exists(_lockFile) || Directory.Exists(_lockFile))
-                    throw new IOException("File exists", JournalFileLockProtocol.ErrorFileExistsHResult);
-                File.CreateSymbolicLink(_lockFile, _lockTargetFile);
-                return true;
+                _logger.Warning(string.Create(CultureInfo.InvariantCulture,
+                    $"It is taking longer than {PythonRepr.FloatRepr(warningInterval)} seconds to acquire " +
+                    $"the lock file: {_lockFile} Retrying..."));
+                lastWarningTimestamp = Environment.TickCount64;
             }
-            catch (IOException e) when (JournalFileLockProtocol.IsAlreadyExists(e))
+
+            if (GracePeriod is not null)
             {
-                // Contention is read from the failed call's own error code, as Python tests
-                // `err.errno == errno.EEXIST`. Re-checking the path here instead raced with the holder's release:
-                // a lock released in between turned plain contention into a fatal error. Any other failure (no
-                // symlink privilege on Windows, a missing directory) is not caught and propagates, as in Python.
-                if ((Environment.TickCount64 - lastWarningTimestamp) / 1000.0 > warningInterval)
+                DateTime currentMtime;
+                try
                 {
-                    _logger.Warning(string.Create(CultureInfo.InvariantCulture,
-                        $"It is taking longer than {PythonRepr.FloatRepr(warningInterval)} seconds to acquire " +
-                        $"the lock file: {_lockFile} Retrying..."));
-                    lastWarningTimestamp = Environment.TickCount64;
+                    currentMtime = File.GetLastWriteTimeUtc(_lockFile);
+                }
+                catch (IOException)
+                {
+                    continue;
+                }
+                if (currentMtime != mtime)
+                {
+                    mtime = currentMtime;
+                    lastUpdateTimestamp = Environment.TickCount64;
                 }
 
-                if (GracePeriod is not null)
+                if ((Environment.TickCount64 - lastUpdateTimestamp) / 1000.0 > GracePeriod.Value)
                 {
-                    DateTime currentMtime;
+                    _logger.Warning(
+                        "The existing lock file has not been released " +
+                        "for an extended period. Forcibly releasing the lock file.");
+                    lastWarningTimestamp = Environment.TickCount64;
                     try
                     {
-                        currentMtime = File.GetLastWriteTimeUtc(_lockFile);
+                        Release();
+                        sleepSecs = 0.001;
                     }
-                    catch (IOException)
+                    catch (RuntimeError)
                     {
                         continue;
                     }
-                    if (currentMtime != mtime)
-                    {
-                        mtime = currentMtime;
-                        lastUpdateTimestamp = Environment.TickCount64;
-                    }
-
-                    if ((Environment.TickCount64 - lastUpdateTimestamp) / 1000.0 > GracePeriod.Value)
-                    {
-                        _logger.Warning(
-                            "The existing lock file has not been released " +
-                            "for an extended period. Forcibly releasing the lock file.");
-                        lastWarningTimestamp = Environment.TickCount64;
-                        try
-                        {
-                            Release();
-                            sleepSecs = 0.001;
-                        }
-                        catch (RuntimeError)
-                        {
-                            continue;
-                        }
-                    }
                 }
-
-                Thread.Sleep(TimeSpan.FromSeconds(sleepSecs));
-                sleepSecs = Math.Min(sleepSecs * 2, JournalFileLockProtocol.MaxRetrySleepSeconds);
             }
+
+            Thread.Sleep(TimeSpan.FromSeconds(sleepSecs));
+            sleepSecs = Math.Min(sleepSecs * 2, JournalFileLockProtocol.MaxRetrySleepSeconds);
+        }
+        return true;
+    }
+
+    private bool TryAcquire()
+    {
+        string lockFile = JournalFilePath.Resolve(_lockFile, ref _resolved);
+        // One lookup covers files, symbolic links and directories. A held lock is an ordinary retry.
+        if (Path.Exists(lockFile))
+            return false;
+        try
+        {
+            File.CreateSymbolicLink(lockFile, _lockTargetFile);
+            return true;
+        }
+        catch (IOException e) when (JournalFileLockProtocol.IsAlreadyExists(e))
+        {
+            // A competing writer won the atomic create. Re-checking the path here would race its release.
+            return false;
         }
     }
 
     /// <summary>Release a lock by removing the symbolic link.</summary>
     /// <exception cref="NumSharp.RuntimeError">The lock cannot be renamed and deleted, including when ownership was lost.</exception>
-    public override void Release()
-    {
-        string lockRenameFile = _lockFile + Guid.NewGuid() + JournalFileBackend.RenameFileSuffix;
-        try
-        {
-            File.Move(_lockFile, lockRenameFile);
-            File.Delete(lockRenameFile);
-        }
-        catch (IOException)
-        {
-            throw new RuntimeError("Error: did not possess lock");
-        }
-        catch (UnauthorizedAccessException)
-        {
-            throw new RuntimeError("Error: did not possess lock");
-        }
-    }
+    public override void Release() => JournalFileLockProtocol.Release(_lockFile, ref _resolved);
 }
 
 /// <summary>
@@ -503,6 +660,10 @@ public class JournalFileOpenLock : BaseJournalFileLock
     private static readonly Logger _logger = OptunaLogging.GetLogger("optuna.storages.journal._file");
 
     private readonly string _lockFile;
+    private JournalFilePath? _resolved;
+
+    // Checked once at backend construction. An alias can safely miss this fast path.
+    internal bool Protects(string filePath) => _lockFile == filePath + JournalFileBackend.LockFileSuffix;
 
     /// <summary>Grace period before an existing lock is forcibly released.</summary>
     public int? GracePeriod { get; }
@@ -551,7 +712,7 @@ public class JournalFileOpenLock : BaseJournalFileLock
             try
             {
                 // os.O_CREAT | os.O_EXCL | os.O_WRONLY.
-                new FileStream(_lockFile, FileMode.CreateNew, FileAccess.Write, FileShare.None).Dispose();
+                File.OpenHandle(JournalFilePath.Resolve(_lockFile, ref _resolved), FileMode.CreateNew, FileAccess.Write, FileShare.None).Dispose();
                 return true;
             }
             catch (UnauthorizedAccessException) when (OperatingSystem.IsWindows())
@@ -628,23 +789,7 @@ public class JournalFileOpenLock : BaseJournalFileLock
 
     /// <summary>Release a lock by removing the created file.</summary>
     /// <exception cref="NumSharp.RuntimeError">The lock cannot be renamed and deleted, including when ownership was lost.</exception>
-    public override void Release()
-    {
-        string lockRenameFile = _lockFile + Guid.NewGuid() + JournalFileBackend.RenameFileSuffix;
-        try
-        {
-            File.Move(_lockFile, lockRenameFile);
-            File.Delete(lockRenameFile);
-        }
-        catch (IOException)
-        {
-            throw new RuntimeError("Error: did not possess lock");
-        }
-        catch (UnauthorizedAccessException)
-        {
-            throw new RuntimeError("Error: did not possess lock");
-        }
-    }
+    public override void Release() => JournalFileLockProtocol.Release(_lockFile, ref _resolved);
 }
 
 /// <summary>
@@ -776,6 +921,39 @@ internal sealed class JournalFileDefaultLock : BaseJournalFileLock
     }
 }
 
+// Each slot belongs to a single immutable journal or lock filename. Resolve
+// relative paths at the point of use, including retries and deferred reads.
+// Publish the directory and the absolute filename together for shared backends.
+internal sealed class JournalFilePath
+{
+    private readonly string _directory;
+    private readonly string _absolute;
+
+    private JournalFilePath(string directory, string path)
+    {
+        _directory = directory;
+        _absolute = Path.GetFullPath(path, directory);
+    }
+
+    internal static string Resolve(string path, ref JournalFilePath? slot)
+    {
+        if (!OperatingSystem.IsLinux() || Path.IsPathFullyQualified(path))
+            return path;
+        var current = Volatile.Read(ref slot);
+        // On first use a malformed lock path must fail even if the current
+        // directory has disappeared. A published entry is already valid.
+        if (current is null && path.Contains('\0'))
+            return Path.GetFullPath(path);
+        string directory = Environment.CurrentDirectory;
+        if (current is null || current._directory != directory)
+        {
+            current = new JournalFilePath(directory, path);
+            Volatile.Write(ref slot, current);
+        }
+        return current._absolute;
+    }
+}
+
 /// <summary>
 ///     Rules both journal file locks share: how a failed acquire is classified (the port of Python's
 ///     <c>err.errno == errno.EEXIST</c>, which tells "another holder owns the lock path" apart from every other way
@@ -789,6 +967,30 @@ internal sealed class JournalFileDefaultLock : BaseJournalFileLock
 /// </remarks>
 internal static class JournalFileLockProtocol
 {
+    /// <summary>Rename the held lock out of the way before deleting it so a new writer can acquire the original path.</summary>
+    /// <param name="lockFile">Path of the lock file or symbolic link.</param>
+    /// <param name="resolved">Most recent working directory and absolute lock path for this lock instance.</param>
+    /// <exception cref="NumSharp.RuntimeError">The lock cannot be renamed and deleted, including when ownership was lost.</exception>
+    internal static void Release(string lockFile, ref JournalFilePath? resolved)
+    {
+        try
+        {
+            lockFile = JournalFilePath.Resolve(lockFile, ref resolved);
+            string lockRenameFile = string.Create(CultureInfo.InvariantCulture,
+                $"{lockFile}{Guid.NewGuid()}{JournalFileBackend.RenameFileSuffix}");
+            File.Move(lockFile, lockRenameFile);
+            File.Delete(lockRenameFile);
+        }
+        catch (IOException)
+        {
+            throw new RuntimeError("Error: did not possess lock");
+        }
+        catch (UnauthorizedAccessException)
+        {
+            throw new RuntimeError("Error: did not possess lock");
+        }
+    }
+
     /// <summary><c>HRESULT_FROM_WIN32(ERROR_FILE_EXISTS)</c>: <c>CreateFile(CREATE_NEW)</c> on an existing path.</summary>
     internal const int ErrorFileExistsHResult = unchecked((int)0x80070050);
 
@@ -841,9 +1043,7 @@ internal static class JournalFileLockProtocol
     /// <param name="e">The exception the exclusive create or the symbolic-link creation threw.</param>
     /// <returns>
     ///     True for the two Windows "already exists" codes on every OS, and for <c>EEXIST</c> off Windows. The
-    ///     Windows codes are accepted everywhere because <see cref="JournalFileSymlinkLock.Acquire" />'s fast path
-    ///     throws a synthetic <see cref="ErrorFileExistsHResult" />; a raw <c>errno</c> is small and can never
-    ///     equal them.
+    ///     Windows codes cannot collide with a raw <c>errno</c>, which is a small positive integer.
     /// </returns>
     internal static bool IsAlreadyExists(IOException e)
     {

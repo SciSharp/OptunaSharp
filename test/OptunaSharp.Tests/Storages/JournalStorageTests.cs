@@ -3,10 +3,12 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
 using System.Linq;
+using System.Text;
 using AwesomeAssertions;
 using NumSharp;
 using OptunaSharp.Collections;
 using OptunaSharp.Distributions;
+using OptunaSharp.Internal;
 using OptunaSharp.Samplers;
 using OptunaSharp.Storages.Journal;
 
@@ -43,6 +45,251 @@ public class JournalStorageTests
 
     private JournalStorage NewStorage()
         => new(new JournalFileBackend(_path, lockObj: new JournalFileOpenLock(_path)));
+
+    private sealed class DerivedOpenLock(string path) : JournalFileOpenLock(path) { }
+
+    [TestMethod]
+    [DoNotParallelize]
+    public void RelativeJournal_RebindsAtAppendAndEnumerationAfterChangingDirectory()
+    {
+        string original = Environment.CurrentDirectory;
+        var first = Directory.CreateTempSubdirectory();
+        var second = Directory.CreateTempSubdirectory();
+        const string file = "journal-λ.log";
+        try
+        {
+            Environment.CurrentDirectory = first.FullName;
+            var backend = new JournalFileBackend(file, new JournalFileOpenLock(file));
+            backend.AppendLogs(new[] { new OrderedDict<string, object?> { ["value"] = "first" } });
+            var records = backend.ReadLogs(0);
+            Assert.AreEqual("first", records.Single()["value"]);
+
+            Environment.CurrentDirectory = second.FullName;
+            backend.AppendLogs(new[] { new OrderedDict<string, object?> { ["value"] = "second" } });
+            Assert.AreEqual("second", records.Single()["value"]);
+            Environment.CurrentDirectory = first.FullName;
+            Assert.AreEqual("first", records.Single()["value"]);
+        }
+        finally
+        {
+            Environment.CurrentDirectory = original;
+            foreach (var directory in new[] { first, second })
+            {
+                File.Delete(Path.Combine(directory.FullName, file));
+                directory.Delete();
+            }
+        }
+    }
+
+    [TestMethod]
+    public void ParameterLine_PreservesEscapesAndSignedZeroAcrossBufferBoundaries()
+    {
+        var backend = new JournalFileBackend(_path);
+        static OrderedDict<string, object?> Parameter(string name) => new()
+        {
+            ["param_name"] = name,
+            ["param_value_internal"] = -0.0
+        };
+        const string suffix = "\0\n\"\\\u007fπ\uD800x\uDC00🚀";
+        int overhead = PyJson.DumpsCompact(Parameter(suffix)).Length + 1;
+        using var expected = new MemoryStream();
+        int cursor = 0;
+        foreach (int length in new[] { 1023, 1024, 1025, 8192, 65535, 65536, 65537 })
+        {
+            var log = Parameter(new string('x', length - overhead) + suffix);
+            byte[] line = Encoding.UTF8.GetBytes(PyJson.DumpsCompact(log) + "\n");
+            Assert.AreEqual(length, line.Length);
+            expected.Write(line);
+            var replay = backend.AppendAndVerifyRecord(log, cursor++);
+            Assert.AreSame(log, replay.Single());
+            Assert.AreSame(log, replay.Single());
+        }
+        CollectionAssert.AreEqual(expected.ToArray(), File.ReadAllBytes(_path));
+        var cold = new JournalFileBackend(_path).ReadLogs(0).ToArray();
+        Assert.AreEqual(cursor, cold.Length);
+        foreach (var log in cold)
+            Assert.AreEqual(long.MinValue, BitConverter.DoubleToInt64Bits((double)log["param_value_internal"]!));
+    }
+
+    [TestMethod]
+    public void ParameterLine_ReplayRequiresTheExactTerminator()
+    {
+        var backend = new JournalFileBackend(_path);
+        var record = new OrderedDict<string, object?> { ["param_name"] = "x" };
+        var pending = backend.AppendAndVerifyRecord(record, 0);
+        string payload = PyJson.DumpsCompact(record);
+        File.WriteAllText(_path, payload);
+        Assert.AreEqual(0, pending.Count());
+        File.WriteAllText(_path, payload + "\r\n");
+        Assert.AreNotSame(record, pending.Single());
+        File.WriteAllText(_path, payload + "\n");
+        Assert.AreSame(record, pending.Single());
+    }
+
+    [TestMethod]
+    public void ParameterReplay_ReopensThePathAndChecksTheEntireLine()
+    {
+        var backend = new JournalFileBackend(_path);
+        Assert.AreEqual(!OperatingSystem.IsWindows(), backend.CanVerifyRecord);
+        Assert.IsFalse(new JournalFileBackend(_path, new JournalFileOpenLock(_path)).CanVerifyRecord);
+        var local = new OrderedDict<string, object?> { ["param_name"] = "a", ["param_value_internal"] = 1.5 };
+        var pending = backend.AppendAndVerifyRecord(local, 0);
+
+        // Replace the file after closing the writer but before taking the read
+        // snapshot. The new record has the same length and a different value.
+        File.Move(_path, _path + ".old");
+        File.WriteAllText(_path, File.ReadAllText(_path + ".old").Replace("1.5", "2.5"));
+        Assert.AreEqual(2.5, pending.Single()["param_value_internal"]);
+
+        var next = backend.AppendAndVerifyRecord(local, 1);
+        backend.AppendLogs(new[] { new OrderedDict<string, object?> { ["param_name"] = "b" } });
+        var names = next.Select(entry => (string)entry["param_name"]!).ToArray();
+        CollectionAssert.AreEqual(new[] { "a", "b" }, names);
+    }
+
+    [TestMethod]
+    public void LocallyWrittenParameters_MatchFreshFileReplayBitForBit()
+    {
+        var storage = new JournalStorage(new JournalFileBackend(_path));
+        int study = storage.CreateNewStudy(new[] { StudyDirection.Minimize }, "replay");
+        int trial = storage.CreateNewTrial(study);
+        var dist = new FloatDistribution(-double.MaxValue, double.MaxValue);
+        double[] values =
+        {
+            0.0, -0.0, double.Epsilon, -double.Epsilon, Math.BitDecrement(1.0),
+            Math.BitIncrement(1.0), double.MaxValue, double.MinValue,
+            double.PositiveInfinity, double.NegativeInfinity, BitConverter.Int64BitsToDouble(0x7ff8000000000001)
+        };
+        for (int i = 0; i < values.Length; i++)
+            storage.SetTrialParam(trial, $"x\né\\{i}", values[i], dist);
+        storage.SetTrialParam(trial, "count", 17, new IntDistribution(0, 20));
+        storage.SetTrialParam(trial, "label", 1, new CategoricalDistribution("a", "b"));
+
+        var local = storage.GetTrial(trial);
+        var replay = NewStorage().GetTrial(trial);
+        local.Params.Keys.Should().Equal(replay.Params.Keys);
+        foreach (var (key, value) in replay.Params)
+        {
+            if (value is double number)
+                Assert.AreEqual(BitConverter.DoubleToInt64Bits(number),
+                    BitConverter.DoubleToInt64Bits((double)local.Params[key]!), key);
+            else
+                Assert.AreEqual(value, local.Params[key], key);
+        }
+        local.Distributions.Should().BeEquivalentTo(replay.Distributions);
+    }
+
+    [TestMethod]
+    public void ExplicitOpenLock_OnlyReusesTheHandleForTheSamePathAndExactType()
+    {
+        var backend = new JournalFileBackend(_path, new JournalFileOpenLock(_path));
+        Assert.AreEqual(OperatingSystem.IsWindows(), backend.CanReuseHandle);
+        Assert.IsFalse(new JournalFileBackend(_path, new DerivedOpenLock(_path)).CanReuseHandle);
+        Assert.IsFalse(new JournalFileBackend(_path, new JournalFileOpenLock(_path + ".other")).CanReuseHandle);
+
+        // A second writer can advance the journal between two local appends.
+        // The first storage must replay both records in order even on the fast path.
+        var first = new JournalStorage(backend);
+        int study = first.CreateNewStudy(new[] { StudyDirection.Minimize }, "shared");
+        var second = NewStorage();
+        second.SetStudyUserAttr(study, "remote", 17);
+        first.SetStudyUserAttr(study, "local", 23);
+        var attrs = first.GetStudyUserAttrs(study);
+        attrs.Keys.Should().Equal("remote", "local");
+        Assert.AreEqual(17L, attrs["remote"]);
+        Assert.AreEqual(23L, attrs["local"]);
+        NewStorage().GetStudyUserAttrs(study).Should().BeEquivalentTo(attrs);
+    }
+
+    [TestMethod]
+    public void AppendLogs_EscapesUnicodeAndTerminatesEachBatchWithOneLf()
+    {
+        var backend = new JournalFileBackend(_path);
+        var record = new OrderedDict<string, object?> { ["é"] = "🚀\n" };
+        const string line = "{\"\\u00e9\":\"\\ud83d\\ude80\\n\"}\n";
+        backend.AppendLogs(new[] { record });
+        backend.AppendLogs(new[] { record, record });
+        Assert.AreEqual(3, backend.ReadLogs(0).Count());
+        string expected = line + line + line;
+        if (backend.CanReuseHandle)
+        {
+            Assert.AreEqual("🚀\n", backend.AppendAndRead(record, 3).Single()["é"]);
+            expected += line;
+        }
+        backend.AppendLogs(Array.Empty<OrderedDict<string, object?>>());
+        File.ReadAllBytes(_path).Should().Equal(System.Text.Encoding.UTF8.GetBytes(expected + "\n"));
+    }
+
+    [TestMethod]
+    public void WaitingFilter_SeesEarlierRequeuedTrialsAndNewTrialsFromAnotherWorker()
+    {
+        var writer = NewStorage();
+        int study = writer.CreateNewStudy(new[] { StudyDirection.Minimize }, "queue");
+        int other = writer.CreateNewStudy(new[] { StudyDirection.Minimize }, "other");
+        int first = writer.CreateNewTrial(study);
+        int second = writer.CreateNewTrial(other);
+        int third = writer.CreateNewTrial(study);
+        var reader = NewStorage();
+        var filter = new[] { TrialState.Waiting };
+        reader.GetAllTrials(study, false, filter).Should().BeEmpty();
+        reader.GetAllTrials(other, false, filter).Should().BeEmpty();
+
+        writer.SetTrialStateValues(third, TrialState.Waiting);
+        writer.SetTrialStateValues(second, TrialState.Waiting);
+        reader.GetAllTrials(study, false, filter).Select(t => t.TrialId).Should().Equal(third);
+        writer.SetTrialStateValues(first, TrialState.Waiting);
+        int fourth = writer.CreateNewTrial(study, FrozenTrial.CreateTrial(state: TrialState.Waiting));
+        reader.GetAllTrials(study, true, filter).Select(t => t.TrialId).Should().Equal(first, third, fourth);
+        reader.SetTrialStateValues(first, TrialState.Running).Should().BeTrue();
+        reader.GetAllTrials(study, false, filter).Select(t => t.TrialId).Should().Equal(third, fourth);
+        reader.GetAllTrials(other, false, filter).Select(t => t.TrialId).Should().Equal(second);
+    }
+
+    [TestMethod]
+    public void ImmediateReplay_DecodesNumbersAndDetachesNestedValues()
+    {
+        var storage = new JournalStorage(new JournalFileBackend(_path));
+        int id = storage.CreateNewStudy(new[] { StudyDirection.Minimize }, "local");
+        var value = new OrderedDict<string, object?> { ["n"] = 3, ["text"] = "x\ny" };
+        storage.SetStudyUserAttr(id, "attr", value);
+        value["n"] = 4;
+        var replayed = (OrderedDict<string, object?>)storage.GetStudyUserAttrs(id)["attr"]!;
+        Assert.AreEqual(3L, replayed["n"]);
+        Assert.AreEqual("x\ny", replayed["text"]);
+        Assert.AreEqual(2, File.ReadAllLines(_path).Length);
+    }
+
+    [TestMethod]
+    public void ImmediateReplay_PartialTailCannotBecomeAnAcknowledgedRecord()
+    {
+        var storage = new JournalStorage(new JournalFileBackend(_path));
+        int id = storage.CreateNewStudy(new[] { StudyDirection.Minimize }, "partial");
+        File.AppendAllText(_path, "{\"partial\":");
+        storage.SetStudyUserAttr(id, "ignored", 1);
+        Assert.IsFalse(storage.GetStudyUserAttrs(id).ContainsKey("ignored"));
+        Assert.ThrowsExactly<ValueError>(() => storage.SetStudyUserAttr(id, "next", 2));
+    }
+
+    [TestMethod]
+    public void DefaultFileBackend_AppendReplaysOtherWritersAndKeepsExactNumericalEncoding()
+    {
+        var first = new JournalStorage(new JournalFileBackend(_path));
+        int id = first.CreateNewStudy(new[] { StudyDirection.Minimize }, "shared");
+        var lagging = new JournalStorage(new JournalFileBackend(_path));
+        int a = first.CreateNewTrial(id);
+        int b = lagging.CreateNewTrial(id);
+        Assert.AreNotEqual(a, b);
+        var dist = new FloatDistribution(-1, 1);
+        first.SetTrialParam(a, "x", -0.0, dist);
+        first.SetTrialParam(a, "y", 0.125, dist);
+        lagging.SetTrialParam(b, "x", 0.75, dist);
+        lagging.SetTrialUserAttr(b, "long", new string('q', 4096));
+        Assert.AreEqual(long.MinValue, BitConverter.DoubleToInt64Bits((double)lagging.GetTrial(a).Params["x"]!));
+        Assert.AreEqual(0.125, first.GetTrial(a).Params["y"]);
+        Assert.AreEqual(0.75, first.GetTrial(b).Params["x"]);
+        Assert.AreEqual(new string('q', 4096), NewStorage().GetTrial(b).UserAttrs["long"]);
+        Assert.AreEqual(7, File.ReadAllLines(_path).Length);
+    }
 
     [TestMethod]
     public void File_Format_Is_Compact_JsonLines_With_OpCode_And_WorkerId()
