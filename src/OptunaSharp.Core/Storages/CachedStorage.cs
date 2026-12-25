@@ -121,6 +121,9 @@ public class CachedStorage : BaseStorage, IBaseHeartbeat, IOutageAware
     private readonly Dictionary<int, StudyInfo> _studies = new();
     private readonly Dictionary<int, (int StudyId, int Number)> _trialIdToStudyIdAndNumber = new();
     private readonly Dictionary<(int StudyId, int Number), int> _studyIdAndNumberToTrialId = new();
+    // Held while the backend reads and writes, and so also while it waits for a server that is away. A thread that holds Python's
+    // GIL gives it up for such a wait and needs it back before it lets go of this lock, so nobody may wait for this lock with the
+    // GIL in hand: it is entered through MonitorGate everywhere (docs/THREADING.md, section 7.4).
     private readonly object _lock = new();
 
     /// <summary>Wraps an RDB-compatible backend with a synchronized cache.</summary>
@@ -145,7 +148,7 @@ public class CachedStorage : BaseStorage, IBaseHeartbeat, IOutageAware
     public override int CreateNewStudy(IReadOnlyList<StudyDirection> directions, string? studyName = null)
     {
         int studyId = _backendStorage.CreateNewStudy(directions, studyName);
-        lock (_lock)
+        using (MonitorGate.Scope(_lock))
         {
             var study = new StudyInfo
             {
@@ -162,7 +165,7 @@ public class CachedStorage : BaseStorage, IBaseHeartbeat, IOutageAware
     /// <inheritdoc />
     public override void DeleteStudy(int studyId)
     {
-        lock (_lock)
+        using (MonitorGate.Scope(_lock))
         {
             if (_studies.TryGetValue(studyId, out var study))
             {
@@ -216,14 +219,14 @@ public class CachedStorage : BaseStorage, IBaseHeartbeat, IOutageAware
     /// <inheritdoc />
     public override string GetStudyNameFromId(int studyId)
     {
-        lock (_lock)
+        using (MonitorGate.Scope(_lock))
         {
             if (_studies.TryGetValue(studyId, out var study) && study.Name is not null)
                 return study.Name;
         }
 
         string name = _backendStorage.GetStudyNameFromId(studyId);
-        lock (_lock)
+        using (MonitorGate.Scope(_lock))
         {
             if (!_studies.ContainsKey(studyId))
                 _studies[studyId] = new StudyInfo();
@@ -236,14 +239,14 @@ public class CachedStorage : BaseStorage, IBaseHeartbeat, IOutageAware
     /// <inheritdoc />
     public override List<StudyDirection> GetStudyDirections(int studyId)
     {
-        lock (_lock)
+        using (MonitorGate.Scope(_lock))
         {
             if (_studies.TryGetValue(studyId, out var study) && study.Directions is not null)
                 return study.Directions;
         }
 
         var directions = _backendStorage.GetStudyDirections(studyId);
-        lock (_lock)
+        using (MonitorGate.Scope(_lock))
         {
             if (!_studies.ContainsKey(studyId))
                 _studies[studyId] = new StudyInfo();
@@ -272,7 +275,7 @@ public class CachedStorage : BaseStorage, IBaseHeartbeat, IOutageAware
     {
         var frozenTrial = _backend.CreateNewTrialFull(studyId, templateTrial);
         int trialId = frozenTrial.TrialId;
-        lock (_lock)
+        using (MonitorGate.Scope(_lock))
         {
             if (!_studies.ContainsKey(studyId))
                 _studies[studyId] = new StudyInfo();
@@ -296,7 +299,7 @@ public class CachedStorage : BaseStorage, IBaseHeartbeat, IOutageAware
     public override void SetTrialParam(
         int trialId, string paramName, double paramValueInternal, BaseDistribution distribution)
     {
-        lock (_lock)
+        using (MonitorGate.Scope(_lock))
         {
             if (!_trialIdToStudyIdAndNumber.TryGetValue(trialId, out var location))
             {
@@ -320,7 +323,7 @@ public class CachedStorage : BaseStorage, IBaseHeartbeat, IOutageAware
     public override int GetTrialIdFromStudyIdTrialNumber(int studyId, int trialNumber)
     {
         var key = (studyId, trialNumber);
-        lock (_lock)
+        using (MonitorGate.Scope(_lock))
         {
             if (_studyIdAndNumberToTrialId.TryGetValue(key, out int trialId))
                 return trialId;
@@ -407,7 +410,7 @@ public class CachedStorage : BaseStorage, IBaseHeartbeat, IOutageAware
     /// <inheritdoc />
     public override FrozenTrial GetTrial(int trialId)
     {
-        lock (_lock)
+        using (MonitorGate.Scope(_lock))
         {
             var trial = GetCachedTrial(trialId);
             if (trial is not null)
@@ -426,7 +429,7 @@ public class CachedStorage : BaseStorage, IBaseHeartbeat, IOutageAware
     {
         ReadTrialsFromRemoteStorage(studyId);
 
-        lock (_lock)
+        using (MonitorGate.Scope(_lock))
         {
             var study = _studies[studyId];
             // We need to sort trials by their number because some samplers assume this behavior.
@@ -473,7 +476,7 @@ public class CachedStorage : BaseStorage, IBaseHeartbeat, IOutageAware
     {
         ReadTrialsFromRemoteStorage(studyId);
 
-        lock (_lock)
+        using (MonitorGate.Scope(_lock))
         {
             var study = _studies[studyId];
             if (study.MissingNumbers == 0)
@@ -486,7 +489,7 @@ public class CachedStorage : BaseStorage, IBaseHeartbeat, IOutageAware
     /// <summary>Refreshes unfinished and newly created trials before advancing the completed-trial high-water mark.</summary>
     private void ReadTrialsFromRemoteStorage(int studyId)
     {
-        lock (_lock)
+        using (MonitorGate.Scope(_lock))
         {
             if (!_studies.ContainsKey(studyId))
                 _studies[studyId] = new StudyInfo();

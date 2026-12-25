@@ -238,7 +238,8 @@ internal sealed class OutageWatch
         CancellationToken stop = _stop.Value;
         bool stopped = false;
         // Through the gate, because an objective in Python may call a storage with the GIL held: sleeping with it would stop
-        // every other Python thread for the whole outage.
+        // every other Python thread for the whole outage. The GIL is taken back with the caller's storage lock still held, so a
+        // storage that holds a lock while it waits here must enter that lock through MonitorGate as well.
         MonitorGate.Wait(() =>
         {
             if (stop.CanBeCanceled)

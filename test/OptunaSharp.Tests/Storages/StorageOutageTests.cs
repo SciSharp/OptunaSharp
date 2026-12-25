@@ -1,14 +1,18 @@
 using System;
 using System.Collections.Concurrent;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using AwesomeAssertions;
+using OptunaSharp.Collections;
+using OptunaSharp.Distributions;
 using OptunaSharp.Internal;
 using OptunaSharp.Logging;
 using OptunaSharp.Storages;
+using OptunaSharp.Storages.Journal;
 
 namespace OptunaSharp.Tests.Storages;
 
@@ -252,6 +256,181 @@ public class StorageOutageTests
         }, nTrials: 5, ct: stop.Token);
         act.Should().Throw<IOException>();
         clock.Elapsed.Should().BeLessThan(TimeSpan.FromSeconds(10));
+    }
+
+    /// <summary>
+    ///     Two objectives in Python, each with the GIL in hand while it calls the same storage, and a server that goes away. The
+    ///     thread that waits for the server gives the GIL up, and the other one takes it and asks the storage. If it waited for the
+    ///     storage's lock with the GIL in hand, the first could never take the GIL back and let go of that lock: both would wait
+    ///     for ever, long after the server's return.
+    /// </summary>
+    /// <param name="storage">The storage whose lock is held through the wait.</param>
+    [TestMethod]
+    [DataRow("cached")]
+    [DataRow("journal")]
+    public void WithPythonObjectives_AnOutageDoesNotLockTheWorkersUp(string storage)
+    {
+        using var gil = new StandInGil();
+        var watch = new OutageWatch("db", TimeSpan.FromSeconds(30));
+        bool away = false;
+        void Ask() => watch.Run(attempt => away && attempt == 0 ? throw new IOException("Connection refused") : attempt, Classify);
+        BaseStorage shared = storage == "cached"
+            ? new CachedStorage(new ServerBackedStorage(Ask))
+            : new JournalStorage(new ServerBackedJournal(Ask));
+        int studyId = shared.CreateNewStudy(new[] { StudyDirection.Minimize }, "study");
+        shared.CreateNewTrial(studyId);
+        away = true;
+
+        int read = 0;
+        Thread Objective(Action first) => new(() =>
+        {
+            gil.Take();
+            first();
+            Interlocked.Add(ref read, shared.GetAllTrials(studyId).Count);
+            gil.Release();
+        }) { IsBackground = true }; // a lock-up must fail the test, not keep the test host alive
+
+        // The second one gets the GIL when the first gives it up, and the first may take it back only once the second holds it.
+        Thread one = Objective(() => { }), two = Objective(() => gil.LetTheWaitingThreadGoOn());
+        one.Start();
+        gil.UntilGivenUp();
+        two.Start();
+
+        one.Join(TimeSpan.FromSeconds(20)).Should().BeTrue("the first thread gets the GIL back");
+        two.Join(TimeSpan.FromSeconds(20)).Should().BeTrue("the second thread gets the storage's lock");
+        read.Should().Be(2, "each of them has read the one trial");
+    }
+
+    /// <summary>
+    ///     A stand-in for Python's GIL: one lock, and the hooks that <c>OptunaSharp.Interop.pythonnet</c> installs into Core. The real
+    ///     ones are tested with a real Python in the interop suite; here the order of events has to be exact. Threads that do not hold
+    ///     the lock notice nothing of it.
+    /// </summary>
+    private sealed class StandInGil : IDisposable
+    {
+        private readonly object _gil = new();
+        private readonly ManualResetEventSlim _givenUp = new(), _goOn = new();
+        private readonly MonitorGate.EnterHook? _enter = MonitorGate.Hook;
+        private readonly MonitorGate.BlockingWaitHook? _wait = MonitorGate.WaitHook;
+
+        /// <summary>Installs the hooks.</summary>
+        public StandInGil()
+        {
+            MonitorGate.Hook = Enter;
+            MonitorGate.WaitHook = Wait;
+        }
+
+        /// <summary><c>Py.GIL()</c>.</summary>
+        public void Take() => Monitor.Enter(_gil);
+
+        /// <summary>The end of <c>using (Py.GIL())</c>.</summary>
+        public void Release() => Monitor.Exit(_gil);
+
+        /// <summary>Waits until a thread has given the GIL up for a blocking wait.</summary>
+        public void UntilGivenUp() => _givenUp.Wait(TimeSpan.FromSeconds(20)).Should().BeTrue("the storage waits for its server");
+
+        /// <summary>Allows that thread to ask for the GIL again.</summary>
+        public void LetTheWaitingThreadGoOn() => _goOn.Set();
+
+        /// <summary>Puts the previous hooks back.</summary>
+        public void Dispose()
+        {
+            MonitorGate.Hook = _enter;
+            MonitorGate.WaitHook = _wait;
+        }
+
+        private void Enter(object monitor, ref bool taken)
+        {
+            Monitor.TryEnter(monitor, ref taken);
+            if (taken)
+                return;
+            bool held = Monitor.IsEntered(_gil);
+            if (held)
+                Monitor.Exit(_gil);
+            try
+            {
+                Monitor.Enter(monitor, ref taken);
+            }
+            finally
+            {
+                if (held)
+                    Monitor.Enter(_gil);
+            }
+        }
+
+        private void Wait(Action wait)
+        {
+            bool held = Monitor.IsEntered(_gil);
+            if (held)
+                Monitor.Exit(_gil);
+            try
+            {
+                _givenUp.Set();
+                wait();
+                _goOn.Wait(TimeSpan.FromSeconds(20));
+            }
+            finally
+            {
+                if (held)
+                    Monitor.Enter(_gil);
+            }
+        }
+    }
+
+    /// <summary>A database under <see cref="CachedStorage" />: in memory, but every read of its trials asks the server first.</summary>
+    /// <param name="ask">Asks the server; waits when it is away.</param>
+    private sealed class ServerBackedStorage(Action ask) : InMemoryStorage, ICachedStorageBackend
+    {
+        /// <inheritdoc />
+        public List<FrozenTrial> GetTrialsPartial(
+            int studyId, IReadOnlyCollection<TrialState>? states, IReadOnlyCollection<int> includedTrialIds, int trialIdGreaterThan)
+        {
+            ask();
+            return GetAllTrials(studyId, deepcopy: true, states);
+        }
+
+        /// <inheritdoc />
+        public FrozenTrial CreateNewTrialFull(int studyId, FrozenTrial? templateTrial = null)
+            => GetTrial(CreateNewTrial(studyId, templateTrial)).DeepCopy();
+
+        /// <inheritdoc />
+        public void SetTrialParamWithCachedDistribution(int trialId, string paramName, double paramValueInternal,
+            BaseDistribution distribution, BaseDistribution? cachedDistribution)
+            => SetTrialParam(trialId, paramName, paramValueInternal, distribution);
+
+        /// <inheritdoc />
+        public int GetBestTrialId(int studyId, StudyDirection direction) => GetBestTrial(studyId).TrialId;
+
+        /// <inheritdoc />
+        public void RecordHeartbeat(int trialId)
+        {
+        }
+
+        /// <inheritdoc />
+        public List<int> GetStaleTrialIds(int studyId) => new();
+
+        /// <inheritdoc />
+        public int? GetHeartbeatInterval() => null;
+
+        /// <inheritdoc />
+        public Action<Study, FrozenTrial>? GetHeartbeatStaleTrialCallback() => null;
+    }
+
+    /// <summary>A journal on a server: a list, but every read asks the server first.</summary>
+    /// <param name="ask">Asks the server; waits when it is away.</param>
+    private sealed class ServerBackedJournal(Action ask) : BaseJournalBackend
+    {
+        private readonly List<OrderedDict<string, object?>> _records = new();
+
+        /// <inheritdoc />
+        public override IEnumerable<OrderedDict<string, object?>> ReadLogs(int logNumberFrom)
+        {
+            ask();
+            return _records.Skip(logNumberFrom).ToList();
+        }
+
+        /// <inheritdoc />
+        public override void AppendLogs(IReadOnlyList<OrderedDict<string, object?>> logs) => _records.AddRange(logs);
     }
 
     /// <summary>A negative waiting time is refused, both process-wide and for one storage.</summary>

@@ -77,6 +77,9 @@ public class JournalStorage : BaseStorage
 
     private readonly string _workerIdPrefix = Guid.NewGuid() + "-";
     private readonly BaseJournalBackend _backend;
+    // Held through every round trip to the backend, and so also while a Redis server is away. A thread that holds Python's GIL gives
+    // it up for such a wait and needs it back before it lets go of this lock, so nobody may wait for this lock with the GIL in hand:
+    // it is entered through MonitorGate everywhere (docs/THREADING.md, section 7.4).
     private readonly object _threadLock = new();
     private readonly int _snapshotInterval;
     private JournalStorageReplayResult _replayResult;
@@ -125,7 +128,7 @@ public class JournalStorage : BaseStorage
         _backend = logStorage;
         _replayResult = new JournalStorageReplayResult(_workerIdPrefix);
 
-        lock (_threadLock)
+        using (MonitorGate.Scope(_threadLock))
         {
             if (_backend is IBaseJournalSnapshot snapshotBackend)
             {
@@ -257,7 +260,7 @@ public class JournalStorage : BaseStorage
     {
         studyName ??= DefaultStudyNamePrefix + Guid.NewGuid();
 
-        lock (_threadLock)
+        using (MonitorGate.Scope(_threadLock))
         {
             var log = NewLog(JournalOperation.CreateStudy, 2);
             log["study_name"] = studyName;
@@ -290,7 +293,7 @@ public class JournalStorage : BaseStorage
     /// <inheritdoc />
     public override void DeleteStudy(int studyId)
     {
-        lock (_threadLock)
+        using (MonitorGate.Scope(_threadLock))
         {
             var log = NewLog(JournalOperation.DeleteStudy, 1);
             log["study_id"] = studyId;
@@ -307,7 +310,7 @@ public class JournalStorage : BaseStorage
         var log = NewLog(JournalOperation.SetStudyUserAttr, 2);
         log["study_id"] = studyId;
         log["user_attr"] = new OrderedDict<string, object?> { [key] = value };
-        lock (_threadLock)
+        using (MonitorGate.Scope(_threadLock))
         {
             AppendAndSync(log);
         }
@@ -322,7 +325,7 @@ public class JournalStorage : BaseStorage
         var log = NewLog(JournalOperation.SetStudySystemAttr, 2);
         log["study_id"] = studyId;
         log["system_attr"] = new OrderedDict<string, object?> { [key] = value };
-        lock (_threadLock)
+        using (MonitorGate.Scope(_threadLock))
         {
             AppendAndSync(log);
         }
@@ -332,7 +335,7 @@ public class JournalStorage : BaseStorage
     /// <inheritdoc />
     public override int GetStudyIdFromName(string studyName)
     {
-        lock (_threadLock)
+        using (MonitorGate.Scope(_threadLock))
         {
             SyncWithBackend();
             foreach (var study in _replayResult.GetAllStudies())
@@ -348,7 +351,7 @@ public class JournalStorage : BaseStorage
     /// <inheritdoc />
     public override string GetStudyNameFromId(int studyId)
     {
-        lock (_threadLock)
+        using (MonitorGate.Scope(_threadLock))
         {
             SyncWithBackend();
             return _replayResult.GetStudy(studyId).StudyName;
@@ -359,7 +362,7 @@ public class JournalStorage : BaseStorage
     /// <inheritdoc />
     public override List<StudyDirection> GetStudyDirections(int studyId)
     {
-        lock (_threadLock)
+        using (MonitorGate.Scope(_threadLock))
         {
             SyncWithBackend();
             return _replayResult.GetStudy(studyId).Directions;
@@ -370,7 +373,7 @@ public class JournalStorage : BaseStorage
     /// <inheritdoc />
     public override OrderedDict<string, object?> GetStudyUserAttrs(int studyId)
     {
-        lock (_threadLock)
+        using (MonitorGate.Scope(_threadLock))
         {
             SyncWithBackend();
             return _replayResult.GetStudy(studyId).UserAttrs;
@@ -381,7 +384,7 @@ public class JournalStorage : BaseStorage
     /// <inheritdoc />
     public override OrderedDict<string, object?> GetStudySystemAttrs(int studyId)
     {
-        lock (_threadLock)
+        using (MonitorGate.Scope(_threadLock))
         {
             SyncWithBackend();
             return _replayResult.GetStudy(studyId).SystemAttrs;
@@ -391,7 +394,7 @@ public class JournalStorage : BaseStorage
     /// <inheritdoc />
     public override List<FrozenStudy> GetAllStudies()
     {
-        lock (_threadLock)
+        using (MonitorGate.Scope(_threadLock))
         {
             SyncWithBackend();
             return _replayResult.GetAllStudies().Select(s => s.DeepCopy()).ToList();
@@ -460,7 +463,7 @@ public class JournalStorage : BaseStorage
             log["intermediate_values"] = templateTrial.IntermediateValues;
         }
 
-        lock (_threadLock)
+        using (MonitorGate.Scope(_threadLock))
         {
             // A plain creation record contains only IDs and the formatted
             // timestamp. Templates may carry arbitrary user-owned values.
@@ -492,7 +495,7 @@ public class JournalStorage : BaseStorage
             || (distribution is IntDistribution && distribution.GetType() == typeof(IntDistribution));
         string? json = reusable ? null : Distribution.ToJson(distribution);
 
-        lock (_threadLock)
+        using (MonitorGate.Scope(_threadLock))
         {
             if (reusable)
             {
@@ -521,7 +524,7 @@ public class JournalStorage : BaseStorage
     /// <inheritdoc />
     public override int GetTrialIdFromStudyIdTrialNumber(int studyId, int trialNumber)
     {
-        lock (_threadLock)
+        using (MonitorGate.Scope(_threadLock))
         {
             SyncWithBackend();
             var trialIds = _replayResult.GetStudyTrialIds(studyId);
@@ -549,7 +552,7 @@ public class JournalStorage : BaseStorage
         else if (state.IsFinished())
             log["datetime_complete"] = JournalDatetime.ToIsoUtc(DateTime.UtcNow);
 
-        lock (_threadLock)
+        using (MonitorGate.Scope(_threadLock))
         {
             if (state == TrialState.Running)
             {
@@ -605,7 +608,7 @@ public class JournalStorage : BaseStorage
         log["step"] = step;
         log["intermediate_value"] = intermediateValue;
 
-        lock (_threadLock)
+        using (MonitorGate.Scope(_threadLock))
         {
             AppendAndSync(log);
         }
@@ -621,7 +624,7 @@ public class JournalStorage : BaseStorage
         log["trial_id"] = trialId;
         log["user_attr"] = new OrderedDict<string, object?> { [key] = value };
 
-        lock (_threadLock)
+        using (MonitorGate.Scope(_threadLock))
         {
             AppendAndSync(log);
         }
@@ -637,7 +640,7 @@ public class JournalStorage : BaseStorage
         log["trial_id"] = trialId;
         log["system_attr"] = new OrderedDict<string, object?> { [key] = value };
 
-        lock (_threadLock)
+        using (MonitorGate.Scope(_threadLock))
         {
             AppendAndSync(log);
         }
@@ -717,7 +720,7 @@ public class JournalStorage : BaseStorage
             logs.Add(log);
         }
 
-        lock (_threadLock)
+        using (MonitorGate.Scope(_threadLock))
         {
             SyncWithBackend();
             if (isTrial)
@@ -769,7 +772,7 @@ public class JournalStorage : BaseStorage
     /// <exception cref="Exception">The first rejection of the batch, after the batch is consumed.</exception>
     internal void AppendBatchAndSyncForTests(IReadOnlyList<OrderedDict<string, object?>> logs)
     {
-        lock (_threadLock)
+        using (MonitorGate.Scope(_threadLock))
         {
             _backend.AppendLogs(logs);
             SyncAfterBatch(logs.Count);
@@ -781,7 +784,7 @@ public class JournalStorage : BaseStorage
     {
         get
         {
-            lock (_threadLock)
+            using (MonitorGate.Scope(_threadLock))
                 return _replayResult.WorkerId;
         }
     }
@@ -790,7 +793,7 @@ public class JournalStorage : BaseStorage
     /// <inheritdoc />
     public override FrozenTrial GetTrial(int trialId)
     {
-        lock (_threadLock)
+        using (MonitorGate.Scope(_threadLock))
         {
             SyncWithBackend();
             return _replayResult.GetTrial(trialId);
@@ -804,7 +807,7 @@ public class JournalStorage : BaseStorage
     public override List<FrozenTrial> GetAllTrials(
         int studyId, bool deepcopy = true, IReadOnlyCollection<TrialState>? states = null)
     {
-        lock (_threadLock)
+        using (MonitorGate.Scope(_threadLock))
         {
             SyncWithBackend();
             var frozenTrials = _replayResult.GetAllTrials(studyId, states);

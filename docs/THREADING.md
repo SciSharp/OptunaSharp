@@ -475,9 +475,11 @@ trial, and the others skip it.
 
 Every monitor is a .NET monitor, so a thread can re-enter a monitor it already holds. The four that come
 before the GIL in the lock order (§5.2) are entered through `MonitorGate` instead of a C# `lock`: the tell
-stripes, the trial monitor, and the sampler and pruner monitors. Without a Python bridge that is a plain
-`Monitor.Enter`; with one, a thread that holds the GIL releases it while it waits (§8). The others stay
-plain `lock`s, because no holder of theirs ever waits for the GIL.
+stripes, the trial monitor, and the sampler and pruner monitors. So are the storage monitors that are held
+while a server answers: `CachedStorage`'s, `JournalStorage`'s and the gRPC client cache's, whose holder may
+have to take the GIL back after an outage (§7.4). Without a Python bridge that is a plain `Monitor.Enter`;
+with one, a thread that holds the GIL releases it while it waits (§8). The others stay plain `lock`s,
+because no holder of theirs ever waits for the GIL.
 
 **Shared state without a lock.** A few fields are shared across threads by design, each safe on its own
 terms:
@@ -531,7 +533,7 @@ lock, but on the thread that logs, which may hold any of the locks above: a jour
 study from inside its monitor. Each handler runs under its own lock, the last in the order: its holder runs
 only the handler, which takes no lock and not the GIL (§5.3). It is a plain monitor on purpose, not a
 `MonitorGate` entry: a storage monitor's holder logs, and a GIL-releasing entry would make that holder wait to
-take the GIL back, which no storage-lock holder may do.
+take the GIL back, which the holder of a plain storage monitor (in memory, SQLite) may not do.
 
 Three locks stand outside the order because their holders take no other lock: the worker pool's `_gate`
 (taken before a trial and after it, never inside one) and `BlasThreadPolicy._gate` (taken when a call starts
@@ -544,8 +546,9 @@ and ends, around one native call to OpenBLAS).
   that is telling. A wrapper that drives private shadow studies may tell those: their storages and
   stripes are its own.
 - **Code that holds the GIL never blocks on a lock that comes before it** (§8). OptunaSharp keeps this
-  rule itself: the tell stripes, the trial monitor and the sampler and pruner monitors are entered through
-  `MonitorGate`, and `Optimize(nJobs > 1)` waits for its workers through it too. Once a Python bridge has
+  rule itself: the tell stripes, the trial monitor, the sampler and pruner monitors and the monitors of
+  storages that wait for a server are entered through `MonitorGate`, and `Optimize(nJobs > 1)` waits for its
+  workers through it too. Once a Python bridge has
   started (`PythonRuntime.Initialize`), a thread that holds the GIL releases it while it waits. Suggest,
   report, should-prune, ask, tell and optimize are therefore safe inside `using (Py.GIL())`. A lock of your
   own that a GIL-taking sampler or pruner holds while it takes the GIL must never be waited for by code that
@@ -1061,7 +1064,11 @@ Optuna raises at once, and the result just computed is lost with the run).
   the server answers. Zero switches the waiting off, and with it §6.7's additions.
 - **The pause** starts at a tenth of a second and grows to about three seconds. It holds the locks its
   caller holds, so other threads of the same storage wait behind it, as they would have to anyway. It runs
-  through `MonitorGate.Wait`, so a thread that holds the GIL gives it up meanwhile (§8).
+  through `MonitorGate.Wait`, so a thread that holds the GIL gives it up meanwhile (§8). It needs the GIL
+  back before it lets go of the storage's monitor. A storage that holds a monitor while it waits therefore
+  enters it through `MonitorGate`: with a plain `lock`, a second objective inside `Py.GIL()` would take the GIL
+  during the pause and wait for the monitor with it in hand, and both threads would wait for ever
+  (`StorageOutageTests.WithPythonObjectives_AnOutageDoesNotLockTheWorkersUp`).
 - **Stopping.** A worker loop makes its cancellation token known to the storage calls below it
   (`OutageWatch.UseStopToken`, one `AsyncLocal` per loop). A run that is told to stop does not sit out an
   outage: the operation's own failure is thrown.
@@ -1132,7 +1139,8 @@ Optuna raises at once, and the result just computed is lost with the run).
     with the GIL held, and the workers needed it.
   - The fix is the rule CPython's C extensions follow: never block on a lock while holding the GIL. Core
     enters the four locks that come before the GIL (tell stripe, trial, sampler, pruner) through
-    `Internal/MonitorGate`, and runs the `nJobs` waits for its workers through `MonitorGate.Wait`.
+    `Internal/MonitorGate`, and runs the `nJobs` waits for its workers through `MonitorGate.Wait`. Since
+    1.3.0 the monitors of the storages that wait out a server's outage are entered through it, too (§7.4).
     `PythonRuntime.Initialize` installs `GilAwareMonitor` as the gate's hooks, also when the host started
     CPython itself. The hook tries the monitor first, so an uncontended call costs one `TryEnter`. Only
     when the monitor is contended and the thread holds the GIL does it release the GIL around the wait, as
