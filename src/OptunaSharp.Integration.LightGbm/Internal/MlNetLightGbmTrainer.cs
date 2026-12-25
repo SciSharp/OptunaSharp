@@ -1,14 +1,17 @@
 using System;
 using System.Collections;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using Microsoft.ML;
 using Microsoft.ML.Data;
 using Microsoft.ML.Trainers.LightGbm;
 using NumSharp;
+using OptunaSharp.Logging;
 
 namespace OptunaSharp.Integration.LightGbm;
 
@@ -23,8 +26,15 @@ namespace OptunaSharp.Integration.LightGbm;
 ///     computed here (ML.NET's evaluators do not expose exactly the <c>{metric}@k</c> keys the tuner reads),
 ///     so their values are standard textbook definitions rather than LightGBM's byte-for-byte.
 ///
-///     <para>Determinism: the LightGBM <c>seed</c> parameter is forwarded to <c>Options.Seed</c> and the
-///     trainer runs single-threaded (unless overridden), so a fixed seed gives a reproducible fit.</para>
+///     <para>Parameters: every option that ML.NET offers is applied, under any of LightGBM's names for it, and an option
+///     that is not given has <b>LightGBM's</b> default, not ML.NET's own (which differ: a learning rate of 0.2 instead of
+///     0.1, for example). A parameter that ML.NET has no option for, such as <c>monotone_constraints</c>, has no effect; it
+///     is named in a warning, once per trainer, because the tuner would otherwise return it among the best parameters as if
+///     it had been used.</para>
+///
+///     <para>Determinism: the LightGBM <c>seed</c> parameter seeds LightGBM and ML.NET's choice of the rows that make the
+///     bins, and the trainer runs single-threaded (unless overridden), so the same data and parameters give the same model.
+///     Without a <c>seed</c> that holds too, as it does in LightGBM, whose default seeds are constants.</para>
 ///
 ///     <para>Also implements <see cref="ILightGbmBoosterStore" /> — the persistence behind the tuner's
 ///     <c>model_dir</c> feature: it saves each booster with <c>MLContext.Model.Save</c> and a small JSON
@@ -51,6 +61,21 @@ public sealed class MlNetLightGbmTrainer : ILightGbmTrainer, ILightGbmBoosterSto
     private const string MetaExt = ".meta.json";
     private const string CvMetaExt = ".cv.json";
 
+    // The logger of optuna-integration's tuner, so that one level setting covers the search and the training behind it.
+    private static readonly Logger Log = OptunaLogging.GetLogger("optuna_integration.lightgbm");
+
+    // The seed when none is given. Native LightGBM then uses constant seeds, so a fit repeats itself; ML.NET would draw one at
+    // random for every fit. LightGBM's own constants cannot be passed through ML.NET, which always sets `seed`, so the value
+    // itself is arbitrary: what counts is that it is always the same.
+    private const int DefaultSeed = 0;
+
+    // ML.NET says in its log how many rounds an early-stopped fit keeps, and nowhere else.
+    private static readonly Regex KeptRounds =
+        new(@"Met early stopping, best iteration: (\d+)", RegexOptions.CultureInvariant);
+
+    // What this trainer has already warned about. A tuner fits some 70 models with the same parameters, and one line says it.
+    private readonly ConcurrentDictionary<string, bool> _told = new();
+
     /// <summary>The four task types the default backend maps LightGBM <c>objective</c> values onto.</summary>
     private enum LgbmTask
     {
@@ -70,11 +95,13 @@ public sealed class MlNetLightGbmTrainer : ILightGbmTrainer, ILightGbmBoosterSto
         /// <param name="model">The fitted model object, or null when no representable model is retained.</param>
         /// <param name="task">The resolved regression, classification, or ranking trainer family.</param>
         /// <param name="numClass">The multiclass label count, inferred from labels and bounded below by the configured count.</param>
-        public FitResult(ITransformer? model, LgbmTask task, int numClass)
+        /// <param name="rounds">The boosting rounds in the model: fewer than requested when early stopping ended the fit.</param>
+        public FitResult(ITransformer? model, LgbmTask task, int numClass, int rounds)
         {
             Model = model;
             Task = task;
             NumClass = numClass;
+            Rounds = rounds;
         }
 
         /// <summary>The trained model, or <c>null</c> for a degenerate stump ML.NET could not represent.</summary>
@@ -83,12 +110,23 @@ public sealed class MlNetLightGbmTrainer : ILightGbmTrainer, ILightGbmBoosterSto
         public LgbmTask Task { get; }
         /// <summary>The number of classes represented by a multiclass model.</summary>
         public int NumClass { get; }   // multiclass only
+        /// <summary>The boosting rounds in the model: the requested number unless early stopping kept fewer.</summary>
+        public int Rounds { get; }
     }
 
     /// <inheritdoc />
+    /// <remarks>
+    ///     With <c>early_stopping_round</c>, the fit stops once the metric has not improved on the <b>last</b> validation set
+    ///     for that many rounds, the set and the metric that the tuner optimizes, and the model keeps the rounds up to the best
+    ///     one. A fit that reaches its last round before that keeps all its rounds, where LightGBM goes back to the best one:
+    ///     ML.NET offers no way to do that.
+    /// </remarks>
     public Booster Train(TrainRequest request)
     {
-        var fit = FitModel(request.Params, request.TrainSet, request.NumBoostRound);
+        var @params = ReadParams(request.Params, request.TrainSet, out int numBoostRound, request.NumBoostRound,
+            canStopEarly: request.ValidSets.Count > 0);
+        var fit = FitModel(@params, request.TrainSet, numBoostRound,
+            stopOn: @params.ContainsKey("early_stopping_round") ? request.ValidSets[^1] : null);
 
         var bestScore = new Dictionary<string, IReadOnlyDictionary<string, double>>();
         for (int i = 0; i < request.ValidSets.Count; i++)
@@ -96,16 +134,22 @@ public sealed class MlNetLightGbmTrainer : ILightGbmTrainer, ILightGbmBoosterSto
             string name = i < request.ValidNames.Count
                 ? request.ValidNames[i]
                 : string.Create(CultureInfo.InvariantCulture, $"valid_{i}");
-            bestScore[name] = EvaluateMetrics(fit, request.ValidSets[i], request.Params);
+            bestScore[name] = EvaluateMetrics(fit, request.ValidSets[i], @params);
         }
 
-        return new Booster(bestScore, request.NumBoostRound, fit.Model);
+        return new Booster(bestScore, fit.Rounds, fit.Model);
     }
 
     /// <inheritdoc />
+    /// <remarks>
+    ///     <c>early_stopping_round</c> has no effect here, and a warning says so: LightGBM stops all folds together by their
+    ///     mean score, and ML.NET trains each fold on its own.
+    /// </remarks>
     public CvResult Cv(CvRequest request)
     {
-        var foldSets = BuildFolds(request.TrainSet, request.Params, request.NFold, request.Shuffle, request.Seed);
+        var @params = ReadParams(request.Params, request.TrainSet, out int numBoostRound, request.NumBoostRound,
+            canStopEarly: false);
+        var foldSets = BuildFolds(request.TrainSet, @params, request.NFold, request.Shuffle, request.Seed);
 
         // Accumulate each metric across folds, then average (the analog of `cv_results["{m}-mean"]`).
         var perMetricSums = new Dictionary<string, double>();
@@ -113,9 +157,9 @@ public sealed class MlNetLightGbmTrainer : ILightGbmTrainer, ILightGbmBoosterSto
 
         foreach (var (foldTrain, foldVal) in foldSets)
         {
-            var fit = FitModel(request.Params, foldTrain, request.NumBoostRound);
+            var fit = FitModel(@params, foldTrain, numBoostRound);
 
-            var metrics = EvaluateMetrics(fit, foldVal, request.Params);
+            var metrics = EvaluateMetrics(fit, foldVal, @params);
             foreach (var (metric, value) in metrics)
                 perMetricSums[metric] = perMetricSums.GetValueOrDefault(metric) + value;
 
@@ -128,9 +172,215 @@ public sealed class MlNetLightGbmTrainer : ILightGbmTrainer, ILightGbmBoosterSto
         foreach (var (metric, sum) in perMetricSums)
             results[$"{metric}-mean"] = new List<double> { nFold > 0 ? sum / nFold : 0.0 };
 
-        var cvBooster = request.ReturnCvBooster ? new CvBooster(foldModels, request.NumBoostRound) : null;
+        var cvBooster = request.ReturnCvBooster ? new CvBooster(foldModels, numBoostRound) : null;
         return new CvResult(results, cvBooster);
     }
+
+    // ---- Reading the parameters ----
+
+    /// <summary>
+    ///     Reads a request's parameters under LightGBM's main names and tells the user, once per trainer, about everything in
+    ///     the request that will have no effect or another one than in LightGBM. A tuner that dropped a parameter in silence
+    ///     would still return it among the best ones, and the user would believe that it had been tested.
+    /// </summary>
+    /// <param name="given">The request's parameters, under any of LightGBM's names.</param>
+    /// <param name="trainSet">The training data, whose labels and weights are looked at.</param>
+    /// <param name="numBoostRound">Receives the number of rounds: <c>num_iterations</c> when given, else <paramref name="requested" />.</param>
+    /// <param name="requested">The request's own number of rounds.</param>
+    /// <param name="canStopEarly">
+    ///     Whether the call has a validation set to stop on. The result holds an <c>early_stopping_round</c> only when the fit
+    ///     can really use it.
+    /// </param>
+    /// <returns>The parameters under their main names, without those that have no effect.</returns>
+    /// <exception cref="System.FormatException">A numeric or Boolean parameter holds text that is neither.</exception>
+    private Dictionary<string, object?> ReadParams(
+        IReadOnlyDictionary<string, object?> given, Dataset trainSet, out int numBoostRound, int requested, bool canStopEarly)
+    {
+        var @params = LightGbmParameterNames.Resolve(given, out var unread);
+        foreach (string name in unread)
+            TellOnce(name, $"The LightGBM parameter `{name}` has no effect: it is misspelled, or ML.NET's LightGBM has no such "
+                + $"option. {nameof(MlNetLightGbmTrainer)} leaves it out; an {nameof(ILightGbmTrainer)} of your own can use it.");
+
+        var task = ResolveTask(@params, trainSet, out _);
+        TellAboutObjective(@params, task);
+        if (trainSet.Weight is not null)
+            TellOnce("weight", $"The data set's weights have no effect: {nameof(MlNetLightGbmTrainer)} trains and scores every "
+                + "row alike.");
+        if (task == LgbmTask.Binary)
+            TellAboutOneClass(trainSet);
+        // LightGBM has the option for one-vs-all as well, ML.NET for two classes only.
+        if (task == LgbmTask.Multiclass && @params.ContainsKey("scale_pos_weight") && IsOneVersusAll(@params))
+            TellOnce("scale_pos_weight", "`scale_pos_weight` has no effect with a multiclass objective: ML.NET's LightGBM offers "
+                + "it for binary classification only.");
+
+        ReadBoosting(@params, tell: true);
+
+        // LightGBM's train() lets the parameter win over the argument, and says so in these words.
+        numBoostRound = requested;
+        if (TryInt(@params, "num_iterations", out int iterations))
+        {
+            numBoostRound = iterations;
+            TellOnce("num_iterations", "Found `num_iterations` or one of its aliases in params. Will use it instead of argument");
+        }
+
+        if (TryInt(@params, "early_stopping_round", out int patience) && patience > 0)
+        {
+            string? reason = !canStopEarly ? "cross-validation trains each fold on its own, and a fit without a validation set has nothing to watch"
+                : ReadBoosting(@params, tell: false) == "dart" ? "it is not available in dart mode"
+                : StoppingMetric(@params, task) is null ? $"ML.NET's LightGBM cannot watch the metric `{MetricName(@params, task)}`"
+                : null;
+            if (reason is not null)
+            {
+                TellOnce("early_stopping_round", $"`early_stopping_round` has no effect: {reason}.");
+                @params.Remove("early_stopping_round");
+            }
+        }
+        else
+        {
+            @params.Remove("early_stopping_round");
+        }
+        return @params;
+    }
+
+    /// <summary>Logs a warning the first time that this trainer has something to say about a subject.</summary>
+    /// <param name="subject">What the warning is about, usually a parameter's name; later calls with the same one stay silent.</param>
+    /// <param name="message">The warning.</param>
+    private void TellOnce(string subject, string message)
+    {
+        if (_told.TryAdd(subject, true))
+            Log.Warning(message);
+    }
+
+    /// <summary>Says so when the objective that is trained is not quite the one that was asked for.</summary>
+    /// <param name="params">The parameters under their main names.</param>
+    /// <param name="task">The task the objective was mapped to.</param>
+    private void TellAboutObjective(IReadOnlyDictionary<string, object?> @params, LgbmTask task)
+    {
+        object? objective = @params.GetValueOrDefault("objective");
+        if (objective is not null and not string)
+        {
+            TellOnce("objective", "A custom objective function has no effect: ML.NET's LightGBM trains L2 regression instead. "
+                + $"An {nameof(ILightGbmTrainer)} of your own can call it.");
+            return;
+        }
+
+        string name = (objective as string ?? "").ToLowerInvariant();
+        if (task == LgbmTask.Regression && name is not ("" or "regression" or "regression_l2" or "l2" or "mean_squared_error"
+                or "mse" or "l2_root" or "root_mean_squared_error" or "rmse"))
+            TellOnce("objective", $"The objective `{name}` is trained as L2 regression: ML.NET's LightGBM offers no other "
+                + "objective for a continuous target.");
+        else if (task == LgbmTask.Ranking && name != "lambdarank")
+            TellOnce("objective", $"The objective `{name}` is trained as `lambdarank`: ML.NET's LightGBM offers no other "
+                + "objective for ranking.");
+    }
+
+    /// <summary>
+    ///     Says so when a binary data set holds one class only, as LightGBM does ("Contains only one class"). Such a fit always
+    ///     predicts that class, and the validation error is a perfect 0, which looks like a success.
+    /// </summary>
+    /// <param name="trainSet">The training data; LightGBM's rule is that a label above 0 is the positive class.</param>
+    private void TellAboutOneClass(Dataset trainSet)
+    {
+        double[] labels = trainSet.GetLabelOrZeros();
+        int positive = labels.Count(IsPositive);
+        if (labels.Length == 0 || (positive != 0 && positive != labels.Length))
+            return;
+        TellOnce("label", $"The training labels contain only one class: a label above 0 is the positive class, any other the "
+            + $"negative one, and here all of them are {(positive == 0 ? "negative" : "positive")}. The model can only repeat it.");
+    }
+
+    /// <summary>Which class a binary label means. LightGBM's rule, so that 0/1 and -1/+1 are the same data set.</summary>
+    /// <param name="label">The label as given.</param>
+    /// <returns>Whether the row belongs to the positive class.</returns>
+    private static bool IsPositive(double label) => label > 0.0;
+
+    /// <summary>Reads which boosting LightGBM is to run, as far as ML.NET offers it.</summary>
+    /// <param name="params">The parameters under their main names.</param>
+    /// <param name="tell">Whether to log what cannot be had; the callers after <see cref="ReadParams" /> only want the answer.</param>
+    /// <returns><c>gbdt</c>, <c>dart</c> or <c>goss</c>.</returns>
+    private string ReadBoosting(IReadOnlyDictionary<string, object?> @params, bool tell)
+    {
+        string boosting = Boosting(@params, out string? unavailable);
+        if (tell && unavailable is not null)
+            TellOnce("boosting", $"{unavailable} is not available through ML.NET's LightGBM: `{boosting}` is used instead.");
+        return boosting;
+    }
+
+    /// <summary>Maps <c>boosting</c> and <c>data_sample_strategy</c> onto ML.NET's three boosters.</summary>
+    /// <param name="params">The parameters under their main names.</param>
+    /// <param name="unavailable">Receives what was asked for and cannot be had, in words, or null.</param>
+    /// <returns><c>gbdt</c>, <c>dart</c> or <c>goss</c>.</returns>
+    /// <remarks>
+    ///     LightGBM 4 calls GOSS a way of sampling (<c>data_sample_strategy=goss</c>) and still takes the older
+    ///     <c>boosting=goss</c>. ML.NET has it as a booster of its own, which therefore cannot be combined with dart.
+    /// </remarks>
+    private static string Boosting(IReadOnlyDictionary<string, object?> @params, out string? unavailable)
+    {
+        unavailable = null;
+        string boosting = (@params.GetValueOrDefault("boosting") as string ?? "gbdt").ToLowerInvariant();
+        bool goss = (@params.GetValueOrDefault("data_sample_strategy") as string ?? "").ToLowerInvariant() == "goss";
+        switch (boosting)
+        {
+            case "gbdt" or "gbrt":
+                return goss ? "goss" : "gbdt";
+            case "goss":
+                return "goss";
+            case "dart":
+                if (goss)
+                    unavailable = "`data_sample_strategy` = `goss` together with `dart`";
+                return "dart";
+            default:
+                unavailable = $"`boosting` = `{boosting}`";
+                return goss ? "goss" : "gbdt";
+        }
+    }
+
+    /// <summary>The metric that the tuner optimizes, under LightGBM's main name: the last one of a list, like the tuner.</summary>
+    /// <param name="params">The parameters under their main names.</param>
+    /// <param name="task">The task, whose own metric is LightGBM's default.</param>
+    /// <returns>The metric's name without a cutoff.</returns>
+    private static string MetricName(IReadOnlyDictionary<string, object?> @params, LgbmTask task)
+    {
+        object? metric = @params.GetValueOrDefault("metric");
+        if (metric is IEnumerable names and not string)
+            metric = names.Cast<object?>().LastOrDefault();
+        return metric is string { Length: > 0 } name
+            ? Alias.MetricName(name)
+            : task switch
+            {
+                LgbmTask.Binary => "binary_logloss",
+                LgbmTask.Multiclass => "multi_logloss",
+                LgbmTask.Ranking => "ndcg",
+                _ => "l2",
+            };
+    }
+
+    /// <summary>ML.NET's own value for the metric that early stopping is to watch.</summary>
+    /// <param name="params">The parameters under their main names.</param>
+    /// <param name="task">The task; each ML.NET trainer has an enumeration of its own.</param>
+    /// <returns>The enumeration value of the task's trainer, or null when it does not know the metric (<c>mape</c>, for example).</returns>
+    private static Enum? StoppingMetric(IReadOnlyDictionary<string, object?> @params, LgbmTask task)
+        => (task, MetricName(@params, task)) switch
+        {
+            (LgbmTask.Regression, "l2") => LightGbmRegressionTrainer.Options.EvaluateMetricType.MeanSquaredError,
+            (LgbmTask.Regression, "rmse") => LightGbmRegressionTrainer.Options.EvaluateMetricType.RootMeanSquaredError,
+            (LgbmTask.Regression, "l1") => LightGbmRegressionTrainer.Options.EvaluateMetricType.MeanAbsoluteError,
+            (LgbmTask.Binary, "binary_logloss") => LightGbmBinaryTrainer.Options.EvaluateMetricType.Logloss,
+            (LgbmTask.Binary, "binary_error") => LightGbmBinaryTrainer.Options.EvaluateMetricType.Error,
+            (LgbmTask.Binary, "auc") => LightGbmBinaryTrainer.Options.EvaluateMetricType.AreaUnderCurve,
+            (LgbmTask.Multiclass, "multi_logloss") => LightGbmMulticlassTrainer.Options.EvaluateMetricType.LogLoss,
+            (LgbmTask.Multiclass, "multi_error") => LightGbmMulticlassTrainer.Options.EvaluateMetricType.Error,
+            (LgbmTask.Ranking, "ndcg") => LightGbmRankingTrainer.Options.EvaluateMetricType.NormalizedDiscountedCumulativeGain,
+            (LgbmTask.Ranking, "map") => LightGbmRankingTrainer.Options.EvaluateMetricType.MeanAveragedPrecision,
+            _ => null,
+        };
+
+    /// <summary>Whether a multiclass objective trains one model per class against the rest, instead of a softmax.</summary>
+    /// <param name="params">The parameters under their main names.</param>
+    /// <returns>Whether the objective is <c>multiclassova</c> or one of its aliases.</returns>
+    private static bool IsOneVersusAll(IReadOnlyDictionary<string, object?> @params)
+        => (@params.GetValueOrDefault("objective") as string ?? "").ToLowerInvariant()
+            is "multiclassova" or "multiclass_ova" or "ova" or "ovr";
 
     // ---- Task resolution ----
 
@@ -155,7 +405,8 @@ public sealed class MlNetLightGbmTrainer : ILightGbmTrainer, ILightGbmBoosterSto
         }
 
         // The LightGBM ranking family.
-        if (objective is "lambdarank" or "rank_xendcg" or "rank_xendcg_mart" or "xendcg" or "xendcg_mart")
+        if (objective is "lambdarank" or "rank_xendcg" or "rank_xendcg_mart" or "xendcg" or "xendcg_mart" or "xe_ndcg"
+            or "xe_ndcg_mart")
             return LgbmTask.Ranking;
 
         // Regression family + unknown objective -> plain L2 regression (LightGBM's default task). ML.NET's
@@ -177,12 +428,10 @@ public sealed class MlNetLightGbmTrainer : ILightGbmTrainer, ILightGbmBoosterSto
             if (c + 1 > inferred) inferred = c + 1;
         }
 
-        // `num_class` (alias `num_classes`) is the LightGBM-required class count; honor it but never let it
+        // `num_class` is the LightGBM-required class count; honor it but never let it
         // fall below the labels actually present (an under-count silently drops classes as ML.NET key overflow).
         if (TryInt(@params, "num_class", out var nc) && nc > 0)
             return Math.Max(nc, inferred);
-        if (TryInt(@params, "num_classes", out var nc2) && nc2 > 0)
-            return Math.Max(nc2, inferred);
         return inferred;
     }
 
@@ -192,32 +441,63 @@ public sealed class MlNetLightGbmTrainer : ILightGbmTrainer, ILightGbmBoosterSto
     /// <param name="params">LightGBM parameter names and values, using native LightGBM spellings.</param>
     /// <param name="trainSet">The dataset used for training or cross-validation.</param>
     /// <param name="numBoostRound">The requested number of boosting rounds for each trial.</param>
+    /// <param name="stopOn">
+    ///     The data on which the parameters' <c>early_stopping_round</c> watches the metric, or null to train all rounds.
+    /// </param>
     /// <returns>The fitted transformer and scoring metadata, with a null transformer for the tolerated stump failure.</returns>
     private static FitResult FitModel(
-        IReadOnlyDictionary<string, object?> @params, Dataset trainSet, int numBoostRound)
+        IReadOnlyDictionary<string, object?> @params, Dataset trainSet, int numBoostRound, Dataset? stopOn = null)
     {
         var task = ResolveTask(@params, trainSet, out int numClass);
-        var ml = new MLContext();
+        // The context needs the seed as well as LightGBM: above 65,536 rows ML.NET makes the bins from a random sample of the
+        // rows, which it draws with the context's generator, so an unseeded one gives another model at every fit.
+        var ml = new MLContext(ReadCore(@params).Seed);
 
+        int rounds = numBoostRound;
+        if (stopOn is not null)
+            ml.Log += (_, line) =>
+            {
+                if (KeptRounds.Match(line.Message) is { Success: true } kept)
+                    rounds = int.Parse(kept.Groups[1].Value, CultureInfo.InvariantCulture);
+            };
+
+        ITransformer? model;
         switch (task)
         {
             case LgbmTask.Binary:
-                return new FitResult(TryFit(() => ml.BinaryClassification.Trainers
-                    .LightGbm(BuildBinaryOptions(@params, numBoostRound))
-                    .Fit(LoadBinary(ml, trainSet))), task, 0);
+            {
+                var trainer = ml.BinaryClassification.Trainers.LightGbm(BuildBinaryOptions(@params, numBoostRound));
+                model = TryFit(() => stopOn is null
+                    ? trainer.Fit(LoadBinary(ml, trainSet))
+                    : trainer.Fit(LoadBinary(ml, trainSet), LoadBinary(ml, stopOn)));
+                break;
+            }
             case LgbmTask.Multiclass:
-                return new FitResult(TryFit(() => ml.MulticlassClassification.Trainers
-                    .LightGbm(BuildMulticlassOptions(@params, numBoostRound))
-                    .Fit(LoadMulticlass(ml, trainSet, numClass))), task, numClass);
+            {
+                var trainer = ml.MulticlassClassification.Trainers.LightGbm(BuildMulticlassOptions(@params, numBoostRound));
+                model = TryFit(() => stopOn is null
+                    ? trainer.Fit(LoadMulticlass(ml, trainSet, numClass))
+                    : trainer.Fit(LoadMulticlass(ml, trainSet, numClass), LoadMulticlass(ml, stopOn, numClass)));
+                break;
+            }
             case LgbmTask.Ranking:
-                return new FitResult(TryFit(() => ml.Ranking.Trainers
-                    .LightGbm(BuildRankingOptions(@params, numBoostRound))
-                    .Fit(LoadRanking(ml, trainSet))), task, 0);
+            {
+                var trainer = ml.Ranking.Trainers.LightGbm(BuildRankingOptions(@params, numBoostRound));
+                model = TryFit(() => stopOn is null
+                    ? trainer.Fit(LoadRanking(ml, trainSet))
+                    : trainer.Fit(LoadRanking(ml, trainSet), LoadRanking(ml, stopOn)));
+                break;
+            }
             default:
-                return new FitResult(TryFit(() => ml.Regression.Trainers
-                    .LightGbm(BuildRegressionOptions(@params, numBoostRound))
-                    .Fit(LoadRegression(ml, trainSet))), task, 0);
+            {
+                var trainer = ml.Regression.Trainers.LightGbm(BuildRegressionOptions(@params, numBoostRound));
+                model = TryFit(() => stopOn is null
+                    ? trainer.Fit(LoadRegression(ml, trainSet))
+                    : trainer.Fit(LoadRegression(ml, trainSet), LoadRegression(ml, stopOn)));
+                break;
+            }
         }
+        return new FitResult(model, task, numClass, rounds);
     }
 
     /// <summary>
@@ -245,10 +525,42 @@ public sealed class MlNetLightGbmTrainer : ILightGbmTrainer, ILightGbmBoosterSto
 
     /// <summary>Maps shared LightGBM regularization and sampling parameters to native booster options.</summary>
     /// <param name="params">LightGBM parameter names and values, using native LightGBM spellings.</param>
-    /// <returns>Native options for shared tree regularization and sampling.</returns>
-    private static GradientBooster.Options BuildBooster(IReadOnlyDictionary<string, object?> @params)
+    /// <returns>Native options for shared tree regularization and sampling, on the booster that the parameters ask for.</returns>
+    /// <remarks>
+    ///     What is not given gets LightGBM's default. ML.NET's own differ for <c>lambda_l2</c> (0.01 instead of 0),
+    ///     <c>min_sum_hessian_in_leaf</c> (0.1 instead of 0.001) and <c>max_drop</c> (1 instead of 50).
+    /// </remarks>
+    private static BoosterParameterBase.OptionsBase BuildBooster(IReadOnlyDictionary<string, object?> @params)
     {
-        var booster = new GradientBooster.Options();
+        BoosterParameterBase.OptionsBase booster;
+        switch (Boosting(@params, out _))
+        {
+            case "dart":
+            {
+                var dart = new DartBooster.Options { MaximumNumberOfDroppedTreesPerRound = 50 };
+                if (TryDouble(@params, "drop_rate", out var dr)) dart.TreeDropFraction = dr;
+                if (TryInt(@params, "max_drop", out var maxDrop)) dart.MaximumNumberOfDroppedTreesPerRound = maxDrop;
+                if (TryDouble(@params, "skip_drop", out var sd)) dart.SkipDropFraction = sd;
+                if (TryBool(@params, "uniform_drop", out var ud)) dart.UniformDrop = ud;
+                if (TryBool(@params, "xgboost_dart_mode", out var xg)) dart.XgboostDartMode = xg;
+                booster = dart;
+                break;
+            }
+            case "goss":
+            {
+                var goss = new GossBooster.Options();
+                if (TryDouble(@params, "top_rate", out var top)) goss.TopRate = top;
+                if (TryDouble(@params, "other_rate", out var other)) goss.OtherRate = other;
+                booster = goss;
+                break;
+            }
+            default:
+                booster = new GradientBooster.Options();
+                break;
+        }
+
+        booster.L2Regularization = 0.0;
+        booster.MinimumChildWeight = 1e-3;
         if (TryDouble(@params, "feature_fraction", out var ff)) booster.FeatureFraction = ff;
         if (TryDouble(@params, "bagging_fraction", out var bf)) booster.SubsampleFraction = bf;
         if (TryInt(@params, "bagging_freq", out var bfreq)) booster.SubsampleFrequency = bfreq;
@@ -260,21 +572,62 @@ public sealed class MlNetLightGbmTrainer : ILightGbmTrainer, ILightGbmBoosterSto
         return booster;
     }
 
-    // The LightGBM-core numeric knobs shared by every ML.NET trainer Options (they all derive from the same
-    // generic OptionsBase, which cannot be named without its type arguments — so the values are parsed once
-    // here and set on each concrete Options below).
-    private readonly record struct CoreParams(double? Lr, int? Leaves, int? MinChild, int? MaxBin, int Threads, int? Seed);
+    // The LightGBM-core numeric knobs shared by every ML.NET trainer Options, with LightGBM's defaults for what is not given:
+    // left to itself, ML.NET would choose a learning rate and a tree size by the number of rows.
+    private readonly record struct CoreParams(double Lr, int Leaves, int MinChild, int MaxBin, int Threads, int Seed);
 
     /// <summary>Reads the numeric options shared by the task-specific LightGBM trainers.</summary>
     /// <param name="params">LightGBM parameter names and values, using native LightGBM spellings.</param>
-    /// <returns>The parsed optional learning rate, leaf, bin, and child settings plus thread count and seed.</returns>
+    /// <returns>
+    ///     Learning rate, leaf, bin and child settings, thread count and seed. The thread count is 1 unless given, where
+    ///     LightGBM would take every processor of the machine, also in a container that may use only two of them.
+    /// </returns>
     private static CoreParams ReadCore(IReadOnlyDictionary<string, object?> @params) => new(
-        TryDouble(@params, "learning_rate", out var lr) ? lr : null,
-        TryInt(@params, "num_leaves", out var nl) ? nl : null,
-        TryInt(@params, "min_child_samples", out var mcs) ? mcs : null,
-        TryInt(@params, "max_bin", out var mb) ? mb : null,
+        TryDouble(@params, "learning_rate", out var lr) ? lr : 0.1,
+        TryInt(@params, "num_leaves", out var nl) ? nl : 31,
+        TryInt(@params, "min_data_in_leaf", out var mcs) ? mcs : 20,
+        TryInt(@params, "max_bin", out var mb) ? mb : 255,
         TryInt(@params, "num_threads", out var nt) ? nt : 1,
-        TryInt(@params, "seed", out var seed) ? seed : null);
+        TryInt(@params, "seed", out var seed) ? seed : DefaultSeed);
+
+    /// <summary>
+    ///     Sets everything that the four ML.NET trainers have in common, so that a parameter cannot work for one task and be
+    ///     forgotten for another.
+    /// </summary>
+    /// <typeparam name="TOptions">The trainer's options type.</typeparam>
+    /// <typeparam name="TOutput">What the trainer's model predicts.</typeparam>
+    /// <typeparam name="TTransformer">The transformer that a fit returns.</typeparam>
+    /// <typeparam name="TModel">The trained model's parameters.</typeparam>
+    /// <param name="o">The options to fill.</param>
+    /// <param name="params">LightGBM parameter names and values, using native LightGBM spellings.</param>
+    /// <param name="numBoostRound">The requested number of boosting rounds for each trial.</param>
+    private static void SetShared<TOptions, TOutput, TTransformer, TModel>(
+        LightGbmTrainerBase<TOptions, TOutput, TTransformer, TModel>.OptionsBase o,
+        IReadOnlyDictionary<string, object?> @params, int numBoostRound)
+        where TOptions : LightGbmTrainerBase<TOptions, TOutput, TTransformer, TModel>.OptionsBase, new()
+        where TTransformer : ISingleFeaturePredictionTransformer<TModel>
+        where TModel : class
+    {
+        var c = ReadCore(@params);
+        o.LabelColumnName = LabelCol;
+        o.FeatureColumnName = FeatureCol;
+        o.NumberOfIterations = numBoostRound;
+        o.Booster = BuildBooster(@params);
+        o.Silent = true;
+        o.LearningRate = c.Lr;
+        o.NumberOfLeaves = c.Leaves;
+        o.MinimumExampleCountPerLeaf = c.MinChild;
+        o.MaximumBinCountPerFeature = c.MaxBin;
+        o.NumberOfThreads = c.Threads;
+        o.Seed = c.Seed;
+        if (TryBool(@params, "deterministic", out var deterministic)) o.Deterministic = deterministic;
+        if (TryBool(@params, "force_col_wise", out var columns)) o.ForceColumnWise = columns;
+        if (TryBool(@params, "force_row_wise", out var rows)) o.ForceRowWise = rows;
+        if (TryBool(@params, "use_missing", out var missing)) o.HandleMissingValue = missing;
+        if (TryBool(@params, "zero_as_missing", out var zero)) o.UseZeroAsMissingValue = zero;
+        // Only there when ReadParams found that the fit can stop early; it needs a validation set to have an effect.
+        if (TryInt(@params, "early_stopping_round", out var patience)) o.EarlyStoppingRound = patience;
+    }
 
     /// <summary>Builds the ML.NET regression options from LightGBM parameter names.</summary>
     /// <param name="params">LightGBM parameter names and values, using native LightGBM spellings.</param>
@@ -283,21 +636,10 @@ public sealed class MlNetLightGbmTrainer : ILightGbmTrainer, ILightGbmBoosterSto
     private static LightGbmRegressionTrainer.Options BuildRegressionOptions(
         IReadOnlyDictionary<string, object?> @params, int numBoostRound)
     {
-        var o = new LightGbmRegressionTrainer.Options
-        {
-            LabelColumnName = LabelCol,
-            FeatureColumnName = FeatureCol,
-            NumberOfIterations = numBoostRound,
-            Booster = BuildBooster(@params),
-            Silent = true,
-        };
-        var c = ReadCore(@params);
-        if (c.Lr is { } lr) o.LearningRate = lr;
-        if (c.Leaves is { } nl) o.NumberOfLeaves = nl;
-        if (c.MinChild is { } mcs) o.MinimumExampleCountPerLeaf = mcs;
-        if (c.MaxBin is { } mb) o.MaximumBinCountPerFeature = mb;
-        o.NumberOfThreads = c.Threads;
-        o.Seed = c.Seed;
+        var o = new LightGbmRegressionTrainer.Options();
+        SetShared(o, @params, numBoostRound);
+        if (StoppingMetric(@params, LgbmTask.Regression) is LightGbmRegressionTrainer.Options.EvaluateMetricType metric)
+            o.EvaluationMetric = metric;
         return o;
     }
 
@@ -305,26 +647,27 @@ public sealed class MlNetLightGbmTrainer : ILightGbmTrainer, ILightGbmBoosterSto
     /// <param name="params">LightGBM parameter names and values, using native LightGBM spellings.</param>
     /// <param name="numBoostRound">The requested number of boosting rounds for each trial.</param>
     /// <returns>Configured native binary-classification trainer options.</returns>
+    /// <remarks>
+    ///     <c>is_unbalance</c> and <c>scale_pos_weight</c> together are LightGBM's own error ("Cannot set is_unbalance and
+    ///     scale_pos_weight at the same time"), which the fit throws.
+    /// </remarks>
     private static LightGbmBinaryTrainer.Options BuildBinaryOptions(
         IReadOnlyDictionary<string, object?> @params, int numBoostRound)
     {
-        var o = new LightGbmBinaryTrainer.Options
-        {
-            LabelColumnName = LabelCol,
-            FeatureColumnName = FeatureCol,
-            NumberOfIterations = numBoostRound,
-            Booster = BuildBooster(@params),
-            Silent = true,
-        };
-        var c = ReadCore(@params);
-        if (c.Lr is { } lr) o.LearningRate = lr;
-        if (c.Leaves is { } nl) o.NumberOfLeaves = nl;
-        if (c.MinChild is { } mcs) o.MinimumExampleCountPerLeaf = mcs;
-        if (c.MaxBin is { } mb) o.MaximumBinCountPerFeature = mb;
-        o.NumberOfThreads = c.Threads;
-        o.Seed = c.Seed;
+        var o = new LightGbmBinaryTrainer.Options { Sigmoid = Sigmoid(@params) };
+        SetShared(o, @params, numBoostRound);
+        if (TryBool(@params, "is_unbalance", out var unbalanced)) o.UnbalancedSets = unbalanced;
+        if (TryDouble(@params, "scale_pos_weight", out var weight)) o.WeightOfPositiveExamples = weight;
+        if (StoppingMetric(@params, LgbmTask.Binary) is LightGbmBinaryTrainer.Options.EvaluateMetricType metric)
+            o.EvaluationMetric = metric;
         return o;
     }
+
+    /// <summary>The steepness of the sigmoid behind the binary, one-vs-all and ranking objectives.</summary>
+    /// <param name="params">LightGBM parameter names and values, using native LightGBM spellings.</param>
+    /// <returns>The given value or LightGBM's default of 1, where ML.NET would take 0.5 and learn at another pace.</returns>
+    private static double Sigmoid(IReadOnlyDictionary<string, object?> @params)
+        => TryDouble(@params, "sigmoid", out var sigmoid) ? sigmoid : 1.0;
 
     /// <summary>Builds the ML.NET multiclass options from LightGBM parameter names.</summary>
     /// <param name="params">LightGBM parameter names and values, using native LightGBM spellings.</param>
@@ -333,24 +676,13 @@ public sealed class MlNetLightGbmTrainer : ILightGbmTrainer, ILightGbmBoosterSto
     private static LightGbmMulticlassTrainer.Options BuildMulticlassOptions(
         IReadOnlyDictionary<string, object?> @params, int numBoostRound)
     {
-        var o = new LightGbmMulticlassTrainer.Options
-        {
-            LabelColumnName = LabelCol,
-            FeatureColumnName = FeatureCol,
-            NumberOfIterations = numBoostRound,
-            Booster = BuildBooster(@params),
-            Silent = true,
-        };
+        var o = new LightGbmMulticlassTrainer.Options { Sigmoid = Sigmoid(@params) };
+        SetShared(o, @params, numBoostRound);
         // One-vs-all when the objective is the `multiclassova` family, else softmax.
-        string objective = (@params.GetValueOrDefault("objective") as string ?? "").ToLowerInvariant();
-        o.UseSoftmax = objective is not ("multiclassova" or "multiclass_ova" or "ova" or "ovr");
-        var c = ReadCore(@params);
-        if (c.Lr is { } lr) o.LearningRate = lr;
-        if (c.Leaves is { } nl) o.NumberOfLeaves = nl;
-        if (c.MinChild is { } mcs) o.MinimumExampleCountPerLeaf = mcs;
-        if (c.MaxBin is { } mb) o.MaximumBinCountPerFeature = mb;
-        o.NumberOfThreads = c.Threads;
-        o.Seed = c.Seed;
+        o.UseSoftmax = !IsOneVersusAll(@params);
+        if (TryBool(@params, "is_unbalance", out var unbalanced)) o.UnbalancedSets = unbalanced;
+        if (StoppingMetric(@params, LgbmTask.Multiclass) is LightGbmMulticlassTrainer.Options.EvaluateMetricType metric)
+            o.EvaluationMetric = metric;
         return o;
     }
 
@@ -361,24 +693,29 @@ public sealed class MlNetLightGbmTrainer : ILightGbmTrainer, ILightGbmBoosterSto
     private static LightGbmRankingTrainer.Options BuildRankingOptions(
         IReadOnlyDictionary<string, object?> @params, int numBoostRound)
     {
-        var o = new LightGbmRankingTrainer.Options
-        {
-            LabelColumnName = LabelCol,
-            FeatureColumnName = FeatureCol,
-            RowGroupColumnName = GroupCol,
-            NumberOfIterations = numBoostRound,
-            Booster = BuildBooster(@params),
-            Silent = true,
-        };
-        var c = ReadCore(@params);
-        if (c.Lr is { } lr) o.LearningRate = lr;
-        if (c.Leaves is { } nl) o.NumberOfLeaves = nl;
-        if (c.MinChild is { } mcs) o.MinimumExampleCountPerLeaf = mcs;
-        if (c.MaxBin is { } mb) o.MaximumBinCountPerFeature = mb;
-        o.NumberOfThreads = c.Threads;
-        o.Seed = c.Seed;
+        var o = new LightGbmRankingTrainer.Options { RowGroupColumnName = GroupCol, Sigmoid = Sigmoid(@params) };
+        SetShared(o, @params, numBoostRound);
+        o.CustomGains = LabelGain(@params);
+        if (StoppingMetric(@params, LgbmTask.Ranking) is LightGbmRankingTrainer.Options.EvaluateMetricType metric)
+            o.EvaluationMetric = metric;
         return o;
     }
+
+    /// <summary>Reads how much each relevance label is worth to the ranking objective.</summary>
+    /// <param name="params">LightGBM parameter names and values, using native LightGBM spellings.</param>
+    /// <returns>
+    ///     The given <c>label_gain</c> (a list, or LightGBM's text form <c>0,1,3,7</c>), or LightGBM's default <c>2^i - 1</c> for
+    ///     31 labels. ML.NET's own default skips the 1 and has 12 labels, so it would fail at a label of 12.
+    /// </returns>
+    /// <exception cref="System.FormatException">An entry is not a number.</exception>
+    /// <exception cref="System.OverflowException">An entry does not fit an integer, the only type ML.NET takes here.</exception>
+    private static int[] LabelGain(IReadOnlyDictionary<string, object?> @params)
+        => @params.GetValueOrDefault("label_gain") switch
+        {
+            string text => text.Split(',').Select(g => Convert.ToInt32(double.Parse(g, CultureInfo.InvariantCulture))).ToArray(),
+            IEnumerable gains => gains.Cast<object?>().Select(g => Convert.ToInt32(g, CultureInfo.InvariantCulture)).ToArray(),
+            _ => Enumerable.Range(0, 31).Select(i => (1 << i) - 1).ToArray(),
+        };
 
     // ---- Metric evaluation ----
 
@@ -511,7 +848,7 @@ public sealed class MlNetLightGbmTrainer : ILightGbmTrainer, ILightGbmBoosterSto
         for (int i = 0; i < n; i++)
         {
             double p = Math.Min(1 - eps, Math.Max(eps, prob[i]));
-            double yi = y[i] != 0.0 ? 1.0 : 0.0;
+            double yi = IsPositive(y[i]) ? 1.0 : 0.0;
             logloss += -(yi * Math.Log(p) + (1 - yi) * Math.Log(1 - p));
             int predLabel = prob[i] >= 0.5 ? 1 : 0;
             if (predLabel != (int)yi) errors++;
@@ -555,7 +892,8 @@ public sealed class MlNetLightGbmTrainer : ILightGbmTrainer, ILightGbmBoosterSto
 
     /// <summary>
     ///     ndcg@k / map@k over the validation set's query groups — standard textbook definitions (gain
-    ///     <c>2^rel - 1</c>, discount <c>log2(rank + 1)</c>; MAP over binary relevance <c>rel &gt; 0</c>),
+    ///     <c>2^rel - 1</c> or the given <c>label_gain</c>, the one that is trained with, too; discount
+    ///     <c>log2(rank + 1)</c>; MAP over binary relevance <c>rel &gt; 0</c>),
     ///     averaged over groups. Adapter metrics: not LightGBM's byte-for-byte, but higher-is-better and
     ///     monotone, which is all the stepwise search needs.
     /// </summary>
@@ -572,6 +910,13 @@ public sealed class MlNetLightGbmTrainer : ILightGbmTrainer, ILightGbmBoosterSto
         var ndcgSums = ndcgKs.ToDictionary(k => k, _ => 0.0);
         var mapSums = mapKs.ToDictionary(k => k, _ => 0.0);
 
+        double[] gains = rel;
+        if (ndcgKs.Count > 0)
+        {
+            int[]? table = @params.GetValueOrDefault("label_gain") is null ? null : LabelGain(@params);
+            gains = Array.ConvertAll(rel, r => table is null ? Math.Pow(2.0, r) - 1.0 : table[(int)r]);
+        }
+
         int numGroups = group.Length;
         int offset = 0;
         foreach (int gsize in group)
@@ -580,7 +925,7 @@ public sealed class MlNetLightGbmTrainer : ILightGbmTrainer, ILightGbmBoosterSto
             var order = idx.OrderByDescending(i => score[i]).ToArray();   // predicted ranking
             var ideal = idx.OrderByDescending(i => rel[i]).ToArray();     // ideal ranking
 
-            foreach (int k in ndcgKs) ndcgSums[k] += NdcgAtK(order, ideal, rel, k);
+            foreach (int k in ndcgKs) ndcgSums[k] += NdcgAtK(order, ideal, gains, k);
             foreach (int k in mapKs) mapSums[k] += MapAtK(order, rel, k);
             offset += gsize;
         }
@@ -596,27 +941,27 @@ public sealed class MlNetLightGbmTrainer : ILightGbmTrainer, ILightGbmBoosterSto
     /// <summary>Computes normalized discounted cumulative gain for one query at the requested cutoff.</summary>
     /// <param name="order">Row indices ordered by descending predicted score within one query group.</param>
     /// <param name="ideal">Row indices ordered by descending relevance for the same query group.</param>
-    /// <param name="rel">The relevance label of each ranking row.</param>
+    /// <param name="gains">What each row is worth at the top of the ranking.</param>
     /// <param name="k">The maximum ranking position included in the metric.</param>
     /// <returns>Normalized gain at k, or one when ideal gain is zero.</returns>
-    private static double NdcgAtK(int[] order, int[] ideal, double[] rel, int k)
+    private static double NdcgAtK(int[] order, int[] ideal, double[] gains, int k)
     {
-        double dcg = Dcg(order, rel, k);
-        double idcg = Dcg(ideal, rel, k);
+        double dcg = Dcg(order, gains, k);
+        double idcg = Dcg(ideal, gains, k);
         return idcg > 0 ? dcg / idcg : 1.0;   // an all-zero-relevance query is trivially "perfectly" ranked
     }
 
-    /// <summary>Computes exponential-relevance discounted cumulative gain for the first k ranked rows.</summary>
+    /// <summary>Computes the discounted cumulative gain of the first k ranked rows.</summary>
     /// <param name="order">Row indices ordered by descending predicted score within one query group.</param>
-    /// <param name="rel">The relevance label of each ranking row.</param>
+    /// <param name="gains">What each row is worth at the top of the ranking.</param>
     /// <param name="k">The maximum ranking position included in the metric.</param>
     /// <returns>The discounted relevance gain through the requested cutoff.</returns>
-    private static double Dcg(int[] order, double[] rel, int k)
+    private static double Dcg(int[] order, double[] gains, int k)
     {
         int limit = Math.Min(k, order.Length);
         double sum = 0;
         for (int r = 0; r < limit; r++)
-            sum += (Math.Pow(2.0, rel[order[r]]) - 1.0) / Math.Log(r + 2, 2);   // discount = log2((r+1)+1)
+            sum += gains[order[r]] / Math.Log(r + 2, 2);   // discount = log2((r+1)+1)
         return sum;
     }
 
@@ -689,7 +1034,7 @@ public sealed class MlNetLightGbmTrainer : ILightGbmTrainer, ILightGbmBoosterSto
         int nPos = 0;
         for (int i = 0; i < n; i++)
         {
-            if (y[i] != 0.0)
+            if (IsPositive(y[i]))
             {
                 sumRankPos += rank[i];
                 nPos++;
@@ -730,7 +1075,7 @@ public sealed class MlNetLightGbmTrainer : ILightGbmTrainer, ILightGbmBoosterSto
         double[] label = set.GetLabelOrZeros();
         var rows = new BinInputRow[n];
         for (int i = 0; i < n; i++)
-            rows[i] = new BinInputRow { Features = set.Data[i], Label = label[i] != 0.0 };
+            rows[i] = new BinInputRow { Features = set.Data[i], Label = IsPositive(label[i]) };
 
         var schema = SchemaDefinition.Create(typeof(BinInputRow));
         schema[nameof(BinInputRow.Features)].ColumnType = new VectorDataViewType(NumberDataViewType.Single, d);
@@ -1010,6 +1355,27 @@ public sealed class MlNetLightGbmTrainer : ILightGbmTrainer, ILightGbmBoosterSto
         }
         value = 0;
         return false;
+    }
+
+    /// <summary>Reads an optional Boolean parameter in any form that LightGBM's users write: true, 1, "true", "+".</summary>
+    /// <param name="p">The LightGBM parameter dictionary to query.</param>
+    /// <param name="key">The native LightGBM parameter name to read.</param>
+    /// <param name="value">Receives the value, or false when the entry is missing or null.</param>
+    /// <returns>Whether a nonnull parameter was found.</returns>
+    /// <exception cref="System.FormatException">The text is neither a truth value nor LightGBM's <c>+</c> or <c>-</c>.</exception>
+    /// <exception cref="System.InvalidCastException">The value cannot be read as a truth value.</exception>
+    private static bool TryBool(IReadOnlyDictionary<string, object?> p, string key, out bool value)
+    {
+        value = false;
+        if (!p.TryGetValue(key, out var v) || v is null)
+            return false;
+        value = v switch
+        {
+            string text when text.Trim() is "+" or "1" => true,
+            string text when text.Trim() is "-" or "0" => false,
+            _ => Convert.ToBoolean(v, CultureInfo.InvariantCulture),
+        };
+        return true;
     }
 
     private sealed class RegInputRow

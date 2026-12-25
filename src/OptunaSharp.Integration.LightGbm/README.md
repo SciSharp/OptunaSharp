@@ -144,6 +144,17 @@ Python pickles the `lightgbm.Booster`, the default trainer persists the ML.NET m
 plus a small JSON sidecar of the scores, behind the optional `ILightGbmBoosterStore` seam — so a custom
 trainer must implement that seam to use `model_dir` (the default one does).
 
+**Parameters** have the effect they have in Python's LightGBM, under any of LightGBM's names, as far as ML.NET
+offers them: the usual tree, sampling and regularization options, `boosting` (`gbdt`, `dart`, `goss`),
+`is_unbalance`, `scale_pos_weight`, `early_stopping_round`, `seed` and more. What is left out has LightGBM's
+default. A parameter that ML.NET has no option for, such as `monotone_constraints` or `categorical_feature`,
+has no effect and is named in a warning. The
+[documentation](https://scisharp.github.io/OptunaSharp/integrations/training/lightgbm.html#parameters) has the list.
+
+**Containers:** LightGBM's native library needs the OpenMP runtime, which no .NET image contains. Add
+`apt-get install -y libgomp1` to an Ubuntu or Debian image, `apk add libgomp gcompat libstdc++` to an Alpine
+one. A chiseled image cannot take it, and there is no library for `linux/arm64`.
+
 > **Adapter notes:** ML.NET's ranking trainer cannot represent a *degenerate single-leaf* tree (which
 > LightGBM legitimately produces under strong regularization / weak signal); the trainer absorbs that,
 > scoring such a fit as a constant predictor so the tuner runs on unaffected. `feature_name` /

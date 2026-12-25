@@ -7,9 +7,8 @@ using OptunaSharp.Integration.LightGbm;
 namespace OptunaSharp.Tests.Integration.LightGbm;
 
 /// <summary>
-///     Open defects of the LightGBM integration found while writing the real-world examples
-///     (<c>examples/0_LoanDefaultLightGbmTunerCv.cs</c>, 2026-11-08). Each test fails today and passes once
-///     the defect is fixed, at which point its <c>[TestCategory("OpenBugs")]</c> should be removed.
+///     Defects of the LightGBM integration found while writing the real-world examples
+///     (<c>examples/0_LoanDefaultLightGbmTunerCv.cs</c>, 2026-11-08), kept as regression tests now that they are fixed.
 /// </summary>
 [TestClass]
 public class LightGbmRealWorldBugTests
@@ -35,9 +34,12 @@ public class LightGbmRealWorldBugTests
     ///         <c>min_child_samples</c> 10, 50 and 5 and different <c>lambda_l1</c> values. In Python the
     ///         same tuning reproduces exactly.
     ///     </para>
+    ///     <para>
+    ///         <b>Fixed 2026-12-25:</b> without a <c>seed</c> the trainer passes a constant one, to LightGBM and to the
+    ///         <c>MLContext</c>.
+    ///     </para>
     /// </remarks>
     [TestMethod]
-    [TestCategory("OpenBugs")]
     public void Cv_WithoutSeedParam_IsReproducible_LikeNativeLightGbmDefaultSeeds()
     {
         // A small binary task with signal in two of five columns.

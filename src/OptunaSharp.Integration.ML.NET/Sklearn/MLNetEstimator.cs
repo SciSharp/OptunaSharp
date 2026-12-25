@@ -55,7 +55,8 @@ public sealed class MLNetEstimator : ICrossValidationEstimator
     /// <param name="seed">Optional seed for the fold split, for reproducible folds.</param>
     /// <param name="errorScore">
     ///     The score assigned to a fold whose fit or scoring throws. Defaults to <c>NaN</c> (the fold is
-    ///     ignored by the NaN-aware mean), matching scikit-learn's default <c>error_score=np.nan</c>.
+    ///     ignored by the NaN-aware mean), matching scikit-learn's default <c>error_score=np.nan</c>. The search
+    ///     logs the exception.
     /// </param>
     /// <summary>Creates reusable cross-validation splits and retains the pipeline factory and scorer used by each trial.</summary>
     /// <exception cref="System.ArgumentNullException"><paramref name="mlContext" /> or <paramref name="data" /> or <paramref name="pipelineFactory" /> or <paramref name="scorer" /> is null.</exception>
@@ -110,6 +111,7 @@ public sealed class MLNetEstimator : ICrossValidationEstimator
             double? trainScore = null;
             double fitTime;
             double scoreTime;
+            Exception? error = null;
 
             try
             {
@@ -123,9 +125,10 @@ public sealed class MLNetEstimator : ICrossValidationEstimator
                 if (returnTrainScore)
                     trainScore = _scorer(_ml, model, train);
             }
-            catch
+            catch (Exception e)
             {
-                // scikit-learn's error_score: assign the fold the configured score instead of failing.
+                // scikit-learn's error_score: assign the fold the configured score instead of failing. OptunaSearchCV logs why.
+                error = e;
                 fitTime = stopwatch.Elapsed.TotalSeconds;
                 testScore = _errorScore;
                 scoreTime = 0.0;
@@ -133,7 +136,7 @@ public sealed class MLNetEstimator : ICrossValidationEstimator
                     trainScore = _errorScore;
             }
 
-            results.Add(new CrossValidationFoldResult(testScore, trainScore, fitTime, scoreTime));
+            results.Add(new CrossValidationFoldResult(testScore, trainScore, fitTime, scoreTime) { Error = error });
         }
 
         return results;

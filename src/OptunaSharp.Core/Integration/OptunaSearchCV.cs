@@ -7,6 +7,7 @@ using NumSharp;
 using OptunaSharp.Collections;
 using OptunaSharp.Distributions;
 using OptunaSharp.Internal;
+using OptunaSharp.Logging;
 using OptunaSharp.Samplers;
 using OptunaSharp.Terminator;
 
@@ -53,6 +54,11 @@ namespace OptunaSharp.Integration;
 /// <seealso href="https://optuna-integration.readthedocs.io/en/stable/reference/generated/optuna_integration.OptunaSearchCV.html" />
 public class OptunaSearchCV
 {
+    private static readonly Logger Log = OptunaLogging.GetLogger("optuna_integration.sklearn");
+
+    // The latest failure of a fold, for the error of a search in which nothing worked; trials may run on several threads.
+    private volatile Exception? _lastFoldError;
+
     private readonly ICrossValidationEstimator _estimator;
     private readonly IReadOnlyDictionary<string, BaseDistribution> _paramDistributions;
     private readonly int? _nTrials;
@@ -271,6 +277,7 @@ public class OptunaSearchCV
             parameters[name] = trial.Suggest(name, distribution);
 
         var folds = _estimator.CrossValidate(parameters, _returnTrainScore);
+        TellAboutFailures(trial, folds);
 
         int n = folds.Count;
         var testScore = new double[n];
@@ -300,6 +307,28 @@ public class OptunaSearchCV
         }
 
         return NanMean(testScore);
+    }
+
+    /// <summary>
+    ///     Logs which folds of a trial could not be fitted or scored, and why, as scikit-learn does with its
+    ///     <c>FitFailedWarning</c>. Without it a mistake in the pipeline shows up as "The value nan is not acceptable" alone.
+    /// </summary>
+    /// <param name="trial">The trial.</param>
+    /// <param name="folds">The backend's results.</param>
+    private void TellAboutFailures(Trial trial, IReadOnlyList<CrossValidationFoldResult> folds)
+    {
+        var failed = folds.Where(fold => fold.Error is not null).ToList();
+        if (failed.Count == 0)
+            return;
+
+        _lastFoldError = failed[0].Error;
+        // Most often every fold fails for one reason, so each reason is written once, with the number of folds.
+        string reasons = string.Join("; ", failed
+            .GroupBy(fold => $"{fold.Error!.GetType().Name}: {fold.Error.Message}")
+            .Select(g => string.Create(CultureInfo.InvariantCulture, $"{g.Count()} x {g.Key}")));
+        Log.Warning(string.Create(CultureInfo.InvariantCulture,
+            $"Trial {trial.Number}: {failed.Count} of {folds.Count} folds failed and count as {PythonRepr.Str(failed[0].TestScore)}. {reasons}"),
+            _lastFoldError);
     }
 
     // Port of _Objective._store_scores. Attribute order follows scikit-learn's cross_validate result dict
@@ -334,10 +363,23 @@ public class OptunaSearchCV
     }
 
     /// <summary>Fits the estimator on all training data with the search's best parameters and records elapsed refit time.</summary>
+    /// <exception cref="NumSharp.ValueError">
+    ///     No trial completed. When folds failed, the message and the inner exception say why the last one did.
+    /// </exception>
     private void Refit()
     {
         var stopwatch = Stopwatch.StartNew();
-        _estimator.Refit(Study.BestParams);
+        IReadOnlyDictionary<string, object?> best;
+        try
+        {
+            best = Study.BestParams;
+        }
+        catch (ValueError e) when (_lastFoldError is { } reason)
+        {
+            // "No trials are completed yet." alone sends the user to the search space, and the mistake is in the pipeline.
+            throw new ValueError($"{e.Message} The last fold that failed: {reason.GetType().Name}: {reason.Message}", reason);
+        }
+        _estimator.Refit(best);
         RefitTimeSeconds = stopwatch.Elapsed.TotalSeconds;
     }
 

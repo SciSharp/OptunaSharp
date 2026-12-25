@@ -23,8 +23,9 @@ namespace OptunaSharp.Integration.LightGbm;
 ///     reproducible default options from <c>(n_trees, max_depth, seed)</c>, and a <b>full-API</b> one
 ///     that takes a caller-supplied <see cref="LightGbmRegressionTrainer.Options" /> verbatim (only the
 ///     two schema column names are managed; the whole LightGBM surface — including the nested
-///     <c>Booster</c> options — is the caller's). The <see cref="MLContext" /> seed is left unset: with
-///     <c>options.Seed</c> fixed and a single thread the result is independent of it.</para>
+///     <c>Booster</c> options — is the caller's). The <see cref="MLContext" /> gets <c>options.Seed</c> too: above
+///     65,536 trials ML.NET makes the bins from a random sample drawn with the context's generator, so LightGBM's
+///     seed alone would not make the result repeat itself.</para>
 ///
 ///     <para><b>Experimental / off-label.</b> Optuna's importance uses only scikit-learn's
 ///     <c>RandomForestRegressor</c> (bagging); LightGBM is a gradient booster whose trees fit the
@@ -71,7 +72,7 @@ internal static class LightGbmBackend
     {
         RequireImportanceSchema(options.ExampleWeightColumnName, options.RowGroupColumnName);
 
-        var ml = new MLContext();
+        var ml = new MLContext(options.Seed);
         IDataView dataView = LoadData(ml, x, y, nFeatures);
 
         options.LabelColumnName = LabelCol;
