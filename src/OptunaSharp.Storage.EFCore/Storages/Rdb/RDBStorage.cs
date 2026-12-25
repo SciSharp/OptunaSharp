@@ -357,12 +357,53 @@ public sealed class RDBStorage : BaseStorage, ICachedStorageBackend, IDisposable
     private static NpgsqlDataSource SharedPostgresDataSource(string connectionString)
         => _sharedDataSources.GetOrAdd(
             connectionString,
-            cs => new Lazy<NpgsqlDataSource>(() =>
-            {
-                var dsb = new NpgsqlDataSourceBuilder(cs);
-                MapOptunaEnums(dsb);
-                return dsb.Build();
-            })).Value;
+            cs => new Lazy<NpgsqlDataSource>(() => BuildDataSource(cs))).Value;
+
+    /// <summary>
+    ///     Builds a PostgreSQL data source with Optuna's enum types mapped, for one host or several, including a connection
+    ///     string that asks for a kind of server (<c>Target Session Attributes=read-write</c> finds the primary of a cluster).
+    /// </summary>
+    /// <param name="connectionString">The final connection string. Several hosts are separated by commas and tried in order.</param>
+    /// <returns>The data source, not opened yet; the caller owns it.</returns>
+    /// <remarks>
+    ///     Npgsql takes the wanted kind of server from the data source and refuses it in the connection string, and it knows it for
+    ///     several hosts only. libpq, and so Python Optuna, checks a single host as well: a worker pointed at a standby with
+    ///     <c>read-write</c> is refused when it connects, not at its first write. Naming the single host twice gives the same
+    ///     check here; the second entry never opens a connection of its own unless the first is unsuitable.
+    /// </remarks>
+    /// <exception cref="System.ArgumentException">The connection string is invalid, or names an unknown kind of server.</exception>
+    internal static NpgsqlDataSource BuildDataSource(string connectionString)
+    {
+        var csb = new NpgsqlConnectionStringBuilder(connectionString);
+        string? wanted = csb.TargetSessionAttributes;
+        if (wanted is null or "any")
+        {
+            var plain = new NpgsqlDataSourceBuilder(connectionString);
+            MapOptunaEnums(plain);
+            return plain.Build();
+        }
+
+        csb.TargetSessionAttributes = null;
+        if (csb.Host is { } host && !host.Contains(','))
+        {
+            // An IPv6 address needs brackets before a port; a Unix socket folder may hold a colon of its own.
+            string named = (host.Contains(':') && !System.IO.Path.IsPathRooted(host) ? "[" + host + "]" : host)
+                           + ":" + csb.Port.ToString(System.Globalization.CultureInfo.InvariantCulture);
+            csb.Host = named + "," + named;
+        }
+        var builder = new NpgsqlDataSourceBuilder(csb.ConnectionString);
+        MapOptunaEnums(builder);
+        return builder.BuildMultiHost().WithTargetSession(wanted switch
+        {
+            "primary" => TargetSessionAttributes.Primary,
+            "standby" => TargetSessionAttributes.Standby,
+            "prefer-primary" => TargetSessionAttributes.PreferPrimary,
+            "prefer-standby" => TargetSessionAttributes.PreferStandby,
+            "read-write" => TargetSessionAttributes.ReadWrite,
+            "read-only" => TargetSessionAttributes.ReadOnly,
+            _ => throw new ArgumentException($"Unknown Target Session Attributes value \"{wanted}\".", nameof(connectionString)),
+        });
+    }
 
     /// <summary>
     ///     Map Optuna's four native PostgreSQL enum types (<c>studydirection</c>, <c>trialstate</c>,

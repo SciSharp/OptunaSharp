@@ -938,6 +938,14 @@ internal static class PostgresUrl
         {
             b.RootCertificate = rootCert;
         }
+        // libpq checks the server's certificate as soon as it has a root certificate, so sslmode=require then means
+        // verify-ca. Npgsql's Require never checks: it would read the file, ignore it, and hand the password to any
+        // server that answers.
+        if (sslmode == "require" && RootCertificateFile(rootCert) is { } rootFile)
+        {
+            b.SslMode = SslMode.VerifyCA;
+            b.RootCertificate = rootFile;
+        }
         // ssl_min_protocol_version has a compiled-in default, TLSv1.2, so a lone maximum below it is an invalid range.
         CheckTlsRange(p.TryGetValue("ssl_min_protocol_version", out string? sslMin) ? sslMin : "TLSv1.2",
             Raw("ssl_max_protocol_version"), Refuse);
@@ -1036,6 +1044,26 @@ internal static class PostgresUrl
         if (refusal is not null)
             throw refusal;
         return b;
+    }
+
+    /// <summary>
+    ///     The root certificate libpq would load for a connection, which decides whether <c>sslmode=require</c> checks the
+    ///     server or only encrypts: with one, libpq refuses a server that this authority did not sign.
+    /// </summary>
+    /// <param name="given">
+    ///     What <c>sslrootcert</c> says, from the URL, a service file or <c>PGSSLROOTCERT</c>; <see langword="null" /> when
+    ///     none of them sets it, and then the user's own <c>root.crt</c> counts.
+    /// </param>
+    /// <returns>
+    ///     The file, or <see langword="null" /> when it does not exist. libpq goes on without a check in that case, so a
+    ///     mistyped path is not noticed under <c>require</c>; only <c>verify-ca</c> and <c>verify-full</c> insist on it.
+    /// </returns>
+    private static string? RootCertificateFile(string? given)
+    {
+        // ROOT_CERT_FILE: %APPDATA%/postgresql/root.crt on Windows, ~/.postgresql/root.crt elsewhere.
+        string? file = given
+            ?? (LibpqService.HomeDirectory() is { } home ? home + (OperatingSystem.IsWindows() ? "/root.crt" : "/.postgresql/root.crt") : null);
+        return file is not null && File.Exists(file) ? file : null;
     }
 
     /// <summary>
