@@ -304,7 +304,7 @@ public static class RedisUrl
             if (parts.Hostname is { Length: > 0 } hostname)
                 kwargs.Set("host", PyUrllib.Unquote(hostname));
             // The port is read (and validated) only here: for unix:// a bad port is never looked at.
-            if (parts.Port is int port and not 0)
+            if (PortOf(parts) is int port and not 0)
                 kwargs.Set("port", new BigInteger(port));
             // The path is the database only without ?db=, and only when the slash-less path is a Python int.
             if (parts.Path.Length > 0 && !kwargs.Contains("db")
@@ -316,6 +316,29 @@ public static class RedisUrl
         CheckConnection(kwargs, unix, ssl);
         CheckSupported(kwargs, unix, ssl);
         return Build(kwargs, unix, ssl);
+    }
+
+    /// <summary>Reads the port, without showing a password in the error when it is not one.</summary>
+    /// <param name="parts">The URL's parts.</param>
+    /// <returns>The port; null when the URL has none.</returns>
+    /// <exception cref="ValueError">What stands in the port's place is no number up to 65535.</exception>
+    /// <remarks>
+    ///     [Misaligned] A <c>/</c>, <c>?</c> or <c>#</c> in a password that is not escaped ends the address, so that the password's beginning stands
+    ///     where the port is expected and Python prints it: <c>redis://:s3cr/et@host</c> fails with <c>Port could not be cast to integer
+    ///     value as 's3cr'</c>. Such an error ends up in a log. An <c>@</c> after the address gives the case away.
+    /// </remarks>
+    private static int? PortOf(PySplitResult parts)
+    {
+        try
+        {
+            return parts.Port;
+        }
+        catch (ValueError) when (parts.Path.Contains('@') || parts.Query.Contains('@') || parts.Fragment.Contains('@'))
+        {
+            throw new ValueError(
+                "The Redis URL has something else in the port's place. A \"/\", \"?\" or \"#\" in the user name or password must be written as " +
+                "%2F, %3F or %23.");
+        }
     }
 
     /// <summary>What <c>ConnectionPool(**kwargs)</c> rejects: its own binding, <c>max_connections</c>, and the Python-object pool arguments.</summary>

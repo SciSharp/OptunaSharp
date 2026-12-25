@@ -303,6 +303,26 @@ public class RedisUrlTests
     }
 
     /// <summary>
+    ///     A password that is not escaped puts its own beginning in the port's place, where Python's message shows it (production review
+    ///     2026-12-25: NET-17). Cloud caches hand out keys in Base64, which often contain a slash.
+    /// </summary>
+    /// <param name="url">The URL.</param>
+    [TestMethod]
+    [DataRow("redis://:s3cr/et@h")]
+    [DataRow("redis://worker:s3cr/et=@h:6379/1")]
+    [DataRow("rediss://:s3cr?et@h")]
+    [DataRow("redis://:s3cr#et@h")]
+    [DataRow("redis://:99999s3cr/et@h")]
+    [DataRow("redis://:999999/et@h")]
+    public void APasswordThatIsNotEscaped_IsNotShown(string url)
+    {
+        var act = () => RedisUrl.Parse(url);
+        act.Should().Throw<ValueError>().Which.Message.Should().NotContain("s3cr").And.NotContain("99999").And.Contain("%2F");
+        string escaped = url.Replace("s3cr/et", "s3cr%2Fet").Replace("s3cr?et", "s3cr%3Fet").Replace("s3cr#et", "s3cr%23et").Replace("999999/et", "999999%2Fet");
+        RedisUrl.Parse(escaped).Password.Should().MatchRegex("^(99999)?s3cr[/?#]et=?$|^999999/et$");
+    }
+
+    /// <summary>
     ///     Values redis-py accepts but its server or socket then refuses are refused up front, with the server's
     ///     message: a client name with a space, a database index outside 0–2147483647, a <c>?port=</c> outside 1–65535.
     /// </summary>

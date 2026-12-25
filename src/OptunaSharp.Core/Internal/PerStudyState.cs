@@ -35,7 +35,8 @@ namespace OptunaSharp.Internal;
 /// </remarks>
 internal sealed class PerStudyState<TState> where TState : class
 {
-    private readonly ConditionalWeakTable<BaseStorage, Dictionary<int, TState>> _byStorage = new();
+    // By the storage's history, which is the storage itself unless its server has lost records: then the states start anew.
+    private readonly ConditionalWeakTable<object, Dictionary<int, TState>> _byStorage = new();
 
     /// <summary>
     ///     Returns the state of <paramref name="study" />, creating it on first use and replacing it when
@@ -53,7 +54,7 @@ internal sealed class PerStudyState<TState> where TState : class
     internal TState Resolve(Study study, Func<TState> create, Func<TState, bool>? isCurrent = null)
     {
         // GetValue is atomic on its own; the inner dictionary is guarded by the caller's lock.
-        Dictionary<int, TState> states = _byStorage.GetValue(study.Storage, static _ => new Dictionary<int, TState>());
+        Dictionary<int, TState> states = _byStorage.GetValue(study.Storage.History, static _ => new Dictionary<int, TState>());
         if (states.TryGetValue(study.StudyId, out TState? state) && (isCurrent is null || isCurrent(state)))
             return state;
 
@@ -76,7 +77,7 @@ internal sealed class PerStudyState<TState> where TState : class
     /// <exception cref="System.Exception">A <paramref name="create" /> or <paramref name="isCurrent" /> callback fails; its exception propagates and nothing is stored.</exception>
     internal TState Resolve<TArg>(Study study, Func<TState> create, TArg arg, Func<TState, TArg, bool> isCurrent)
     {
-        Dictionary<int, TState> states = _byStorage.GetValue(study.Storage, static _ => new Dictionary<int, TState>());
+        Dictionary<int, TState> states = _byStorage.GetValue(study.Storage.History, static _ => new Dictionary<int, TState>());
         if (states.TryGetValue(study.StudyId, out TState? state) && isCurrent(state, arg))
             return state;
 

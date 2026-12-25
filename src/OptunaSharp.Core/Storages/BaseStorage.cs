@@ -38,6 +38,13 @@ public abstract class BaseStorage
     private readonly object[] _tellLocks = Enumerable.Range(0, TellLockStripes).Select(_ => new object()).ToArray();
 
     /// <summary>
+    ///     What a cache built from a study's trials belongs to: this storage itself as a rule, because a storage only ever adds to a
+    ///     study. One whose server has come back without its last records returns another object from then on, so that every cache built
+    ///     before is dropped: under the same number and id there may be another trial now.
+    /// </summary>
+    internal virtual object History => this;
+
+    /// <summary>
     ///     The monitor under which a tell of one trial through this storage instance runs, by <c>Study.Tell</c> and by
     ///     the optimize loop alike: the check that the trial is still running, the sampler's <c>AfterTrial</c>, and the
     ///     final state write. Two threads telling one trial therefore act in turn, and the second sees the first one's

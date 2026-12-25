@@ -49,6 +49,9 @@ internal sealed class OutageWatch
     // Set around one operation that a storage server carries out for a client which waits by itself.
     private static readonly AsyncLocal<CallerScope?> _caller = new();
 
+    // Set while a storage is being opened over a backend that other storages may be using at the same time.
+    private static readonly AsyncLocal<bool> _failAtOnce = new();
+
     private readonly string _server;
     private readonly TimeSpan? _tolerance;
     private readonly Func<Exception, string>? _reason;
@@ -57,6 +60,7 @@ internal sealed class OutageWatch
     private long _suspectSince; // the same for a single failure that was handed to a caller and is not worth a line yet
     private bool _gaveUp;
     private volatile bool _opening;
+    private int _outages;
 
     /// <summary>Creates the watch of one storage.</summary>
     /// <param name="server">What the log calls the server, for example <c>PostgreSQL at db.example.com</c>; never with a password in it.</param>
@@ -92,6 +96,12 @@ internal sealed class OutageWatch
     /// <summary>How long an operation waits before it gives up; zero when waiting is switched off.</summary>
     public TimeSpan Tolerance => _tolerance ?? StorageOutage.DefaultTolerance;
 
+    /// <summary>
+    ///     How many operations have met an outage so far, whether they waited or not. A storage that has to look after something once
+    ///     the server is back compares it with the number it saw last.
+    /// </summary>
+    public int Outages => Volatile.Read(ref _outages);
+
     /// <summary>Whether the server was away when it was last asked, so that <see cref="Answered" /> has something to report.</summary>
     public bool IsAway => Volatile.Read(ref _awaySince) != 0;
 
@@ -112,6 +122,13 @@ internal sealed class OutageWatch
     public static CallerScope LeaveWaitingToCaller() => new();
 
     /// <summary>
+    ///     Has every failure thrown at once in a scope, like <see cref="Opening" />, but only for the operations made in it: for
+    ///     opening a storage whose backend, and so whose watch, other storages are already working with.
+    /// </summary>
+    /// <returns>The scope; it ends when it is disposed.</returns>
+    public static OpeningScope FailAtOnce() => new(previous: _failAtOnce.Value);
+
+    /// <summary>
     ///     Decides about a failed operation, and waits when it is worth trying again: <c>true</c> tells the caller to repeat the
     ///     operation, <c>false</c> to throw the failure.
     /// </summary>
@@ -124,7 +141,9 @@ internal sealed class OutageWatch
     /// <returns>Whether to repeat the operation; the pause has been made by then.</returns>
     public bool Wait(Exception cause, StorageFailure kind, ref Attempts attempts)
     {
-        if (kind == StorageFailure.Permanent || Opening)
+        if (kind == StorageFailure.Outage)
+            Interlocked.Increment(ref _outages);
+        if (kind == StorageFailure.Permanent || Opening || _failAtOnce.Value)
             return false;
         attempts.Count++;
 
@@ -132,7 +151,7 @@ internal sealed class OutageWatch
         {
             // Optuna's numbers for a deadlock while it creates a trial: five attempts in all, with a random pause of up to two
             // seconds between them. They stay valid when waiting for outages is switched off.
-            return ++attempts.Conflicts < 5 && Pause(TimeSpan.FromSeconds(Random.Shared.NextDouble() * 2.0));
+            return ++attempts.Conflicts < 5 && Sleep(TimeSpan.FromSeconds(Random.Shared.NextDouble() * 2.0));
         }
 
         if (_caller.Value is { } caller)
@@ -158,15 +177,16 @@ internal sealed class OutageWatch
             return false;
         }
         // The first failure stays out of the log. Most often it is one pooled connection that a server or a gateway closed while
-        // nobody used it, and the next attempt, a moment later, gets a new one.
-        if (attempts.Outages > 1)
-            Begin(cause, attempts.Started, Promise(tolerance));
+        // nobody used it, and the next attempt, a moment later, gets a new one. An attempt that was stuck for a while is no such thing.
+        bool stuck = attempts.Began != 0 && Stopwatch.GetElapsedTime(attempts.Began) > TimeSpan.FromSeconds(2);
+        if (attempts.Outages > 1 || stuck)
+            Begin(cause, stuck ? attempts.Began : attempts.Started, Promise(tolerance));
 
         // Quick at first, because most restarts are short, then every three seconds or so. The random part keeps a fleet of
         // workers from knocking all at once the moment the server is back.
         double seconds = attempts.Outages switch { 1 => 0.1, 2 => 0.25, 3 => 0.5, 4 => 1, 5 => 2, _ => 3 };
         seconds *= 0.8 + 0.4 * Random.Shared.NextDouble();
-        return Pause(TimeSpan.FromSeconds(Math.Min(seconds, left.TotalSeconds)));
+        return Sleep(TimeSpan.FromSeconds(Math.Min(seconds, left.TotalSeconds)));
     }
 
     /// <summary>
@@ -219,6 +239,7 @@ internal sealed class OutageWatch
         {
             try
             {
+                attempts.Began = Stopwatch.GetTimestamp();
                 T result = operation(attempts.Count);
                 Answered();
                 return result;
@@ -278,10 +299,13 @@ internal sealed class OutageWatch
         _logger.Error(string.Create(CultureInfo.InvariantCulture, $"{_server} did not come back within {Text(tolerance)} ({Why(cause)})."));
     }
 
-    /// <summary>Makes the pause before the next attempt; ends it early when the run is told to stop.</summary>
+    /// <summary>
+    ///     Makes a pause in a storage operation, before the next attempt or until other workers have done their part; ends it early when
+    ///     the run is told to stop.
+    /// </summary>
     /// <param name="length">The pause.</param>
     /// <returns><c>false</c> when the run was cancelled meanwhile, so that the caller throws instead of trying again.</returns>
-    private static bool Pause(TimeSpan length)
+    internal static bool Sleep(TimeSpan length)
     {
         CancellationToken stop = _stop.Value;
         bool stopped = false;
@@ -356,6 +380,9 @@ internal sealed class OutageWatch
 
         /// <summary>The <see cref="Stopwatch" /> time of the first outage; meaningless while <see cref="Outages" /> is 0.</summary>
         public long Started;
+
+        /// <summary>The <see cref="Stopwatch" /> time at which the present attempt began; 0 when the storage does not say.</summary>
+        public long Began;
     }
 
     /// <summary>The scope of <see cref="LeaveWaitingToCaller" />.</summary>
@@ -371,6 +398,23 @@ internal sealed class OutageWatch
 
         /// <summary>Lets operations wait again, or restores an outer scope.</summary>
         public void Dispose() => _caller.Value = _previous;
+    }
+
+    /// <summary>The scope of <see cref="FailAtOnce" />.</summary>
+    internal readonly struct OpeningScope : IDisposable
+    {
+        private readonly bool _previous;
+
+        /// <summary>Puts the scope in force.</summary>
+        /// <param name="previous">What held before; restored at the end, for a storage that is opened while another one is being opened.</param>
+        internal OpeningScope(bool previous)
+        {
+            _previous = previous;
+            _failAtOnce.Value = true;
+        }
+
+        /// <summary>Lets operations wait again, or restores an outer scope.</summary>
+        public void Dispose() => _failAtOnce.Value = _previous;
     }
 
     /// <summary>The scope of <see cref="UseStopToken" />.</summary>

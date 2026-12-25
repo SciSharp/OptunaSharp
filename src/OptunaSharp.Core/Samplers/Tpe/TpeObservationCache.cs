@@ -55,7 +55,7 @@ internal sealed class TpeObservationCache
 
     private readonly Dictionary<(string Name, BaseDistribution Distribution), Column> _columns = new();
     private Column[]? _lastSpace;
-    private WeakReference<BaseStorage>? _storage;
+    private WeakReference<object>? _storage; // its history, so that the rows go when the server has lost records
     private int _studyId;
     // The identity of the trial each cached row was read from, by trial number: its storage id (NoRow where no row is
     // cached) and its start time in ticks (NoStart where it had none). Shared by every column, since a row is one trial.
@@ -216,12 +216,12 @@ internal sealed class TpeObservationCache
     internal ReadOnlySpan<Column> ColumnsFor(
         Study study, IReadOnlyList<FrozenTrial> trials, string[] names, BaseDistribution[] distributions)
     {
-        BaseStorage storage = study.Storage;
-        if (_storage is null || !_storage.TryGetTarget(out BaseStorage? held) || !ReferenceEquals(held, storage)
+        object storage = study.Storage.History;
+        if (_storage is null || !_storage.TryGetTarget(out object? held) || !ReferenceEquals(held, storage)
             || _studyId != study.StudyId)
         {
             ForgetRows();
-            _storage = new WeakReference<BaseStorage>(storage);
+            _storage = new WeakReference<object>(storage);
             _studyId = study.StudyId;
         }
         else if (!RowsMatch(trials))

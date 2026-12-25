@@ -16,8 +16,8 @@ namespace OptunaSharp.Tests.Storage;
 /// <remarks>The statement is found in the bytes on the line, so the connection must not be encrypted.</remarks>
 internal sealed class OutageProxy : IDisposable
 {
-    private readonly string _host;
-    private readonly int _port;
+    private string _host;
+    private int _port;
     private readonly ConcurrentDictionary<Relay, byte> _relays = new();
     private TcpListener? _listener;
     private volatile Loss? _loss;
@@ -73,6 +73,14 @@ internal sealed class OutageProxy : IDisposable
         foreach (Relay relay in _relays.Keys)
             relay.Cut();
     }
+
+    /// <summary>
+    ///     New connections go to another server from now on, while the open ones stay with the old: what a managed service does after a
+    ///     failover, when its name points to the new server.
+    /// </summary>
+    /// <param name="host">The new server's host.</param>
+    /// <param name="port">The new server's port.</param>
+    public void Redirect(string host, int port) => (_host, _port) = (host, port);
 
     /// <summary>
     ///     From now on nothing gets through on the open connections, and nobody is told: the server's machine has died, or a firewall
@@ -135,7 +143,7 @@ internal sealed class OutageProxy : IDisposable
             for (int i = 0; i + word.Length <= bytes.Length; i++)
             {
                 int n = 0;
-                while (n < word.Length && (bytes[i + n] | 0x20) == word[n])
+                while (n < word.Length && char.ToLowerInvariant((char)bytes[i + n]) == word[n])
                     n++;
                 if (n == word.Length && (i + n == bytes.Length || !char.IsAsciiLetter((char)bytes[i + n])))
                     return Interlocked.Exchange(ref _taken, 1) == 0;
