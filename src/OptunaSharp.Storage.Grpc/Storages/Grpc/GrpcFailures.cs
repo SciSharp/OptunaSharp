@@ -73,15 +73,16 @@ internal static class GrpcFailures
             return OutageWatch.Reason(e);
         for (Exception? cause = rpc.Status.DebugException; cause is not null; cause = cause.InnerException)
         {
-            // The HTTP stack's own message is a sentence about frames that explains nothing to the person who reads the log.
-            if (cause is HttpProtocolException protocol)
+            switch (cause)
             {
-                return protocol.ErrorCode switch
-                {
-                    0 => "it closed the connection",
-                    1 => "the connection broke, or a ping was not answered",
-                    _ => OutageWatch.Reason(protocol),
-                };
+                // The HTTP stack's own message is a sentence about frames that explains nothing to the person who reads the log.
+                case HttpProtocolException { ErrorCode: 0 }:
+                    return "it closed the connection";
+                case HttpProtocolException { ErrorCode: 1 }:
+                    return "the connection broke, or a ping was not answered";
+                // A machine that is gone. The innermost message says that an operation was canceled.
+                case TimeoutException:
+                    return "no answer to the attempt to connect";
             }
         }
         if (rpc.Status.DebugException is { } client)

@@ -382,6 +382,23 @@ public class GrpcOutageTests
         log.Lines[1].Should().StartWith($"Storage server at {Host}:{port} did not come back within 1.5 s (").And.Contain("refused");
     }
 
+    /// <summary>The log names what a person can act on, wherever the library has put it.</summary>
+    [TestMethod]
+    public void TheReasonForAnOutage_IsReadable()
+    {
+        static string Reason(StatusCode code, string detail, Exception? cause = null)
+            => GrpcFailures.Reason(new RpcException(new Status(code, detail, cause)));
+        static HttpProtocolException Http2(long code) => new(code, $"The HTTP/2 server closed the connection. HTTP/2 error code {code}.", null);
+
+        Reason(StatusCode.Unavailable, "Error connecting to subchannel.", new SocketException((int)SocketError.ConnectionRefused)).Should().Contain("refused");
+        Reason(StatusCode.Unavailable, "Error connecting to subchannel.", new TimeoutException(
+            "A connection could not be established within the configured ConnectTimeout.", new OperationCanceledException())).Should().Be("no answer to the attempt to connect");
+        Reason(StatusCode.Internal, "Error starting gRPC call.", new HttpRequestException("An HTTP/2 connection failed.", Http2(0))).Should().Be("it closed the connection");
+        Reason(StatusCode.Internal, "Error starting gRPC call.", Http2(1)).Should().Be("the connection broke, or a ping was not answered");
+        Reason(StatusCode.Unavailable, "no healthy upstream").Should().Be("no healthy upstream");
+        Reason(StatusCode.DeadlineExceeded, "").Should().Be("DeadlineExceeded");
+    }
+
     /// <summary>
     ///     Two objectives in Python share a proxy while the server is away: neither waits for the trial cache's lock with the GIL in
     ///     hand, which the other one needs back before it can let go of that lock.
