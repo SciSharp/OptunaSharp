@@ -20,7 +20,7 @@ public static class R2ArtifactStoreServiceCollectionExtensions
     /// <param name="accessKeyId">The R2 access key id.</param>
     /// <param name="secretAccessKey">The R2 secret access key.</param>
     /// <param name="bucketName">The R2 bucket that holds artifacts.</param>
-    /// <param name="avoidBufCopy">Passed through to the inner <see cref="Boto3ArtifactStore" /> buffering behavior.</param>
+    /// <param name="avoidBufCopy">Has no effect; see <see cref="Boto3ArtifactStore" />.</param>
     /// <param name="lifetime">The registration lifetime; defaults to <see cref="ServiceLifetime.Singleton" />.</param>
     /// <returns>The same <paramref name="services" />, for chaining.</returns>
     /// <exception cref="ArgumentNullException"><paramref name="services" />, <paramref name="accountId" />, <paramref name="accessKeyId" />, <paramref name="secretAccessKey" /> or <paramref name="bucketName" /> is <c>null</c>.</exception>
@@ -48,7 +48,7 @@ public static class R2ArtifactStoreServiceCollectionExtensions
     /// <param name="services">The service collection to add to.</param>
     /// <param name="client">An S3 client already configured for the R2 endpoint.</param>
     /// <param name="bucketName">The R2 bucket that holds artifacts.</param>
-    /// <param name="avoidBufCopy">Passed through to the inner <see cref="Boto3ArtifactStore" /> buffering behavior.</param>
+    /// <param name="avoidBufCopy">Has no effect; see <see cref="Boto3ArtifactStore" />.</param>
     /// <param name="lifetime">The registration lifetime; defaults to <see cref="ServiceLifetime.Singleton" />.</param>
     /// <returns>The same <paramref name="services" />, for chaining.</returns>
     /// <exception cref="ArgumentNullException"><paramref name="services" />, <paramref name="client" /> or <paramref name="bucketName" /> is <c>null</c>.</exception>

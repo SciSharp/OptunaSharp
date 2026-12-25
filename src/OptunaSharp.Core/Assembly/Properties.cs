@@ -131,6 +131,13 @@ using System.Runtime.CompilerServices;
 // Its test project asserts stdout parity against the same internals (and against live optuna's CLI).
 [assembly: InternalsVisibleTo("OptunaSharp.Tests.Cli, PublicKey=" + OptunaSharpFriendKey.PublicKey)]
 
+// The cloud artifact stores (satellite packages) move bytes through one internal set of rules in Core
+// (Internal/ArtifactTransfer.cs): what counts as a silent server, what is repeated, and how a download goes
+// on where it broke. Their test project checks those rules without a server.
+[assembly: InternalsVisibleTo("OptunaSharp.Artifacts.S3, PublicKey=" + OptunaSharpFriendKey.PublicKey)]
+[assembly: InternalsVisibleTo("OptunaSharp.Artifacts.Gcs, PublicKey=" + OptunaSharpFriendKey.PublicKey)]
+[assembly: InternalsVisibleTo("OptunaSharp.Tests.Artifacts, PublicKey=" + OptunaSharpFriendKey.PublicKey)]
+
 // The plotly visualization backend (satellite package OptunaSharp.Visualization.Plotly, Phase 5.2 —
 // the rendering half over the public visualization data layer) reuses one Core internal for byte-exact
 // figures: PythonRepr (the CPython repr(float) shortest round-trip) formats the raw importance in

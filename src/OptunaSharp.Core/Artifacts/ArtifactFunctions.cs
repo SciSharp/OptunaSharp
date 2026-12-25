@@ -126,7 +126,10 @@ public static class ArtifactFunctions
     /// <exception cref="System.IO.IOException">File copying fails.</exception>
     /// <exception cref="OptunaSharp.Artifacts.ArtifactNotFound">The requested artifact does not exist.</exception>
     /// <exception cref="System.UnauthorizedAccessException">The destination cannot be written.</exception>
-    /// <remarks>Both streams are disposed on failure, but a partially written destination file is retained.</remarks>
+    /// <remarks>
+    ///     [Misaligned] A failed download leaves no file behind. Python keeps the part that arrived, which looks like the artifact
+    ///     and makes the next attempt fail with "File already exists".
+    /// </remarks>
     public static void DownloadArtifact(IArtifactStore artifactStore, string filePath, string artifactId)
     {
         // Python's os.path.exists is true for a directory too; File.Exists alone let a directory through, and opening it
@@ -134,9 +137,44 @@ public static class ArtifactFunctions
         if (File.Exists(filePath) || Directory.Exists(filePath))
             throw new FileExistsError($"File already exists: {filePath}");
 
+        if (artifactStore is IArtifactDownload direct)
+        {
+            // Straight into the file: what OpenReader returns would have to be complete in memory or on disk first.
+            IntoNewFile(filePath, writer => direct.Download(artifactId, writer));
+            return;
+        }
+        // The reader first, so that an artifact that does not exist touches nothing on the disk.
         using var reader = artifactStore.OpenReader(artifactId);
-        using var writer = new FileStream(filePath, FileMode.CreateNew, FileAccess.Write);
-        reader.CopyTo(writer);
+        IntoNewFile(filePath, reader.CopyTo);
+    }
+
+    /// <summary>Creates a file, fills it, and deletes it again when that fails.</summary>
+    /// <param name="filePath">The file, which must not exist.</param>
+    /// <param name="fill">Writes the content.</param>
+    /// <exception cref="System.IO.IOException">The file cannot be created or written.</exception>
+    /// <exception cref="System.UnauthorizedAccessException">The folder cannot be written.</exception>
+    /// <exception cref="Exception">Whatever <paramref name="fill" /> throws.</exception>
+    private static void IntoNewFile(string filePath, Action<FileStream> fill)
+    {
+        // Outside the try block: a file that could not be created here belongs to somebody else and is not ours to delete.
+        var writer = new FileStream(filePath, FileMode.CreateNew, FileAccess.Write);
+        try
+        {
+            using (writer)
+                fill(writer);
+        }
+        catch
+        {
+            try
+            {
+                File.Delete(filePath);
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+            {
+                // The reason for the failure matters more than the leftover.
+            }
+            throw;
+        }
     }
 
     /// <summary>
