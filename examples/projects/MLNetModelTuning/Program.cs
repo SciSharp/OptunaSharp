@@ -29,7 +29,6 @@ using OptunaSharp.Integration;
 using OptunaSharp.Samplers;
 using OptunaSharp.Storages;
 using OptunaSharp.Visualization.Plotly;
-using Plotly.NET.CSharp;   // SaveHtml
 
 int nTrials = args.Length > 0 ? int.Parse(args[0], CultureInfo.InvariantCulture) : 20;
 
@@ -87,12 +86,12 @@ if (study.GetTrials(deepcopy: false, states: [TrialState.Complete]).Count >= 2)
     Console.WriteLine("Hyperparameter importance (fANOVA):");
     foreach ((string name, double importance) in ImportanceFunctions.GetParamImportances(study, fanova))
         Console.WriteLine(string.Create(CultureInfo.InvariantCulture, $"    {name,-32} {importance:F3}"));
-    PlotlyVisualization.PlotParamImportances(study, fanova).SaveHtml("out/importance.html");
+    PlotlyVisualization.PlotParamImportances(study, fanova).WriteHtml("out/importance.html");
 }
 
 // ---- artifacts: the refit model, loadable with MLContext.Model.Load, and the optimization history
 ml.Model.Save(estimator.BestModel!, split.TrainSet.Schema, "out/best-model.zip");
-PlotlyVisualization.PlotOptimizationHistory(study).SaveHtml("out/history.html");
+PlotlyVisualization.PlotOptimizationHistory(study).WriteHtml("out/history.html");
 Console.WriteLine($"Saved best-model.zip, history.html and importance.html in {Path.GetFullPath("out")}.");
 
 // builds a fresh FastTree pipeline for one candidate; MLNetEstimator calls it once per fold and once for the refit
