@@ -142,6 +142,66 @@ internal static class RdbDataSources
         }
     }
 
+    /// <summary>
+    ///     Replaces the shared data source of an address by a new one, which reads each host's types when it first connects to
+    ///     it. The old one is left to the storages that still use it; its idle connections close by themselves.
+    /// </summary>
+    /// <param name="connectionString">The final connection string, as for <see cref="SharedPostgres" />.</param>
+    /// <param name="password">The password provider, as for <see cref="SharedPostgres" />.</param>
+    /// <param name="schemas">The schemas that the types are mapped to.</param>
+    /// <param name="stale">The data source to replace.</param>
+    /// <returns>The new data source, or the one that another storage has put in the old one's place already.</returns>
+    /// <exception cref="ArgumentException">The connection string is invalid.</exception>
+    internal static NpgsqlDataSource RenewPostgres(
+        string connectionString, Func<CancellationToken, ValueTask<string>>? password, EnumSchemas schemas, NpgsqlDataSource stale)
+    {
+        lock (_postgres)
+        {
+            var sources = _postgres[(connectionString, password)];
+            int i = sources.FindIndex(entry => entry.Schemas == schemas);
+            if (i >= 0 && !ReferenceEquals(sources[i].Source, stale))
+                return sources[i].Source;
+            NpgsqlDataSource renewed = BuildPostgres(connectionString, password, schemas);
+            if (i >= 0)
+                sources[i] = (schemas, renewed);
+            else
+                sources.Add((schemas, renewed));
+            return renewed;
+        }
+    }
+
+    /// <summary>
+    ///     Whether a data source chooses among several hosts. Npgsql then keeps a type catalog for each of them, which cannot
+    ///     be read again.
+    /// </summary>
+    /// <param name="source">The data source, ours or the application's.</param>
+    /// <returns><c>true</c> when its address names more than one host; one host named twice counts, too.</returns>
+    internal static bool HasSeveralHosts(NpgsqlDataSource source)
+        => new NpgsqlConnectionStringBuilder(source.ConnectionString).Host?.Contains(',') == true;
+
+    /// <summary>Whether a data source can send Optuna's enum values, tried out on the host that it connects to now.</summary>
+    /// <param name="source">The data source, with the enum types mapped.</param>
+    /// <returns><c>false</c> when the driver does not know at least one of the types.</returns>
+    /// <exception cref="NpgsqlException">The server does not answer.</exception>
+    internal static bool KnowsEnumTypes(NpgsqlDataSource source)
+    {
+        using NpgsqlConnection connection = source.OpenConnection();
+        using var command = new NpgsqlCommand("SELECT $1, $2, $3, $4", connection);
+        command.Parameters.Add(new NpgsqlParameter { Value = default(DbStudyDirection) });
+        command.Parameters.Add(new NpgsqlParameter { Value = default(DbTrialState) });
+        command.Parameters.Add(new NpgsqlParameter { Value = default(DbTrialValueType) });
+        command.Parameters.Add(new NpgsqlParameter { Value = default(DbTrialIntermediateValueType) });
+        try
+        {
+            command.ExecuteNonQuery();
+            return true;
+        }
+        catch (Exception e) when (RdbFailures.IsUnknownType(e))
+        {
+            return false;
+        }
+    }
+
     /// <summary>Asks a PostgreSQL server in which schemas a session of this data source finds Optuna's enum types.</summary>
     /// <param name="source">The data source; its role and connection string decide the session's search path.</param>
     /// <returns>

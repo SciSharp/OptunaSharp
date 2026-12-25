@@ -142,6 +142,23 @@ internal static class RdbFailures
     }
 
     /// <summary>
+    ///     Whether a failure can come from Npgsql not knowing one of the database's enum types. A guess by the kind of
+    ///     exception, since the driver has no special one: <see cref="RdbDataSources.KnowsEnumTypes" /> gives the answer.
+    /// </summary>
+    /// <param name="failure">The failure.</param>
+    /// <returns><c>true</c> when it is worth asking.</returns>
+    internal static bool IsUnknownType(Exception failure)
+    {
+        for (Exception? e = failure; e is not null; e = e.InnerException)
+            if (e is NotSupportedException or InvalidCastException // on writing a value, and on reading one
+                // The types were dropped and created anew: the server does not know the numbers that the driver remembers
+                // ("cache lookup failed for type 17428").
+                or PostgresException { SqlState: "XX000" or "42704" })
+                return true;
+        return false;
+    }
+
+    /// <summary>
     ///     Whether a failure comes from the database at all, whatever wraps it. EF Core reports a lost connection as an
     ///     <see cref="InvalidOperationException" /> on PostgreSQL and as a <see cref="DbException" /> on MySQL.
     /// </summary>

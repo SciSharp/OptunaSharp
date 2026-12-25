@@ -58,8 +58,12 @@ public sealed class RDBStorage : BaseStorage, ICachedStorageBackend, IOutageAwar
     private static readonly Logger _logger = OptunaLogging.GetLogger("optuna.storages._rdb.storage");
 
     private RdbProvider _provider;
-    private DbContextOptions<OptunaRdbContext> _ctxOptions = null!;
-    private NpgsqlDataSource? _dataSource;       // PostgreSQL: for the reload of its type catalog
+    private volatile DbContextOptions<OptunaRdbContext> _ctxOptions = null!;
+    private volatile NpgsqlDataSource? _dataSource; // PostgreSQL: for the reload of its type catalog
+    // PostgreSQL with several hosts, when the data source is ours: replaces a data source whose type catalog is out of date,
+    // see RenewEnumTypes. Null when there is nothing to replace or it is not ours to replace.
+    private Action? _renewDataSource;
+    private readonly object _renewLock = new();
     private DbDataSource? _ownedDataSource;      // the one that Dispose closes, on either server; null when none is ours
 
     private int? _heartbeatInterval;
@@ -220,6 +224,11 @@ public sealed class RDBStorage : BaseStorage, ICachedStorageBackend, IOutageAwar
     /// <exception cref="ArgumentNullException"><paramref name="dataSource" /> is null.</exception>
     /// <exception cref="ValueError">An invalid heartbeat option.</exception>
     /// <exception cref="NpgsqlException">The server does not answer, refuses the login, or the schema cannot be created.</exception>
+    /// <exception cref="InvalidOperationException">
+    ///     The data source has several hosts and had read the database's types before Optuna's existed, which happens once in
+    ///     the life of a database, when this constructor creates the tables. They are created all the same: a new data source,
+    ///     and so the program's next start, works. The constructors that take an address do not have this limit.
+    /// </exception>
     public RDBStorage(NpgsqlDataSource dataSource, EFCoreRdbOptions? options = null, bool ownsDataSource = false)
     {
         ArgumentNullException.ThrowIfNull(dataSource);
@@ -359,6 +368,13 @@ public sealed class RDBStorage : BaseStorage, ICachedStorageBackend, IOutageAwar
                 // RdbDataSources). Shared, so never ours to dispose.
                 (_dataSource, EnumSchemas schemas) = RdbDataSources.SharedPostgres(final, options.PasswordProvider);
                 _ctxOptions = BuildPostgresOptions(_dataSource, schemas, options);
+                _renewDataSource = !RdbDataSources.HasSeveralHosts(_dataSource) ? null : () =>
+                {
+                    NpgsqlDataSource renewed =
+                        RdbDataSources.RenewPostgres(final, options.PasswordProvider, schemas, _dataSource!);
+                    _ctxOptions = BuildPostgresOptions(renewed, schemas, options);
+                    _dataSource = renewed;
+                };
             });
         }
         else
@@ -535,9 +551,44 @@ public sealed class RDBStorage : BaseStorage, ICachedStorageBackend, IOutageAwar
     /// <exception cref="Exception">The operation's own exceptions, and the database's once waiting is over or would not help.</exception>
     private T Run<T>(Func<OptunaRdbContext, T> operation) => _watch.Run(_ =>
     {
-        using var ctx = NewContext();
-        return operation(ctx);
+        try
+        {
+            using var ctx = NewContext();
+            return operation(ctx);
+        }
+        catch (Exception e) when (_renewDataSource is not null && RdbFailures.IsUnknownType(e) && RenewEnumTypes())
+        {
+            // The driver found out while it prepared a statement or read a row, so the transaction was rolled back.
+            using var ctx = NewContext();
+            return operation(ctx);
+        }
     }, _classify);
+
+    /// <summary>
+    ///     Replaces a data source with several hosts that does not know Optuna's enum types, so that a worker goes on after the
+    ///     types were created, or created anew, behind its back.
+    /// </summary>
+    /// <returns><c>true</c> when the types are known now, and the failed operation is worth repeating.</returns>
+    /// <remarks>
+    ///     Npgsql reads a database's types at the first connection and keeps them. Asking it to read them again works for one
+    ///     host; with several, each host has a catalog of its own that no public method refreshes. A host whose types were read
+    ///     before they existed, such as a standby that was asked a moment before the new tables reached it, would refuse every
+    ///     write once it becomes the primary, until the process ends.
+    /// </remarks>
+    /// <exception cref="NpgsqlException">The server does not answer.</exception>
+    private bool RenewEnumTypes()
+    {
+        lock (_renewLock)
+        {
+            // Another thread may have replaced it while this one waited.
+            if (!RdbDataSources.KnowsEnumTypes(_dataSource!))
+            {
+                _renewDataSource!();
+                return RdbDataSources.KnowsEnumTypes(_dataSource!);
+            }
+            return true;
+        }
+    }
 
     /// <summary>
     ///     Run a mutating operation on a fresh short-lived context under EF Core's configured
@@ -624,11 +675,16 @@ public sealed class RDBStorage : BaseStorage, ICachedStorageBackend, IOutageAwar
 
     /// <summary>Opens and configures the storage resources, then initializes or verifies the Optuna schema.</summary>
     /// <param name="options">The storage and provider configuration applied before schema initialization.</param>
+    /// <exception cref="InvalidOperationException">
+    ///     The application's own data source has several hosts and does not know the enum types.
+    /// </exception>
     private void Initialize(EFCoreRdbOptions options)
     {
-        using var ctx = NewContext();
         if (!options.SkipTableCreation)
-            RdbSchema.EnsureCreated(ctx, _provider);
+        {
+            using var schema = NewContext();
+            RdbSchema.EnsureCreated(schema, _provider);
+        }
 
         // Npgsql resolves the native ENUM type OIDs (studydirection, …) from the catalog on first
         // connection and caches them per data source. When this storage just created the types (or they
@@ -646,7 +702,15 @@ public sealed class RDBStorage : BaseStorage, ICachedStorageBackend, IOutageAwar
 #else
         _dataSource?.ReloadTypes();
 #endif
+        // With several hosts that reload reaches none of the hosts' own catalogs (see RenewEnumTypes).
+        if (_dataSource is not null && RdbDataSources.HasSeveralHosts(_dataSource)
+            && !(_renewDataSource is null ? RdbDataSources.KnowsEnumTypes(_dataSource) : RenewEnumTypes()))
+            throw new InvalidOperationException(
+                "Optuna's tables are in place, but this data source does not know their enum types: it had read the database's "
+                + "types before the tables were created, and Npgsql cannot read them again for several hosts. Build a new data "
+                + "source and open the storage again, or start the program again. This happens once per database.");
 
+        using var ctx = NewContext();
         InitVersionInfo(ctx);
         InitAlembic(ctx);
         if (!options.SkipCompatibilityCheck)

@@ -648,6 +648,84 @@ public sealed class PostgreSqlOutageTests : EFCoreOutageTestsBase
             Admin("DROP SCHEMA IF EXISTS late CASCADE");
         }
     }
+
+    /// <summary>The suite's address with two hosts, both of them the container, asking for the one that can be written to.</summary>
+    /// <param name="application">Tells this address from the other tests', so that no data source is shared with them.</param>
+    /// <returns>The connection string.</returns>
+    private static string TwoHosts(string application)
+    {
+        var csb = new NpgsqlConnectionStringBuilder(EFCoreDbSession.ConnectionString(RdbProvider.PostgreSql))
+        {
+            ApplicationName = application, TargetSessionAttributes = "read-write",
+        };
+        csb.Host = string.Create(CultureInfo.InvariantCulture, $"{csb.Host}:{csb.Port},{csb.Host}:{csb.Port}");
+        return csb.ConnectionString;
+    }
+
+    /// <summary>
+    ///     An address with several hosts, the usual form for a cluster without a virtual address, on a database that has no
+    ///     tables yet. Npgsql reads the types of each host once, here before they exist, and the first study failed with "the
+    ///     data type name 'studydirection' isn't present in your database"; the next start of the program worked, which is how
+    ///     the first check of DB-9 missed it.
+    /// </summary>
+    [TestMethod]
+    [TestCategory("Integration")]
+    public void SeveralHosts_CreateTheTablesAndUseThem()
+    {
+        using (var storage = new RDBStorage(RdbProvider.PostgreSql, TwoHosts("hosts-empty")))
+            Work(storage, "first");
+
+        // Once more in the same process, whose data source for this address has seen the database with other types.
+        EFCoreDbSession.Reset(Provider);
+        using (var storage = new RDBStorage(RdbProvider.PostgreSql, TwoHosts("hosts-empty")))
+            Work(storage, "again");
+    }
+
+    /// <summary>
+    ///     A host that the worker asked before the tables existed becomes the one in use later: a standby that lagged behind
+    ///     when the first worker created the tables, and that takes over after a failover.
+    /// </summary>
+    [TestMethod]
+    [TestCategory("Integration")]
+    public void AHostSeenBeforeTheTablesExisted_ServesTheWorkerLater()
+    {
+        using OutageProxy primary = NewProxy(), standby = NewProxy();
+        var csb = new NpgsqlConnectionStringBuilder(Through(primary)) { ApplicationName = "hosts-late" };
+        csb.Host = string.Create(CultureInfo.InvariantCulture, $"127.0.0.1:{primary.Port},127.0.0.1:{standby.Port}");
+        using var storage = new RDBStorage(RdbProvider.PostgreSql, csb.ConnectionString);
+        Work(storage, "on the primary");
+
+        EFCoreDbSession.Reset(Provider);
+        primary.Stop();
+        storage.Invoking(s => s.GetAllStudies()).Should().Throw<Exception>("the standby has no tables at this moment");
+        OpenDirectly().Dispose(); // creates them again
+
+        Work(storage, "on the standby");
+        storage.GetAllStudies().Should().ContainSingle();
+    }
+
+    /// <summary>
+    ///     A data source with several hosts that the application built cannot be replaced by the storage. On the database's very
+    ///     first use the storage creates the tables and then says what to do; a new data source works.
+    /// </summary>
+    [TestMethod]
+    [TestCategory("Integration")]
+    public void SeveralHosts_InTheApplicationsDataSource_SayWhatToDoOnce()
+    {
+        NpgsqlDataSource Build()
+        {
+            var csb = new NpgsqlConnectionStringBuilder(TwoHosts("hosts-own")) { TargetSessionAttributes = null };
+            var builder = new NpgsqlDataSourceBuilder(csb.ConnectionString);
+            RDBStorage.MapOptunaEnums(builder);
+            return builder.BuildMultiHost().WithTargetSession(TargetSessionAttributes.ReadWrite);
+        }
+
+        using (NpgsqlDataSource first = Build())
+            ((Action)(() => _ = new RDBStorage(first))).Should().Throw<InvalidOperationException>()
+                .WithMessage("*tables are in place*Build a new data source*");
+        using var storage = new RDBStorage(Build(), ownsDataSource: true);
+        Work(storage, "mine");
+    }
 }
 
 /// <summary>The outage suite on MySQL, and what concerns MySQL alone: servers without strict mode, and data sources.</summary>
