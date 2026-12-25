@@ -40,9 +40,52 @@ internal static class Python
     /// </summary>
     internal static class pymoo
     {
-        /// <summary>Ensure pymoo imports — fail fast (via <c>PythonRuntime.Import</c>'s helpful message)
-        /// if it is missing. Under the GIL.</summary>
-        internal static void check() => _ = PythonRuntime.Import("pymoo");
+        /// <summary>
+        ///     Ensure that pymoo imports and that the chosen algorithm can run in this environment. pymoo itself notices a missing
+        ///     <c>numba</c>, or a NumPy that is too new for it, only when a generation is told, which is in the middle of a study.
+        ///     Under the GIL.
+        /// </summary>
+        /// <param name="algorithm">The algorithm that the caller is going to run.</param>
+        /// <exception cref="PythonInteropException">Something is missing; the message holds the command that installs it.</exception>
+        internal static void check(PymooAlgorithm algorithm)
+        {
+            PyObject module = PythonRuntime.Import("pymoo");
+            if (algorithm is PymooAlgorithm.AgeMoea or PymooAlgorithm.AgeMoea2)
+                _ = PythonRuntime.Import("numba");
+
+            // NumPy 2.5 removed np.row_stack, which pymoo calls up to 0.6.1.5.
+            using PyObject version = module.GetAttr("__version__");
+            string installed = version.As<string>();
+            PyObject numpy = PythonRuntime.Import("numpy");
+            if (!numpy.HasAttr("row_stack") && Version.TryParse(installed, out Version? v) && v < new Version(0, 6, 1, 6))
+            {
+                using PyObject numpyVersion = numpy.GetAttr("__version__");
+                throw new PythonInteropException(
+                    $"pymoo {installed} does not work with NumPy {numpyVersion.As<string>()}, which no longer has numpy.row_stack. "
+                    + "Install a newer pymoo (pip install \"pymoo==0.6.2\") or an older NumPy (pip install \"numpy<2.5\").");
+            }
+
+            // `import pymoo` itself imports next to nothing; this brings in the algorithm with everything it needs.
+            _ = PythonRuntime.Import(PymooAlgorithmMap.Resolve(algorithm).Module);
+        }
+
+        /// <summary>
+        ///     <c>pymoo.algorithms.moo.spea2.SPEA2Survival(normalize=True)</c>, what <c>SPEA2</c> uses by default, as an object of
+        ///     its own. The default is one object that all SPEA2 instances of the process share (a default argument), and it goes on
+        ///     collecting the extreme points of every study: a rebuilt SPEA2 then asks for other points than the one before.
+        ///     Dispose the returned object. Under the GIL.
+        /// </summary>
+        /// <returns>A new owned Python reference; dispose it while holding the GIL.</returns>
+        /// <exception cref="global::Python.Runtime.PythonException">The Python attribute lookup, constructor, or operation fails.</exception>
+        internal static PyObject SPEA2Survival()
+        {
+            PyObject module = PythonRuntime.Import("pymoo.algorithms.moo.spea2");
+            using PyObject ctor = module.GetAttr("SPEA2Survival");
+            using var kwargs = new PyDict();
+            using (PyObject normalize = true.ToPython())
+                kwargs["normalize"] = normalize;
+            return ctor.Invoke(Array.Empty<PyObject>(), kwargs);
+        }
 
         /// <summary>
         ///     <c>pymoo.core.problem.Problem(n_var=…, n_obj=…, xl=…, xu=…)</c> — a bare problem with no
@@ -222,6 +265,19 @@ internal static class Python
         /// </summary>
         internal static class Population
         {
+            /// <summary><c>Population.new("X", x)</c> — a population of individuals at the given points, not evaluated yet.
+            /// Dispose it. Under the GIL.</summary>
+            /// <param name="x">The borrowed <c>(n, n_var)</c> design matrix.</param>
+            /// <returns>A new owned Python reference; dispose it while holding the GIL. Input handles remain owned by their callers.</returns>
+            /// <exception cref="global::Python.Runtime.PythonException">The Python attribute lookup, constructor, or operation fails.</exception>
+            internal static PyObject create(PyObject x)
+            {
+                PyObject module = PythonRuntime.Import("pymoo.core.population");
+                using PyObject cls = module.GetAttr("Population");
+                using PyObject key = new PyString("X");
+                return cls.InvokeMethod("new", key, x);
+            }
+
             /// <summary><c>population.get(key)</c> — e.g. the stacked design matrix <c>get("X")</c>
             /// (a numpy <c>(pop_size, n_var)</c> array). Dispose the returned object.</summary>
             /// <param name="pop">The borrowed pymoo population whose fields are read or assigned.</param>

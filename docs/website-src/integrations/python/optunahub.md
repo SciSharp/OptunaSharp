@@ -11,9 +11,9 @@ dotnet add package OptunaSharp.Interop.pythonnet
 python -m pip install optuna optunahub
 ```
 
-Configure [the Python runtime](pythonnet.md), put `git` on `PATH` for the default registry download
-path, and install the selected registry package's additional requirements. Loading a registry module
-does not automatically make all of its optional libraries available.
+Configure [the Python runtime](pythonnet.md), put `git` on `PATH` (`import optunahub` itself fails without
+it, also for local modules), and install the selected registry package's additional requirements. Loading a
+registry module does not automatically make all of its optional libraries available.
 
 ## Load a sampler
 
@@ -42,11 +42,16 @@ remain Python names, such as `seed` or `n_startup_trials`; the dictionary uses o
 values. Seed the Python sampler through these arguments. The bridge does not add an independent seed.
 
 `LoadModule(package, repoOwner, repoName, gitRef, forceReload, baseUrl)` defaults to the
-`optuna/optunahub-registry` repository at `main`. Supply a tag or commit in `gitRef` when a fixed
-registry revision matters. `forceReload: true` asks OptunaHub to re-download instead of using its cache.
-The repository and base URL options are passed to Python OptunaHub for other registries.
+`optuna/optunahub-registry` repository at `main`. `forceReload: true` asks OptunaHub to re-download instead
+of using its cache. The repository and base URL options are passed to Python OptunaHub for other registries.
 
-`LoadLocalModule(package, registryRoot)` reads a checkout whose root contains the `package/` tree:
+**In production, fix the revision.** A new container has an empty cache, so by default it downloads what
+`main` holds at that moment, from a public repository, and runs it; tomorrow's worker may run other code than
+today's. Give `gitRef` a full commit hash (a short one is not found), or put a checkout into the image and use
+`LoadLocalModule`, which needs no network either. The download goes to a cache folder in the home directory;
+where that is read-only, set `OPTUNAHUB_CACHE_HOME` to a folder that can be written to.
+
+`LoadLocalModule(package, registryRoot)` reads a checkout of the registry, or the `package` folder in it:
 
 ```csharp
 using var local = OptunaHub.LoadLocalModule(

@@ -360,13 +360,18 @@ public class GilAwareMonitorTests
     /// <param name="ExitCode">The process exit code; 0 once a mode has finished.</param>
     /// <param name="Stdout">Its standard output, ending with <see cref="ChildProcessProtocol.DoneMarker" /> on success.</param>
     /// <param name="Stderr">Its standard error: CPython's fatal error, or an unhandled exception, on failure.</param>
-    private sealed record ChildRun(int ExitCode, string Stdout, string Stderr);
+    /// <param name="Ended">When it ended, by the operating system's clock.</param>
+    internal sealed record ChildRun(int ExitCode, string Stdout, string Stderr, DateTimeOffset Ended);
 
     /// <summary>
     ///     Runs <c>OptunaSharp.Tests.Interop.ChildProcess</c> in <paramref name="mode" /> on this suite's libpython and waits
     ///     for it to end.
     /// </summary>
     /// <param name="mode">A mode of <see cref="ChildProcessProtocol" />.</param>
+    /// <param name="interpreter">
+    ///     What <c>PYTHON</c> names in the child, which then searches for an interpreter as an application does; or null to give
+    ///     it this process's libpython.
+    /// </param>
     /// <returns>The child's exit code and output.</returns>
     /// <exception cref="AssertFailedException">
     ///     The child's assembly or runtimeconfig is missing from this output folder, or the child ran past
@@ -377,7 +382,7 @@ public class GilAwareMonitorTests
     ///     suite found it by probing <c>python</c> on <c>PATH</c>. The host is <c>DOTNET_HOST_PATH</c>, which <c>dotnet test</c>
     ///     sets, or else <c>dotnet</c>, as the CLI suite starts the CLI.
     /// </remarks>
-    private static ChildRun RunChildProcess(string mode)
+    internal static ChildRun RunChildProcess(string mode, string? interpreter = null)
     {
         string child = Path.Combine(AppContext.BaseDirectory, "OptunaSharp.Tests.Interop.ChildProcess.dll");
         Assert.IsTrue(
@@ -393,8 +398,15 @@ public class GilAwareMonitorTests
         };
         start.ArgumentList.Add(child);
         start.ArgumentList.Add(mode);
-        if (Runtime.PythonDLL is { Length: > 0 } pythonDll)
+        if (interpreter is not null)
+        {
+            start.Environment["PYTHON"] = interpreter;
+            start.Environment.Remove("PYTHONNET_PYDLL"); // it would win over PYTHON
+        }
+        else if (Runtime.PythonDLL is { Length: > 0 } pythonDll)
+        {
             start.Environment["PYTHONNET_PYDLL"] = pythonDll;
+        }
 
         using Process process = Process.Start(start)!;
         // Both pipes are drained at once: a child that fills one while this side waits on the other would block forever.
@@ -412,7 +424,7 @@ public class GilAwareMonitorTests
 
         // The parameterless wait also waits for the redirected streams to reach their end.
         process.WaitForExit();
-        return new ChildRun(process.ExitCode, stdout.GetAwaiter().GetResult(), stderr.GetAwaiter().GetResult());
+        return new ChildRun(process.ExitCode, stdout.GetAwaiter().GetResult(), stderr.GetAwaiter().GetResult(), process.ExitTime);
     }
 
     /// <summary>

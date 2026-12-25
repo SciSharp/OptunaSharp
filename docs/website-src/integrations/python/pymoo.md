@@ -9,13 +9,15 @@ extension using pymoo's own `ask`/`tell` protocol.
 
 ```shell
 dotnet add package OptunaSharp.Interop.Pymoo
-python -m pip install "pymoo==0.6.1.3"
+python -m pip install "pymoo==0.6.2" numba
 ```
 
-The repository's existing bridge documentation identifies pymoo 0.6.1.3 as its developed/tested
-baseline. The package targets .NET 8 and .NET 10, shares the [Python.NET runtime](pythonnet.md), and
-does not require a Python `optuna_integration` glue package. Its constructor checks that pymoo can
-be imported. Compatibility with newer pymoo versions needs the live checks described below.
+`numba` is for `AgeMoea` and `AgeMoea2`; the other algorithms do without it. The bridge is tested with
+pymoo 0.6.1.3 and 0.6.2. Up to 0.6.1.5 pymoo needs an older NumPy (`pip install "pymoo==0.6.1.3" "numpy<2.5" numba`).
+The constructor checks both, so that a study does not fail after its first generation.
+
+The package targets .NET 8 and .NET 10, shares the [Python.NET runtime](pythonnet.md), and
+does not require a Python `optuna_integration` glue package.
 
 ```csharp
 using System;
@@ -41,10 +43,12 @@ foreach (var trial in study.BestTrials)
 when reproducibility is required. The constructor requires `populationSize >= 2`, including when
 the chosen family ultimately derives its actual population from directions or points.
 
-> **Any thread, any `nJobs`.** The sampler's pymoo calls run on the runtime's
+> **Any thread, any `nJobs`, any number of processes.** The sampler's pymoo calls run on the runtime's
 > [Python thread](pythonnet.md#the-python-thread), so it can be driven from any thread and at any
-> `nJobs`. Before that, driving it off the main thread crashed the process in scipy's `cdist` (7 of 8
-> runs, measured on 2026-11-07).
+> `nJobs`. Each trial gets a point of its own, and pymoo is told only points that were really evaluated,
+> whatever the order in which trials end, fail or are taken up again. Up to version 1.2.0 a failed trial,
+> several workers, a restart without a seed, and `Spea2` always, gave pymoo the values of other points:
+> such a study's results were no better than random search. Run it again.
 >
 > **macOS on Apple silicon: AGE-MOEA's stack.**
 >
@@ -174,10 +178,10 @@ pymoo algorithm; C-TAEA is the specifically constrained two-archive method.
 
 The first full population of compatible completed trials comes from `independentSampler` (a seeded
 `RandomSampler` by default). The sampler then creates a fresh pymoo algorithm, injects that generation's
-parameters as its initial population, and replays full completed generations by assigning their
-stored objective matrix `F` and constraint matrix `G` before `tell`. One row of the next `ask`
-population becomes the next OptunaSharp trial. Python objects are disposed within the GIL scope;
-the sampler itself is not disposable.
+parameters as its initial population, and replays full completed generations: `ask` advances pymoo's
+state, and `tell` receives the trials' own points with their objective matrix `F` and constraint matrix
+`G`. One row of the next `ask` population becomes the next OptunaSharp trial. Python objects are disposed
+within the GIL scope; the sampler itself is not disposable.
 
 Numeric parameters are transformed to a continuous unit cube, including log scales and grids.
 Categoricals become one-hot columns; decoding uses the largest column, while integers and stepped
@@ -190,10 +194,14 @@ algorithm is serialized into storage. Rebuilding from trials avoids a Python-obj
 does not restore arbitrary independent-sampler state or make every interruption and parameter-space
 change equivalent to an uninterrupted run.
 
-Sequential successful generations are the clearest replay contract. The candidate index counts
-compatible trials of any state after the last replayed generation and wraps modulo population size.
-Oversubscribed parallel runs can therefore return repeated individuals. Do not infer deterministic
-asynchronous, failed-trial or pruned-trial parity from the sequential tests. Use one sampler instance
+A trial's row is the number of older trials, finished or running, since the last replayed generation.
+When a generation takes more trials than the population has rows, because some fail or more workers than
+individuals are at work, pymoo is asked for further offspring of the same parents. A failed trial's
+point is lost to pymoo, as it is to every sampler; return a bad value instead when the failure itself says
+something about the parameters.
+
+With a fixed seed and one worker, a study without failures repeats itself exactly. Several workers
+finish in an order that no seed fixes, so such runs differ from one another. Use one sampler instance
 per study and `nJobs: 1` for reference comparisons.
 
 ## Excluded algorithms and validation

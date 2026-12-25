@@ -1,4 +1,5 @@
 using System;
+using System.Globalization;
 using System.Linq;
 using System.Threading;
 using OptunaSharp.Distributions;
@@ -39,6 +40,39 @@ public static class ChildProcessProtocol
     ///     thread, which decides whether the caller holds the GIL before it waits.
     /// </summary>
     public const string SubInterpreterBridge = "subinterp-bridge";
+
+    /// <summary>
+    ///     The application starts CPython itself, as pythonnet's README shows, and so its main thread holds the GIL when it
+    ///     calls OptunaSharp for the first time (ML-9 of the production review of 2026-12-25).
+    /// </summary>
+    public const string HostEngine = "host-engine";
+
+    /// <summary>
+    ///     <c>Main</c> ends with a million Python objects alive and handlers registered for the end, pythonnet's and .NET's
+    ///     (ML-7). Prints <see cref="MainEndsMarker" /> with the time.
+    /// </summary>
+    public const string Exit = "exit";
+
+    /// <summary>
+    ///     <c>Main</c> ends with <see cref="BusyExitCode" /> while the Python thread is inside a call that keeps the GIL for
+    ///     minutes, as a model fit can (ML-7). Prints <see cref="MainEndsMarker" /> with the time.
+    /// </summary>
+    public const string ExitWhilePythonIsBusy = "exit-busy";
+
+    /// <summary>Only starts the engine. The parent sets <c>PYTHON</c> to an interpreter that does not exist (ML-13).</summary>
+    public const string StartOnly = "start-only";
+
+    /// <summary>Printed last in <c>Main</c>, followed by the time in Unix milliseconds, for the parent to measure the exit.</summary>
+    public const string MainEndsMarker = "child-process: main ends at ";
+
+    /// <summary>Printed by a handler that pythonnet runs when its engine shuts down.</summary>
+    public const string ShutdownHandlerMarker = "child-process: shutdown handler";
+
+    /// <summary>Printed by a handler for the end of the process that was registered after the engine had started.</summary>
+    public const string ProcessExitMarker = "child-process: process exit handler";
+
+    /// <summary>What <see cref="ExitWhilePythonIsBusy" /> returns from <c>Main</c>; a crash on the way out would replace it.</summary>
+    public const int BusyExitCode = 3;
 
     /// <summary>
     ///     Printed on standard output once every scenario of the mode has finished. The parent requires it together with exit
@@ -104,6 +138,18 @@ internal static class Program
             ChildProcessProtocol.SubInterpreterOptimize => OptimizeWithTwoWorkers,
             ChildProcessProtocol.SubInterpreterMonitor => ContendForASamplerMonitor,
             ChildProcessProtocol.SubInterpreterBridge => CallTheBridgeFromTheMainThread,
+            ChildProcessProtocol.HostEngine => () =>
+            {
+                CallTheBridgeFromTheMainThread();
+                OptimizeWithTwoWorkers();
+                // Whoever starts the engine ends it, too. Without this pythonnet's own handler for the end of the process waits for
+                // the GIL, which this thread still holds after Main has returned, and the process never ends (.NET 10 raises
+                // that event on another thread); that is so in an application without OptunaSharp as well.
+                PythonEngine.Shutdown();
+            },
+            ChildProcessProtocol.Exit => LeaveAMillionObjects,
+            ChildProcessProtocol.ExitWhilePythonIsBusy => OccupyThePythonThread,
+            ChildProcessProtocol.StartOnly => () => { },
             _ => null,
         };
         if (scenario is null)
@@ -111,7 +157,9 @@ internal static class Program
             Console.Error.WriteLine(
                 "usage: dotnet OptunaSharp.Tests.Interop.ChildProcess.dll " +
                 $"<{ChildProcessProtocol.Control}|{ChildProcessProtocol.SubInterpreterOptimize}|" +
-                $"{ChildProcessProtocol.SubInterpreterMonitor}|{ChildProcessProtocol.SubInterpreterBridge}>");
+                $"{ChildProcessProtocol.SubInterpreterMonitor}|{ChildProcessProtocol.SubInterpreterBridge}|" +
+                $"{ChildProcessProtocol.HostEngine}|{ChildProcessProtocol.Exit}|" +
+                $"{ChildProcessProtocol.ExitWhilePythonIsBusy}|{ChildProcessProtocol.StartOnly}>");
             return ChildProcessProtocol.UsageExitCode;
         }
 
@@ -119,17 +167,57 @@ internal static class Program
         // cause.
         OptunaLogging.SetVerbosity(LogLevel.Warning);
 
+        if (mode == ChildProcessProtocol.HostEngine)
+        {
+            // Exactly what pythonnet's README shows, and no BeginAllowThreads: this thread keeps the GIL.
+            PythonEngine.Initialize();
+            using (Py.GIL())
+                PythonEngine.Exec("import sys");
+        }
+
         // Starts the engine on OptunaSharp's Python thread and installs the GIL-aware hooks into Core, as the first use of
         // any bridge does. This call runs before any sub-interpreter exists, so it is safe on fixed and unfixed code.
         string version = PythonRuntime.Run(() => PythonEngine.Version.Split(' ')[0]);
         Console.WriteLine($"child-process: CPython {version}, mode {mode}");
 
-        if (mode != ChildProcessProtocol.Control)
+        if (mode.StartsWith("subinterp", StringComparison.Ordinal))
             CreateAndDestroyASubInterpreter();
 
         scenario();
         Console.WriteLine(ChildProcessProtocol.DoneMarker);
-        return 0;
+        Console.WriteLine(ChildProcessProtocol.MainEndsMarker
+                          + DateTimeOffset.UtcNow.ToUnixTimeMilliseconds().ToString(CultureInfo.InvariantCulture));
+        return mode == ChildProcessProtocol.ExitWhilePythonIsBusy ? ChildProcessProtocol.BusyExitCode : 0;
+    }
+
+    /// <summary>
+    ///     Makes a million Python objects that the garbage collector has to look at, as many as torch and BoTorch bring along
+    ///     several times over, and registers one handler of each kind for the end of the process.
+    /// </summary>
+    /// <exception cref="PythonException">The statement failed in Python.</exception>
+    private static void LeaveAMillionObjects()
+    {
+        PythonRuntime.Run(() => PythonEngine.Exec("import builtins\nbuiltins._kept = [[i] for i in range(1_000_000)]"));
+        PythonEngine.AddShutdownHandler(() => Console.WriteLine(ChildProcessProtocol.ShutdownHandlerMarker));
+        AppDomain.CurrentDomain.ProcessExit += (_, _) => Console.WriteLine(ChildProcessProtocol.ProcessExitMarker);
+    }
+
+    /// <summary>
+    ///     Starts a call on the Python thread that keeps the GIL for minutes, a sum inside CPython's C code, and returns once
+    ///     it runs.
+    /// </summary>
+    /// <exception cref="InvalidOperationException">The call did not start within <see cref="Watchdog" />.</exception>
+    private static void OccupyThePythonThread()
+    {
+        using var running = new ManualResetEventSlim();
+        StartThread("busy caller", () => PythonRuntime.Run(() =>
+        {
+            running.Set();
+            PythonEngine.Exec("sum(range(10 ** 12))");
+        }), _ => { });
+        if (!running.Wait(Watchdog))
+            throw new InvalidOperationException("The long Python call never started.");
+        Thread.Sleep(300); // into the sum
     }
 
     /// <summary>

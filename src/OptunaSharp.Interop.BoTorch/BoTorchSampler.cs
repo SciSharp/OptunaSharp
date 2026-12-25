@@ -112,7 +112,7 @@ public sealed class BoTorchSampler : BaseSampler
         // ExperimentalWarning on construction. OptunaSharp targets the Optuna 5.x surface and treats
         // this sampler as stable, so that warning is intentionally omitted (deliberate divergence).
 
-        // botorch.py's `_imports.check()` — fail fast with a helpful message if BoTorch is missing.
+        // botorch.py's `_imports.check()` — fail fast with a helpful message if BoTorch or something it needs is missing.
         PythonRuntime.Run(Python.botorch.check);
 
         // `constraints_func` is deprecated in v5.0.0 (removal 7.0.0) — mirror Optuna's FutureWarning.

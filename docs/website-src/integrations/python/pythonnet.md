@@ -31,7 +31,10 @@ Before the first Python call, choose one discovery path:
 | `PYTHON` names a Python executable | Probe that executable first for its shared library and site-packages |
 | No `PYTHONNET_PYDLL` | Try `PYTHON`, then `python3`, then `python`; add the discovered site-packages to embedded `sys.path` |
 | `PYTHONNET_PYDLL` names the shared library | Honor it directly; skip executable probing and automatic site-packages injection |
-| Host already initialized `PythonEngine` | Reuse the existing interpreter as configured by the host |
+| Host already initialized `PythonEngine` | Reuse the existing interpreter as configured by the host (see [An engine that your application starts](#an-engine-that-your-application-starts)) |
+
+When `PYTHON` names something that cannot be run, or an interpreter without a shared library, a warning says
+so and the search goes on.
 
 For a virtual environment on Windows, an executable selection can be set in PowerShell:
 
@@ -44,6 +47,50 @@ Alternatively, `PYTHONNET_PYDLL` must point to the actual shared library, such a
 or `libpython3.12.so`, rather than to `python.exe`. When pinning the library directly, the host is
 responsible for making the desired environment's packages importable. Inspect `sys.path` when an
 import fails even though `pip install` succeeded.
+
+## Containers
+
+The bridges need three things that the .NET images do not have: an interpreter, **its shared library**, which
+Debian and Ubuntu install as a package of its own, and the Python packages. `pip` refuses to install into the
+system's Python there, so make a virtual environment and name it with `PYTHON`:
+
+```dockerfile
+FROM mcr.microsoft.com/dotnet/aspnet:10.0
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends python3 python3-venv libpython3.12t64 \
+ && rm -rf /var/lib/apt/lists/* \
+ && python3 -m venv /venv \
+ && /venv/bin/pip install --no-cache-dir cma
+ENV PYTHON=/venv/bin/python
+```
+
+- On an Alpine image `apk add python3 py3-pip` is enough; the shared library comes along.
+- OptunaHub needs `git` in the image, and a cache folder that can be written to
+  ([details](optunahub.md#load-a-sampler)).
+- torch and BoTorch start a thread for each processor of the machine: set `OMP_NUM_THREADS` to the container's
+  limit ([details](botorch.md#in-a-container-or-on-a-large-machine)).
+- A read-only file system, a user without rights and no network at run time are fine.
+
+## The end of the process
+
+When `Main` returns, or a pod is told to stop, the bridge interrupts the Python call that is running, runs the
+handlers registered with `PythonEngine.AddShutdownHandler`, and lets the process end. That takes well under a second.
+Up to version 1.2.0 it took 2 to 23 seconds, depending on the packages, and containers were killed meanwhile.
+A single long operation inside a C library cannot be interrupted; the process then waits for 2 seconds and no longer.
+
+## An engine that your application starts
+
+An application that uses Python.NET itself calls `PythonEngine.Initialize()`, and the thread that does so holds
+the GIL from then on. Release it right away, or no other thread can ever run Python:
+
+```csharp
+PythonEngine.Initialize();
+PythonEngine.BeginAllowThreads();   // from here on, every use of Python is inside using (Py.GIL())
+```
+
+Without the second line the process does not even end when `Main` returns (Python.NET 3.2.1 on .NET 10). A
+bridge call that waits for the GIL for 30 seconds says so in the log, once. Such an engine is yours to shut down,
+and keeps Python.NET's own, slow end.
 
 ## Verify the embedded environment
 

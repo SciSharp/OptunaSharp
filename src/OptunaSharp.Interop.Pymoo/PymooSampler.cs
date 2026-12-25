@@ -36,15 +36,16 @@ namespace OptunaSharp.Interop.Pymoo;
 ///     <c>ask()</c>/<c>tell()</c> interface, so — exactly like <c>OptunaSharp.Interop.PyCma</c>'s
 ///     <c>PyCmaSampler</c> — the pymoo <c>Algorithm</c> lives <b>only</b> inside a single
 ///     <see cref="SampleRelative" /> GIL scope: built fresh, seeded, and replayed generation by
-///     generation from the study's completed trials (for each full generation, <c>ask()</c> the infill
-///     population, stamp its objectives <c>F</c> from the trials' stored values, and <c>tell()</c> it),
+///     generation from the study's completed trials (for each full generation, <c>ask()</c>, which
+///     advances pymoo, then <c>tell()</c> it <b>the trials' own points</b> with their stored values),
 ///     then <c>ask()</c>ed once more to dole out one individual's parameters for the current trial. The
 ///     study storage is the single source of truth — nothing pymoo-side persists between trials — which
-///     keeps the sampler correct under resumption and reproducible under a fixed seed (pymoo's
-///     <c>ask()</c> is deterministic under <c>seed</c>, so rebuilding-and-replaying reproduces the exact
-///     population it doled out — verified: a rebuild-each-generation replay equals a single continuous
-///     run). This is the same one-row-per-trial doling as OptunaSharp's native <c>NSGAIISampler</c> /
-///     <c>AgeMoea2Sampler</c>.</para>
+///     keeps the sampler correct under resumption, after failed trials, with several workers and with
+///     another seed: whatever pymoo would propose now, it learns only what was really evaluated. Under a
+///     fixed seed an undisturbed sequential run is reproducible (pymoo's <c>ask()</c> is deterministic
+///     under <c>seed</c>, so rebuilding-and-replaying reproduces the exact population it doled out —
+///     verified: a rebuild-each-generation replay equals a single continuous run). This is the same
+///     one-row-per-trial doling as OptunaSharp's native <c>NSGAIISampler</c> / <c>AgeMoea2Sampler</c>.</para>
 ///
 ///     <para><b>The initial generation.</b> Like every relative sampler under Optuna's define-by-run
 ///     model (and the native <c>NSGAIISampler</c> / <c>AgeMoea2Sampler</c>), the first
@@ -67,7 +68,8 @@ namespace OptunaSharp.Interop.Pymoo;
 ///     OptunaSharp extension — the live-runtime complement to the native <c>AgeMoea2Sampler</c>.</para>
 ///
 ///     <para>Unlike a Python glue package, this requires no <c>optuna_integration</c>-style dependency;
-///     install only <c>pymoo</c> into a discoverable CPython (<c>pip install pymoo</c>).</para>
+///     install <c>pymoo</c>, and <c>numba</c> for the two AGE-MOEA algorithms, into a discoverable
+///     CPython (<c>pip install pymoo numba</c>). The constructor checks both.</para>
 ///
 ///     <para><b>Search-space transform (the one lossy seam).</b> Parameters are mapped to a continuous
 ///     unit cube via the bit-exact one-hot <see cref="SearchSpaceTransform" /> (<c>transform01</c>):
@@ -123,7 +125,11 @@ public sealed class PymooSampler : BaseSampler
     /// </param>
     /// <summary>Creates a multi-objective pymoo sampler with a fixed algorithm configuration.</summary>
     /// <exception cref="NumSharp.ValueError">The requested population size is less than two.</exception>
-    /// <exception cref="OptunaSharp.Interop.PythonNet.PythonInteropException">CPython or the required Python package cannot be initialized or imported.</exception>
+    /// <exception cref="OptunaSharp.Interop.PythonNet.PythonInteropException">
+    ///     CPython or the required Python package cannot be initialized or imported, the installed pymoo does not work with the
+    ///     installed NumPy, or the chosen algorithm needs a package that is missing (<c>numba</c>). Such an environment would run
+    ///     the first generation and fail in the middle of the study.
+    /// </exception>
     public PymooSampler(
         PymooAlgorithm algorithm = PymooAlgorithm.Nsga2,
         int populationSize = 50,
@@ -135,8 +141,8 @@ public sealed class PymooSampler : BaseSampler
         if (populationSize < 2)
             throw new NumSharp.ValueError("`population_size` must be greater than or equal to 2.");
 
-        // Fail fast with a helpful "pip install pymoo" message if pymoo is missing.
-        PythonRuntime.Run(Python.pymoo.check);
+        // Fail fast with a helpful "pip install" message if something is missing.
+        PythonRuntime.Run(() => Python.pymoo.check(algorithm));
 
         // An explicit seed is used verbatim (the reproducible path); a null seed resolves to an
         // OS-random int (non-reproducible), and the SAME resolved seed is shared with the default
@@ -204,7 +210,7 @@ public sealed class PymooSampler : BaseSampler
             // Rebuild pymoo with generation 0 injected as its initial population, replay, dole.
             optimizer.Reinitialize(complete);
             int lastToldTrialNumber = optimizer.Tell(complete);
-            return optimizer.Ask(trials, lastToldTrialNumber);
+            return optimizer.Ask(trials, lastToldTrialNumber, trial.Number);
         });
     }
 
@@ -339,12 +345,10 @@ public sealed class PymooSampler : BaseSampler
 
         /// <summary>
         ///     Replay every full generation of completed trials into pymoo: for each generation
-        ///     <c>ask()</c> the infill population (deterministic under the seed — the exact rows doled out
-        ///     earlier; generation 0 is the injected initial population), stamp its objective matrix
-        ///     <c>F</c> from the trials' stored values (with pymoo's minimization sign flip), and
-        ///     <c>tell()</c> it. Returns the number of the last trial told (or -1 if none). The completed
-        ///     trials are grouped into generations by trial-number order, which equals the doling order
-        ///     under sequential execution (the bridge's scope).
+        ///     <c>ask()</c>, which advances pymoo's own state, and then <c>tell()</c> the points that the
+        ///     trials evaluated (<see cref="PointsOfTheTrials" />) with their objective matrix <c>F</c> from the
+        ///     stored values (with pymoo's minimization sign flip). Returns the number of the last trial told
+        ///     (or -1 if none). The completed trials are grouped into generations by trial-number order.
         /// </summary>
         /// <param name="complete">Compatible completed trials available for population replay.</param>
         /// <returns>The study-local number of the last trial consumed by a completed generation, or the prior cursor when no generation is ready.</returns>
@@ -381,7 +385,9 @@ public sealed class PymooSampler : BaseSampler
                         lastToldTrialNumber = t.Number;
                 }
 
-                using PyObject pop = Python.pymoo.Algorithm.ask(_algo);
+                using PyObject asked = Python.pymoo.Algorithm.ask(_algo);
+                using PyObject? own = PointsOfTheTrials(asked, complete, g * _popsize);
+                PyObject pop = own ?? asked;
                 // ToNumpy makes an INDEPENDENT copy (ToNumpyCopy), so each source NDArray is a
                 // transient that never escapes — dispose it here. (These are 2-D, so copy: false
                 // is a no-op — np.array flattens either way — but it documents the intent.)
@@ -400,29 +406,116 @@ public sealed class PymooSampler : BaseSampler
         }
 
         /// <summary>
-        ///     The next individual's parameters. The index within the current generation is the count of
-        ///     compatible trials (any state, their parameters already present) after the last told trial —
-        ///     the current trial itself has no parameters yet, so it is not counted (sequential: 0 for the
-        ///     first of a generation, 1 for the second, …). Under parallel over-subscription the index can
-        ///     exceed the population; it is wrapped into the current infill population (a safe clamp — the
-        ///     bridge targets sequential / mildly-parallel execution).
+        ///     A population of the points that one generation's trials evaluated, to be told instead of the one that pymoo asks
+        ///     for. Not needed where the trials ran with exactly pymoo's rows, the usual case in a sequential run, so nothing
+        ///     changes there, down to the last bit.
+        /// </summary>
+        /// <param name="asked">What pymoo asks for in this generation, or Python's None when it finds no new points; borrowed.</param>
+        /// <param name="complete">The completed trials in trial-number order.</param>
+        /// <param name="first">The index of the generation's first trial in <paramref name="complete" />.</param>
+        /// <returns>
+        ///     A new owned population of <see cref="PopulationSize" /> individuals, to be disposed while holding the GIL; null when
+        ///     <paramref name="asked" /> itself holds the trials' points.
+        /// </returns>
+        /// <remarks>
+        ///     The rows cannot be taken for the trials' points. A failed trial shifts the later ones by a row, a parallel worker
+        ///     finishes in another order, a restarted worker without a seed asks for other points, and pymoo drops equal points
+        ///     from the first generation. Stamping the trials' values onto pymoo's rows then teaches it values of other points,
+        ///     without any error, and with four workers the search was no better than random.
+        /// </remarks>
+        private PyObject? PointsOfTheTrials(PyObject asked, IReadOnlyList<FrozenTrial> complete, int first)
+        {
+            NDArray? rows = Rows(asked);
+            int count = rows?.shape[0] is { } n ? (int)n : 0;
+            bool same = count == _popsize;
+            NDArray points = np.zeros(new Shape(_popsize, _nBounds));
+            for (int k = 0; k < _popsize; k++)
+            {
+                FrozenTrial t = complete[first + k];
+                if (k < count && IsPointOf(rows![k], t))
+                {
+                    // Before the rounding to integers, steps and categories: what pymoo's next generation starts from.
+                    points[k] = rows[k];
+                }
+                else
+                {
+                    points[k] = _trans.Transform(t.Params);
+                    same = false;
+                }
+            }
+            if (same)
+                return null;
+
+            using PyObject pointsNumpy = PymooInterop.ToNumpy(points);
+            return Python.pymoo.Population.create(pointsNumpy);
+        }
+
+        /// <summary>The design matrix of what <c>ask()</c> returned.</summary>
+        /// <param name="asked">The population, or None when pymoo's operators found no point that is not there already.</param>
+        /// <returns>One row per individual, at most <see cref="PopulationSize" />; null for None or an empty population.</returns>
+        private static NDArray? Rows(PyObject asked)
+        {
+            if (asked.IsNone() || asked.Length() == 0)
+                return null;
+            using PyObject xNumpy = Python.pymoo.Population.get(asked, "X");
+            return PymooInterop.ToNDArray(xNumpy);
+        }
+
+        /// <summary>Whether a trial ran with the parameters that a row of pymoo's stands for.</summary>
+        /// <param name="row">One individual's position in the unit cube.</param>
+        /// <param name="trial">The trial.</param>
+        /// <returns>True when every parameter is equal, exactly: the storage keeps doubles as they are.</returns>
+        private bool IsPointOf(NDArray row, FrozenTrial trial)
+        {
+            OrderedDict<string, object?> doled = _trans.Untransform(row);
+            foreach (var (name, distribution) in _searchSpace)
+                if (distribution.ToInternalRepr(doled[name]) != distribution.ToInternalRepr(trial.Params[name]))
+                    return false;
+            return true;
+        }
+
+        /// <summary>
+        ///     The next individual's parameters. Each trial after the last told one uses up a row of the infill population, so the
+        ///     row is the number of such trials that are older than this one: 0 for the first trial of a generation, 1 for the
+        ///     second, … A running trial counts even when its parameters are not stored yet, which gives workers that ask at the
+        ///     same time a row each.
         /// </summary>
         /// <param name="trials">The available study trial snapshots in study order.</param>
         /// <param name="lastToldTrialNumber">The last study-local trial number already consumed by the optimizer.</param>
-        /// <returns>One suggested configuration mapped back into the original Optuna parameter distributions.</returns>
-        internal OrderedDict<string, object?> Ask(IReadOnlyList<FrozenTrial> trials, int lastToldTrialNumber)
+        /// <param name="trialNumber">The number of the trial that asks.</param>
+        /// <returns>
+        ///     One suggested configuration mapped back into the original Optuna parameter distributions; empty, which leaves the
+        ///     trial to the independent sampler, when pymoo finds no new point at all.
+        /// </returns>
+        /// <remarks>
+        ///     A generation takes more trials than the population has rows when some of them fail, or when more workers than
+        ///     individuals are at work. pymoo is then asked for another set of offspring of the same parents, instead of handing out
+        ///     the first rows a second time.
+        /// </remarks>
+        internal OrderedDict<string, object?> Ask(IReadOnlyList<FrozenTrial> trials, int lastToldTrialNumber, int trialNumber)
         {
-            int individualIndex = CollectTargetTrials(trials, lastToldTrialNumber, targetStates: null).Count;
-            individualIndex %= _popsize;
+            int index = 0;
+            foreach (FrozenTrial t in trials)
+                if (t.Number > lastToldTrialNumber && t.Number < trialNumber
+                    && (t.State == TrialState.Running || IsCompatible(t)))
+                    index++;
 
-            NDArray x;   // the infill population's (pop_size, n) design matrix
-            using (PyObject pop = Python.pymoo.Algorithm.ask(_algo))
-            using (PyObject xNumpy = Python.pymoo.Population.get(pop, "X"))
-                x = PymooInterop.ToNDArray(xNumpy);
+            NDArray? x; // the infill population's (pop_size, n) design matrix
+            while (true)
+            {
+                using (PyObject pop = Python.pymoo.Algorithm.ask(_algo))
+                    x = Rows(pop);
+                if (x is null)
+                    return new OrderedDict<string, object?>();
+                int rows = (int)x.shape[0];
+                if (index < rows)
+                    break;
+                index -= rows;
+            }
 
             // The doled individual's row is a 1-D NDArray — SearchSpaceTransform.Untransform consumes it
             // directly (no double[] round-trip, no element loop).
-            return _trans.Untransform(x[individualIndex]);
+            return _trans.Untransform(x[index]);
         }
 
         /// <summary>Build the pymoo algorithm (with an optional injected initial population) and
@@ -482,6 +575,10 @@ public sealed class PymooSampler : BaseSampler
                 if (!options.EliminateDuplicates)
                     using (PyObject elim = false.ToPython())
                         kwargs["eliminate_duplicates"] = elim;
+
+                if (algorithm == PymooAlgorithm.Spea2)
+                    using (PyObject survival = Python.pymoo.SPEA2Survival())
+                        kwargs["survival"] = survival;
 
                 if (PymooAlgorithmMap.UsesReferenceDirections(algorithm))
                 {

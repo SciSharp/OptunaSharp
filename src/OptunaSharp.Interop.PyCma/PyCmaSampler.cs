@@ -83,7 +83,10 @@ public sealed class PyCmaSampler : BaseSampler
     ///     Per-parameter multipliers of <paramref name="sigma0" /> (default 1.0). See
     ///     <c>cma.CMAEvolutionStrategy</c>'s <c>CMA_stds</c>.
     /// </param>
-    /// <param name="seed">A random seed for CMA-ES (and the default independent sampler).</param>
+    /// <param name="seed">
+    ///     A random seed for CMA-ES (and the default independent sampler). Not 0: pycma takes it as "use the clock", as in
+    ///     Python, so the run does not repeat itself; a warning says so. Give each worker of a fleet a seed of its own, or none.
+    /// </param>
     /// <param name="cmaOpts">
     ///     Options passed to the <c>cma.CMAEvolutionStrategy</c> constructor. The <c>BoundaryHandler</c>,
     ///     <c>bounds</c>, <c>CMA_stds</c> and <c>seed</c> entries are ignored (the sampler sets them
@@ -117,6 +120,10 @@ public sealed class PyCmaSampler : BaseSampler
 
         // cma.py's `_imports.check()` — fail fast with a helpful message if pycma is missing.
         PythonRuntime.Run(Python.cma.check);
+
+        if (seed == 0)
+            Logger.Warning("PyCmaSampler's seed is 0, which pycma takes as \"use the clock\": every run will be different. "
+                + "Any other number makes the run repeatable.");
 
         // Python: `if seed is None: seed = random.randint(1, 2**32)`, then the SAME resolved seed is
         // shared with the default RandomSampler. An explicit seed is used verbatim (the reproducible
