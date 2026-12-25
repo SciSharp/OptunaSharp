@@ -85,6 +85,60 @@ public class StorageOutageTests
         log.Lines[1].Should().StartWith("PostgreSQL at db answers again after ");
     }
 
+    /// <summary>
+    ///     One failure alone is not worth a line in the log: it is usually a pooled connection that was closed while it was idle,
+    ///     and the next attempt succeeds.
+    /// </summary>
+    [TestMethod]
+    public void OneDeadConnection_IsReplaced_InSilence()
+    {
+        using var log = new LogCapture();
+        var watch = new OutageWatch("db", null);
+        watch.Run(attempt => attempt == 0 ? throw new IOException("Broken pipe") : attempt, Classify).Should().Be(1);
+        watch.IsAway.Should().BeFalse();
+        log.Lines.Should().BeEmpty();
+    }
+
+    /// <summary>
+    ///     A heartbeat does not wait, but it may be the first to meet an outage: the log says so once, and the next answer of the
+    ///     server, whichever operation gets it, ends the outage.
+    /// </summary>
+    [TestMethod]
+    public void AnOutageNoticedByAHeartbeat_IsLoggedOnce()
+    {
+        using var log = new LogCapture();
+        var watch = new OutageWatch("db", TimeSpan.FromSeconds(30));
+        watch.Noticed(new IOException("Connection refused"));
+        watch.Noticed(new IOException("Connection refused"));
+        watch.IsAway.Should().BeTrue();
+        watch.Run(_ => 1, Classify).Should().Be(1);
+        log.Lines.Should().HaveCount(2);
+        log.Lines[0].Should().StartWith("db does not answer (Connection refused).");
+        log.Lines[1].Should().StartWith("db answers again after ");
+
+        new OutageWatch("off", TimeSpan.Zero).Noticed(new IOException("Connection refused"));
+        log.Lines.Should().HaveCount(2, "with waiting switched off nothing is said about waiting");
+    }
+
+    /// <summary>
+    ///     When a single attempt takes longer than the whole waiting time, the outage is over at the next answer all the same: a
+    ///     later one is waited out again.
+    /// </summary>
+    [TestMethod]
+    public void AnAttemptLongerThanTheWait_StillEndsWithTheNextAnswer()
+    {
+        using var log = new LogCapture();
+        var watch = new OutageWatch("db", TimeSpan.FromSeconds(0.2));
+        ((Action)(() => watch.Run<int>(_ =>
+        {
+            Thread.Sleep(300);
+            throw new IOException("timed out");
+        }, Classify))).Should().Throw<IOException>();
+        log.Lines.Should().Equal("db did not come back within 0.2 s (timed out).");
+        watch.Run(_ => 1, Classify);
+        watch.Run(attempt => attempt == 0 ? throw new IOException("Broken pipe") : attempt, Classify).Should().Be(1);
+    }
+
     /// <summary>A mistake is no outage: it is thrown at once, unchanged, and nothing is logged.</summary>
     [TestMethod]
     public void APermanentFailure_IsThrownAtOnce()
@@ -150,7 +204,7 @@ public class StorageOutageTests
         clock.Restart();
         ((Action)(() => watch.Run(fail, Classify))).Should().Throw<IOException>();
         clock.Elapsed.Should().BeLessThan(TimeSpan.FromSeconds(0.5));
-        log.Lines.Count(l => l == "Redis at r did not come back within 1 s.").Should().Be(1);
+        log.Lines.Count(l => l == "Redis at r did not come back within 1 s (Connection refused).").Should().Be(1);
 
         watch.Run(_ => 1, Classify).Should().Be(1);
         clock.Restart();

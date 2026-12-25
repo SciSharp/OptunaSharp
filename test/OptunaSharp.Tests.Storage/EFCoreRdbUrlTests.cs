@@ -203,7 +203,7 @@ public class EFCoreRdbUrlTests
     [DataRow("postgresql://u:p@/db?host=h1&host=h2")]
     public void TargetSessionAttributes_AndSeveralHosts_BuildADataSource(string url)
     {
-        using NpgsqlDataSource source = RDBStorage.BuildDataSource(Pg(url).ConnectionString);
+        using NpgsqlDataSource source = RdbDataSources.BuildPostgres(Pg(url).ConnectionString, null, default);
         source.Should().NotBeNull();
     }
 

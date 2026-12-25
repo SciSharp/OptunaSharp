@@ -26,7 +26,7 @@ using OptunaSharp;
 using OptunaSharp.Storages.EFCore;
 
 using var storage = new RDBStorage("postgresql://user:pass@localhost:5432/optuna");
-// or: new RDBStorage("mysql://user:pass@localhost:3306/optuna");
+// or: new RDBStorage("mysql://user:pass@127.0.0.1:3306/optuna");  ("localhost" means the Unix socket, as in Python)
 
 var study = Optuna.CreateStudy(storage: storage, studyName: "quadratic");
 study.Optimize(trial =>
@@ -66,10 +66,12 @@ rejected — use the `OptunaSharp.Storage.Sqlite` package for those.
 ## Configuration — Optuna's API *and* the native EF Core / Npgsql / Pomelo surface
 
 `EFCoreRdbOptions` carries Optuna's `RDBStorage` knobs *and* the full EF Core surface, so the storage
-feels like the client you already know — not just like Optuna. Every property is opt-in.
+feels like the client you already know — not just like Optuna. Set only what you need.
 
 ```csharp
-using var storage = new RDBStorage("postgresql://user:pass@localhost:5432/optuna", new EFCoreRdbOptions
+using var storage = new RDBStorage(
+    "postgresql://user:pass@db.example.com/optuna?sslmode=verify-full&sslrootcert=/etc/ssl/db-ca.pem",
+    new EFCoreRdbOptions
 {
     // Optuna's RDBStorage knobs
     SkipCompatibilityCheck = false,
@@ -77,21 +79,36 @@ using var storage = new RDBStorage("postgresql://user:pass@localhost:5432/optuna
     HeartbeatInterval      = 60,          // experimental
     GracePeriod            = 120,
 
-    // any provider connection-string keyword the URL doesn't carry (SSL, pooling, timeouts, …):
-    ConfigureConnectionString = b => ((NpgsqlConnectionStringBuilder)b).SslMode = SslMode.Require,
+    // how long a worker waits for a server that restarts or fails over (5 minutes is the default):
+    OutageTolerance = TimeSpan.FromMinutes(10),
+    // a rotated secret or an expiring token, asked for with each new connection:
+    PasswordProvider = stop => new ValueTask<string>(File.ReadAllTextAsync("/run/secrets/db-password", stop)),
 
-    // the native EF Core provider surface — resilient connections, command timeout, …:
-    ConfigureNpgsql = o => o.EnableRetryOnFailure().CommandTimeout(30),
-    ConfigureMySql  = o => o.EnableRetryOnFailure(),   // ignored on PostgreSQL
+    // any provider connection-string keyword the URL doesn't carry (pooling, timeouts, …):
+    ConfigureConnectionString = b => ((NpgsqlConnectionStringBuilder)b).MaxPoolSize = 20,
+
+    // the native EF Core provider surface — command timeout, …:
+    ConfigureNpgsql = o => o.CommandTimeout(60),
+    ConfigureMySql  = o => o.CommandTimeout(60),       // ignored on PostgreSQL
     MySqlServerVersion = new MySqlServerVersion(new Version(8, 0, 36)), // skip the auto-detect probe
 
     // the general EF Core surface — logging, interceptors, …:
-    ConfigureDbContext = b => b.LogTo(Console.WriteLine).EnableSensitiveDataLogging(),
+    ConfigureDbContext = b => b.LogTo(Console.WriteLine, LogLevel.Warning),
 });
 ```
 
-`EnableRetryOnFailure()` is safe: the storage runs its transactions inside EF Core's execution
-strategy, so a retrying strategy never trips the "does not support user-initiated transactions" guard.
+### Restarts, failovers and lost connections
+
+A worker outlasts an outage of its server by itself: the operation that meets it waits for up to
+`OutageTolerance`, the running trial is kept, and its result is stored when the server is back. When the
+answer to a commit is lost, the storage looks for its own row before it writes again, so nothing is stored
+twice. Python Optuna raises at once instead, which `OutageTolerance = TimeSpan.Zero` brings back. EF Core's
+`EnableRetryOnFailure()` is not needed; it is allowed, because the storage runs its transactions inside EF
+Core's execution strategy.
+
+[Running against a managed server](https://scisharp.github.io/OptunaSharp/integrations/storage/ef-core.html#running-against-a-managed-server)
+has the details, and also covers rotated passwords, roles without the right to create tables, several Optuna
+schemas in one database, and MySQL servers without strict mode.
 
 ### Ways to construct — pick the one that feels most like your stack
 
@@ -112,6 +129,9 @@ var dsb = new NpgsqlDataSourceBuilder(connString);
 RDBStorage.MapOptunaEnums(dsb);         // required: maps Optuna's four native enum types
 dsb.UseLoggerFactory(myLoggerFactory);
 using var storage = new RDBStorage(dsb.Build(), ownsDataSource: true);
+
+// 5) your own MySqlDataSource; EF Core's provider needs these two flags
+new RDBStorage(new MySqlDataSource("Server=host;Database=optuna;AllowUserVariables=True;UseAffectedRows=False"));
 ```
 
 ## Cross-language interoperability
@@ -129,8 +149,8 @@ study = optuna.load_study(study_name="quadratic",
 print(study.best_value, study.best_params)
 ```
 
-Every table is created with `IF NOT EXISTS` (PostgreSQL enum types are guarded by a catalog check), so
-opening a database Python already created is a no-op. Datetimes are stored as naive UTC,
+Only missing tables are created, so opening a database Python already created changes nothing in it and
+works for a role that may not create tables. Datetimes are stored as naive UTC,
 objective/intermediate `±inf`/`NaN` as a typed enum tag with a `NULL` value, distributions use Optuna's
 `distribution_json`, and attributes use `json.dumps` — all byte-compatible with Optuna.
 

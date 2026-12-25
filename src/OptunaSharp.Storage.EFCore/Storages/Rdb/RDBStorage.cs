@@ -1,17 +1,16 @@
 using System;
-using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Data.Common;
+using System.Diagnostics;
 using System.Globalization;
 using System.Linq;
 using System.Text;
-using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.EntityFrameworkCore.Storage;
 using MySqlConnector;
 using Npgsql;
-using Npgsql.NameTranslation;
 using NumSharp;
 using OptunaSharp.Collections;
 using OptunaSharp.Distributions;
@@ -40,6 +39,12 @@ namespace OptunaSharp.Storages.EFCore;
 ///     (EF Core contexts are not thread-safe); the read-modify-write paths Optuna guards with
 ///     <c>SELECT … FOR UPDATE</c> take the same row lock (PostgreSQL/MySQL support it, unlike SQLite),
 ///     and duplicate-key races are ignored exactly as Optuna's <c>ignore_integrity_error</c> does.</para>
+///
+///     <para><b>Outages.</b> [Misaligned] A server that restarts, fails over or is out of reach for a while does not
+///     end a worker: the operation that meets it waits up to <see cref="EFCoreRdbOptions.OutageTolerance" />
+///     (5 minutes by default) and is then repeated, and one line in the log says so. A write whose answer was lost
+///     is looked up first, so it is never done twice. Python Optuna raises at once and loses the running trial.
+///     Opening a storage does not wait.</para>
 /// </summary>
 /// <example>
 ///     <code>
@@ -48,18 +53,29 @@ namespace OptunaSharp.Storages.EFCore;
 ///     study.Optimize(t => Math.Pow(t.SuggestFloat("x", -100, 100), 2), nTrials: 10);
 ///     </code>
 /// </example>
-public sealed class RDBStorage : BaseStorage, ICachedStorageBackend, IDisposable, IAsyncDisposable
+public sealed class RDBStorage : BaseStorage, ICachedStorageBackend, IOutageAware, IDisposable, IAsyncDisposable
 {
     private static readonly Logger _logger = OptunaLogging.GetLogger("optuna.storages._rdb.storage");
 
     private RdbProvider _provider;
     private DbContextOptions<OptunaRdbContext> _ctxOptions = null!;
-    private NpgsqlDataSource? _dataSource;
-    private bool _ownsDataSource;
+    private NpgsqlDataSource? _dataSource;       // PostgreSQL: for the reload of its type catalog
+    private DbDataSource? _ownedDataSource;      // the one that Dispose closes, on either server; null when none is ours
 
     private int? _heartbeatInterval;
     private int? _gracePeriod;
     private Action<Study, FrozenTrial>? _heartbeatStaleTrialCallback;
+
+    private OutageWatch _watch = null!;
+    private Func<Exception, StorageFailure> _classify = null!;
+    // Whether a write has succeeded: from then on a server that calls itself read-only is one that is failing over.
+    private volatile bool _hasWritten;
+
+    /// <summary>
+    ///     The watch that decides how long operations wait for the server; Core's worker loop and heartbeats ask it whether the
+    ///     server is away.
+    /// </summary>
+    OutageWatch? IOutageAware.Outages => _watch;
 
     /// <summary>The storage URL/connection string this storage was opened with.</summary>
     public string Url { get; private set; } = "";
@@ -178,7 +194,8 @@ public sealed class RDBStorage : BaseStorage, ICachedStorageBackend, IDisposable
     ///     Create a PostgreSQL RDB storage over a <see cref="NpgsqlDataSource" /> you built and own —
     ///     the fullest "feel like Npgsql" form (your own pooling, logging, type mappings, …). The data
     ///     source <b>must have Optuna's enum types mapped</b>; build it with
-    ///     <see cref="MapOptunaEnums(NpgsqlDataSourceBuilder)" />:
+    ///     <see cref="MapOptunaEnums(NpgsqlDataSourceBuilder)" />, or with the overload that names a schema
+    ///     when the database holds more than one Optuna:
     ///     <code>
     ///     var dsb = new NpgsqlDataSourceBuilder(connString);
     ///     RDBStorage.MapOptunaEnums(dsb);
@@ -196,7 +213,13 @@ public sealed class RDBStorage : BaseStorage, ICachedStorageBackend, IDisposable
     ///     (default), the caller retains ownership.
     /// </param>
     /// <param name="dataSource">The PostgreSQL data source providing pooled connections and enum mappings.</param>
-    /// <param name="options">The storage and provider configuration applied before schema initialization.</param>
+    /// <param name="options">
+    ///     The storage and provider configuration applied before schema initialization. Its connection-string hook and its
+    ///     password provider have no effect here: both belong to whoever builds the data source.
+    /// </param>
+    /// <exception cref="ArgumentNullException"><paramref name="dataSource" /> is null.</exception>
+    /// <exception cref="ValueError">An invalid heartbeat option.</exception>
+    /// <exception cref="NpgsqlException">The server does not answer, refuses the login, or the schema cannot be created.</exception>
     public RDBStorage(NpgsqlDataSource dataSource, EFCoreRdbOptions? options = null, bool ownsDataSource = false)
     {
         ArgumentNullException.ThrowIfNull(dataSource);
@@ -207,12 +230,99 @@ public sealed class RDBStorage : BaseStorage, ICachedStorageBackend, IDisposable
         Url = dataSource.ConnectionString;
         SetHeartbeat(options);
         _dataSource = dataSource;
-        _ownsDataSource = ownsDataSource;
-        _ctxOptions = BuildPostgresOptions(dataSource, options);
-        Initialize(options);
+        _ownedDataSource = ownsDataSource ? dataSource : null;
+        var address = new NpgsqlConnectionStringBuilder(dataSource.ConnectionString);
+        Open(options, ServerName("PostgreSQL", address.Host, address.Port, 5432), passwordMayChange: true, () =>
+        {
+#if NET8_0
+            // EF Core 8's provider reads the types' names, schema included, from the data source.
+            EnumSchemas schemas = default;
+#else
+            // EF Core 9's provider is told separately, and has to name the schema even when the data source maps bare names:
+            // that is what tells two types of the same name apart.
+            EnumSchemas schemas = RdbDataSources.FindEnumSchemas(dataSource);
+#endif
+            _ctxOptions = BuildPostgresOptions(dataSource, schemas, options);
+        });
+    }
+
+    /// <summary>
+    ///     Create a MySQL RDB storage over a <see cref="MySqlDataSource" /> you built — the fullest "feel like
+    ///     MySqlConnector" form: your own logging, certificates, or a password that the data source refreshes on a timer
+    ///     (<c>UsePeriodicPasswordProvider</c>). Reuse one data source for every storage on the same database.
+    /// </summary>
+    /// <param name="dataSource">
+    ///     The data source that opens the connections. Its connection string has to contain
+    ///     <c>AllowUserVariables=True;UseAffectedRows=False</c>, which the other constructors set by themselves.
+    /// </param>
+    /// <param name="options">
+    ///     The storage and provider configuration applied before schema initialization. Its connection-string hook and its
+    ///     password provider have no effect here: both belong to whoever builds the data source.
+    /// </param>
+    /// <param name="ownsDataSource">
+    ///     When <c>true</c>, <see cref="Dispose" /> disposes the data source; when <c>false</c>
+    ///     (default), the caller retains ownership.
+    /// </param>
+    /// <exception cref="ArgumentNullException"><paramref name="dataSource" /> is null.</exception>
+    /// <exception cref="InvalidOperationException">The connection string lacks one of the two flags.</exception>
+    /// <exception cref="ValueError">An invalid heartbeat option.</exception>
+    /// <exception cref="MySqlException">The server does not answer, refuses the login, or the schema cannot be created.</exception>
+    public RDBStorage(MySqlDataSource dataSource, EFCoreRdbOptions? options = null, bool ownsDataSource = false)
+    {
+        ArgumentNullException.ThrowIfNull(dataSource);
+        options ??= new EFCoreRdbOptions();
+        ValidateOptions(options);
+
+        _provider = RdbProvider.MySql;
+        Url = dataSource.ConnectionString;
+        SetHeartbeat(options);
+        _ownedDataSource = ownsDataSource ? dataSource : null;
+        var address = new MySqlConnectionStringBuilder(dataSource.ConnectionString);
+        Open(options, ServerName("MySQL", address.Server, (int)address.Port, 3306), passwordMayChange: true,
+            () => _ctxOptions = BuildMySqlOptions(dataSource, options));
     }
 
     // ------------------------------------------------------------------ bootstrap
+
+    /// <summary>
+    ///     Connects for the first time and prepares the schema. Opening does not wait for a server that is away, so that a wrong
+    ///     address, port or password shows when the worker starts.
+    /// </summary>
+    /// <param name="options">The storage's configuration.</param>
+    /// <param name="server">What the log calls the server.</param>
+    /// <param name="passwordMayChange">Whether a refused login may be cured by asking for the password again.</param>
+    /// <param name="connect">Builds the driver's objects and sets the context options; run again on a second attempt.</param>
+    /// <exception cref="Exception">The failure of the first attempt, or of the second when there was one.</exception>
+    private void Open(EFCoreRdbOptions options, string server, bool passwordMayChange, Action connect)
+    {
+        _watch = new OutageWatch(server, options.OutageTolerance);
+        _classify = e => RdbFailures.Classify(e, _hasWritten, passwordMayChange);
+        long started = Stopwatch.GetTimestamp();
+        try
+        {
+            connect();
+            Initialize(options);
+        }
+        catch (Exception e) when (_watch.Tolerance > TimeSpan.Zero && _classify(e) == StorageFailure.Outage
+                                  && Stopwatch.GetElapsedTime(started) < TimeSpan.FromSeconds(1))
+        {
+            // Once more, and without a pause. An earlier storage on the same address leaves its connections in the pool, and
+            // those died with the server's last restart; the drivers have dropped them by now, so this attempt connects anew.
+            // A server that is really away refuses again at once, and one that took a second to fail is not asked twice.
+            connect();
+            Initialize(options);
+        }
+    }
+
+    /// <summary>What the log calls a server: its product and address, which is what tells two storages apart.</summary>
+    /// <param name="product">The product's name.</param>
+    /// <param name="host">The host, or several separated by commas, or the folder of a Unix socket.</param>
+    /// <param name="port">The port; shown when it is not the usual one.</param>
+    /// <param name="usualPort">The product's usual port.</param>
+    /// <returns>For example <c>PostgreSQL at db.example.com:6432</c>; never a user name or password.</returns>
+    private static string ServerName(string product, string? host, int port, int usualPort)
+        => string.Create(CultureInfo.InvariantCulture,
+            $"{product} at {host}{(port == usualPort || host is null || host.AsSpan().IndexOfAny(',', ':', '/') >= 0 ? "" : ":" + port.ToString(CultureInfo.InvariantCulture))}");
 
     /// <summary>Resolves heartbeat configuration and the deprecated callback alias.</summary>
     /// <param name="o">The configured storage options; null-valued settings leave provider defaults unchanged.</param>
@@ -235,17 +345,21 @@ public sealed class RDBStorage : BaseStorage, ICachedStorageBackend, IDisposable
         _provider = provider;
         Url = url;
         SetHeartbeat(options);
+        bool passwordMayChange = options.PasswordProvider is not null;
 
         if (provider == RdbProvider.PostgreSql)
         {
             var csb = new NpgsqlConnectionStringBuilder(connString);
             options.ConfigureConnectionString?.Invoke(csb);
-            // One data source per connection string, shared — NOT one per storage: Npgsql's EF Core 8
-            // provider gives every data-source instance its own EF service provider and EF Core fails the
-            // whole process past ~20 of them (see SharedPostgresDataSource). Shared, so never ours to dispose.
-            _dataSource = SharedPostgresDataSource(csb.ConnectionString);
-            _ownsDataSource = false;
-            _ctxOptions = BuildPostgresOptions(_dataSource, options);
+            string final = csb.ConnectionString;
+            Open(options, ServerName("PostgreSQL", csb.Host, csb.Port, 5432), passwordMayChange, () =>
+            {
+                // One data source per connection string, shared — NOT one per storage: Npgsql's EF Core 8
+                // provider gives every data-source instance its own EF service provider (see
+                // RdbDataSources). Shared, so never ours to dispose.
+                (_dataSource, EnumSchemas schemas) = RdbDataSources.SharedPostgres(final, options.PasswordProvider);
+                _ctxOptions = BuildPostgresOptions(_dataSource, schemas, options);
+            });
         }
         else
         {
@@ -257,43 +371,93 @@ public sealed class RDBStorage : BaseStorage, ICachedStorageBackend, IDisposable
                 UseAffectedRows = false,
             };
             options.ConfigureConnectionString?.Invoke(csb);
-            _ctxOptions = BuildMySqlOptions(csb.ConnectionString, options);
+            string final = csb.ConnectionString;
+            Open(options, ServerName("MySQL", csb.Server, (int)csb.Port, 3306), passwordMayChange,
+                () => _ctxOptions = options.PasswordProvider is { } password
+                    ? BuildMySqlOptions(RdbDataSources.SharedMySql(final, password), options)
+                    : BuildMySqlOptions(final, options));
         }
-
-        Initialize(options);
     }
 
     /// <summary>Builds EF Core options with PostgreSQL enum mappings and user configuration.</summary>
     /// <param name="dataSource">The PostgreSQL data source providing pooled connections and enum mappings.</param>
+    /// <param name="schemas">The schemas the enum types live in; used on net10.0 only (see the comment inside).</param>
     /// <param name="options">The storage and provider configuration applied before schema initialization.</param>
     /// <returns>Configured PostgreSQL EF Core options shared by operation-scoped contexts.</returns>
-    private static DbContextOptions<OptunaRdbContext> BuildPostgresOptions(NpgsqlDataSource dataSource, EFCoreRdbOptions options)
+    private static DbContextOptions<OptunaRdbContext> BuildPostgresOptions(
+        NpgsqlDataSource dataSource, EnumSchemas schemas, EFCoreRdbOptions options)
     {
         var ob = new DbContextOptionsBuilder<OptunaRdbContext>();
         ob.UseNpgsql(dataSource, npg =>
         {
 #if !NET8_0
             // EF Core 9 (net10.0): register the native enum types on the EF provider via the v9
-            // options-builder MapEnum. On net8.0 (EF Core 8) that API does not exist; the model's
-            // HasPostgresEnum (OptunaRdbContext.OnModelCreating) fills that role, while the data-source
-            // MapEnum (MapOptunaEnums, applied to _dataSource on both TFMs) performs the value conversion.
-            MapPostgresEnums(npg);
+            // options-builder MapEnum. On net8.0 (EF Core 8) that API does not exist; the provider takes
+            // the names from the data source there. The data-source MapEnum (applied to _dataSource on both
+            // TFMs) performs the value conversion.
+            RdbDataSources.MapEnums(npg, schemas);
 #endif
             options.ConfigureNpgsql?.Invoke(npg);
         });
-        options.ConfigureDbContext?.Invoke(ob);
-        return ob.Options;
+        return Finish(ob, options);
     }
 
     /// <summary>Builds EF Core options for MySQL, detecting its server version when none is supplied.</summary>
     /// <param name="connString">The native provider connection string.</param>
     /// <param name="options">The storage and provider configuration applied before schema initialization.</param>
     /// <returns>Configured MySQL EF Core options shared by operation-scoped contexts.</returns>
+    /// <exception cref="MySqlException">The server does not answer the version query, or refuses the login.</exception>
     private static DbContextOptions<OptunaRdbContext> BuildMySqlOptions(string connString, EFCoreRdbOptions options)
     {
         var ob = new DbContextOptionsBuilder<OptunaRdbContext>();
         ServerVersion version = options.MySqlServerVersion ?? ServerVersion.AutoDetect(connString);
         ob.UseMySql(connString, version, my => options.ConfigureMySql?.Invoke(my));
+        return FinishMySql(ob, options);
+    }
+
+    /// <summary>The same for connections that come from a data source.</summary>
+    /// <param name="dataSource">The caller's data source, or the shared one that asks for the password.</param>
+    /// <param name="options">The storage and provider configuration applied before schema initialization.</param>
+    /// <returns>Configured MySQL EF Core options shared by operation-scoped contexts.</returns>
+    /// <exception cref="InvalidOperationException">The data source's connection string lacks a flag that Pomelo needs.</exception>
+    /// <exception cref="MySqlException">The server does not answer the version query, or refuses the login.</exception>
+    private static DbContextOptions<OptunaRdbContext> BuildMySqlOptions(DbDataSource dataSource, EFCoreRdbOptions options)
+    {
+        var ob = new DbContextOptionsBuilder<OptunaRdbContext>();
+        ServerVersion? version = options.MySqlServerVersion;
+        if (version is null)
+        {
+            // ServerVersion.AutoDetect makes a connection of its own from the connection string, and so without the password.
+            using DbConnection probe = dataSource.OpenConnection();
+            version = ServerVersion.Parse(probe.ServerVersion);
+        }
+        ob.UseMySql(dataSource, version, my => options.ConfigureMySql?.Invoke(my));
+        return FinishMySql(ob, options);
+    }
+
+    /// <summary>Adds what every MySQL context gets, then what every context gets.</summary>
+    /// <param name="ob">The options, with the provider wired up.</param>
+    /// <param name="options">The storage's configuration.</param>
+    /// <returns>The finished options.</returns>
+    private static DbContextOptions<OptunaRdbContext> FinishMySql(
+        DbContextOptionsBuilder<OptunaRdbContext> ob, EFCoreRdbOptions options)
+    {
+        if (options.EnforceStrictMode)
+            ob.AddInterceptors(new MySqlStrictMode());
+        return Finish(ob, options);
+    }
+
+    /// <summary>Applies the settings that every context gets, and after them the application's own, which win.</summary>
+    /// <param name="ob">The options, with the provider wired up.</param>
+    /// <param name="options">The storage's configuration.</param>
+    /// <returns>The finished options.</returns>
+    private static DbContextOptions<OptunaRdbContext> Finish(
+        DbContextOptionsBuilder<OptunaRdbContext> ob, EFCoreRdbOptions options)
+    {
+        // From the 20th distinct address on (on .NET 8: address, credentials or password provider) EF Core throws from every
+        // new context, to show an application that it builds options in a loop. A process that was given a new URL for each
+        // rotated password would break after some hours; it goes on with a little more memory per address instead.
+        ob.ConfigureWarnings(w => w.Log(CoreEventId.ManyServiceProvidersCreatedWarning));
         options.ConfigureDbContext?.Invoke(ob);
         return ob.Options;
     }
@@ -326,131 +490,68 @@ public sealed class RDBStorage : BaseStorage, ICachedStorageBackend, IDisposable
                 WarningCategory.FutureWarning);
     }
 
-    private static readonly NpgsqlNullNameTranslator _verbatim = new();
-
-    // The process-wide PostgreSQL data sources of the URL / connection-string constructors, one per final
-    // connection string. Lazy so concurrent first opens of the same database build exactly one.
-    private static readonly ConcurrentDictionary<string, Lazy<NpgsqlDataSource>> _sharedDataSources =
-        new(StringComparer.Ordinal);
-
-    /// <summary>
-    ///     The data source every URL / connection-string PostgreSQL storage on <paramref name="connectionString" />
-    ///     shares for the life of the process — built on first use with Optuna's enum types mapped
-    ///     (<see cref="MapOptunaEnums" />), never disposed, like the per-connection-string pools of classic
-    ///     ADO.NET and of MySqlConnector. Idle physical connections are still closed by Npgsql's idle pruning.
-    /// </summary>
-    /// <remarks>
-    ///     Why shared instead of one per storage: Npgsql's EF Core 8 provider (the net8.0 build) gives every
-    ///     distinct <see cref="NpgsqlDataSource" /> <i>instance</i> its own EF internal service provider
-    ///     (<c>ShouldUseSameServiceProvider</c> compares it by reference), EF caches those providers for the
-    ///     life of the process, and once more than twenty exist EF Core throws
-    ///     <c>ManyServiceProvidersCreatedWarning</c> as an <see cref="InvalidOperationException" /> from every
-    ///     new context — PostgreSQL and MySQL alike. Per-storage data sources therefore capped a .NET 8 process
-    ///     at about twenty PostgreSQL storages over its whole lifetime (disposing them did not help). Sharing
-    ///     bounds providers by the number of distinct databases. EF Core 9's provider (net10.0) no longer keys
-    ///     on the instance, but the sharing applies on both targets so storage lifetime does not depend on the
-    ///     target framework.
-    /// </remarks>
-    /// <param name="connectionString">The final connection string, after <see cref="EFCoreRdbOptions.ConfigureConnectionString" />.</param>
-    /// <returns>The shared data source; callers must not dispose it.</returns>
-    /// <exception cref="System.ArgumentException">The connection string is invalid (the failure is cached for this exact string).</exception>
-    private static NpgsqlDataSource SharedPostgresDataSource(string connectionString)
-        => _sharedDataSources.GetOrAdd(
-            connectionString,
-            cs => new Lazy<NpgsqlDataSource>(() => BuildDataSource(cs))).Value;
-
-    /// <summary>
-    ///     Builds a PostgreSQL data source with Optuna's enum types mapped, for one host or several, including a connection
-    ///     string that asks for a kind of server (<c>Target Session Attributes=read-write</c> finds the primary of a cluster).
-    /// </summary>
-    /// <param name="connectionString">The final connection string. Several hosts are separated by commas and tried in order.</param>
-    /// <returns>The data source, not opened yet; the caller owns it.</returns>
-    /// <remarks>
-    ///     Npgsql takes the wanted kind of server from the data source and refuses it in the connection string, and it knows it for
-    ///     several hosts only. libpq, and so Python Optuna, checks a single host as well: a worker pointed at a standby with
-    ///     <c>read-write</c> is refused when it connects, not at its first write. Naming the single host twice gives the same
-    ///     check here; the second entry never opens a connection of its own unless the first is unsuitable.
-    /// </remarks>
-    /// <exception cref="System.ArgumentException">The connection string is invalid, or names an unknown kind of server.</exception>
-    internal static NpgsqlDataSource BuildDataSource(string connectionString)
-    {
-        var csb = new NpgsqlConnectionStringBuilder(connectionString);
-        string? wanted = csb.TargetSessionAttributes;
-        if (wanted is null or "any")
-        {
-            var plain = new NpgsqlDataSourceBuilder(connectionString);
-            MapOptunaEnums(plain);
-            return plain.Build();
-        }
-
-        csb.TargetSessionAttributes = null;
-        if (csb.Host is { } host && !host.Contains(','))
-        {
-            // An IPv6 address needs brackets before a port; a Unix socket folder may hold a colon of its own.
-            string named = (host.Contains(':') && !System.IO.Path.IsPathRooted(host) ? "[" + host + "]" : host)
-                           + ":" + csb.Port.ToString(System.Globalization.CultureInfo.InvariantCulture);
-            csb.Host = named + "," + named;
-        }
-        var builder = new NpgsqlDataSourceBuilder(csb.ConnectionString);
-        MapOptunaEnums(builder);
-        return builder.BuildMultiHost().WithTargetSession(wanted switch
-        {
-            "primary" => TargetSessionAttributes.Primary,
-            "standby" => TargetSessionAttributes.Standby,
-            "prefer-primary" => TargetSessionAttributes.PreferPrimary,
-            "prefer-standby" => TargetSessionAttributes.PreferStandby,
-            "read-write" => TargetSessionAttributes.ReadWrite,
-            "read-only" => TargetSessionAttributes.ReadOnly,
-            _ => throw new ArgumentException($"Unknown Target Session Attributes value \"{wanted}\".", nameof(connectionString)),
-        });
-    }
-
     /// <summary>
     ///     Map Optuna's four native PostgreSQL enum types (<c>studydirection</c>, <c>trialstate</c>,
     ///     <c>trialvaluetype</c>, <c>trialintermediatevaluetype</c>) onto an
     ///     <see cref="NpgsqlDataSourceBuilder" />, using the enum labels' verbatim names. Call this when
     ///     building a data source to pass to <see cref="RDBStorage(NpgsqlDataSource, EFCoreRdbOptions?, bool)" />.
+    ///     It maps the bare names, which is right while the database holds one Optuna; otherwise use the overload
+    ///     that names the schema.
     /// </summary>
     /// <param name="b">The provider builder on which Optuna database enum mappings are registered.</param>
-    public static void MapOptunaEnums(NpgsqlDataSourceBuilder b)
+    /// <exception cref="ArgumentNullException"><paramref name="b" /> is null.</exception>
+    public static void MapOptunaEnums(NpgsqlDataSourceBuilder b) => MapOptunaEnums(b, null);
+
+    /// <summary>
+    ///     Map Optuna's four native PostgreSQL enum types as they exist in one schema: needed when two teams, or staging and
+    ///     production, keep Optuna in a schema each of the same database. Npgsql searches the whole database for a bare type name
+    ///     and refuses one that it finds twice.
+    /// </summary>
+    /// <param name="b">The provider builder on which Optuna database enum mappings are registered.</param>
+    /// <param name="schema">
+    ///     The schema that holds the types, as the catalog spells it (<c>team_b</c>, not quoted); it should be the one the
+    ///     connections find Optuna's tables in (<c>Search Path</c>). Null or empty maps the bare names.
+    /// </param>
+    /// <remarks>The constructors that take a URL or a connection string find the schema out by themselves.</remarks>
+    /// <exception cref="ArgumentNullException"><paramref name="b" /> is null.</exception>
+    public static void MapOptunaEnums(NpgsqlDataSourceBuilder b, string? schema)
     {
         ArgumentNullException.ThrowIfNull(b);
-        b.MapEnum<DbStudyDirection>("studydirection", _verbatim);
-        b.MapEnum<DbTrialState>("trialstate", _verbatim);
-        b.MapEnum<DbTrialValueType>("trialvaluetype", _verbatim);
-        b.MapEnum<DbTrialIntermediateValueType>("trialintermediatevaluetype", _verbatim);
+        RdbDataSources.MapEnums(b, EnumSchemas.AllIn(schema));
     }
-
-#if !NET8_0
-    /// <summary>
-    ///     Registers the Optuna schema enum types on the PostgreSQL EF Core provider (net10.0 / EF Core 9).
-    ///     Uses the v9-only <c>NpgsqlDbContextOptionsBuilder.MapEnum</c>; on net8.0 (EF Core 8) this API does
-    ///     not exist and the model's <c>HasPostgresEnum</c> (in <see cref="OptunaRdbContext.OnModelCreating" />)
-    ///     performs the equivalent EF-provider registration instead — see the <c>#if NET8_0</c> there.
-    /// </summary>
-    /// <param name="b">The provider builder on which Optuna database enum mappings are registered.</param>
-    private static void MapPostgresEnums(Npgsql.EntityFrameworkCore.PostgreSQL.Infrastructure.NpgsqlDbContextOptionsBuilder b)
-    {
-        b.MapEnum<DbStudyDirection>("studydirection", nameTranslator: _verbatim);
-        b.MapEnum<DbTrialState>("trialstate", nameTranslator: _verbatim);
-        b.MapEnum<DbTrialValueType>("trialvaluetype", nameTranslator: _verbatim);
-        b.MapEnum<DbTrialIntermediateValueType>("trialintermediatevaluetype", nameTranslator: _verbatim);
-    }
-#endif
 
     /// <summary>Creates an operation-scoped EF Core context using the immutable storage configuration.</summary>
     /// <returns>A new context that the caller must dispose after the operation.</returns>
     private OptunaRdbContext NewContext() => new(_ctxOptions);
 
     /// <summary>
+    ///     Runs one operation on a short-lived context, and again on a new one as long as the server is away or another worker's
+    ///     lock is in the way (<see cref="OutageWatch" />). A failed attempt's context is gone before the wait begins, and with it
+    ///     the broken connection, the transaction's locks and the entities of a transaction that never happened.
+    /// </summary>
+    /// <typeparam name="T">The operation's result.</typeparam>
+    /// <param name="operation">The operation. It reads everything it returns before it ends, since the context does not outlive it.</param>
+    /// <returns>The first successful attempt's result.</returns>
+    /// <exception cref="Exception">The operation's own exceptions, and the database's once waiting is over or would not help.</exception>
+    private T Run<T>(Func<OptunaRdbContext, T> operation) => _watch.Run(_ =>
+    {
+        using var ctx = NewContext();
+        return operation(ctx);
+    }, _classify);
+
+    /// <summary>
     ///     Run a mutating operation on a fresh short-lived context under EF Core's configured
     ///     <see cref="IExecutionStrategy" />. The body opens and commits its own transaction; wrapping
     ///     it in the strategy is what lets a caller enable <c>EnableRetryOnFailure()</c> without hitting
     ///     "the configured execution strategy does not support user-initiated transactions" — and the
-    ///     change tracker is cleared before each attempt so a retry starts clean. With the default
-    ///     (non-retrying) strategy this runs the body exactly once.
+    ///     change tracker is cleared before each attempt so a retry starts clean. The default strategy
+    ///     does not retry; the storage's own waiting (<see cref="Run{T}" />) goes round either.
     /// </summary>
-    /// <param name="body">The operation executed in the current context or scope; its exceptions propagate to the caller, except database errors (below).</param>
+    /// <param name="body">
+    ///     The operation executed in the current context or scope; its exceptions propagate to the caller, except database errors
+    ///     (below). It may run again after a commit whose answer was lost, so it has to be one that changes nothing the second
+    ///     time, or to look first whether an earlier run of it was stored.
+    /// </param>
     /// <returns>The callback's result after the transaction commits successfully.</returns>
     /// <typeparam name="T">The managed result returned by the transaction callback.</typeparam>
     /// <exception cref="StorageInternalError">
@@ -471,22 +572,27 @@ public sealed class RDBStorage : BaseStorage, ICachedStorageBackend, IDisposable
     ///     <para>
     ///         The translation sits outside the execution strategy, so <c>EnableRetryOnFailure()</c> still sees the
     ///         provider's transient errors and retries them; only an error that ends the operation is translated.
+    ///         Optuna's sentence blames the data, so for a server that did not answer the driver's own words are added.
     ///     </para>
     /// </remarks>
     private T Mutate<T>(Func<OptunaRdbContext, T> body)
     {
-        using var ctx = NewContext();
         try
         {
-            return ctx.Database.CreateExecutionStrategy().Execute(() =>
+            T result = Run(ctx => ctx.Database.CreateExecutionStrategy().Execute(() =>
             {
                 ctx.ChangeTracker.Clear();
                 return body(ctx);
-            });
+            }));
+            _hasWritten = true;
+            return result;
         }
-        catch (Exception e) when (e is DbUpdateException or DbException && !IsIntegrityError(e))
+        catch (Exception e) when (RdbFailures.IsDatabaseError(e) && !RdbFailures.IsIntegrityError(e))
         {
-            throw new StorageInternalError(CommitErrorMessage, e);
+            throw new StorageInternalError(
+                _classify(e) == StorageFailure.Outage
+                    ? $"{CommitErrorMessage}Here the server did not answer: {OutageWatch.Reason(e)}."
+                    : CommitErrorMessage, e);
         }
     }
 
@@ -499,25 +605,14 @@ public sealed class RDBStorage : BaseStorage, ICachedStorageBackend, IDisposable
         "e.g. exceeding max length. ";
 
     /// <summary>
-    ///     Whether a database error is what SQLAlchemy reports as <c>IntegrityError</c>, which Optuna's scoped session
-    ///     re-raises instead of wrapping: SQLSTATE class 23 on PostgreSQL (psycopg2's mapping), and on MySQL exactly the
-    ///     seven numbers PyMySQL maps to <c>IntegrityError</c> (1048 null in a NOT NULL column, 1062 duplicate entry, 1215
-    ///     to 1217 and 1451 / 1452 foreign keys); PyMySQL reports every other number, a check-constraint failure
-    ///     included, as <c>OperationalError</c>, which Optuna wraps.
+    ///     Whether a stored time is the one an earlier attempt sent, which is how that attempt's row is recognized. MySQL keeps
+    ///     whole seconds and PostgreSQL microseconds, so a second of difference is allowed.
     /// </summary>
-    /// <param name="e">The error, possibly wrapping the provider's exception.</param>
-    /// <returns><c>true</c> for an integrity violation.</returns>
-    private static bool IsIntegrityError(Exception e)
-    {
-        for (Exception? inner = e; inner is not null; inner = inner.InnerException)
-        {
-            if (inner is PostgresException pg)
-                return pg.SqlState.StartsWith("23", StringComparison.Ordinal);
-            if (inner is MySqlException my)
-                return my.Number is 1048 or 1062 or 1215 or 1216 or 1217 or 1451 or 1452;
-        }
-        return false;
-    }
+    /// <param name="stored">The time in the database.</param>
+    /// <param name="sent">The time that was sent.</param>
+    /// <returns><c>true</c> when both are missing or close enough.</returns>
+    private static bool SameMoment(DateTime? stored, DateTime? sent)
+        => stored is { } a && sent is { } b ? (a - b).Duration() <= TimeSpan.FromSeconds(1) : stored is null && sent is null;
 
     /// <summary>Runs a database mutation with the configured execution strategy and transaction ownership.</summary>
     /// <param name="body">The operation executed in the current context or scope; its exceptions propagate to the caller.</param>
@@ -626,8 +721,13 @@ public sealed class RDBStorage : BaseStorage, ICachedStorageBackend, IDisposable
     public override int CreateNewStudy(IReadOnlyList<StudyDirection> directions, string? studyName = null)
     {
         string? name = studyName;
+        int? sent = null; // the study of an attempt whose commit went out, in case its answer does not arrive
         int studyId = Mutate(ctx =>
         {
+            // That attempt was stored after all. Creating the study again would report the worker's own study as a duplicate.
+            if (sent is { } id && ctx.Studies.Any(s => s.StudyId == id && s.StudyName == name))
+                return id;
+            sent = null;
             name ??= CreateUniqueStudyName(ctx);
             using var tx = ctx.Database.BeginTransaction();
             var study = new StudyEntity { StudyName = name };
@@ -645,9 +745,10 @@ public sealed class RDBStorage : BaseStorage, ICachedStorageBackend, IDisposable
                     });
                 }
                 ctx.SaveChanges();
+                sent = study.StudyId;
                 tx.Commit();
             }
-            catch (DbUpdateException e) when (IsUniqueViolation(e))
+            catch (DbUpdateException e) when (RdbFailures.IsUniqueViolation(e))
             {
                 tx.Rollback();
                 throw new DuplicatedStudyError();
@@ -673,32 +774,41 @@ public sealed class RDBStorage : BaseStorage, ICachedStorageBackend, IDisposable
     }
 
     /// <inheritdoc />
-    public override void DeleteStudy(int studyId) => Mutate(ctx =>
+    /// <exception cref="NumSharp.KeyError">The study does not exist.</exception>
+    public override void DeleteStudy(int studyId)
     {
-        using var tx = ctx.Database.BeginTransaction();
-        EnsureStudyExists(ctx, studyId);
+        bool sent = false; // whether an attempt's commit went out, in case its answer does not arrive
+        Mutate(ctx =>
+        {
+            using var tx = ctx.Database.BeginTransaction();
+            // That attempt was stored after all: the study is gone because this call deleted it.
+            if (sent && !ctx.Studies.AsNoTracking().Any(s => s.StudyId == studyId))
+                return;
+            EnsureStudyExists(ctx, studyId);
 
-        // Foreign keys are enforced by these servers, so children are deleted deepest-first (Optuna
-        // cascades in the ORM layer). Executed as set-based deletes over the trial scope.
-        ctx.Database.ExecuteSqlRaw(
-            "DELETE FROM trial_params WHERE trial_id IN (SELECT trial_id FROM trials WHERE study_id = {0})", studyId);
-        ctx.Database.ExecuteSqlRaw(
-            "DELETE FROM trial_values WHERE trial_id IN (SELECT trial_id FROM trials WHERE study_id = {0})", studyId);
-        ctx.Database.ExecuteSqlRaw(
-            "DELETE FROM trial_intermediate_values WHERE trial_id IN (SELECT trial_id FROM trials WHERE study_id = {0})", studyId);
-        ctx.Database.ExecuteSqlRaw(
-            "DELETE FROM trial_user_attributes WHERE trial_id IN (SELECT trial_id FROM trials WHERE study_id = {0})", studyId);
-        ctx.Database.ExecuteSqlRaw(
-            "DELETE FROM trial_system_attributes WHERE trial_id IN (SELECT trial_id FROM trials WHERE study_id = {0})", studyId);
-        ctx.Database.ExecuteSqlRaw(
-            "DELETE FROM trial_heartbeats WHERE trial_id IN (SELECT trial_id FROM trials WHERE study_id = {0})", studyId);
-        ctx.Database.ExecuteSqlRaw("DELETE FROM trials WHERE study_id = {0}", studyId);
-        ctx.Database.ExecuteSqlRaw("DELETE FROM study_directions WHERE study_id = {0}", studyId);
-        ctx.Database.ExecuteSqlRaw("DELETE FROM study_user_attributes WHERE study_id = {0}", studyId);
-        ctx.Database.ExecuteSqlRaw("DELETE FROM study_system_attributes WHERE study_id = {0}", studyId);
-        ctx.Database.ExecuteSqlRaw("DELETE FROM studies WHERE study_id = {0}", studyId);
-        tx.Commit();
-    });
+            // Foreign keys are enforced by these servers, so children are deleted deepest-first (Optuna
+            // cascades in the ORM layer). Executed as set-based deletes over the trial scope.
+            ctx.Database.ExecuteSqlRaw(
+                "DELETE FROM trial_params WHERE trial_id IN (SELECT trial_id FROM trials WHERE study_id = {0})", studyId);
+            ctx.Database.ExecuteSqlRaw(
+                "DELETE FROM trial_values WHERE trial_id IN (SELECT trial_id FROM trials WHERE study_id = {0})", studyId);
+            ctx.Database.ExecuteSqlRaw(
+                "DELETE FROM trial_intermediate_values WHERE trial_id IN (SELECT trial_id FROM trials WHERE study_id = {0})", studyId);
+            ctx.Database.ExecuteSqlRaw(
+                "DELETE FROM trial_user_attributes WHERE trial_id IN (SELECT trial_id FROM trials WHERE study_id = {0})", studyId);
+            ctx.Database.ExecuteSqlRaw(
+                "DELETE FROM trial_system_attributes WHERE trial_id IN (SELECT trial_id FROM trials WHERE study_id = {0})", studyId);
+            ctx.Database.ExecuteSqlRaw(
+                "DELETE FROM trial_heartbeats WHERE trial_id IN (SELECT trial_id FROM trials WHERE study_id = {0})", studyId);
+            ctx.Database.ExecuteSqlRaw("DELETE FROM trials WHERE study_id = {0}", studyId);
+            ctx.Database.ExecuteSqlRaw("DELETE FROM study_directions WHERE study_id = {0}", studyId);
+            ctx.Database.ExecuteSqlRaw("DELETE FROM study_user_attributes WHERE study_id = {0}", studyId);
+            ctx.Database.ExecuteSqlRaw("DELETE FROM study_system_attributes WHERE study_id = {0}", studyId);
+            ctx.Database.ExecuteSqlRaw("DELETE FROM studies WHERE study_id = {0}", studyId);
+            sent = true;
+            tx.Commit();
+        });
+    }
 
     /// <inheritdoc />
     public override void SetStudyUserAttr(int studyId, string key, object? value)
@@ -796,62 +906,57 @@ public sealed class RDBStorage : BaseStorage, ICachedStorageBackend, IDisposable
 
     /// <inheritdoc />
     /// <exception cref="NumSharp.KeyError">No study has the requested name.</exception>
-    public override int GetStudyIdFromName(string studyName)
+    public override int GetStudyIdFromName(string studyName) => Run(ctx =>
     {
-        using var ctx = NewContext();
         var id = ctx.Studies.AsNoTracking()
             .Where(s => s.StudyName == studyName).Select(s => (int?)s.StudyId).FirstOrDefault();
         if (id is null)
             throw new KeyError(RdbModels.NotFoundMsg);
         return id.Value;
-    }
+    });
 
     /// <inheritdoc />
     /// <exception cref="NumSharp.KeyError">The study identifier does not exist.</exception>
-    public override string GetStudyNameFromId(int studyId)
+    public override string GetStudyNameFromId(int studyId) => Run(ctx =>
     {
-        using var ctx = NewContext();
         var name = ctx.Studies.AsNoTracking()
             .Where(s => s.StudyId == studyId).Select(s => s.StudyName).FirstOrDefault();
         if (name is null)
             throw new KeyError(RdbModels.NotFoundMsg);
         return name;
-    }
+    });
 
     /// <inheritdoc />
-    public override List<StudyDirection> GetStudyDirections(int studyId)
+    public override List<StudyDirection> GetStudyDirections(int studyId) => Run(ctx =>
     {
-        using var ctx = NewContext();
         EnsureStudyExists(ctx, studyId);
         return ctx.StudyDirections.AsNoTracking()
             .Where(d => d.StudyId == studyId).OrderBy(d => d.Objective)
             .Select(d => d.Direction).AsEnumerable()
             .Select(RdbModels.DirectionFromDb).ToList();
-    }
+    });
 
     /// <inheritdoc />
-    public override OrderedDict<string, object?> GetStudyUserAttrs(int studyId)
+    public override OrderedDict<string, object?> GetStudyUserAttrs(int studyId) => Run(ctx =>
     {
-        using var ctx = NewContext();
         EnsureStudyExists(ctx, studyId);
         var attrs = new OrderedDict<string, object?>();
         var rows = ctx.StudyUserAttributes.AsNoTracking().Where(a => a.StudyId == studyId);
         foreach (var row in AttributesInKeyOrder ? rows.OrderBy(a => a.Key) : rows.OrderBy(a => a.StudyUserAttributeId))
             attrs[row.Key!] = PyJson.Loads(row.ValueJson!);
         return attrs;
-    }
+    });
 
     /// <inheritdoc />
-    public override OrderedDict<string, object?> GetStudySystemAttrs(int studyId)
+    public override OrderedDict<string, object?> GetStudySystemAttrs(int studyId) => Run(ctx =>
     {
-        using var ctx = NewContext();
         EnsureStudyExists(ctx, studyId);
         var attrs = new OrderedDict<string, object?>();
         var rows = ctx.StudySystemAttributes.AsNoTracking().Where(a => a.StudyId == studyId);
         foreach (var row in AttributesInKeyOrder ? rows.OrderBy(a => a.Key) : rows.OrderBy(a => a.StudySystemAttributeId))
             attrs[row.Key!] = PyJson.Loads(row.ValueJson!);
         return attrs;
-    }
+    });
 
     /// <summary>
     ///     Whether a study's or a trial's attributes are read in key order (MySQL) rather than insertion order.
@@ -869,9 +974,8 @@ public sealed class RDBStorage : BaseStorage, ICachedStorageBackend, IDisposable
     private bool AttributesInKeyOrder => _provider == RdbProvider.MySql;
 
     /// <inheritdoc />
-    public override List<FrozenStudy> GetAllStudies()
+    public override List<FrozenStudy> GetAllStudies() => Run(ctx =>
     {
-        using var ctx = NewContext();
         var studyRows = ctx.Studies.AsNoTracking().OrderBy(s => s.StudyId)
             .Select(s => new { s.StudyId, s.StudyName }).ToList();
 
@@ -899,7 +1003,7 @@ public sealed class RDBStorage : BaseStorage, ICachedStorageBackend, IDisposable
                 studyId: s.StudyId));
         }
         return result;
-    }
+    });
 
     /// <summary>Loads decoded study attributes in one pass, grouped by storage-wide study identifier.</summary>
     /// <param name="ctx">The operation-scoped EF Core context; the caller owns its lifetime and transaction.</param>
@@ -934,41 +1038,58 @@ public sealed class RDBStorage : BaseStorage, ICachedStorageBackend, IDisposable
     /// <param name="templateTrial">An optional trial snapshot whose attributes, parameters, values, and state initialize the new record.</param>
     /// <returns>The newly stored trial including its assigned identifier and study-local number.</returns>
     /// <exception cref="NumSharp.KeyError">The study does not exist.</exception>
-    /// <exception cref="Npgsql.PostgresException">PostgreSQL rejected the insert, or the lock conflict persisted through every retry.</exception>
-    /// <exception cref="MySqlConnector.MySqlException">MySQL rejected the insert, or the lock conflict persisted through every retry.</exception>
+    /// <exception cref="StorageInternalError">
+    ///     The database rejected the insert, or a lock conflict persisted through every retry, or the server stayed away.
+    /// </exception>
     /// <remarks>
-    ///     Port of Optuna's <c>_create_new_trial</c>: the creating transaction holds the study's row lock (see
-    ///     <see cref="FindStudyForUpdate" />), so concurrent creators, from threads or processes, number their trials
-    ///     one after another. A deadlock or lock timeout retries the whole creation up to five times, after a random
-    ///     sleep of up to two seconds, as Optuna does. Optuna retries every <c>OperationalError</c> this way, which on
-    ///     SQLAlchemy also covers invalid input such as an over-long string; here such errors fail at once and only lock
-    ///     conflicts are retried.
+    ///     <para>
+    ///         Port of Optuna's <c>_create_new_trial</c>: the creating transaction holds the study's row lock (see
+    ///         <see cref="FindStudyForUpdate" />), so concurrent creators, from threads or processes, number their trials
+    ///         one after another. A deadlock or lock timeout retries the whole creation up to five times, after a random
+    ///         sleep of up to two seconds, as Optuna does; that is the rule for every write here
+    ///         (<see cref="StorageFailure.Conflict" />). Optuna retries every <c>OperationalError</c> this way, which on
+    ///         SQLAlchemy also covers invalid input such as an over-long string; here such errors fail at once and only
+    ///         lock conflicts are retried.
+    ///     </para>
+    ///     <para>
+    ///         When the answer to a commit is lost, the next attempt looks for its own trial first. Optuna creates a second one,
+    ///         and the first stays <c>RUNNING</c> for good.
+    ///     </para>
     /// </remarks>
     public FrozenTrial CreateNewTrialFull(int studyId, FrozenTrial? templateTrial = null)
     {
-        // Retry maximum five times. Deadlocks may occur in distributed environments (Optuna's comment).
-        const int maxRetries = 5;
-        for (int nRetries = 1; ; nRetries++)
+        // The trial of an attempt whose commit went out, in case its answer does not arrive, and the start time it wrote.
+        FrozenTrial? sent = null;
+        DateTime? sentStart = null;
+        return Mutate(ctx =>
         {
-            try
+            if (sent is not null)
             {
-                return CreateNewTrialOnce(studyId, templateTrial);
+                // The start time besides the id and number, because a server that crashed may give the id to another worker.
+                var row = ctx.Trials.AsNoTracking()
+                    .Where(t => t.TrialId == sent.TrialId && t.StudyId == studyId && t.Number == sent.Number)
+                    .Select(t => new { t.DatetimeStart }).FirstOrDefault();
+                if (row is not null && SameMoment(row.DatetimeStart, sentStart))
+                    return sent;
+                sent = null;
             }
-            catch (Exception e) when (nRetries < maxRetries && IsLockConflict(e))
+            return CreateNewTrialOnce(ctx, studyId, templateTrial, (created, start) =>
             {
-                // Optuna defers to the DB administrator to reduce DB server congestion, hence a non-exponential
-                // backoff for retries caused by deadlock: a random sleep of up to two seconds.
-                Thread.Sleep(TimeSpan.FromSeconds(Random.Shared.NextDouble() * 2.0));
-            }
-        }
+                sent = created;
+                sentStart = start;
+            });
+        });
     }
 
     /// <summary>One attempt of <see cref="CreateNewTrialFull" />, in a transaction of its own.</summary>
+    /// <param name="ctx">The attempt's context, without a transaction yet.</param>
     /// <param name="studyId">The storage-wide study identifier, not its display name.</param>
     /// <param name="templateTrial">An optional trial snapshot whose attributes, parameters, values, and state initialize the new record.</param>
+    /// <param name="beforeCommit">Gets the finished trial and the start time as it was written, right before the commit goes out.</param>
     /// <returns>The newly stored trial including its assigned identifier and study-local number.</returns>
     /// <exception cref="NumSharp.KeyError">The study does not exist.</exception>
-    private FrozenTrial CreateNewTrialOnce(int studyId, FrozenTrial? templateTrial) => Mutate(ctx =>
+    private static FrozenTrial CreateNewTrialOnce(
+        OptunaRdbContext ctx, int studyId, FrozenTrial? templateTrial, Action<FrozenTrial, DateTime?> beforeCommit)
     {
         using var tx = ctx.Database.BeginTransaction();
         // This lock is necessary because the trial creation is not an atomic operation and the calculation of
@@ -1031,30 +1152,33 @@ public sealed class RDBStorage : BaseStorage, ICachedStorageBackend, IDisposable
         ctx.SaveChanges();
 
         DateTime? datetimeStart = RdbModels.FromDbUtc(trial.DatetimeStart);
-        tx.Commit();
-
+        FrozenTrial created;
         if (templateTrial is not null)
         {
-            var frozen = templateTrial.DeepCopy();
-            frozen.SetNumber(number);
-            frozen.SetDatetimeStart(datetimeStart);
-            frozen.TrialId = trialId;
-            return frozen;
+            created = templateTrial.DeepCopy();
+            created.SetNumber(number);
+            created.SetDatetimeStart(datetimeStart);
+            created.TrialId = trialId;
         }
-
-        return new FrozenTrial(
-            number: number,
-            state: TrialState.Running,
-            value: null,
-            datetimeStart: datetimeStart,
-            datetimeComplete: null,
-            @params: new OrderedDict<string, object?>(),
-            distributions: new OrderedDict<string, BaseDistribution>(),
-            userAttrs: new OrderedDict<string, object?>(),
-            systemAttrs: new OrderedDict<string, object?>(),
-            intermediateValues: new OrderedDict<long, double>(),
-            trialId: trialId);
-    });
+        else
+        {
+            created = new FrozenTrial(
+                number: number,
+                state: TrialState.Running,
+                value: null,
+                datetimeStart: datetimeStart,
+                datetimeComplete: null,
+                @params: new OrderedDict<string, object?>(),
+                distributions: new OrderedDict<string, BaseDistribution>(),
+                userAttrs: new OrderedDict<string, object?>(),
+                systemAttrs: new OrderedDict<string, object?>(),
+                intermediateValues: new OrderedDict<long, double>(),
+                trialId: trialId);
+        }
+        beforeCommit(created, trial.DatetimeStart);
+        tx.Commit();
+        return created;
+    }
 
     // ------------------------------------------------------------------ trial params
 
@@ -1109,7 +1233,7 @@ public sealed class RDBStorage : BaseStorage, ICachedStorageBackend, IDisposable
             ctx.SaveChanges();
             tx.Commit();
         }
-        catch (DbUpdateException e) when (IsUniqueViolation(e))
+        catch (DbUpdateException e) when (RdbFailures.IsUniqueViolation(e))
         {
             tx.Rollback();
         }
@@ -1117,9 +1241,8 @@ public sealed class RDBStorage : BaseStorage, ICachedStorageBackend, IDisposable
 
     /// <inheritdoc />
     /// <exception cref="NumSharp.KeyError">The trial or requested parameter does not exist.</exception>
-    public override double GetTrialParam(int trialId, string paramName)
+    public override double GetTrialParam(int trialId, string paramName) => Run(ctx =>
     {
-        using var ctx = NewContext();
         EnsureTrialExists(ctx, trialId);
         var value = ctx.TrialParams.AsNoTracking()
             .Where(p => p.TrialId == trialId && p.ParamName == paramName)
@@ -1127,47 +1250,61 @@ public sealed class RDBStorage : BaseStorage, ICachedStorageBackend, IDisposable
         if (value is null)
             throw new KeyError(RdbModels.NotFoundMsg);
         return value.Value;
-    }
+    });
 
     // ------------------------------------------------------------------ trial state / values
 
     /// <inheritdoc />
-    public override bool SetTrialStateValues(int trialId, TrialState state, IReadOnlyList<double>? values = null) => Mutate(ctx =>
+    /// <exception cref="NumSharp.KeyError">The trial does not exist.</exception>
+    /// <exception cref="UpdateFinishedTrialError">The trial has finished, by another worker's hand or an earlier call.</exception>
+    /// <remarks>
+    ///     When the answer to the commit is lost, the next attempt recognizes its own write by the state and the time it wrote.
+    ///     Optuna reports the stored result as "already finished" then, or leaves an enqueued trial <c>RUNNING</c> that nobody runs.
+    /// </remarks>
+    public override bool SetTrialStateValues(int trialId, TrialState state, IReadOnlyList<double>? values = null)
     {
-        using var tx = ctx.Database.BeginTransaction();
-        try
+        DateTime? sent = null; // the time written by an attempt whose commit went out, in case its answer does not arrive
+        return Mutate(ctx =>
         {
-            var trial = FindTrialForUpdate(ctx, trialId);
-            CheckTrialIsUpdatableOrRaise(trial);
-
-            if (values is not null)
+            using var tx = ctx.Database.BeginTransaction();
+            try
             {
-                for (int objective = 0; objective < values.Count; objective++)
-                    SetTrialValueUpsert(ctx, trialId, objective, values[objective]);
-            }
+                var trial = FindTrialForUpdate(ctx, trialId);
+                if (sent is not null && trial.State == RdbModels.StateToDb(state)
+                    && SameMoment(state == TrialState.Running ? trial.DatetimeStart : trial.DatetimeComplete, sent))
+                    return true;
+                CheckTrialIsUpdatableOrRaise(trial);
 
-            if (state == TrialState.Running && RdbModels.StateFromDb(trial.State) != TrialState.Waiting)
+                if (values is not null)
+                {
+                    for (int objective = 0; objective < values.Count; objective++)
+                        SetTrialValueUpsert(ctx, trialId, objective, values[objective]);
+                }
+
+                if (state == TrialState.Running && RdbModels.StateFromDb(trial.State) != TrialState.Waiting)
+                {
+                    tx.Rollback();
+                    return false;
+                }
+
+                trial.State = RdbModels.StateToDb(state);
+                if (state == TrialState.Running)
+                    trial.DatetimeStart = RdbModels.ToDbUtc(DateTime.Now);
+                if (state.IsFinished())
+                    trial.DatetimeComplete = RdbModels.ToDbUtc(DateTime.Now);
+
+                ctx.SaveChanges();
+                sent = state == TrialState.Running ? trial.DatetimeStart : trial.DatetimeComplete;
+                tx.Commit();
+            }
+            catch (DbUpdateException e) when (RdbFailures.IsUniqueViolation(e))
             {
                 tx.Rollback();
                 return false;
             }
-
-            trial.State = RdbModels.StateToDb(state);
-            if (state == TrialState.Running)
-                trial.DatetimeStart = RdbModels.ToDbUtc(DateTime.Now);
-            if (state.IsFinished())
-                trial.DatetimeComplete = RdbModels.ToDbUtc(DateTime.Now);
-
-            ctx.SaveChanges();
-            tx.Commit();
-        }
-        catch (DbUpdateException e) when (IsUniqueViolation(e))
-        {
-            tx.Rollback();
-            return false;
-        }
-        return true;
-    });
+            return true;
+        });
+    }
 
     /// <summary>Adds a tagged objective-value entity to the current context without saving it.</summary>
     /// <param name="ctx">The operation-scoped EF Core context; the caller owns its lifetime and transaction.</param>
@@ -1365,9 +1502,8 @@ public sealed class RDBStorage : BaseStorage, ICachedStorageBackend, IDisposable
 
     /// <inheritdoc />
     /// <exception cref="NumSharp.KeyError">The requested trial number does not exist in the study.</exception>
-    public override int GetTrialIdFromStudyIdTrialNumber(int studyId, int trialNumber)
+    public override int GetTrialIdFromStudyIdTrialNumber(int studyId, int trialNumber) => Run(ctx =>
     {
-        using var ctx = NewContext();
         var trialId = ctx.Trials.AsNoTracking()
             .Where(t => t.Number == trialNumber && t.StudyId == studyId)
             .Select(t => (int?)t.TrialId).FirstOrDefault();
@@ -1375,27 +1511,25 @@ public sealed class RDBStorage : BaseStorage, ICachedStorageBackend, IDisposable
             throw new KeyError(string.Create(CultureInfo.InvariantCulture,
                 $"No trial with trial number {trialNumber} exists in study with study_id {studyId}."));
         return trialId.Value;
-    }
+    });
 
     /// <inheritdoc />
-    public override FrozenTrial GetTrial(int trialId)
+    public override FrozenTrial GetTrial(int trialId) => Run(ctx =>
     {
-        using var ctx = NewContext();
         EnsureTrialExists(ctx, trialId);
         var trials = GetTrialsInternal(ctx, studyId: null, singleTrialId: trialId, states: null,
             includedTrialIds: null, trialIdGreaterThan: -1, AttributesInKeyOrder);
         return trials[0];
-    }
+    });
 
     /// <inheritdoc />
     public override List<FrozenTrial> GetAllTrials(
-        int studyId, bool deepcopy = true, IReadOnlyCollection<TrialState>? states = null)
+        int studyId, bool deepcopy = true, IReadOnlyCollection<TrialState>? states = null) => Run(ctx =>
     {
-        using var ctx = NewContext();
         EnsureStudyExists(ctx, studyId);
         return GetTrialsInternal(ctx, studyId, singleTrialId: null, states, includedTrialIds: null, trialIdGreaterThan: -1,
             AttributesInKeyOrder);
-    }
+    });
 
     /// <summary>Loads explicitly included trials and trials newer than an incremental trial-id cursor.</summary>
     /// <param name="studyId">The storage-wide study identifier, not its display name.</param>
@@ -1407,13 +1541,12 @@ public sealed class RDBStorage : BaseStorage, ICachedStorageBackend, IDisposable
         int studyId,
         IReadOnlyCollection<TrialState>? states,
         IReadOnlyCollection<int> includedTrialIds,
-        int trialIdGreaterThan)
+        int trialIdGreaterThan) => Run(ctx =>
     {
-        using var ctx = NewContext();
         EnsureStudyExists(ctx, studyId);
         return GetTrialsInternal(ctx, studyId, singleTrialId: null, states, includedTrialIds, trialIdGreaterThan,
             AttributesInKeyOrder);
-    }
+    });
 
     /// <summary>Materializes matching trial records and their parameters, values, and attributes.</summary>
     /// <param name="ctx">The operation-scoped EF Core context; the caller owns its lifetime and transaction.</param>
@@ -1595,14 +1728,13 @@ public sealed class RDBStorage : BaseStorage, ICachedStorageBackend, IDisposable
     ///     every <c>Study.BestTrial</c> read, so loading every completed value to compare them in memory
     ///     would make a long study O(n²) in rows transferred.
     /// </remarks>
-    public int GetBestTrialId(int studyId, StudyDirection direction)
+    public int GetBestTrialId(int studyId, StudyDirection direction) => Run(ctx =>
     {
-        using var ctx = NewContext();
         int? trialId = BestTrialIdQuery(ctx, studyId, direction).FirstOrDefault();
         if (trialId is null)
             throw new ValueError(RdbModels.NotFoundMsg);
         return trialId.Value;
-    }
+    });
 
     /// <summary>
     ///     Renders the SQL that <see cref="GetBestTrialId" /> sends, so tests can check that the ordering
@@ -1664,24 +1796,47 @@ public sealed class RDBStorage : BaseStorage, ICachedStorageBackend, IDisposable
 
     /// <summary>Inserts or refreshes the trial heartbeat using the database clock or storage timestamp convention.</summary>
     /// <param name="trialId">The storage-wide trial identifier, distinct from its study-local number.</param>
+    /// <exception cref="DbException">
+    ///     The server is away or refuses the write; the exception may be EF Core's, with the driver's inside.
+    /// </exception>
+    /// <remarks>
+    ///     Does not wait for a server that is away, unlike every other operation: a heartbeat thread has a rhythm of its own and
+    ///     tries again a few seconds later, and it has to notice meanwhile that its trial has ended. It is written twice at most,
+    ///     at once, because one failure is usually a pooled connection that was closed while it was idle.
+    /// </remarks>
     public void RecordHeartbeat(int trialId)
     {
-        using var ctx = NewContext();
         string sql = _provider == RdbProvider.PostgreSql
             ? "INSERT INTO trial_heartbeats (trial_id, heartbeat) VALUES ({0}, CURRENT_TIMESTAMP) " +
               "ON CONFLICT (trial_id) DO UPDATE SET heartbeat = CURRENT_TIMESTAMP"
             : "INSERT INTO trial_heartbeats (trial_id, heartbeat) VALUES ({0}, CURRENT_TIMESTAMP) " +
               "ON DUPLICATE KEY UPDATE heartbeat = CURRENT_TIMESTAMP";
-        ctx.Database.ExecuteSqlRaw(sql, trialId);
+        for (bool again = false; ; again = true)
+        {
+            try
+            {
+                using var ctx = NewContext();
+                ctx.Database.ExecuteSqlRaw(sql, trialId);
+                _watch.Answered();
+                return;
+            }
+            catch (Exception e) when (_watch.Tolerance > TimeSpan.Zero && _classify(e) != StorageFailure.Permanent)
+            {
+                if (!again)
+                    continue;
+                if (_classify(e) == StorageFailure.Outage)
+                    _watch.Noticed(e);
+                throw;
+            }
+        }
     }
 
     /// <summary>Finds running trials whose recorded heartbeat is older than the configured grace period.</summary>
     /// <param name="studyId">The storage-wide study identifier, not its display name.</param>
     /// <returns>Identifiers of running trials whose existing heartbeat has expired.</returns>
-    public List<int> GetStaleTrialIds(int studyId)
+    public List<int> GetStaleTrialIds(int studyId) => Run(ctx =>
     {
         int gracePeriod = _gracePeriod ?? 2 * _heartbeatInterval!.Value;
-        using var ctx = NewContext();
         var running = RdbModels.StateToDb(TrialState.Running);
 
         // Everything on the DB clock (Optuna uses func.now()) — the elapsed-seconds expression differs
@@ -1715,7 +1870,7 @@ public sealed class RDBStorage : BaseStorage, ICachedStorageBackend, IDisposable
                 conn.Close();
         }
         return ids;
-    }
+    });
 
     /// <summary>Adds a provider-created command parameter with its name and value.</summary>
     /// <param name="cmd">The command that receives the newly created parameter.</param>
@@ -1785,28 +1940,6 @@ public sealed class RDBStorage : BaseStorage, ICachedStorageBackend, IDisposable
         return study;
     }
 
-    /// <summary>
-    ///     Whether a failure is a lock conflict another attempt can get past: a deadlock, a lock wait timeout, or a
-    ///     serialization failure. These are the "timeout error, which relates to deadlock" for which Optuna retries a
-    ///     trial's creation.
-    /// </summary>
-    /// <param name="e">The failure, possibly wrapped by EF Core.</param>
-    /// <returns>True for PostgreSQL 40P01, 55P03 and 40001, and MySQL 1213 and 1205.</returns>
-    private static bool IsLockConflict(Exception e)
-    {
-        for (Exception? inner = e; inner is not null; inner = inner.InnerException)
-        {
-            if (inner is PostgresException pg && (pg.SqlState == PostgresErrorCodes.DeadlockDetected
-                    || pg.SqlState == PostgresErrorCodes.LockNotAvailable
-                    || pg.SqlState == PostgresErrorCodes.SerializationFailure))
-                return true;
-            if (inner is MySqlException my && (my.ErrorCode == MySqlErrorCode.LockDeadlock
-                    || my.ErrorCode == MySqlErrorCode.LockWaitTimeout))
-                return true;
-        }
-        return false;
-    }
-
     // SELECT * ... FOR UPDATE row lock (PostgreSQL/MySQL) — Optuna's TrialModel.find_or_raise_by_id(
     // for_update=True). AsEnumerable() keeps the SQL unwrapped so the FOR UPDATE actually locks.
     /// <summary>Loads the tracked trial record needed to validate and apply a mutation.</summary>
@@ -1834,51 +1967,31 @@ public sealed class RDBStorage : BaseStorage, ICachedStorageBackend, IDisposable
                 $"Trial#{trial.Number} has already finished and can not be updated."));
     }
 
-    /// <summary>Recognizes provider-specific uniqueness failures so duplicate studies can be translated consistently.</summary>
-    /// <param name="e">The provider exception to classify or translate.</param>
-    /// <returns>Whether the exception denotes a uniqueness-constraint violation.</returns>
-    private static bool IsUniqueViolation(DbUpdateException e)
-    {
-        for (Exception? inner = e; inner is not null; inner = inner.InnerException)
-        {
-            if (inner is PostgresException pg && pg.SqlState == PostgresErrorCodes.UniqueViolation)
-                return true;
-            if (inner is MySqlException my && my.ErrorCode == MySqlErrorCode.DuplicateKeyEntry)
-                return true;
-        }
-        return false;
-    }
-
     /// <summary>
-    ///     Disposes an injected PostgreSQL data source passed with <c>ownsDataSource: true</c> (and its
+    ///     Disposes an injected data source passed with <c>ownsDataSource: true</c> (and its
     ///     pooled connections). Everything else is left open: an injected data source with
     ///     <c>ownsDataSource: false</c> stays the caller's, and the URL / connection-string constructors use a
     ///     data source shared per connection string for the life of the process (see
-    ///     <see cref="SharedPostgresDataSource" />), so disposing one storage never breaks another on the same
-    ///     database. MySQL keeps no per-storage resource (MySqlConnector pools by connection string).
+    ///     <see cref="RdbDataSources" />), so disposing one storage never breaks another on the same
+    ///     database. MySQL keeps no per-storage resource then (MySqlConnector pools by connection string).
     /// </summary>
     /// <remarks>
     ///     A DI container calls this when it disposes a scope synchronously. The owned data source closes its pooled
     ///     physical connections on the calling thread; in async code prefer <see cref="DisposeAsync" />.
     /// </remarks>
-    public void Dispose()
-    {
-        if (_ownsDataSource)
-            _dataSource?.Dispose();
-    }
+    public void Dispose() => _ownedDataSource?.Dispose();
 
     /// <summary>
-    ///     The asynchronous form of <see cref="Dispose" />: disposes an injected PostgreSQL data source passed with
-    ///     <c>ownsDataSource: true</c> through Npgsql's asynchronous close, which shuts its pooled physical connections
+    ///     The asynchronous form of <see cref="Dispose" />: disposes an injected data source passed with
+    ///     <c>ownsDataSource: true</c> through the driver's asynchronous close, which shuts its pooled physical connections
     ///     without blocking a thread. Everything <see cref="Dispose" /> leaves open stays open here too: a data source
     ///     the caller owns, the per-connection-string shared data source, and MySQL's pools.
     /// </summary>
     /// <returns>A task that completes once the owned data source is closed, or at once when the storage owns none.</returns>
     /// <remarks>
     ///     Used by <c>await using</c> and by DI scopes that are disposed asynchronously (ASP.NET Core request scopes,
-    ///     <c>AsyncServiceScope</c>). Safe to combine with <see cref="Dispose" />: an Npgsql data source ignores a second
+    ///     <c>AsyncServiceScope</c>). Safe to combine with <see cref="Dispose" />: the drivers' data sources ignore a second
     ///     disposal, so whichever method runs first closes it.
     /// </remarks>
-    public ValueTask DisposeAsync()
-        => _ownsDataSource && _dataSource is not null ? _dataSource.DisposeAsync() : default;
+    public ValueTask DisposeAsync() => _ownedDataSource?.DisposeAsync() ?? default;
 }

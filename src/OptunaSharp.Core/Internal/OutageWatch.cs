@@ -1,4 +1,5 @@
 using System;
+using System.Data.Common;
 using System.Diagnostics;
 using System.Globalization;
 using System.Threading;
@@ -87,7 +88,7 @@ internal sealed class OutageWatch
     ///     Decides about a failed operation, and waits when it is worth trying again: <c>true</c> tells the caller to repeat the
     ///     operation, <c>false</c> to throw the failure.
     /// </summary>
-    /// <param name="cause">What the operation failed with; its innermost message is what the log shows.</param>
+    /// <param name="cause">What the operation failed with; the log shows its reason (<see cref="Reason" />).</param>
     /// <param name="kind">What the failure means.</param>
     /// <param name="attempts">
     ///     The operation's own count and clock; <c>default</c> before its first attempt. The time limit counts from the
@@ -102,9 +103,9 @@ internal sealed class OutageWatch
 
         if (kind == StorageFailure.Conflict)
         {
-            // Optuna's numbers for a deadlock while it creates a trial: up to five attempts, each after a random pause of
-            // up to two seconds. They stay valid when waiting for outages is switched off.
-            return ++attempts.Conflicts <= 5 && Pause(TimeSpan.FromSeconds(Random.Shared.NextDouble() * 2.0));
+            // Optuna's numbers for a deadlock while it creates a trial: five attempts in all, with a random pause of up to two
+            // seconds between them. They stay valid when waiting for outages is switched off.
+            return ++attempts.Conflicts < 5 && Pause(TimeSpan.FromSeconds(Random.Shared.NextDouble() * 2.0));
         }
 
         TimeSpan tolerance = Tolerance;
@@ -117,16 +118,31 @@ internal sealed class OutageWatch
         TimeSpan left = tolerance - Stopwatch.GetElapsedTime(attempts.Started);
         if (left <= TimeSpan.Zero)
         {
-            GiveUp(tolerance);
+            GiveUp(cause, attempts.Started, tolerance);
             return false;
         }
-        Begin(cause, tolerance);
+        // The first failure stays out of the log. Most often it is one pooled connection that a server or a gateway closed while
+        // nobody used it, and the next attempt, a moment later, gets a new one.
+        if (attempts.Outages > 1)
+            Begin(cause, attempts.Started, tolerance);
 
         // Quick at first, because most restarts are short, then every three seconds or so. The random part keeps a fleet of
         // workers from knocking all at once the moment the server is back.
         double seconds = attempts.Outages switch { 1 => 0.1, 2 => 0.25, 3 => 0.5, 4 => 1, 5 => 2, _ => 3 };
         seconds *= 0.8 + 0.4 * Random.Shared.NextDouble();
         return Pause(TimeSpan.FromSeconds(Math.Min(seconds, left.TotalSeconds)));
+    }
+
+    /// <summary>
+    ///     Reports an outage that was met by an operation which does not wait here because it has a rhythm of its own, such as a
+    ///     heartbeat: the log then says that the server is away although no trial needed it yet.
+    /// </summary>
+    /// <param name="cause">The operation's failure, which the caller goes on to throw.</param>
+    public void Noticed(Exception cause)
+    {
+        TimeSpan tolerance = Tolerance;
+        if (!Opening && tolerance > TimeSpan.Zero)
+            Begin(cause, Stopwatch.GetTimestamp(), tolerance);
     }
 
     /// <summary>
@@ -180,34 +196,38 @@ internal sealed class OutageWatch
     }
 
     /// <summary>Logs the beginning of an outage, once however many threads meet it.</summary>
-    /// <param name="cause">The first failure.</param>
+    /// <param name="cause">The failure that made it an outage.</param>
+    /// <param name="since">The <see cref="Stopwatch" /> time of the operation's first failure.</param>
     /// <param name="tolerance">How long the operation will go on trying.</param>
-    private void Begin(Exception cause, TimeSpan tolerance)
+    private void Begin(Exception cause, long since, TimeSpan tolerance)
     {
         lock (_gate)
         {
             if (_awaySince != 0)
                 return;
-            Volatile.Write(ref _awaySince, Stopwatch.GetTimestamp());
+            Volatile.Write(ref _awaySince, since);
         }
-        Exception inner = cause;
-        while (inner.InnerException is { } next)
-            inner = next;
         _logger.Warning(string.Create(CultureInfo.InvariantCulture,
-            $"{_server} does not answer ({FirstLine(inner.Message)}). Running trials are kept, and their results are stored when it is back; giving up after {Text(tolerance)}."));
+            $"{_server} does not answer ({Reason(cause)}). Running trials are kept, and their results are stored when it is back; giving up after {Text(tolerance)}."));
     }
 
     /// <summary>Logs that the waiting ends without success, once per outage.</summary>
+    /// <param name="cause">The last failure.</param>
+    /// <param name="since">The <see cref="Stopwatch" /> time of the operation's first failure.</param>
     /// <param name="tolerance">How long the operation waited.</param>
-    private void GiveUp(TimeSpan tolerance)
+    private void GiveUp(Exception cause, long since, TimeSpan tolerance)
     {
         lock (_gate)
         {
             if (_gaveUp)
                 return;
             _gaveUp = true;
+            // One attempt can outlast the whole tolerance (a connection that times out after 15 s), so that the time is up
+            // before the log had a reason to announce the outage. It counts as one all the same, or no answer would end it.
+            if (_awaySince == 0)
+                Volatile.Write(ref _awaySince, since);
         }
-        _logger.Error(string.Create(CultureInfo.InvariantCulture, $"{_server} did not come back within {Text(tolerance)}."));
+        _logger.Error(string.Create(CultureInfo.InvariantCulture, $"{_server} did not come back within {Text(tolerance)} ({Reason(cause)})."));
     }
 
     /// <summary>Makes the pause before the next attempt; ends it early when the run is told to stop.</summary>
@@ -227,6 +247,27 @@ internal sealed class OutageWatch
                 Thread.Sleep(length);
         });
         return !stopped;
+    }
+
+    /// <summary>
+    ///     Why an operation failed, in one line: the innermost message, after the database driver's own where that is a different
+    ///     one. Both are needed to tell an exhausted connection pool from an address nobody answers at when each ends in the same
+    ///     time limit. The general sentences that EF Core wraps around them are left out.
+    /// </summary>
+    /// <param name="cause">The failure.</param>
+    /// <returns>For example <c>Failed to connect to 10.0.0.5:5432: Connection refused</c>.</returns>
+    internal static string Reason(Exception cause)
+    {
+        string? driver = null;
+        Exception inner = cause;
+        for (Exception? e = cause; e is not null; e = e.InnerException)
+        {
+            if (driver is null && e is DbException)
+                driver = FirstLine(e.Message);
+            inner = e;
+        }
+        string why = FirstLine(inner.Message);
+        return driver is null || driver == why ? why : driver + ": " + why;
     }
 
     /// <summary>The first line of a driver's message, which is the part that names the problem.</summary>

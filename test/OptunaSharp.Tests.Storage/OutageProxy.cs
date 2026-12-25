@@ -1,0 +1,231 @@
+using System;
+using System.Collections.Concurrent;
+using System.Net;
+using System.Net.Sockets;
+using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
+
+namespace OptunaSharp.Tests.Storage;
+
+/// <summary>
+///     A TCP relay in front of a real server, which a test can take away and bring back, and which can lose the answer to one
+///     statement: the two things that a restart, a failover or a broken network do to a worker. The server itself keeps running, so
+///     the other tests on it are not disturbed, and an outage begins and ends exactly when the test says so.
+/// </summary>
+/// <remarks>The statement is found in the bytes on the line, so the connection must not be encrypted.</remarks>
+internal sealed class OutageProxy : IDisposable
+{
+    private readonly string _host;
+    private readonly int _port;
+    private readonly ConcurrentDictionary<Relay, byte> _relays = new();
+    private TcpListener? _listener;
+    private volatile Loss? _loss;
+
+    /// <summary>Starts to listen on a free local port.</summary>
+    /// <param name="host">The server's host.</param>
+    /// <param name="port">The server's port.</param>
+    public OutageProxy(string host, int port)
+    {
+        _host = host;
+        _port = port;
+        Start();
+    }
+
+    /// <summary>The local port to connect to; it stays the same through every outage.</summary>
+    public int Port { get; private set; }
+
+    /// <summary>Takes the server away: open connections are cut off, and new ones are refused.</summary>
+    public void Stop()
+    {
+        _listener?.Stop();
+        _listener = null;
+        foreach (Relay relay in _relays.Keys)
+            relay.Cut();
+    }
+
+    /// <summary>Brings the server back. Does nothing when it is there.</summary>
+    public void Start()
+    {
+        if (_listener is not null)
+            return;
+        var listener = new TcpListener(IPAddress.Loopback, Port);
+        listener.Start();
+        Port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        _listener = listener;
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                while (true)
+                    _ = new Relay(this, await listener.AcceptSocketAsync());
+            }
+            catch (Exception e) when (e is SocketException or ObjectDisposedException or InvalidOperationException)
+            {
+                // Stopped: the end of this listener's life.
+            }
+        });
+    }
+
+    /// <summary>Takes the server away now and brings it back later, while the test goes on.</summary>
+    /// <param name="length">How long the server is away.</param>
+    public void StopFor(TimeSpan length)
+    {
+        Stop();
+        _ = Task.Delay(length).ContinueWith(_ => Start(), TaskScheduler.Default);
+    }
+
+    /// <summary>
+    ///     Cuts the connection at the next statement that contains a word. One connection is hit, once; everything after it goes
+    ///     through again.
+    /// </summary>
+    /// <param name="word">
+    ///     The word, for example <c>commit</c>; upper and lower case are the same, and a longer word that begins with it, as in
+    ///     <c>READ COMMITTED</c>, does not count.
+    /// </param>
+    /// <param name="reached">
+    ///     <c>true</c> when the server gets the statement and carries it out, and only its answer is lost; <c>false</c> when the
+    ///     statement is lost before it reaches the server. The client cannot tell the two apart.
+    /// </param>
+    /// <param name="meanwhile">Runs after the server's side is closed and before the client notices anything.</param>
+    /// <returns>A handle that says whether it has happened.</returns>
+    public Loss Lose(string word, bool reached = true, Action? meanwhile = null)
+        => _loss = new Loss(Encoding.ASCII.GetBytes(word.ToLowerInvariant()), reached, meanwhile);
+
+    /// <summary>Stops for good and closes every connection.</summary>
+    public void Dispose() => Stop();
+
+    /// <summary>One loss that a test has ordered.</summary>
+    /// <param name="word">The word in lower case.</param>
+    /// <param name="reached">Whether the server gets the statement.</param>
+    /// <param name="meanwhile">What happens before the client notices.</param>
+    internal sealed class Loss(byte[] word, bool reached, Action? meanwhile)
+    {
+        private int _taken;
+        private volatile bool _happened;
+
+        /// <summary>Whether the server gets the statement.</summary>
+        public bool Reached { get; } = reached;
+
+        /// <summary>Whether a connection has been cut because of this order.</summary>
+        public bool Happened => _happened;
+
+        /// <summary>Whether some bytes on their way to the server contain the word; only the first who asks gets a yes.</summary>
+        /// <param name="bytes">The bytes.</param>
+        /// <returns><c>true</c> for the connection that is to be cut.</returns>
+        public bool Takes(ReadOnlySpan<byte> bytes)
+        {
+            for (int i = 0; i + word.Length <= bytes.Length; i++)
+            {
+                int n = 0;
+                while (n < word.Length && (bytes[i + n] | 0x20) == word[n])
+                    n++;
+                if (n == word.Length && (i + n == bytes.Length || !char.IsAsciiLetter((char)bytes[i + n])))
+                    return Interlocked.Exchange(ref _taken, 1) == 0;
+            }
+            return false;
+        }
+
+        /// <summary>Runs the test's part and notes that the loss has happened.</summary>
+        public void Carry()
+        {
+            meanwhile?.Invoke();
+            _happened = true;
+        }
+    }
+
+    /// <summary>One client's connection and its counterpart to the server.</summary>
+    private sealed class Relay
+    {
+        private readonly OutageProxy _proxy;
+        private readonly Socket _client;
+        private readonly Socket _server = new(SocketType.Stream, ProtocolType.Tcp);
+        private volatile Loss? _losing;
+
+        /// <summary>Connects to the server and begins to copy in both directions.</summary>
+        /// <param name="proxy">The proxy.</param>
+        /// <param name="client">The accepted connection.</param>
+        public Relay(OutageProxy proxy, Socket client)
+        {
+            _proxy = proxy;
+            _client = client;
+            _client.NoDelay = _server.NoDelay = true;
+            _proxy._relays[this] = 0;
+            _ = Task.Run(async () =>
+            {
+                try
+                {
+                    await _server.ConnectAsync(_proxy._host, _proxy._port);
+                    await Task.WhenAny(ToServer(), ToClient());
+                }
+                catch (Exception e) when (e is SocketException or ObjectDisposedException)
+                {
+                    // The server cannot be reached; the client is told so below.
+                }
+                finally
+                {
+                    Cut();
+                }
+            });
+        }
+
+        /// <summary>Closes both sides at once, with a reset, as a crash does. Safe to call again.</summary>
+        public void Cut()
+        {
+            _proxy._relays.TryRemove(this, out _);
+            _server.Close(0);
+            _client.Close(0);
+        }
+
+        private async Task ToServer()
+        {
+            var buffer = new byte[65536];
+            for (int n; (n = await _client.ReceiveAsync(buffer)) > 0;)
+            {
+                if (_proxy._loss is { } loss && loss.Takes(buffer.AsSpan(0, n)))
+                {
+                    if (!loss.Reached)
+                    {
+                        Lose(loss);
+                        return;
+                    }
+                    _losing = loss; // before the statement goes out, so that its answer cannot slip through
+                }
+                await SendAll(_server, buffer.AsMemory(0, n));
+            }
+        }
+
+        private async Task ToClient()
+        {
+            var buffer = new byte[65536];
+            for (int n; (n = await _server.ReceiveAsync(buffer)) > 0;)
+            {
+                if (_losing is { } loss)
+                {
+                    Lose(loss); // the server has answered, so the statement is done
+                    return;
+                }
+                await SendAll(_client, buffer.AsMemory(0, n));
+            }
+        }
+
+        private static async Task SendAll(Socket to, ReadOnlyMemory<byte> bytes)
+        {
+            while (bytes.Length > 0)
+                bytes = bytes[await to.SendAsync(bytes)..];
+        }
+
+        private void Lose(Loss loss)
+        {
+            _server.Close(0);
+            try
+            {
+                loss.Carry();
+            }
+            finally
+            {
+                Cut();
+            }
+        }
+    }
+}

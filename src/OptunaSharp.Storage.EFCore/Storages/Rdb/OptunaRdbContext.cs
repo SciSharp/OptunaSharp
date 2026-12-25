@@ -70,13 +70,14 @@ internal sealed class OptunaRdbContext : DbContext
         if (Database.IsNpgsql())
         {
 #if NET8_0
-            // EF Core 8 (net8.0): declare the four native PostgreSQL enum types to the EF model. The
-            // Npgsql EF 8 provider learns the CLR<->PG enum mapping from the model (HasPostgresEnum),
-            // whereas EF Core 9 (net10.0) uses the options-builder MapEnum in RDBStorage.MapPostgresEnums
-            // instead — so this block is net8.0-only to avoid double-registering on net10.0. The verbatim
-            // (null) translator keeps the enum labels' exact names, matching the data-source MapEnum in
-            // RDBStorage.MapOptunaEnums that performs the actual value conversion on both TFMs. No label
-            // list is declared (the ENUM types are created by RdbSchema's raw SQL, not by EF migrations).
+            // EF Core 8 (net8.0): declare the four native PostgreSQL enum types to the EF model. EF Core 9
+            // (net10.0) learns the CLR<->PG enum mapping from the options-builder MapEnum in
+            // RdbDataSources.MapEnums, so this block is net8.0-only to avoid double-registering on net10.0. On
+            // both TFMs the data-source MapEnum in RdbDataSources.MapEnums performs the actual value
+            // conversion, and on net8.0 it also gives the EF provider the type's schema; the declaration here
+            // names none, since EF Core reads it for migrations only, which this storage does not use. The
+            // verbatim (null) translator keeps the enum labels' exact names. No label list is declared (the
+            // ENUM types are created by RdbSchema's raw SQL, not by EF migrations).
             var enumNames = new NpgsqlNullNameTranslator();
             b.HasPostgresEnum<DbStudyDirection>(null, "studydirection", enumNames);
             b.HasPostgresEnum<DbTrialState>(null, "trialstate", enumNames);
