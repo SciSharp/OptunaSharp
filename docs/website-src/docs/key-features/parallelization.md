@@ -337,7 +337,9 @@ study.Optimize(Objective, nTrials: 50);
 ```
 
 The proxy uses cleartext HTTP/2 by default; the [server page](../../integrations/storage/grpc/server.md) shows how
-to add TLS. Each client refreshes its trial cache by fetching every trial that is new or not finished yet, as
+to add TLS, and what matters [in production](../../integrations/storage/grpc/server.md#in-production). Several
+proxies over one database can share one address, and workers outlast the replacement of any of them. Each client
+refreshes its trial cache by fetching every trial that is new or not finished yet, as
 Optuna's client does, so a call costs more the more trials run at once.
 
 ## Relationship to Optuna

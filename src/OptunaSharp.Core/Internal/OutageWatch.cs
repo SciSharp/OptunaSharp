@@ -46,29 +46,48 @@ internal sealed class OutageWatch
     // Set once per worker loop, not per trial: it flows into the storage calls below it, which take no token of their own.
     private static readonly AsyncLocal<CancellationToken> _stop = new();
 
+    // Set around one operation that a storage server carries out for a client which waits by itself.
+    private static readonly AsyncLocal<CallerScope?> _caller = new();
+
     private readonly string _server;
     private readonly TimeSpan? _tolerance;
+    private readonly Func<Exception, string>? _reason;
     private readonly object _gate = new();
     private long _awaySince; // Stopwatch ticks at which the present outage was first met; 0 while the server answers
+    private long _suspectSince; // the same for a single failure that was handed to a caller and is not worth a line yet
     private bool _gaveUp;
+    private volatile bool _opening;
 
     /// <summary>Creates the watch of one storage.</summary>
     /// <param name="server">What the log calls the server, for example <c>PostgreSQL at db.example.com</c>; never with a password in it.</param>
     /// <param name="tolerance">The storage's own waiting time; <c>null</c> follows <see cref="StorageOutage.DefaultTolerance" />, also when that changes later.</param>
+    /// <param name="reason">
+    ///     How the log describes a failure, for a driver whose exceptions say it elsewhere than in the innermost message;
+    ///     <c>null</c> for <see cref="Reason" />.
+    /// </param>
     /// <exception cref="ArgumentOutOfRangeException"><paramref name="tolerance" /> is negative.</exception>
-    public OutageWatch(string server, TimeSpan? tolerance)
+    public OutageWatch(string server, TimeSpan? tolerance, Func<Exception, string>? reason = null)
     {
         if (tolerance is { } given)
             ArgumentOutOfRangeException.ThrowIfLessThan(given, TimeSpan.Zero, nameof(tolerance));
         _server = server;
         _tolerance = tolerance;
+        _reason = reason;
     }
+
+    /// <summary>What the log calls the server.</summary>
+    public string Server => _server;
 
     /// <summary>
     ///     While <c>true</c> nothing waits and every failure is thrown at once. A storage sets it while it is being opened: a
-    ///     wrong address, port or password has to show when the worker starts, not minutes later.
+    ///     wrong address, port or password has to show when the worker starts, not minutes later. A storage without an opening
+    ///     step of its own (gRPC) counts everything up to the server's first answer as one.
     /// </summary>
-    public bool Opening { get; set; }
+    public bool Opening
+    {
+        get => _opening;
+        set => _opening = value;
+    }
 
     /// <summary>How long an operation waits before it gives up; zero when waiting is switched off.</summary>
     public TimeSpan Tolerance => _tolerance ?? StorageOutage.DefaultTolerance;
@@ -83,6 +102,14 @@ internal sealed class OutageWatch
     /// <param name="stop">The run's token; a token that cannot be cancelled is as good as none.</param>
     /// <returns>A scope that restores the previous token when it is disposed, for a run started inside another one.</returns>
     public static StopScope UseStopToken(CancellationToken stop) => new(stop);
+
+    /// <summary>
+    ///     Has the operations made in a scope fail at the first outage instead of waiting it out, because whoever has asked for
+    ///     them waits by itself and wants to know: a worker behind a gRPC storage server. Otherwise the worker's log would show
+    ///     nothing while the server waits, an ingress between them might lose patience, and both would wait one after the other.
+    /// </summary>
+    /// <returns>The scope, which says afterwards whether an operation met an outage. Conflicts are still repeated.</returns>
+    public static CallerScope LeaveWaitingToCaller() => new();
 
     /// <summary>
     ///     Decides about a failed operation, and waits when it is worth trying again: <c>true</c> tells the caller to repeat the
@@ -108,6 +135,15 @@ internal sealed class OutageWatch
             return ++attempts.Conflicts < 5 && Pause(TimeSpan.FromSeconds(Random.Shared.NextDouble() * 2.0));
         }
 
+        if (_caller.Value is { } caller)
+        {
+            caller.Away = _server;
+            // As below, one failure alone is not worth a line in the log.
+            if (Interlocked.CompareExchange(ref _suspectSince, Stopwatch.GetTimestamp(), 0) is var since and not 0)
+                Begin(cause, since, "The workers are told, keep their trials and wait.");
+            return false;
+        }
+
         TimeSpan tolerance = Tolerance;
         // After giving up once, further operations fail at once until the server answers: the error path of a run asks the
         // storage again, and must not wait another full time for it.
@@ -124,7 +160,7 @@ internal sealed class OutageWatch
         // The first failure stays out of the log. Most often it is one pooled connection that a server or a gateway closed while
         // nobody used it, and the next attempt, a moment later, gets a new one.
         if (attempts.Outages > 1)
-            Begin(cause, attempts.Started, tolerance);
+            Begin(cause, attempts.Started, Promise(tolerance));
 
         // Quick at first, because most restarts are short, then every three seconds or so. The random part keeps a fleet of
         // workers from knocking all at once the moment the server is back.
@@ -142,15 +178,17 @@ internal sealed class OutageWatch
     {
         TimeSpan tolerance = Tolerance;
         if (!Opening && tolerance > TimeSpan.Zero)
-            Begin(cause, Stopwatch.GetTimestamp(), tolerance);
+            Begin(cause, Stopwatch.GetTimestamp(), Promise(tolerance));
     }
 
     /// <summary>
-    ///     Reports that an operation succeeded. Costs one read of a field while the server is well; after an outage the first
+    ///     Reports that an operation succeeded. Costs two reads of a field while the server is well; after an outage the first
     ///     success logs that the server is back.
     /// </summary>
     public void Answered()
     {
+        if (Volatile.Read(ref _suspectSince) != 0)
+            Volatile.Write(ref _suspectSince, 0);
         if (!IsAway)
             return;
         TimeSpan away;
@@ -195,11 +233,17 @@ internal sealed class OutageWatch
         }
     }
 
+    /// <summary>What the log promises when the operation itself waits.</summary>
+    /// <param name="tolerance">How long the operation will go on trying.</param>
+    /// <returns>The sentence.</returns>
+    private static string Promise(TimeSpan tolerance)
+        => $"Running trials are kept, and their results are stored when it is back; giving up after {Text(tolerance)}.";
+
     /// <summary>Logs the beginning of an outage, once however many threads meet it.</summary>
     /// <param name="cause">The failure that made it an outage.</param>
     /// <param name="since">The <see cref="Stopwatch" /> time of the operation's first failure.</param>
-    /// <param name="tolerance">How long the operation will go on trying.</param>
-    private void Begin(Exception cause, long since, TimeSpan tolerance)
+    /// <param name="consequence">What happens now, as a sentence.</param>
+    private void Begin(Exception cause, long since, string consequence)
     {
         lock (_gate)
         {
@@ -207,9 +251,13 @@ internal sealed class OutageWatch
                 return;
             Volatile.Write(ref _awaySince, since);
         }
-        _logger.Warning(string.Create(CultureInfo.InvariantCulture,
-            $"{_server} does not answer ({Reason(cause)}). Running trials are kept, and their results are stored when it is back; giving up after {Text(tolerance)}."));
+        _logger.Warning($"{_server} does not answer ({Why(cause)}). {consequence}");
     }
+
+    /// <summary>The failure in the storage's own words, or in <see cref="Reason" />'s.</summary>
+    /// <param name="cause">The failure.</param>
+    /// <returns>One line without a final period.</returns>
+    private string Why(Exception cause) => _reason is null ? Reason(cause) : _reason(cause);
 
     /// <summary>Logs that the waiting ends without success, once per outage.</summary>
     /// <param name="cause">The last failure.</param>
@@ -227,7 +275,7 @@ internal sealed class OutageWatch
             if (_awaySince == 0)
                 Volatile.Write(ref _awaySince, since);
         }
-        _logger.Error(string.Create(CultureInfo.InvariantCulture, $"{_server} did not come back within {Text(tolerance)} ({Reason(cause)})."));
+        _logger.Error(string.Create(CultureInfo.InvariantCulture, $"{_server} did not come back within {Text(tolerance)} ({Why(cause)})."));
     }
 
     /// <summary>Makes the pause before the next attempt; ends it early when the run is told to stop.</summary>
@@ -308,6 +356,21 @@ internal sealed class OutageWatch
 
         /// <summary>The <see cref="Stopwatch" /> time of the first outage; meaningless while <see cref="Outages" /> is 0.</summary>
         public long Started;
+    }
+
+    /// <summary>The scope of <see cref="LeaveWaitingToCaller" />.</summary>
+    internal sealed class CallerScope : IDisposable
+    {
+        private readonly CallerScope? _previous = _caller.Value;
+
+        /// <summary>Puts the scope in force.</summary>
+        internal CallerScope() => _caller.Value = this;
+
+        /// <summary>What the log calls the server that an operation in this scope found away; null when none did.</summary>
+        public string? Away { get; internal set; }
+
+        /// <summary>Lets operations wait again, or restores an outer scope.</summary>
+        public void Dispose() => _caller.Value = _previous;
     }
 
     /// <summary>The scope of <see cref="UseStopToken" />.</summary>

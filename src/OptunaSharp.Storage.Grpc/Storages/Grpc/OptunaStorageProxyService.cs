@@ -25,7 +25,7 @@ namespace OptunaSharp.Storages.Grpc;
 ///       <item><description><see cref="ValueError" /> → <c>INVALID_ARGUMENT</c></description></item>
 ///     </list>
 ///
-///     <para>Registered on the server by <see cref="GrpcProxyServer.MakeServer" />; not meant to be
+///     <para>Registered on the server by <see cref="GrpcProxyServer.MakeServer(BaseStorage, GrpcProxyServerOptions)" />; not meant to be
 ///     constructed directly.</para>
 /// </summary>
 public sealed class OptunaStorageProxyService : ProtoApi.StorageService.StorageServiceBase

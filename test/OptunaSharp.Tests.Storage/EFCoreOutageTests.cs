@@ -31,9 +31,10 @@ internal sealed class LogCapture : ILogHandler, IDisposable
     /// <summary>The messages so far, in order.</summary>
     public string[] Lines => _lines.ToArray();
 
-    /// <summary>Keeps one record's message.</summary>
+    /// <summary>Keeps one record's message, and its exception's below it, as the console shows them.</summary>
     /// <param name="record">The record.</param>
-    public void Emit(in LogRecord record) => _lines.Enqueue(record.Message);
+    public void Emit(in LogRecord record)
+        => _lines.Enqueue(record.Exception is null ? record.Message : $"{record.Message}\n{record.Exception}");
 
     /// <summary>Stops listening.</summary>
     public void Dispose() => OptunaLogging.RemoveHandler(this);

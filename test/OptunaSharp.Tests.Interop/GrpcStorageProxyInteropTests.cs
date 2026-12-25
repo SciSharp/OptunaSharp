@@ -105,6 +105,44 @@ public class GrpcStorageProxyInteropTests : OptunaInteropTestBase
     }
 
     /// <summary>
+    ///     Python's server and a call that takes longer than its patience with pings (production review, NET-8). While the client waits
+    ///     it asks whether the server is still there. grpc's server allows that once in five minutes and cuts the call off after the
+    ///     fourth time ("Too many pings"), so a call of a minute or two, such as the first read of a very large study, would be made
+    ///     again and cut off again until the client gives up. The proxy goes over to rare pings instead, and the second attempt is
+    ///     answered. One second between pings here, twenty in production.
+    /// </summary>
+    [TestMethod]
+    [TestCategory("RequiresPython")]
+    public void PythonServer_ThatObjectsToPings_AnswersTheSecondAttempt()
+    {
+        EnsureGrpcOrInconclusive();
+        int port = FreePort();
+        PyExec(
+            "import threading, time\n" +
+            "_slow_calls = []\n" +
+            "class _SlowStorage(optuna.storages.InMemoryStorage):\n" +
+            "    def get_study_name_from_id(self, study_id):\n" +
+            "        if study_id >= 0:\n" +   // not WaitServerReady's question
+            "            _slow_calls.append(study_id)\n" +
+            "            time.sleep(15)\n" +
+            "        return super().get_study_name_from_id(study_id)\n" +
+            "def _run_slow_server():\n" +
+            $"    optuna.storages.run_grpc_proxy_server(_SlowStorage(), host='localhost', port={port})\n" +
+            "threading.Thread(target=_run_slow_server, daemon=True).start()\n");
+
+        using var proxy = new GrpcStorageProxy(
+            "localhost", port, configureChannel: null, new PingRhythm(TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(10)));
+        proxy.WaitServerReady(TimeSpan.FromSeconds(20));
+        int studyId = proxy.CreateNewStudy(new[] { StudyDirection.Minimize }, "slow");
+        ProxyConnection.Link first = proxy.Connection.Current;
+
+        proxy.GetStudyNameFromId(studyId).Should().Be("slow");
+
+        proxy.Connection.Current.Should().NotBeSameAs(first, "the server has objected to the pings");
+        PyLong("len(_slow_calls)").Should().Be(2, "the first attempt was cut off, the second one answered");
+    }
+
+    /// <summary>
     ///     Review item P2-2, live, as pass 2B ran it: a raw Python gRPC stub sends <c>SetStudyUserAttribute</c> with
     ///     100 KB of nested brackets. Against the OptunaSharp server this used to end the server process with a stack
     ///     overflow ("Stack overflow.", every later call <c>UNAVAILABLE</c>; here the server runs in the test host).

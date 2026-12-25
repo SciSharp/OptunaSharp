@@ -4,19 +4,19 @@ using System.Globalization;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
-using Grpc.Core;                    // ChannelCredentials, ConnectivityState, RpcException, StatusCode
+using Grpc.Core;                    // CallOptions, Metadata, RpcException, StatusCode
 using Grpc.Net.Client;              // GrpcChannel, GrpcChannelOptions
 using NumSharp;                     // KeyError
 using OptunaSharp.Collections;      // OrderedDict<,>
 using OptunaSharp.Distributions;    // BaseDistribution, Distribution
-using OptunaSharp.Internal;         // PyJson, OptunaWarnings, WarningCategory
+using OptunaSharp.Internal;         // PyJson, OutageWatch, MonitorGate
 using OptunaSharp.Storages;         // BaseStorage
 using ProtoApi = global::OptunaSharp.Storages.Grpc.Protobuf;          // the generated protobuf types
 
 namespace OptunaSharp.Storages.Grpc;
 
 /// <summary>
-///     gRPC client for <see cref="GrpcProxyServer.RunGrpcProxyServer" /> — the port of
+///     gRPC client for <see cref="GrpcProxyServer.RunGrpcProxyServer(BaseStorage, GrpcProxyServerOptions)" /> — the port of
 ///     <c>optuna/storages/_grpc/client.py: GrpcStorageProxy</c> (experimental since Optuna v4.2.0).
 ///
 ///     A <see cref="BaseStorage" /> whose every operation is a gRPC call to a proxy server that fronts a
@@ -28,7 +28,27 @@ namespace OptunaSharp.Storages.Grpc;
 ///     (<see cref="GrpcClientCache" />): <see cref="GetAllTrials" /> fetches only the trials that are new
 ///     or still unfinished on each call (<c>trial_id_greater_than</c> + <c>included_trial_ids</c>), so a
 ///     growing study is cheap to re-read.</para>
+///
+///     <para><b>Outages.</b> [Misaligned] A server that is replaced, restarted or out of reach for a while does not end a
+///     worker: the call that meets it waits up to <see cref="OutageTolerance" /> (5 minutes by default) and is then
+///     repeated, and one line in the log says so. A write whose answer was lost is looked up first, or recognized by the
+///     server, so it is not done twice. Python Optuna raises at once and loses the running trial. Up to the server's first
+///     answer nothing waits, so that a wrong address shows when the worker starts; <see cref="WaitServerReady" /> is for a
+///     server that starts together with its workers.</para>
 /// </summary>
+/// <remarks>
+///     <para>
+///         The constructors that build the channel give it what a worker needs that runs for days: replies of any size, a ping
+///         every 20 seconds while a call is under way, so that a server whose machine has died is noticed within a minute and not
+///         after sixteen, and short waits between attempts to connect. What the caller sets stays as it is; a handler or a channel
+///         of the caller's own gets none of it, except that calls are repeated.
+///     </para>
+///     <para>
+///         One write can still be done twice: the creation of a trial without a template, when the server dies after it stored the
+///         trial and before its answer left, or is Python's. That trial stays <c>RUNNING</c>. It has no parameters, and samplers take no
+///         notice of it.
+///     </para>
+/// </remarks>
 /// <example>
 ///     <code>
 ///     using var storage = new GrpcStorageProxy(host: "localhost", port: 13000);
@@ -36,11 +56,11 @@ namespace OptunaSharp.Storages.Grpc;
 ///     var study = Optuna.CreateStudy(storage: storage);
 ///     </code>
 /// </example>
-public sealed class GrpcStorageProxy : BaseStorage, IDisposable, IAsyncDisposable
+public sealed class GrpcStorageProxy : BaseStorage, IOutageAware, IDisposable, IAsyncDisposable
 {
-    private readonly GrpcChannel _channel;
-    private readonly bool _ownsChannel;
-    private readonly ProtoApi.StorageService.StorageServiceClient _stub;
+    private readonly ProxyConnection _connection;
+    private readonly OutageWatch _watch;
+    private readonly TimeSpan? _outageTolerance;
     private readonly GrpcClientCache _cache;
 
     // Four ways in, from "just give it host+port" (Optuna-identical) to "here is the channel I already
@@ -52,9 +72,9 @@ public sealed class GrpcStorageProxy : BaseStorage, IDisposable, IAsyncDisposabl
     /// <summary>Connect over insecure cleartext HTTP/2 (h2c) to <paramref name="host" />:<paramref name="port" /> — the Optuna-identical entry point.</summary>
     /// <param name="host">The hostname of the gRPC server.</param>
     /// <param name="port">The port of the gRPC server.</param>
+    /// <remarks>The connection goes straight to the server; <c>http_proxy</c> does not apply, because .NET cannot speak gRPC without TLS through such a proxy.</remarks>
     public GrpcStorageProxy(string host = "localhost", int port = 13000)
-        : this(CreateInsecureChannel(string.Create(CultureInfo.InvariantCulture,
-            $"http://{host}:{port}"), configure: null), ownsChannel: true)
+        : this(host, port, configureChannel: null, PingRhythm.Usual)
     {
     }
 
@@ -62,18 +82,17 @@ public sealed class GrpcStorageProxy : BaseStorage, IDisposable, IAsyncDisposabl
     ///     Connect over insecure h2c to <paramref name="host" />:<paramref name="port" />, then hands you
     ///     the derived <see cref="GrpcChannelOptions" /> to adjust before the channel opens — the easy way
     ///     to keep the familiar host/port yet set Grpc.Net.Client knobs (interceptors via a custom
-    ///     <c>HttpHandler</c>, <c>MaxSendMessageSize</c>, a retry <c>ServiceConfig</c>, a
-    ///     <c>LoggerFactory</c>, ...).
+    ///     <c>HttpHandler</c>, <c>MaxSendMessageSize</c>, a <c>LoggerFactory</c>, ...).
     /// </summary>
     /// <param name="host">The hostname of the gRPC server.</param>
     /// <param name="port">The port of the gRPC server.</param>
     /// <param name="configureChannel">Invoked on the insecure-h2c <see cref="GrpcChannelOptions" /> just
-    ///   before the channel is created; mutate it in place.</param>
+    ///   before the channel is created; mutate it in place. Leave <c>HttpHandler</c> unset to keep the pings; a handler of your
+    ///   own should have <c>UseProxy = false</c> where <c>http_proxy</c> is set.</param>
     /// <exception cref="System.ArgumentNullException"><paramref name="configureChannel" /> is null.</exception>
+    /// <remarks>A retry policy in <c>ServiceConfig</c> is not needed: calls are repeated anyway, see <see cref="OutageTolerance" />.</remarks>
     public GrpcStorageProxy(string host, int port, Action<GrpcChannelOptions> configureChannel)
-        : this(CreateInsecureChannel(string.Create(CultureInfo.InvariantCulture, $"http://{host}:{port}"),
-                configureChannel ?? throw new ArgumentNullException(nameof(configureChannel))),
-               ownsChannel: true)
+        : this(host, port, configureChannel ?? throw new ArgumentNullException(nameof(configureChannel)), PingRhythm.Usual)
     {
     }
 
@@ -84,13 +103,16 @@ public sealed class GrpcStorageProxy : BaseStorage, IDisposable, IAsyncDisposabl
     ///     configuration you like.
     /// </summary>
     /// <param name="address">The server address, e.g. <c>https://host:443</c> or <c>http://host:13000</c>.</param>
-    /// <param name="channelOptions">The channel options; passed straight to <see cref="GrpcChannel.ForAddress(string, GrpcChannelOptions)" />.</param>
+    /// <param name="channelOptions">
+    ///     The channel options. The object is not changed. What it leaves at the library's defaults is filled in as for the
+    ///     other constructors: above all, replies may have any size, because the library's 4 MB are soon too small for a study's trials.
+    /// </param>
     /// <exception cref="System.ArgumentNullException"><paramref name="address" /> or <paramref name="channelOptions" /> is null.</exception>
+    /// <remarks>With an <c>https://</c> address the connection goes through <c>https_proxy</c>, unless <c>no_proxy</c> names the server.</remarks>
     public GrpcStorageProxy(string address, GrpcChannelOptions channelOptions)
-        : this(GrpcChannel.ForAddress(
-                address ?? throw new ArgumentNullException(nameof(address)),
-                channelOptions ?? throw new ArgumentNullException(nameof(channelOptions))),
-               ownsChannel: true)
+        : this(ProxyConnection.To(
+            address ?? throw new ArgumentNullException(nameof(address)),
+            channelOptions ?? throw new ArgumentNullException(nameof(channelOptions))))
     {
     }
 
@@ -101,69 +123,139 @@ public sealed class GrpcStorageProxy : BaseStorage, IDisposable, IAsyncDisposabl
     /// </summary>
     /// <param name="channel">A configured <see cref="GrpcChannel" />.</param>
     /// <exception cref="System.ArgumentNullException"><paramref name="channel" /> is null.</exception>
+    /// <remarks>
+    ///     Set <c>MaxReceiveMessageSize = null</c> in its options, or a study can no longer be opened once its trials exceed 4 MB,
+    ///     and <c>KeepAlivePingDelay</c> in its handler, or a server whose machine has died is noticed after sixteen minutes.
+    /// </remarks>
     public GrpcStorageProxy(GrpcChannel channel)
-        : this(channel ?? throw new ArgumentNullException(nameof(channel)), ownsChannel: false)
+        : this(new ProxyConnection(channel ?? throw new ArgumentNullException(nameof(channel))))
+    {
+    }
+
+    /// <summary>The host-and-port constructors with the pings to choose, which take too long at their usual rhythm for a test.</summary>
+    /// <param name="host">The hostname of the gRPC server.</param>
+    /// <param name="port">The port of the gRPC server.</param>
+    /// <param name="configureChannel">The caller's changes to the options, or null.</param>
+    /// <param name="pings">How often to ask whether the server is still there.</param>
+    internal GrpcStorageProxy(string host, int port, Action<GrpcChannelOptions>? configureChannel, PingRhythm pings)
+        : this(ProxyConnection.Insecure(string.Create(CultureInfo.InvariantCulture, $"http://{host}:{port}"), configureChannel, pings))
     {
     }
 
     /// <summary>Shared core: every public constructor funnels here.</summary>
-    /// <param name="channel">The gRPC channel used for remote storage calls.</param>
-    /// <param name="ownsChannel">Whether disposing this proxy should also dispose the channel.</param>
-    private GrpcStorageProxy(GrpcChannel channel, bool ownsChannel)
+    /// <param name="connection">The connection used for remote storage calls; it knows whether its channel is to be closed with it.</param>
+    private GrpcStorageProxy(ProxyConnection connection)
     {
         // Optuna decorates GrpcStorageProxy with @experimental_class("4.2.0"), which raises an
         // ExperimentalWarning on construction. OptunaSharp targets the Optuna 5.x surface and treats
         // it as stable, so that warning is intentionally omitted (deliberate divergence).
-        _channel = channel;
-        _ownsChannel = ownsChannel;
-        _stub = new ProtoApi.StorageService.StorageServiceClient(_channel);
-        _cache = new GrpcClientCache(_stub);
+        _connection = connection;
+        _watch = NewWatch(tolerance: null);
+        _cache = new GrpcClientCache(request => Call((client, options, _) => client.GetTrials(request, options)));
     }
 
     /// <summary>
-    ///     Optuna's <c>create_insecure_channel</c>: an HTTP/2 cleartext (h2c) channel with unlimited
-    ///     receive. <paramref name="configure" />, when non-null, tweaks the derived options first.
+    ///     How long a call waits for a server that does not answer before it fails; <c>null</c>, the default, follows
+    ///     <see cref="StorageOutage.DefaultTolerance" />. <see cref="TimeSpan.Zero" /> fails at once, like Python Optuna.
     /// </summary>
-    /// <param name="address">The HTTP or HTTPS address of the gRPC server.</param>
-    /// <param name="configure">The callback that customizes native connection options before opening the connection.</param>
-    /// <returns>A channel that the proxy will own and dispose.</returns>
-    private static GrpcChannel CreateInsecureChannel(string address, Action<GrpcChannelOptions>? configure)
+    /// <remarks>
+    ///     Set it where the proxy is created: <c>new GrpcStorageProxy(host, port) { OutageTolerance = TimeSpan.FromMinutes(30) }</c>.
+    ///     It also covers a database that is away behind an OptunaSharp server, which tells its clients at once.
+    /// </remarks>
+    /// <exception cref="ArgumentOutOfRangeException">The value is negative.</exception>
+    public TimeSpan? OutageTolerance
     {
-        var options = new GrpcChannelOptions
+        get => _outageTolerance;
+        init
         {
-            Credentials = ChannelCredentials.Insecure,
-            MaxReceiveMessageSize = null,   // Optuna: grpc.max_receive_message_length = -1 (unlimited)
-        };
-        configure?.Invoke(options);
-        return GrpcChannel.ForAddress(address, options);
+            _outageTolerance = value;
+            _watch = NewWatch(value);
+        }
+    }
+
+    /// <summary>The watch that decides how long calls wait for the server, for Core's worker loop.</summary>
+    OutageWatch? IOutageAware.Outages => _watch;
+
+    /// <summary>The connection, for tests that need to see which channel is in use.</summary>
+    internal ProxyConnection Connection => _connection;
+
+    /// <summary>Creates the watch over the server; nothing waits before the server has answered for the first time.</summary>
+    /// <param name="tolerance">The proxy's own waiting time, or null for the process-wide one.</param>
+    /// <returns>The watch.</returns>
+    /// <exception cref="ArgumentOutOfRangeException"><paramref name="tolerance" /> is negative.</exception>
+    private OutageWatch NewWatch(TimeSpan? tolerance)
+        => new(_connection.Server, tolerance, GrpcFailures.Reason) { Opening = true };
+
+    /// <summary>
+    ///     Makes one call to the server, and makes it again as long as the server is away (<see cref="OutageWatch" />).
+    /// </summary>
+    /// <typeparam name="T">What the operation returns.</typeparam>
+    /// <param name="call">
+    ///     The call. It gets the client and the options to use, and how many attempts were made before this one. An earlier attempt may
+    ///     have been carried out although its answer never came, so a write whose repetition is not the same as the write itself
+    ///     has to look first.
+    /// </param>
+    /// <param name="once">
+    ///     Whether the call carries an id by which an OptunaSharp server recognizes it: for writes that must not be done twice.
+    /// </param>
+    /// <returns>The first answer.</returns>
+    /// <exception cref="RpcException">The server refuses the call, or has not answered for as long as calls may wait.</exception>
+    /// <exception cref="ObjectDisposedException">The proxy has been closed.</exception>
+    private T Call<T>(Func<ProtoApi.StorageService.StorageServiceClient, CallOptions, int, T> call, bool once = false)
+    {
+        // New for every call, because an interceptor of the application's may add its own entries to it. Python's server ignores them.
+        var headers = new Metadata { { StorageCallInterceptor.ClientWaitsHeader, "1" } };
+        if (once)
+            headers.Add(StorageCallInterceptor.CallIdHeader, Guid.NewGuid().ToString("N"));
+        var options = new CallOptions(headers);
+        return _watch.Run(attempt =>
+        {
+            if (attempt > 0)
+                _connection.Hurry();
+            ProxyConnection.Link link = _connection.Current;
+            try
+            {
+                T answer = call(link.Client, options, attempt);
+                _watch.Opening = false;
+                return answer;
+            }
+            catch (RpcException e)
+            {
+                if (GrpcFailures.IsAnswer(e))
+                {
+                    // A refusal shows as well as a result that the server is there.
+                    _watch.Opening = false;
+                    _watch.Answered();
+                }
+                else if (GrpcFailures.ObjectsToPings(e))
+                {
+                    _connection.PingLessOften(link);
+                }
+                throw;
+            }
+        }, GrpcFailures.Classify);
     }
 
     /// <summary>
     ///     Wait until the gRPC server is ready (Optuna's <c>wait_server_ready</c>).
     /// </summary>
     /// <param name="timeout">The maximum time to wait. If <c>null</c>, wait indefinitely.</param>
-    /// <exception cref="TimeoutException">If the server is not ready within <paramref name="timeout" />.</exception>
+    /// <exception cref="TimeoutException">
+    ///     If the server is not ready within <paramref name="timeout" />; the inner exception says what the last attempt met.
+    /// </exception>
+    /// <exception cref="ObjectDisposedException">The proxy has been closed.</exception>
+    /// <remarks>
+    ///     Ready means that the server has answered a question, not only that something accepts connections: an ingress does that
+    ///     also when no server stands behind it.
+    /// </remarks>
     public void WaitServerReady(TimeSpan? timeout = null)
     {
-        try
-        {
-            bool completed = _channel.ConnectAsync().Wait(timeout ?? Timeout.InfiniteTimeSpan);
-            if (!completed || _channel.State != ConnectivityState.Ready)
-                throw new TimeoutException("GRPC connection timeout");
-        }
-        catch (AggregateException e)
-        {
-            throw new TimeoutException("GRPC connection timeout", e.InnerException ?? e);
-        }
+        _connection.WaitReady(timeout ?? Timeout.InfiniteTimeSpan);
+        _watch.Opening = false; // it has been there, so from now on a call waits for it
     }
 
     /// <summary>Close the gRPC channel (Optuna's <c>close</c>) — unless it was injected, in which case the caller owns it.</summary>
-    /// <exception cref="global::Grpc.Core.RpcException">The remote call fails with a status that is not translated into an Optuna storage exception.</exception>
-    public void Close()
-    {
-        if (_ownsChannel)
-            _channel.Dispose();
-    }
+    public void Close() => _connection.Dispose();
 
     /// <summary>Releases resources owned by this storage instance; caller-owned connections or channels remain the caller's responsibility.</summary>
     public void Dispose() => Close();
@@ -206,12 +298,42 @@ public sealed class GrpcStorageProxy : BaseStorage, IDisposable, IAsyncDisposabl
         request.Directions.AddRange(directions.Select(GrpcProto.ToProtoDirection));
         try
         {
-            return (int)_stub.CreateNewStudy(request).StudyId;
+            return (int)Call((client, options, attempt) =>
+            {
+                try
+                {
+                    return client.CreateNewStudy(request, options).StudyId;
+                }
+                catch (RpcException e) when (attempt > 0 && e.StatusCode == StatusCode.AlreadyExists)
+                {
+                    // An earlier attempt was carried out after all, most likely. Its study must not be reported as a duplicate.
+                    if (CreatedBefore(client, request) is { } studyId)
+                        return studyId;
+                    throw;
+                }
+            }, once: true);
         }
         catch (RpcException e) when (e.StatusCode == StatusCode.AlreadyExists)
         {
             throw new DuplicatedStudyError(e.Status.Detail);
         }
+    }
+
+    /// <summary>Finds the study that an earlier attempt of the same call has created.</summary>
+    /// <param name="client">The client.</param>
+    /// <param name="request">The call.</param>
+    /// <returns>
+    ///     Its id, or null when the study of that name is another one: it has other directions, or trials already. A study that somebody
+    ///     else created in the same moment, still empty, cannot be told apart, and makes no difference.
+    /// </returns>
+    /// <exception cref="RpcException">The server does not answer.</exception>
+    private static long? CreatedBefore(ProtoApi.StorageService.StorageServiceClient client, ProtoApi.CreateNewStudyRequest request)
+    {
+        long studyId = client.GetStudyIdFromName(new ProtoApi.GetStudyIdFromNameRequest { StudyName = request.StudyName }).StudyId;
+        return client.GetStudyDirections(new ProtoApi.GetStudyDirectionsRequest { StudyId = studyId }).Directions.Equals(request.Directions)
+               && client.GetTrials(new ProtoApi.GetTrialsRequest { StudyId = studyId, TrialIdGreaterThan = -1 }).Trials.Count == 0
+            ? studyId
+            : null;
     }
 
     /// <inheritdoc />
@@ -220,7 +342,17 @@ public sealed class GrpcStorageProxy : BaseStorage, IDisposable, IAsyncDisposabl
     {
         try
         {
-            _stub.DeleteStudy(new ProtoApi.DeleteStudyRequest { StudyId = studyId });
+            Call((client, options, attempt) =>
+            {
+                try
+                {
+                    return client.DeleteStudy(new ProtoApi.DeleteStudyRequest { StudyId = studyId }, options);
+                }
+                catch (RpcException e) when (attempt > 0 && e.StatusCode == StatusCode.NotFound)
+                {
+                    return new ProtoApi.DeleteStudyReply(); // an earlier attempt has deleted it
+                }
+            }, once: true);
         }
         catch (RpcException e) when (e.StatusCode == StatusCode.NotFound)
         {
@@ -236,7 +368,7 @@ public sealed class GrpcStorageProxy : BaseStorage, IDisposable, IAsyncDisposabl
         var request = new ProtoApi.SetStudyUserAttributeRequest { StudyId = studyId, Key = key, Value = PyJson.Dumps(value) };
         try
         {
-            _stub.SetStudyUserAttribute(request);
+            Call((client, options, _) => client.SetStudyUserAttribute(request, options));
         }
         catch (RpcException e) when (e.StatusCode == StatusCode.NotFound)
         {
@@ -251,7 +383,7 @@ public sealed class GrpcStorageProxy : BaseStorage, IDisposable, IAsyncDisposabl
         var request = new ProtoApi.SetStudySystemAttributeRequest { StudyId = studyId, Key = key, Value = PyJson.Dumps(value) };
         try
         {
-            _stub.SetStudySystemAttribute(request);
+            Call((client, options, _) => client.SetStudySystemAttribute(request, options));
         }
         catch (RpcException e) when (e.StatusCode == StatusCode.NotFound)
         {
@@ -266,9 +398,10 @@ public sealed class GrpcStorageProxy : BaseStorage, IDisposable, IAsyncDisposabl
     /// <exception cref="global::Grpc.Core.RpcException">The remote call fails with a status that is not translated into an Optuna storage exception.</exception>
     public override int GetStudyIdFromName(string studyName)
     {
+        var request = new ProtoApi.GetStudyIdFromNameRequest { StudyName = studyName };
         try
         {
-            return (int)_stub.GetStudyIdFromName(new ProtoApi.GetStudyIdFromNameRequest { StudyName = studyName }).StudyId;
+            return (int)Call((client, options, _) => client.GetStudyIdFromName(request, options)).StudyId;
         }
         catch (RpcException e) when (e.StatusCode == StatusCode.NotFound)
         {
@@ -281,9 +414,10 @@ public sealed class GrpcStorageProxy : BaseStorage, IDisposable, IAsyncDisposabl
     /// <exception cref="global::Grpc.Core.RpcException">The remote call fails with a status that is not translated into an Optuna storage exception.</exception>
     public override string GetStudyNameFromId(int studyId)
     {
+        var request = new ProtoApi.GetStudyNameFromIdRequest { StudyId = studyId };
         try
         {
-            return _stub.GetStudyNameFromId(new ProtoApi.GetStudyNameFromIdRequest { StudyId = studyId }).StudyName;
+            return Call((client, options, _) => client.GetStudyNameFromId(request, options)).StudyName;
         }
         catch (RpcException e) when (e.StatusCode == StatusCode.NotFound)
         {
@@ -295,9 +429,10 @@ public sealed class GrpcStorageProxy : BaseStorage, IDisposable, IAsyncDisposabl
     /// <exception cref="global::Grpc.Core.RpcException">The remote call fails with a status that is not translated into an Optuna storage exception.</exception>
     public override List<StudyDirection> GetStudyDirections(int studyId)
     {
+        var request = new ProtoApi.GetStudyDirectionsRequest { StudyId = studyId };
         try
         {
-            var response = _stub.GetStudyDirections(new ProtoApi.GetStudyDirectionsRequest { StudyId = studyId });
+            var response = Call((client, options, _) => client.GetStudyDirections(request, options));
             return response.Directions.Select(GrpcProto.FromProtoDirection).ToList();
         }
         catch (RpcException e) when (e.StatusCode == StatusCode.NotFound)
@@ -310,9 +445,10 @@ public sealed class GrpcStorageProxy : BaseStorage, IDisposable, IAsyncDisposabl
     /// <exception cref="global::Grpc.Core.RpcException">The remote call fails with a status that is not translated into an Optuna storage exception.</exception>
     public override OrderedDict<string, object?> GetStudyUserAttrs(int studyId)
     {
+        var request = new ProtoApi.GetStudyUserAttributesRequest { StudyId = studyId };
         try
         {
-            var response = _stub.GetStudyUserAttributes(new ProtoApi.GetStudyUserAttributesRequest { StudyId = studyId });
+            var response = Call((client, options, _) => client.GetStudyUserAttributes(request, options));
             var result = new OrderedDict<string, object?>(response.UserAttributes.Count);
             foreach (var (key, value) in response.UserAttributes)
                 result[key] = PyJson.Loads(value);
@@ -328,9 +464,10 @@ public sealed class GrpcStorageProxy : BaseStorage, IDisposable, IAsyncDisposabl
     /// <exception cref="global::Grpc.Core.RpcException">The remote call fails with a status that is not translated into an Optuna storage exception.</exception>
     public override OrderedDict<string, object?> GetStudySystemAttrs(int studyId)
     {
+        var request = new ProtoApi.GetStudySystemAttributesRequest { StudyId = studyId };
         try
         {
-            var response = _stub.GetStudySystemAttributes(new ProtoApi.GetStudySystemAttributesRequest { StudyId = studyId });
+            var response = Call((client, options, _) => client.GetStudySystemAttributes(request, options));
             var result = new OrderedDict<string, object?>(response.SystemAttributes.Count);
             foreach (var (key, value) in response.SystemAttributes)
                 result[key] = PyJson.Loads(value);
@@ -346,7 +483,7 @@ public sealed class GrpcStorageProxy : BaseStorage, IDisposable, IAsyncDisposabl
     /// <exception cref="global::Grpc.Core.RpcException">The remote call fails with a status that is not translated into an Optuna storage exception.</exception>
     public override List<FrozenStudy> GetAllStudies()
     {
-        var response = _stub.GetAllStudies(new ProtoApi.GetAllStudiesRequest());
+        var response = Call((client, options, _) => client.GetAllStudies(new ProtoApi.GetAllStudiesRequest(), options));
         var result = new List<FrozenStudy>(response.Studies.Count);
         foreach (var study in response.Studies)
         {
@@ -381,14 +518,56 @@ public sealed class GrpcStorageProxy : BaseStorage, IDisposable, IAsyncDisposabl
                 TemplateTrial = GrpcProto.ToProtoTrial(templateTrial),
                 TemplateTrialIsNone = false,
             };
+        // Asked now: once the trial may exist, another thread's read could have brought it into the cache.
+        long known = templateTrial is null ? -1 : _cache.GreatestTrialId(studyId);
         try
         {
-            return (int)_stub.CreateNewTrial(request).TrialId;
+            return (int)Call((client, options, attempt) =>
+            {
+                // A server that knows the call's id answers a repetition with the first trial. Another one would add the trial
+                // again, and an added result would count twice, so it is looked for.
+                if (attempt > 0 && templateTrial is not null && CreatedBefore(client, request, known) is { } trialId)
+                    return trialId;
+                return client.CreateNewTrial(request, options).TrialId;
+            }, once: true);
         }
         catch (RpcException e) when (e.StatusCode == StatusCode.NotFound)
         {
             throw new KeyError(e.Status.Detail);
         }
+    }
+
+    /// <summary>Finds the trial that an earlier attempt of the same call has created from the same template.</summary>
+    /// <param name="client">The client.</param>
+    /// <param name="request">The call, with a template.</param>
+    /// <param name="known">The greatest trial id of the study that was known before the first attempt.</param>
+    /// <returns>Its id, or null when no newer trial has the template's content.</returns>
+    /// <exception cref="RpcException">The server does not answer, or the study does not exist.</exception>
+    private static long? CreatedBefore(
+        ProtoApi.StorageService.StorageServiceClient client, ProtoApi.CreateNewTrialRequest request, long known)
+    {
+        ProtoApi.Trial template = request.TemplateTrial;
+        var newer = client.GetTrials(new ProtoApi.GetTrialsRequest { StudyId = request.StudyId, TrialIdGreaterThan = known });
+        foreach (ProtoApi.Trial trial in newer.Trials)
+        {
+            // MySQL keeps whole seconds of the times, so these are compared apart from the rest.
+            var same = new ProtoApi.Trial(trial)
+            {
+                TrialId = template.TrialId,
+                Number = template.Number,
+                DatetimeStart = template.DatetimeStart,
+                DatetimeComplete = template.DatetimeComplete,
+            };
+            if (same.Equals(template) && SameMoment(trial.DatetimeStart, template.DatetimeStart)
+                                      && SameMoment(trial.DatetimeComplete, template.DatetimeComplete))
+                return trial.TrialId;
+        }
+        return null;
+
+        static bool SameMoment(string stored, string sent)
+            => GrpcProto.ParseDatetime(stored) is { } a && GrpcProto.ParseDatetime(sent) is { } b
+                ? (a - b).Duration() <= TimeSpan.FromSeconds(1)
+                : stored.Length == sent.Length;
     }
 
     /// <inheritdoc />
@@ -404,7 +583,7 @@ public sealed class GrpcStorageProxy : BaseStorage, IDisposable, IAsyncDisposabl
         };
         try
         {
-            _stub.SetTrialParameter(request);
+            Call((client, options, _) => client.SetTrialParameter(request, options));
         }
         catch (RpcException e)
         {
@@ -431,7 +610,21 @@ public sealed class GrpcStorageProxy : BaseStorage, IDisposable, IAsyncDisposabl
             request.Values.AddRange(values);
         try
         {
-            return _stub.SetTrialStateValues(request).TrialUpdated;
+            return Call((client, options, attempt) =>
+            {
+                try
+                {
+                    return client.SetTrialStateValues(request, options).TrialUpdated;
+                }
+                catch (RpcException e) when (attempt > 0 && e.StatusCode == StatusCode.FailedPrecondition)
+                {
+                    // The trial is finished. When it holds what this call wrote, an earlier attempt was carried out after all.
+                    ProtoApi.Trial stored = client.GetTrial(new ProtoApi.GetTrialRequest { TrialId = trialId }).Trial;
+                    if (stored.State == request.State && stored.Values.Equals(request.Values))
+                        return true;
+                    throw;
+                }
+            }, once: true);
         }
         catch (RpcException e)
         {
@@ -456,7 +649,7 @@ public sealed class GrpcStorageProxy : BaseStorage, IDisposable, IAsyncDisposabl
         };
         try
         {
-            _stub.SetTrialIntermediateValue(request);
+            Call((client, options, _) => client.SetTrialIntermediateValue(request, options));
         }
         catch (RpcException e)
         {
@@ -475,7 +668,7 @@ public sealed class GrpcStorageProxy : BaseStorage, IDisposable, IAsyncDisposabl
         var request = new ProtoApi.SetTrialUserAttributeRequest { TrialId = trialId, Key = key, Value = PyJson.Dumps(value) };
         try
         {
-            _stub.SetTrialUserAttribute(request);
+            Call((client, options, _) => client.SetTrialUserAttribute(request, options));
         }
         catch (RpcException e)
         {
@@ -494,7 +687,7 @@ public sealed class GrpcStorageProxy : BaseStorage, IDisposable, IAsyncDisposabl
         var request = new ProtoApi.SetTrialSystemAttributeRequest { TrialId = trialId, Key = key, Value = PyJson.Dumps(value) };
         try
         {
-            _stub.SetTrialSystemAttribute(request);
+            Call((client, options, _) => client.SetTrialSystemAttribute(request, options));
         }
         catch (RpcException e)
         {
@@ -514,7 +707,7 @@ public sealed class GrpcStorageProxy : BaseStorage, IDisposable, IAsyncDisposabl
         var request = new ProtoApi.GetTrialIdFromStudyIdTrialNumberRequest { StudyId = studyId, TrialNumber = trialNumber };
         try
         {
-            return (int)_stub.GetTrialIdFromStudyIdTrialNumber(request).TrialId;
+            return (int)Call((client, options, _) => client.GetTrialIdFromStudyIdTrialNumber(request, options)).TrialId;
         }
         catch (RpcException e) when (e.StatusCode == StatusCode.NotFound)
         {
@@ -528,9 +721,10 @@ public sealed class GrpcStorageProxy : BaseStorage, IDisposable, IAsyncDisposabl
     /// <exception cref="global::Grpc.Core.RpcException">The remote call fails with a status that is not translated into an Optuna storage exception.</exception>
     public override FrozenTrial GetTrial(int trialId)
     {
+        var request = new ProtoApi.GetTrialRequest { TrialId = trialId };
         try
         {
-            var response = _stub.GetTrial(new ProtoApi.GetTrialRequest { TrialId = trialId });
+            var response = Call((client, options, _) => client.GetTrial(request, options));
             return GrpcProto.FromProtoTrial(response.Trial);
         }
         catch (RpcException e) when (e.StatusCode == StatusCode.NotFound)
@@ -558,19 +752,30 @@ public sealed class GrpcStorageProxy : BaseStorage, IDisposable, IAsyncDisposabl
 internal sealed class GrpcClientCache
 {
     private readonly Dictionary<int, GrpcClientCacheEntry> _studies = new();
-    private readonly ProtoApi.StorageService.StorageServiceClient _grpcClient;
+    private readonly Func<ProtoApi.GetTrialsRequest, ProtoApi.GetTrialsReply> _getTrials;
+    // Held while the server answers, and so also while it is away. A thread that holds Python's GIL gives it up for that wait
+    // and needs it back before it lets go of this lock, so the lock is entered through MonitorGate (docs/THREADING.md, section 7.4).
     private readonly object _lock = new();
 
-    /// <summary>Creates an incremental trial cache bound to the generated storage client.</summary>
-    /// <param name="grpcClient">The generated gRPC client used to fetch trial-cache updates.</param>
-    internal GrpcClientCache(ProtoApi.StorageService.StorageServiceClient grpcClient) => _grpcClient = grpcClient;
+    /// <summary>Creates an incremental trial cache.</summary>
+    /// <param name="getTrials">Fetches the updates from the server, and waits for it when it is away.</param>
+    internal GrpcClientCache(Func<ProtoApi.GetTrialsRequest, ProtoApi.GetTrialsReply> getTrials) => _getTrials = getTrials;
 
     /// <summary>Drops locally cached trial state for a deleted study.</summary>
     /// <param name="studyId">The storage-wide study identifier, not its display name.</param>
     internal void DeleteStudyCache(int studyId)
     {
-        lock (_lock)
+        using (MonitorGate.Scope(_lock))
             _studies.Remove(studyId);
+    }
+
+    /// <summary>The greatest trial id of a study that the cache has seen, finished or not. Asks no server.</summary>
+    /// <param name="studyId">The storage-wide study identifier, not its display name.</param>
+    /// <returns>The id, or -1 when nothing of the study is cached.</returns>
+    internal int GreatestTrialId(int studyId)
+    {
+        using (MonitorGate.Scope(_lock))
+            return _studies.TryGetValue(studyId, out var study) ? study.GreatestTrialId : -1;
     }
 
     /// <param name="studyId">The storage-wide study identifier, not its display name.</param>
@@ -579,7 +784,7 @@ internal sealed class GrpcClientCache
     /// <summary>Refreshes the remote trial cache and returns snapshots matching the requested states.</summary>
     internal List<FrozenTrial> GetAllTrials(int studyId, IReadOnlyCollection<TrialState>? states)
     {
-        lock (_lock)
+        using (MonitorGate.Scope(_lock))
         {
             ReadTrialsFromRemoteStorage(studyId);
             var study = _studies[studyId];
@@ -608,7 +813,7 @@ internal sealed class GrpcClientCache
         ProtoApi.GetTrialsReply response;
         try
         {
-            response = _grpcClient.GetTrials(request);
+            response = _getTrials(request);
         }
         catch (RpcException e) when (e.StatusCode == StatusCode.NotFound)
         {
@@ -629,6 +834,7 @@ internal sealed class GrpcClientCache
     {
         var study = _studies[studyId];
         study.Trials[trial.Number] = trial;
+        study.GreatestTrialId = Math.Max(study.GreatestTrialId, trial.TrialId);
 
         if (!trial.State.IsFinished())
         {
@@ -650,4 +856,6 @@ internal sealed class GrpcClientCacheEntry
     internal HashSet<int> UnfinishedTrialIds { get; } = new();
     /// <summary>The greatest finished trial identifier already seen by the incremental cache.</summary>
     internal int LastFinishedTrialId { get; set; } = -1;
+    /// <summary>The greatest trial identifier already seen, finished or not.</summary>
+    internal int GreatestTrialId { get; set; } = -1;
 }

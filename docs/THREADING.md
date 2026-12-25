@@ -88,7 +88,7 @@ on the Storage page. This file is the design behind it.
 | `nJobs` worker on the thread pool, opt-in (§3.5) | `OptimizeLoop.StartWorker`: a task queued to the .NET thread pool's global queue | one trial; the pool keeps the thread for its other work | the same |
 | Heartbeat | `HeartbeatThread.Start`, for each trial of an RDB storage whose heartbeat interval is set (§6.7) | the trial's objective | the trial's heartbeat, once at the start and then once per interval. A background thread named `OptunaSharp heartbeat (trial_id=N)`. |
 | Storage client I/O | StackExchange.Redis, NRedisStack, Grpc.Net.Client, the AWS SDK | the connection | socket reads and writes, on the .NET thread pool (§7.2) |
-| gRPC proxy server | Kestrel | one request | the wrapped storage's operation, synchronously, on a pool thread |
+| gRPC storage server | `StorageCallInterceptor`, on a `TrialWorkerScheduler` of its own: background threads named `OptunaSharp storage call`, at most `MaxWorkers` at work per server (10 by default, Python's `max_workers`) | until it has waited 30 s for a call | the wrapped storage's operation, synchronously (§7.5); Kestrel reads and writes the network on the .NET thread pool |
 | OpenBLAS | the native library | the process | LAPACK and BLAS internals (§9) |
 | The Python thread | `PythonRuntime.Initialize`, on first use of any Python bridge: a background thread named `OptunaSharp Python`, with a 16 MB stack | the process | every bridge call (`PythonRuntime.Run` body), one at a time under the GIL, on one CPython thread state that is never freed; it also starts the embedded engine (§8) |
 
@@ -1074,6 +1074,26 @@ Optuna raises at once, and the result just computed is lost with the run).
   outage: the operation's own failure is thrown.
 - **Doing it twice.** A write whose answer was lost may have happened. Each storage makes sure that
   repeating it is the same as doing it once.
+
+### 7.5 The gRPC storage server
+
+`StorageCallInterceptor` carries out the calls of `GrpcProxyServer` and of `AddOptunaStorageProxy` (since 1.3.0;
+before, each call ran on the pool thread it arrived on).
+
+- **A fixed number of workers.** A storage call blocks its thread for as long as its SQL takes. On the thread
+  pool, which begins with one thread per processor and adds one or two per second, 48 workers that started
+  together against a server with one processor waited up to 50 s for the first finished trial, and up to 15 of
+  them ended with a time limit of the database's driver (production review, NET-13). Python's server has ten
+  threads from the start, and so has this one; a semaphore hands them out in the order of arrival. The pool
+  stays free for the network, so a busy server still answers its clients' pings.
+- **Once.** The client gives its creating and finishing calls an id. A second call with the same id waits for
+  the first one or gets its answer; answers are kept for 15 minutes, 100,000 at most. Only what succeeded is
+  remembered.
+- **A database that is away** (§7.4) holds up no worker of the server for OptunaSharp's clients: they wait
+  themselves, so their operations fail at the first outage (`OutageWatch.LeaveWaitingToCaller`) and the client
+  is told. For Python's clients the operation waits on the server's thread. The token under which it waits is
+  cancelled when the client has gone or the server is told to stop, so that no call is carried out for nobody,
+  and a stopping server is not held up.
 
 ## 8. Python bridges and the GIL
 

@@ -452,4 +452,13 @@ public sealed class Logger
     /// <summary>Emits a error record when permitted by the current verbosity.</summary>
     /// <exception cref="System.Exception">A registered log handler fails while processing the record.</exception>
     public void Error(string message) => OptunaLogging.Emit(Name, LogLevel.Error, message, null);
+
+    /// <summary>
+    ///     Emits an error record together with the exception behind it, whose whole text a handler prints below the message:
+    ///     Python's <c>logger.exception(message)</c>.
+    /// </summary>
+    /// <param name="message">Text to include in the log record.</param>
+    /// <param name="exception">The exception, kept for the handler; null logs the message alone.</param>
+    /// <exception cref="System.Exception">A registered log handler fails while processing the record.</exception>
+    public void Error(string message, Exception? exception) => OptunaLogging.Emit(Name, LogLevel.Error, message, exception);
 }

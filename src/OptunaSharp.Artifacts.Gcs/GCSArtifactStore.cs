@@ -103,6 +103,13 @@ public class GCSArtifactStore : IArtifactStore, IArtifactDownload
     /// <exception cref="IOException">The content does not match its checksum, or the destination cannot be written.</exception>
     void IArtifactDownload.Download(string artifactId, Stream destination) => Download(artifactId, destination);
 
+    /// <summary>Downloads an object, again from the start when the line goes silent; shared by both ways of reading an artifact.</summary>
+    /// <param name="artifactId">The object's name.</param>
+    /// <param name="destination">An empty stream that can be truncated, so that a second attempt does not append to the first.</param>
+    /// <exception cref="ArtifactNotFound">GCS returns an HTTP 404 response.</exception>
+    /// <exception cref="GoogleApiException">GCS rejects the download for another reason.</exception>
+    /// <exception cref="TimeoutException">Nothing arrived within <see cref="Timeout" />, five times.</exception>
+    /// <exception cref="IOException">The content does not match its checksum, or the destination cannot be written.</exception>
     private void Download(string artifactId, Stream destination)
     {
         try

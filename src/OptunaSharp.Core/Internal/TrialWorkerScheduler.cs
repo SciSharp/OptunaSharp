@@ -77,11 +77,18 @@ internal sealed class TrialWorkerScheduler : TaskScheduler
     private int _waiting;
     private long _threadsStarted;
 
+    private readonly string _threadName;
+
     /// <summary>Creates a scheduler whose idle threads retire after <paramref name="idleTimeout" />.</summary>
     /// <param name="idleTimeout">How long a worker waits for a new trial before its thread ends.</param>
-    internal TrialWorkerScheduler(TimeSpan idleTimeout)
+    /// <param name="threadName">
+    ///     What a debugger or a thread dump calls the threads; the gRPC storage server runs its storage calls on a scheduler of
+    ///     its own, for the reasons given above.
+    /// </param>
+    internal TrialWorkerScheduler(TimeSpan idleTimeout, string threadName = "OptunaSharp trial worker")
     {
         IdleTimeout = idleTimeout;
+        _threadName = threadName;
     }
 
     /// <summary>How long an idle worker thread waits for the next trial before it ends.</summary>
@@ -147,7 +154,7 @@ internal sealed class TrialWorkerScheduler : TaskScheduler
             var thread = new Thread(WorkerLoop, WorkerStackSize)
             {
                 IsBackground = true,   // an idle worker must never keep the process alive
-                Name = "OptunaSharp trial worker",
+                Name = _threadName,
             };
             thread.Start();
         }

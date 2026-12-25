@@ -71,7 +71,7 @@ from Visual Studio, Rider or VS Code.
 | `AddOptunaPruner(factory)` | Core | `BasePruner` | transient: every study gets its own |
 | `AddOptunaStudyFactory(defaults)` | Core | `IOptunaStudyFactory`, which composes the three into studies | transient |
 | `AddOptunaPlotlyVisualization(style)` | Visualization.Plotly | `IOptunaPlotlyVisualizer`, with an app-wide chart style | singleton |
-| `AddGrpc()` + `MapOptunaStorageProxy()` | Storage.Grpc | Optuna's gRPC storage proxy, serving the container's `BaseStorage` | per call (gRPC) |
+| `AddOptunaStorageProxy()` + `MapOptunaStorageProxy()` | Storage.Grpc | Optuna's gRPC storage proxy, serving the container's `BaseStorage` | per call (gRPC) |
 | `AddOptunaLoggingBridge()` | TuningCommon (here) | OptunaSharp's log records to `ILogger` | hosted service |
 
 Samplers and pruners are transient because they keep per-study state (random streams, generation trackers,

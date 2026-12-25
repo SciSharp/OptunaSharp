@@ -197,7 +197,8 @@ study.Optimize(trial =>
 
 Many clients can point at one server and optimize the same study concurrently — the distributed-worker
 pattern the proxy exists for. Each client keeps an incremental trial cache (it re-fetches only new or
-still-unfinished trials), so re-reading a growing study stays cheap.
+still-unfinished trials), so re-reading a growing study stays cheap. A server that is replaced or away for a
+while does not end them: they keep their trials, wait up to five minutes and go on.
 
 ### Configuring the connection
 
@@ -206,9 +207,9 @@ on-wire protobuf is fixed by `api.proto`, so byte-compatibility holds however yo
 has four constructors: `(host, port)`; `(host, port, Action<GrpcChannelOptions>)` to tweak the derived
 options; `(address, GrpcChannelOptions)` for any address plus full options (e.g. an `https://` address
 with TLS credentials); and `(GrpcChannel)` to inject a channel you built and own (the proxy never
-disposes it). The **server**'s `MakeServer` / `RunGrpcProxyServer` take optional `configureGrpc`
-(`GrpcServiceOptions`: interceptors, compression, message sizes) and `configureBuilder` (full
-`WebApplicationBuilder` access: TLS, authentication, extra services). To add the proxy to an ASP.NET Core
+disposes it). The **server**'s `MakeServer` / `RunGrpcProxyServer` also take a `GrpcProxyServerOptions`: TLS on
+the server's own port, the number of storage operations at once, interceptors for authentication, compression,
+message sizes, and full `WebApplicationBuilder` access. To add the proxy to an ASP.NET Core
 app you already run, use the `services.AddOptunaStorageProxy(storage)` and `endpoints.MapOptunaStorageProxy()`
 extensions instead of the self-contained host.
 

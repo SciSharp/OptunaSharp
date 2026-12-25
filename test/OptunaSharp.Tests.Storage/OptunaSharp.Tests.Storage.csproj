@@ -27,6 +27,11 @@
   </ItemGroup>
 
   <ItemGroup>
+    <!-- Shared with the unit tests: a stand-in for Python's GIL, for the storages whose locks are held while a server answers. -->
+    <Compile Include="..\OptunaSharp.Tests\Storages\StandInGil.cs" Link="StandInGil.cs" />
+  </ItemGroup>
+
+  <ItemGroup>
     <!-- All three client backends under test (each transitively brings the shared package + Core +
          its Redis client). The shared package + Core are referenced explicitly too, for RedisUrl.Parse
          / RedisJournalProtocol and JournalStorage / Optuna.CreateStudy used across the suite. -->

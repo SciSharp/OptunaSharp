@@ -69,14 +69,10 @@ builder.Services
     // IOptunaPlotlyVisualizer; every chart it draws gets this style
     .AddOptunaPlotlyVisualization(ChartStyle());
 
-// ---- Optuna's gRPC storage proxy (Kestrel's "Grpc" endpoint in appsettings.json). MapOptunaStorageProxy
-// below serves the container's BaseStorage, the one registered above. Unlimited message sizes, as on
-// Optuna's own server, so that reading a large study is never cut off
-builder.Services.AddGrpc(grpc =>
-{
-    grpc.MaxReceiveMessageSize = null;
-    grpc.MaxSendMessageSize = null;
-});
+// ---- Optuna's gRPC storage proxy (Kestrel's "Grpc" endpoint in appsettings.json). It serves the container's
+// BaseStorage, the one registered above, as Optuna's own server does: messages of any size, ten storage
+// operations at once
+builder.Services.AddOptunaStorageProxy();
 
 // ---- background optimization jobs: the endpoints queue, the hosted service runs
 builder.Services.AddSingleton<OptimizationJobQueue>();

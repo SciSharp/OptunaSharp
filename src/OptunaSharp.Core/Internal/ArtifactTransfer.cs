@@ -383,6 +383,9 @@ internal sealed class SpooledStream : Stream
         base.Dispose(disposing);
     }
 
+    /// <summary>Goes over to a temporary file, which the system deletes with its handle, also when the process is killed.</summary>
+    /// <param name="memory">What has been written so far; it is copied and released.</param>
+    /// <exception cref="IOException">The folder for temporary files is full or cannot be written.</exception>
     private void MoveToDisk(MemoryStream memory)
     {
         var options = new FileStreamOptions
@@ -544,6 +547,9 @@ internal sealed class ResumingDownload : Stream
         base.Dispose(disposing);
     }
 
+    /// <summary>Opens the connection at the position that has been read so far.</summary>
+    /// <returns>The task; the body is there when it ends.</returns>
+    /// <exception cref="Exception">The service's refusal, or a silence longer than the time limit.</exception>
     private async Task Open()
     {
         _watch = new TransferWatch(_timeout);
@@ -552,6 +558,7 @@ internal sealed class ResumingDownload : Stream
         _watch.Allow(Timeout.InfiniteTimeSpan);
     }
 
+    /// <summary>Gives the connection up. A body that is cut off in the middle may complain about that when it is closed; nobody needs to know.</summary>
     private void Drop()
     {
         try

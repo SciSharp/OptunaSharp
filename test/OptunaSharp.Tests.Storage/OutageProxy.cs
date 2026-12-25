@@ -67,6 +67,23 @@ internal sealed class OutageProxy : IDisposable
         });
     }
 
+    /// <summary>Cuts every open connection; new ones go through at once, as after a restart that takes no time.</summary>
+    public void Disconnect()
+    {
+        foreach (Relay relay in _relays.Keys)
+            relay.Cut();
+    }
+
+    /// <summary>
+    ///     From now on nothing gets through on the open connections, and nobody is told: the server's machine has died, or a firewall
+    ///     has forgotten the connection. New connections reach the server, as they reach the machine that takes over.
+    /// </summary>
+    public void Freeze()
+    {
+        foreach (Relay relay in _relays.Keys)
+            relay.Freeze();
+    }
+
     /// <summary>Takes the server away now and brings it back later, while the test goes on.</summary>
     /// <param name="length">How long the server is away.</param>
     public void StopFor(TimeSpan length)
@@ -141,6 +158,7 @@ internal sealed class OutageProxy : IDisposable
         private readonly Socket _client;
         private readonly Socket _server = new(SocketType.Stream, ProtocolType.Tcp);
         private volatile Loss? _losing;
+        private volatile bool _frozen;
 
         /// <summary>Connects to the server and begins to copy in both directions.</summary>
         /// <param name="proxy">The proxy.</param>
@@ -169,6 +187,9 @@ internal sealed class OutageProxy : IDisposable
             });
         }
 
+        /// <summary>Swallows everything from now on, in both directions, and leaves both sides open.</summary>
+        public void Freeze() => _frozen = true;
+
         /// <summary>Closes both sides at once, with a reset, as a crash does. Safe to call again.</summary>
         public void Cut()
         {
@@ -182,6 +203,8 @@ internal sealed class OutageProxy : IDisposable
             var buffer = new byte[65536];
             for (int n; (n = await _client.ReceiveAsync(buffer)) > 0;)
             {
+                if (_frozen)
+                    continue;
                 if (_proxy._loss is { } loss && loss.Takes(buffer.AsSpan(0, n)))
                 {
                     if (!loss.Reached)
@@ -200,6 +223,8 @@ internal sealed class OutageProxy : IDisposable
             var buffer = new byte[65536];
             for (int n; (n = await _server.ReceiveAsync(buffer)) > 0;)
             {
+                if (_frozen)
+                    continue;
                 if (_losing is { } loss)
                 {
                     Lose(loss); // the server has answered, so the statement is done
