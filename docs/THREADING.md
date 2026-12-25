@@ -180,7 +180,7 @@ Optuna does the same except where a row says otherwise. `OptimizeEdgeCaseTests` 
 | the sampler's `AfterTrial`, inside the tell | stored, because the state is written in a `finally` | yes, whatever `catch` holds |
 | a callback | stays `COMPLETE`, because callbacks run after the trial is stored | yes, whatever `catch` holds |
 | the storage, writing the final state | stays `RUNNING` | yes: the storage's own exception, which `catch` never covers. A documented divergence (`[Misaligned]`): Optuna 5.0 raises `AssertionError('Should not reach.')` instead. The logging `finally` of `_run_trial` finds no objective error and no warning to log, and hits `assert False`. |
-| the tell, because `FailStaleTrials` failed the trial while its objective ran (§6.7) | `FAIL` | yes: `ValueError: Cannot tell a FAIL trial.` The same divergence (`[Misaligned]`, `TrialFailedAsStaleWhileItsObjectiveRuns_RaisesCannotTellAFailTrial`): Optuna 5.0 raises `AssertionError('Should not reach.')` by the same route, with the `ValueError` as its context, and the `ValueError` itself under `python -O` (measured 2026-10-30 sequentially and at `n_jobs=2`, again 2026-11-07). The owner chose to keep the clearer error (plan 10, item 2.1). |
+| the tell, or a suggestion, because `FailStaleTrials` failed the trial while its objective ran (§6.7) | `FAIL` | no: the worker logs a warning and goes on (since 1.3.0). With waiting for outages switched off (§7.4), yes: `ValueError: Cannot tell a FAIL trial.` The same divergence (`[Misaligned]`, `TrialFailedAsStaleWhileItsObjectiveRuns_RaisesCannotTellAFailTrial`): Optuna 5.0 raises `AssertionError('Should not reach.')` by the same route, with the `ValueError` as its context, and the `ValueError` itself under `python -O` (measured 2026-10-30 sequentially and at `n_jobs=2`, again 2026-11-07). The owner chose to keep the clearer error (plan 10, item 2.1). |
 
 How a raised exception travels under `nJobs`:
 
@@ -865,21 +865,28 @@ sampler:
 - Each running trial then gets a background thread (§2). It beats at once, then once per interval,
   until the objective returns. It is joined before the tell, so a finished trial is never advertised as
   running.
-- A failed heartbeat write ends only that thread. It is reported in the layout of Python's
-  `threading.excepthook` (`Exception in thread OptunaSharp heartbeat (trial_id=N):`, then the
-  exception) on standard error, and the trial goes on without heartbeats, as in Optuna.
+- A failed heartbeat write is repeated every five seconds (or once per interval, if that is shorter)
+  until it succeeds, so a trial shows itself as alive as soon as its database is back. The first failure
+  of a row is logged, unless the storage has said that its server is away (§7.4). In Python the thread
+  ends at its first failed write.
 - With heartbeats on, every trial start first runs `FailStaleTrials`, so any worker may fail another
   worker's stale trial.
+  - It looks twice: a trial is failed only when its heartbeat is still missing one beat later, at most
+    six seconds. After an outage every heartbeat is old, and the first worker to come back would
+    otherwise fail the live trials of all others. Python fails them at the first look.
   - It writes `FAIL` straight to the storage, as Python's `fail_stale_trials` does: no tell stripe, and
     no `AfterTrial`.
   - The storage arbitrates two workers failing one trial, and the loser's `UpdateFinishedTrialError` is
     swallowed.
   - The stale-trial callback (`RetryFailedTrialCallback`, for example) runs on the worker that failed
     the trial.
-- A trial whose heartbeat stopped while its objective was still running (a failed write, a long pause)
-  can be failed under it. Its own tell then raises `ValueError: Cannot tell a FAIL trial.`, and
-  `Optimize` raises that. Optuna raises `AssertionError('Should not reach.')` there instead, a pinned
-  divergence (§3.3).
+- A trial whose heartbeat was missing for too long while its objective was still running (a network that
+  was away for longer than the grace period) can be failed under it. Its result is then refused. The
+  worker logs a warning and goes on with its next trial (§3.3).
+- All of this holds while waiting for outages is on, the default. With a tolerance of zero (§7.4) the
+  heartbeat thread ends at its first failed write and reports it in the layout of Python's
+  `threading.excepthook`, one look decides about stale trials, and a refused result ends the run with
+  `ValueError: Cannot tell a FAIL trial.`
 - `Ask` and `Tell` outside `Optimize` start no heartbeat thread. When heartbeats are on, `Ask` there warns
   `Heartbeat of storage is supposed to be used with Study.optimize.`
 
@@ -1039,6 +1046,27 @@ table above repeats the measurement on 2026-11-07, after the flag became the bac
 - The file journal syncs every append to disk. 16 contending workers sustained about 80–150 appends per
   second on an SSD.
 - Sampling is serial per sampler (§6.3).
+
+### 7.4 Outages of the server
+
+A server storage waits for its server instead of ending the worker (`StorageOutage`, since 1.3.0; Python
+Optuna raises at once, and the result just computed is lost with the run).
+
+- **One watch per storage.** `OutageWatch` (Core, internal) decides whether a failed operation is repeated,
+  makes the pause, and logs one warning when the server is away and one line when it is back. Its threads
+  share it. What counts as an outage is the storage's business; a mistake is thrown at once, and so is
+  everything that fails while a storage is being opened.
+- **How long.** `StorageOutage.DefaultTolerance`, five minutes, or the storage's own setting. The time
+  counts from an operation's first failure. Once a storage has given up, its operations fail at once until
+  the server answers. Zero switches the waiting off, and with it §6.7's additions.
+- **The pause** starts at a tenth of a second and grows to about three seconds. It holds the locks its
+  caller holds, so other threads of the same storage wait behind it, as they would have to anyway. It runs
+  through `MonitorGate.Wait`, so a thread that holds the GIL gives it up meanwhile (§8).
+- **Stopping.** A worker loop makes its cancellation token known to the storage calls below it
+  (`OutageWatch.UseStopToken`, one `AsyncLocal` per loop). A run that is told to stop does not sit out an
+  outage: the operation's own failure is thrown.
+- **Doing it twice.** A write whose answer was lost may have happened. Each storage makes sure that
+  repeating it is the same as doing it once.
 
 ## 8. Python bridges and the GIL
 

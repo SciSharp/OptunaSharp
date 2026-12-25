@@ -4,6 +4,7 @@ using System.Linq;
 using NumSharp;
 using OptunaSharp.Collections;
 using OptunaSharp.Distributions;
+using OptunaSharp.Internal;
 
 namespace OptunaSharp.Storages;
 
@@ -78,7 +79,7 @@ public interface ICachedStorageBackend : IBaseHeartbeat
 ///     Trial succeed. The same applies for param, user_attrs, system_attrs and
 ///     intermediate_values attributes.</para>
 /// </summary>
-public class CachedStorage : BaseStorage, IBaseHeartbeat
+public class CachedStorage : BaseStorage, IBaseHeartbeat, IOutageAware
 {
     private sealed class StudyInfo
     {
@@ -285,12 +286,26 @@ public class CachedStorage : BaseStorage, IBaseHeartbeat
     /// <param name="distribution">Distribution defining the parameter representation and allowed values.</param>
     /// <inheritdoc />
     /// <param name="paramValueInternal">Parameter value in the distribution's internal numeric representation.</param>
+    /// <remarks>
+    ///     [Misaligned] A trial this cache has never seen goes straight to the backend, which checks the distribution itself and
+    ///     answers with <see cref="KeyError" /> when the trial does not exist. Python fails with <c>KeyError</c> on every such
+    ///     trial. A gRPC storage server that hosts this cache knows only the trials it created itself since it started, so two
+    ///     servers behind one address finished no trial at all, and replacing a server broke every trial that still had a
+    ///     parameter to ask for.
+    /// </remarks>
     public override void SetTrialParam(
         int trialId, string paramName, double paramValueInternal, BaseDistribution distribution)
     {
         lock (_lock)
         {
-            var (studyId, _) = _trialIdToStudyIdAndNumber[trialId];
+            if (!_trialIdToStudyIdAndNumber.TryGetValue(trialId, out var location))
+            {
+                _backend.SetTrialParamWithCachedDistribution(
+                    trialId, paramName, paramValueInternal, distribution, cachedDistribution: null);
+                return;
+            }
+
+            int studyId = location.StudyId;
             var cachedDist = _studies[studyId].ParamDistribution.GetValueOrDefault(paramName);
             _backend.SetTrialParamWithCachedDistribution(
                 trialId, paramName, paramValueInternal, distribution, cachedDist);
@@ -534,6 +549,9 @@ public class CachedStorage : BaseStorage, IBaseHeartbeat
     }
 
     // ------------------------------------------------------------------ heartbeat passthrough
+
+    /// <summary>The wrapped storage's watch over its server, so that Core sees through this cache; null over a local file.</summary>
+    OutageWatch? IOutageAware.Outages => (_backendStorage as IOutageAware)?.Outages;
 
     /// <param name="trialId">Storage identifier of the trial; distinct from its per-study trial number.</param>
     /// <summary>Persists the latest liveness timestamp for a running trial.</summary>

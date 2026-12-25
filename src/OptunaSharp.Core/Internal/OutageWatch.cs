@@ -1,0 +1,295 @@
+using System;
+using System.Diagnostics;
+using System.Globalization;
+using System.Threading;
+using OptunaSharp.Logging;
+using OptunaSharp.Storages;
+
+namespace OptunaSharp.Internal;
+
+/// <summary>What a failed storage operation means for the next step.</summary>
+internal enum StorageFailure
+{
+    /// <summary>A mistake or a refusal that another attempt would meet again: it is thrown to the caller at once.</summary>
+    Permanent,
+
+    /// <summary>
+    ///     Two workers got in each other's way (a deadlock, a serialization failure): the server answers, so the operation is
+    ///     repeated after a short random pause, without a word in the log.
+    /// </summary>
+    Conflict,
+
+    /// <summary>The server did not answer, or answers that it cannot serve writes now: wait for it.</summary>
+    Outage,
+}
+
+/// <summary>
+///     Looks after one storage's connection to its server: decides how long an operation that met an outage waits before it tries
+///     again, says once in the log that the server is away, and once that it is back. Every server storage owns one and
+///     shares it between its threads.
+/// </summary>
+/// <remarks>
+///     <para>
+///         The rules are the same for a database, Redis and gRPC, so they live here and not in three packages; what counts
+///         as an outage is the storage's business (<see cref="StorageFailure" />), because only it knows its driver's errors.
+///     </para>
+///     <para>
+///         An operation may be repeated only when doing it twice is the same as doing it once. Making sure of that is the
+///         storage's part, too: when the answer to a write is lost, nobody knows whether the write happened.
+///     </para>
+/// </remarks>
+internal sealed class OutageWatch
+{
+    private static readonly Logger _logger = OptunaLogging.GetLogger("optuna.storages");
+
+    // Set once per worker loop, not per trial: it flows into the storage calls below it, which take no token of their own.
+    private static readonly AsyncLocal<CancellationToken> _stop = new();
+
+    private readonly string _server;
+    private readonly TimeSpan? _tolerance;
+    private readonly object _gate = new();
+    private long _awaySince; // Stopwatch ticks at which the present outage was first met; 0 while the server answers
+    private bool _gaveUp;
+
+    /// <summary>Creates the watch of one storage.</summary>
+    /// <param name="server">What the log calls the server, for example <c>PostgreSQL at db.example.com</c>; never with a password in it.</param>
+    /// <param name="tolerance">The storage's own waiting time; <c>null</c> follows <see cref="StorageOutage.DefaultTolerance" />, also when that changes later.</param>
+    /// <exception cref="ArgumentOutOfRangeException"><paramref name="tolerance" /> is negative.</exception>
+    public OutageWatch(string server, TimeSpan? tolerance)
+    {
+        if (tolerance is { } given)
+            ArgumentOutOfRangeException.ThrowIfLessThan(given, TimeSpan.Zero, nameof(tolerance));
+        _server = server;
+        _tolerance = tolerance;
+    }
+
+    /// <summary>
+    ///     While <c>true</c> nothing waits and every failure is thrown at once. A storage sets it while it is being opened: a
+    ///     wrong address, port or password has to show when the worker starts, not minutes later.
+    /// </summary>
+    public bool Opening { get; set; }
+
+    /// <summary>How long an operation waits before it gives up; zero when waiting is switched off.</summary>
+    public TimeSpan Tolerance => _tolerance ?? StorageOutage.DefaultTolerance;
+
+    /// <summary>Whether the server was away when it was last asked, so that <see cref="Answered" /> has something to report.</summary>
+    public bool IsAway => Volatile.Read(ref _awaySince) != 0;
+
+    /// <summary>
+    ///     Makes the token of a run known to the storage calls made in it, so that a worker that is told to stop does not sit
+    ///     out an outage first.
+    /// </summary>
+    /// <param name="stop">The run's token; a token that cannot be cancelled is as good as none.</param>
+    /// <returns>A scope that restores the previous token when it is disposed, for a run started inside another one.</returns>
+    public static StopScope UseStopToken(CancellationToken stop) => new(stop);
+
+    /// <summary>
+    ///     Decides about a failed operation, and waits when it is worth trying again: <c>true</c> tells the caller to repeat the
+    ///     operation, <c>false</c> to throw the failure.
+    /// </summary>
+    /// <param name="cause">What the operation failed with; its innermost message is what the log shows.</param>
+    /// <param name="kind">What the failure means.</param>
+    /// <param name="attempts">
+    ///     The operation's own count and clock; <c>default</c> before its first attempt. The time limit counts from the
+    ///     operation's first failure, not from the start of the outage, so a trial that ends late in a long outage still gets its full time.
+    /// </param>
+    /// <returns>Whether to repeat the operation; the pause has been made by then.</returns>
+    public bool Wait(Exception cause, StorageFailure kind, ref Attempts attempts)
+    {
+        if (kind == StorageFailure.Permanent || Opening)
+            return false;
+        attempts.Count++;
+
+        if (kind == StorageFailure.Conflict)
+        {
+            // Optuna's numbers for a deadlock while it creates a trial: up to five attempts, each after a random pause of
+            // up to two seconds. They stay valid when waiting for outages is switched off.
+            return ++attempts.Conflicts <= 5 && Pause(TimeSpan.FromSeconds(Random.Shared.NextDouble() * 2.0));
+        }
+
+        TimeSpan tolerance = Tolerance;
+        // After giving up once, further operations fail at once until the server answers: the error path of a run asks the
+        // storage again, and must not wait another full time for it.
+        if (tolerance == TimeSpan.Zero || Volatile.Read(ref _gaveUp))
+            return false;
+        if (attempts.Outages++ == 0)
+            attempts.Started = Stopwatch.GetTimestamp();
+        TimeSpan left = tolerance - Stopwatch.GetElapsedTime(attempts.Started);
+        if (left <= TimeSpan.Zero)
+        {
+            GiveUp(tolerance);
+            return false;
+        }
+        Begin(cause, tolerance);
+
+        // Quick at first, because most restarts are short, then every three seconds or so. The random part keeps a fleet of
+        // workers from knocking all at once the moment the server is back.
+        double seconds = attempts.Outages switch { 1 => 0.1, 2 => 0.25, 3 => 0.5, 4 => 1, 5 => 2, _ => 3 };
+        seconds *= 0.8 + 0.4 * Random.Shared.NextDouble();
+        return Pause(TimeSpan.FromSeconds(Math.Min(seconds, left.TotalSeconds)));
+    }
+
+    /// <summary>
+    ///     Reports that an operation succeeded. Costs one read of a field while the server is well; after an outage the first
+    ///     success logs that the server is back.
+    /// </summary>
+    public void Answered()
+    {
+        if (!IsAway)
+            return;
+        TimeSpan away;
+        lock (_gate)
+        {
+            if (_awaySince == 0)
+                return;
+            away = Stopwatch.GetElapsedTime(_awaySince);
+            Volatile.Write(ref _awaySince, 0);
+            _gaveUp = false;
+        }
+        _logger.Info(string.Create(CultureInfo.InvariantCulture, $"{_server} answers again after {Text(away)}."));
+    }
+
+    /// <summary>
+    ///     Runs an operation and repeats it while the server is away; the loop for storages whose driver has none to plug
+    ///     <see cref="Wait" /> into.
+    /// </summary>
+    /// <typeparam name="T">The operation's result.</typeparam>
+    /// <param name="operation">The operation; gets the number of attempts before this one, so 0 the first time. It must be safe to repeat.</param>
+    /// <param name="classify">What a failure of the operation means.</param>
+    /// <returns>The first successful attempt's result.</returns>
+    /// <exception cref="Exception">The last attempt's failure, unchanged, when it is permanent or the time is up.</exception>
+    public T Run<T>(Func<int, T> operation, Func<Exception, StorageFailure> classify)
+    {
+        Attempts attempts = default;
+        while (true)
+        {
+            try
+            {
+                T result = operation(attempts.Count);
+                Answered();
+                return result;
+            }
+            catch (Exception e)
+            {
+                // Not in an exception filter, which would be shorter: a filter runs before the operation has cleaned up after
+                // itself, so its broken connection and its locks would be held through the whole wait.
+                if (!Wait(e, classify(e), ref attempts))
+                    throw;
+            }
+        }
+    }
+
+    /// <summary>Logs the beginning of an outage, once however many threads meet it.</summary>
+    /// <param name="cause">The first failure.</param>
+    /// <param name="tolerance">How long the operation will go on trying.</param>
+    private void Begin(Exception cause, TimeSpan tolerance)
+    {
+        lock (_gate)
+        {
+            if (_awaySince != 0)
+                return;
+            Volatile.Write(ref _awaySince, Stopwatch.GetTimestamp());
+        }
+        Exception inner = cause;
+        while (inner.InnerException is { } next)
+            inner = next;
+        _logger.Warning(string.Create(CultureInfo.InvariantCulture,
+            $"{_server} does not answer ({FirstLine(inner.Message)}). Running trials are kept, and their results are stored when it is back; giving up after {Text(tolerance)}."));
+    }
+
+    /// <summary>Logs that the waiting ends without success, once per outage.</summary>
+    /// <param name="tolerance">How long the operation waited.</param>
+    private void GiveUp(TimeSpan tolerance)
+    {
+        lock (_gate)
+        {
+            if (_gaveUp)
+                return;
+            _gaveUp = true;
+        }
+        _logger.Error(string.Create(CultureInfo.InvariantCulture, $"{_server} did not come back within {Text(tolerance)}."));
+    }
+
+    /// <summary>Makes the pause before the next attempt; ends it early when the run is told to stop.</summary>
+    /// <param name="length">The pause.</param>
+    /// <returns><c>false</c> when the run was cancelled meanwhile, so that the caller throws instead of trying again.</returns>
+    private static bool Pause(TimeSpan length)
+    {
+        CancellationToken stop = _stop.Value;
+        bool stopped = false;
+        // Through the gate, because an objective in Python may call a storage with the GIL held: sleeping with it would stop
+        // every other Python thread for the whole outage.
+        MonitorGate.Wait(() =>
+        {
+            if (stop.CanBeCanceled)
+                stopped = stop.WaitHandle.WaitOne(length);
+            else
+                Thread.Sleep(length);
+        });
+        return !stopped;
+    }
+
+    /// <summary>The first line of a driver's message, which is the part that names the problem.</summary>
+    /// <param name="message">The message.</param>
+    /// <returns>Its first line without a final period, since the text goes into a sentence.</returns>
+    private static string FirstLine(string message)
+    {
+        int end = message.AsSpan().IndexOfAny('\r', '\n');
+        return (end < 0 ? message : message[..end]).TrimEnd(' ', '.');
+    }
+
+    /// <summary>A duration as a person reads it: <c>45 s</c>, <c>5 min</c>, <c>2 min 5 s</c>.</summary>
+    /// <param name="time">The duration.</param>
+    /// <returns>The text; below ten seconds with one decimal.</returns>
+    internal static string Text(TimeSpan time)
+    {
+        if (time < TimeSpan.FromSeconds(10))
+            return time.TotalSeconds.ToString("0.#", CultureInfo.InvariantCulture) + " s";
+        long seconds = (long)Math.Round(time.TotalSeconds);
+        if (seconds < 120)
+            return seconds.ToString(CultureInfo.InvariantCulture) + " s";
+        string text = (seconds / 60).ToString(CultureInfo.InvariantCulture) + " min";
+        return seconds % 60 == 0 ? text : text + " " + (seconds % 60).ToString(CultureInfo.InvariantCulture) + " s";
+    }
+
+    /// <summary>One operation's attempts: how many failed, and since when.</summary>
+    internal struct Attempts
+    {
+        /// <summary>Failed attempts so far, of either kind.</summary>
+        public int Count;
+
+        /// <summary>How many of them were conflicts with another worker; these are limited by number, not by time.</summary>
+        public int Conflicts;
+
+        /// <summary>How many of them met an outage; these are limited by time.</summary>
+        public int Outages;
+
+        /// <summary>The <see cref="Stopwatch" /> time of the first outage; meaningless while <see cref="Outages" /> is 0.</summary>
+        public long Started;
+    }
+
+    /// <summary>The scope of <see cref="UseStopToken" />.</summary>
+    internal readonly struct StopScope : IDisposable
+    {
+        private readonly CancellationToken _previous;
+        private readonly bool _set;
+
+        /// <summary>Puts the token in force; does nothing for one that cannot be cancelled, which spares runs without a token the bookkeeping.</summary>
+        /// <param name="stop">The run's token.</param>
+        internal StopScope(CancellationToken stop)
+        {
+            if (!stop.CanBeCanceled)
+                return;
+            _previous = _stop.Value;
+            _set = true;
+            _stop.Value = stop;
+        }
+
+        /// <summary>Restores the token that was in force before.</summary>
+        public void Dispose()
+        {
+            if (_set)
+                _stop.Value = _previous;
+        }
+    }
+}

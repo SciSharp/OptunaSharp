@@ -320,6 +320,8 @@ internal static class OptimizeLoop
     {
         int iTrial = 0;
         bool cancelled = false;
+        // A worker that is told to stop must not sit out a storage outage first (see OutageWatch.Wait).
+        using var stopScope = OutageWatch.UseStopToken(ct);
 
         timeStart ??= DateTime.Now;
 
@@ -503,9 +505,20 @@ internal static class OptimizeLoop
                         suppressWarning: true);
                 });
         }
-        catch (Exception)
+        catch (Exception e)
         {
             var frozenTrial = study.Storage.GetTrial(trial.TrialId);
+            if (e is NumSharp.ValueError && heartbeatThread is not null && frozenTrial.State == TrialState.Fail
+                && (funcErr is null or TrialPruned or UpdateFinishedTrialError || (IsCaught(funcErr, catchTypes) && !IsRunCancellation(funcErr, ct)))
+                && HeartbeatHelpers.WaitsForOutages(study.Storage))
+            {
+                // Another worker missed this trial's heartbeats for longer than the grace period and gave the trial up (an objective
+                // that still asks for a parameter then gets an UpdateFinishedTrialError, which is no failure of its own); by now
+                // it may have run it again. The result comes too late, but that is no reason to end this worker as well.
+                _logger.Warning(string.Create(CultureInfo.InvariantCulture,
+                    $"Trial {trial.Number} was given up by another worker while it was running, because its heartbeats were missing for too long. Its result is not stored; this worker goes on with the next trial."));
+                return trial.TrialId;
+            }
             LogTrialOutcome(study, trial, frozenTrial.State, frozenTrial.Values, funcErr, null, valueOrValues);
             throw;
         }
