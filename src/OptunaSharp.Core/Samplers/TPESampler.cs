@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
+using System.Runtime.InteropServices;
 using NumSharp;
 using OptunaSharp.Collections;
 using OptunaSharp.Distributions;
@@ -40,6 +41,9 @@ public class TPESampler : BaseSampler
     private const int SystemAttrMaxLength = 2045;
 
     private static readonly Logger _logger = OptunaLogging.GetLogger("optuna.samplers._tpe.sampler");
+    // GetTrialsCachedReadOnly filters locally. The fresh constant-liar read
+    // passes a separate array to storage because a custom storage may keep it.
+    private static readonly TrialState[] FinishedStates = { TrialState.Complete, TrialState.Pruned };
 
     private readonly ParzenEstimatorParameters _parzenEstimatorParameters;
     private readonly int _nStartupTrials;
@@ -72,6 +76,9 @@ public class TPESampler : BaseSampler
     ///     <see cref="_splitCache" />: each instance, a per-worker copy included, owns its cache under its own monitor.
     /// </summary>
     private readonly TpeObservationCache _observationCache = new();
+    private KernelColumns? _belowColumns;
+    private KernelColumns? _aboveColumns;
+    private double[,]? _candidateBuffer;
 
     /// <summary>
     ///     The constant-liar history of the current suggestion (<see cref="ReadOtherTrials" />), one list reused by every
@@ -259,18 +266,17 @@ public class TPESampler : BaseSampler
         if (!multivariate)
             return new OrderedDict<string, BaseDistribution>();
 
-        var searchSpace = new OrderedDict<string, BaseDistribution>();
         bool useTrialCache = multivariate || !_constantLiar;
 
         if (_group)
         {
-            _searchSpaceGroup = _groupDecomposedSearchSpace!.Calculate(study, useTrialCache);
+            var searchSpace = new OrderedDict<string, BaseDistribution>();
+            // The private snapshot is sorted once for inference and sampling.
+            _searchSpaceGroup = _groupDecomposedSearchSpace!.Calculate(study, useTrialCache, sortKeys: true);
             foreach (var subSpace in _searchSpaceGroup.SearchSpaces)
             {
-                // Sort keys because Python's string hashing is nondeterministic.
-                foreach (var name in subSpace.Keys.OrderBy(k => k, StringComparer.Ordinal))
+                foreach (var (name, distribution) in subSpace)
                 {
-                    var distribution = subSpace[name];
                     if (distribution.Single())
                         continue;
                     searchSpace[name] = distribution;
@@ -279,14 +285,7 @@ public class TPESampler : BaseSampler
             return searchSpace;
         }
 
-        foreach (var (name, distribution) in _searchSpace.Calculate(study, useTrialCache))
-        {
-            if (distribution.Single())
-                continue;
-            searchSpace[name] = distribution;
-        }
-
-        return searchSpace;
+        return RelativeSearchSpaceFilter.MultiValued(_searchSpace.Calculate(study, useTrialCache));
     }
 
     /// <inheritdoc />
@@ -296,14 +295,12 @@ public class TPESampler : BaseSampler
         OrderedDict<string, object?> @params;
         if (_group)
         {
-            @params = new OrderedDict<string, object?>();
+            @params = new OrderedDict<string, object?>(searchSpace.Count);
             foreach (var subSpace in _searchSpaceGroup!.SearchSpaces)
             {
-                var localSearchSpace = new OrderedDict<string, BaseDistribution>();
-                // Sort keys because Python's string hashing is nondeterministic.
-                foreach (var name in subSpace.Keys.OrderBy(k => k, StringComparer.Ordinal))
+                var localSearchSpace = new OrderedDict<string, BaseDistribution>(subSpace.Count);
+                foreach (var (name, distribution) in subSpace)
                 {
-                    var distribution = subSpace[name];
                     if (distribution.Single())
                         continue;
                     if (!searchSpace.ContainsKey(name))
@@ -349,9 +346,8 @@ public class TPESampler : BaseSampler
         if (searchSpace.Count == 0)
             return new OrderedDict<string, object?>();
 
-        var states = new[] { TrialState.Complete, TrialState.Pruned };
         // Only counted: the shared read-only list of this trial's snapshot, which Sample reads again (plan 15).
-        var trials = study.GetTrialsCachedReadOnly(states);
+        var trials = study.GetTrialsCachedReadOnly(FinishedStates);
         // If the number of samples is insufficient, we run random trial.
         if (trials.Count < _nStartupTrials)
             return new OrderedDict<string, object?>();
@@ -363,10 +359,9 @@ public class TPESampler : BaseSampler
     public override object? SampleIndependent(
         Study study, FrozenTrial trial, string paramName, BaseDistribution paramDistribution)
     {
-        var states = new[] { TrialState.Complete, TrialState.Pruned };
         // Only counted and searched: the shared read-only list, read again by Sample and by every other parameter of this
         // trial (plan 15).
-        var trials = study.GetTrialsCachedReadOnly(states);
+        var trials = study.GetTrialsCachedReadOnly(FinishedStates);
 
         // If the number of samples is insufficient, we run random trial.
         if (trials.Count < _nStartupTrials)
@@ -432,38 +427,27 @@ public class TPESampler : BaseSampler
         return @params;
     }
 
-    /// <summary>Python <c>_get_internal_repr</c>.</summary>
-    /// <param name="trials">Trial history available to the operation, in its existing order.</param>
-    /// <param name="searchSpace">Ordered parameter distributions defining the coordinates used by this operation.</param>
+    /// <summary>Python <c>_get_internal_repr</c>, in search-space order with a slot for the prior.</summary>
+    /// <param name="trials">Trial history in its existing order.</param>
+    /// <param name="names">Parameter names in search-space order.</param>
+    /// <param name="distributions">The distribution for each name.</param>
     /// <param name="study">Study supplying trial history, objective directions, and storage.</param>
-    /// <returns>Encoded observation columns from trials carrying every search-space parameter.</returns>
-    private OrderedDict<string, double[]> GetInternalRepr(
-        IReadOnlyList<FrozenTrial> trials, OrderedDict<string, BaseDistribution> searchSpace, Study study)
+    /// <param name="columns">Temporary observation columns with room for the prior.</param>
+    /// <returns>The number of contributing trials. Only trials carrying all parameters contribute.</returns>
+    private int GetInternalRepr(
+        IReadOnlyList<FrozenTrial> trials, string[] names, BaseDistribution[] distributions, Study study, double[][] columns)
     {
-        // One column per search-space parameter, by position, sized for every trial up front (plan 13, item S6): the
-        // per-trial LINQ closure, the dictionary lookup per value and the list regrowth were a fifth of a 1,000-trial
-        // multi-objective run, which converts the whole history once per parameter. The values and their order are the
-        // same: every trial in order, each column in search-space order.
-        int nParams = searchSpace.Count;
-        var names = new string[nParams];
-        var distributions = new BaseDistribution[nParams];
-        var columns = new double[nParams][];
-        int p = 0;
-        foreach (var (name, distribution) in searchSpace)
-        {
-            names[p] = name;
-            distributions[p] = distribution;
-            columns[p] = new double[trials.Count];
-            p++;
-        }
-
-        int rows = 0;
+        int nParams = names.Length;
         // A finished trial never changes, so its conversions are kept in the observation cache (plan 14): once each of
         // this space's columns knows the trial, the row is copied from dense columns without touching the trial's
         // parameters; a column that knows the trial lacks a name skips it, as the subset test below would. The cache
         // first checks that every trial here is the one its row was read from, and starts over for a study recreated
         // under a reused id.
-        TpeObservationCache.Column[] cached = _observationCache.ColumnsFor(study, trials, names, distributions);
+        var cached = _observationCache.ColumnsFor(study, trials, names, distributions);
+        int rows = trials is List<FrozenTrial> list
+            ? CopyCachedRows(CollectionsMarshal.AsSpan(list), cached, columns) : 0;
+        if (rows == trials.Count)
+            return rows;
         // The current trial's external values, read once each by name before any is converted (see below).
         var externals = new object?[nParams];
         // A compact finished trial (plan 13, item S12; InMemoryStorage built with compactFinishedTrials) stores each
@@ -472,12 +456,38 @@ public class TPESampler : BaseSampler
         // positions depend only on the trial's schema, which a static space shares across the whole history.
         ParamSchema? schema = null;
         int[] positions = Array.Empty<int>();
-        foreach (var trial in trials)
+        int scannedTo = 0;
+        for (int index = rows; index < trials.Count; index++)
         {
+            var trial = trials[index];
             bool finished = trial.State.IsFinished();
             int number = trial.Number;
             if (finished)
             {
+                // Splitting leaves long runs of consecutive trials in the larger
+                // group. Copy hot columns one span at a time. A missing entry
+                // falls back to the original row loop, which overwrites the
+                // partial copy before any of it can contribute to the fit.
+                if (nParams >= 4 && index >= scannedTo && index <= trials.Count - 8)
+                {
+                    scannedTo = index + 1;
+                    while (scannedTo < trials.Count && trials[scannedTo].Number == number + (scannedTo - index)
+                           && trials[scannedTo].State.IsFinished())
+                        scannedTo++;
+                    int length = scannedTo - index;
+                    if (length >= 8)
+                    {
+                        int i = 0;
+                        while (i < nParams && cached[i].TryCopy(number, columns[i].AsSpan(rows, length)))
+                            i++;
+                        if (i == nParams)
+                        {
+                            rows += length;
+                            index = scannedTo - 1;
+                            continue;
+                        }
+                    }
+                }
                 byte state = CachedRowState(cached, number);
                 if (state == TpeObservationCache.Absent)
                     continue;
@@ -556,10 +566,55 @@ public class TPESampler : BaseSampler
             rows++;
         }
 
-        var result = new OrderedDict<string, double[]>(nParams);
-        for (int i = 0; i < nParams; i++)
-            result[names[i]] = rows == trials.Count ? columns[i] : columns[i][..rows];
-        return result;
+        return rows;
+    }
+
+    // Finished observations normally cover every trial except the newest.
+    // Gather the split's indices once, then copy one column at a time. The
+    // first uncached, absent or running row goes through the original loop
+    // along with everything after it, retaining conversion and error order.
+    /// <summary>
+    ///     Copies consecutive rows while every column has a cached value for each finished trial.
+    ///     A subclass of <see cref="FrozenTrial" /> requires an individual lookup and ends the run.
+    /// </summary>
+    /// <param name="trials">Trials in the order required by this fit.</param>
+    /// <param name="cached">Resolved parameter columns in search-space order.</param>
+    /// <param name="columns">Destination columns, each filled from row zero.</param>
+    /// <returns>Number of rows copied before the first trial requiring an individual lookup.</returns>
+    private static int CopyCachedRows(ReadOnlySpan<FrozenTrial> trials,
+        ReadOnlySpan<TpeObservationCache.Column> cached, double[][] columns)
+    {
+        int prefix = int.MaxValue;
+        foreach (var column in cached)
+            prefix = Math.Min(prefix, column.PresentPrefix);
+        if (prefix == 0)
+            return 0;
+
+        Span<int> numbers = stackalloc int[256];
+        int rows = 0;
+        while (rows < trials.Length)
+        {
+            int limit = Math.Min(numbers.Length, trials.Length - rows);
+            int count = 0;
+            while (count < limit)
+            {
+                var trial = trials[rows + count];
+                if (trial.GetType() != typeof(FrozenTrial) || !trial.State.IsFinished())
+                    break;
+                int number = trial.Number;
+                if ((uint)number >= (uint)prefix)
+                    break;
+                numbers[count++] = number;
+            }
+            if (count == 0)
+                break;
+            for (int i = 0; i < cached.Length; i++)
+                cached[i].CopySelected(numbers[..count], columns[i].AsSpan(rows, count));
+            rows += count;
+            if (count < limit)
+                break;
+        }
+        return rows;
     }
 
     /// <summary>What the observation cache knows of one finished trial's row for a search space.</summary>
@@ -570,7 +625,7 @@ public class TPESampler : BaseSampler
     ///     <see cref="TpeObservationCache.Present" /> when every column holds its value, otherwise
     ///     <see cref="TpeObservationCache.Unknown" /> (the row must be converted).
     /// </returns>
-    private static byte CachedRowState(TpeObservationCache.Column[] cached, int number)
+    private static byte CachedRowState(ReadOnlySpan<TpeObservationCache.Column> cached, int number)
     {
         byte result = TpeObservationCache.Present;
         for (int i = 0; i < cached.Length; i++)
@@ -589,7 +644,7 @@ public class TPESampler : BaseSampler
     /// <param name="number">The finished trial's number.</param>
     /// <param name="columns">The observation columns being built; row <paramref name="row" /> holds the trial's values.</param>
     /// <param name="row">The row just written.</param>
-    private static void RememberRow(TpeObservationCache.Column[] cached, int number, double[][] columns, int row)
+    private static void RememberRow(ReadOnlySpan<TpeObservationCache.Column> cached, int number, double[][] columns, int row)
     {
         for (int i = 0; i < cached.Length; i++)
             cached[i].SetPresent(number, columns[i][row]);
@@ -603,16 +658,17 @@ public class TPESampler : BaseSampler
     private OrderedDict<string, object?> Sample(
         Study study, FrozenTrial trial, OrderedDict<string, BaseDistribution> searchSpace)
     {
-        var states = _constantLiar
-            ? new[] { TrialState.Complete, TrialState.Pruned, TrialState.Running }
-            : new[] { TrialState.Complete, TrialState.Pruned };
-        bool useCache = !_constantLiar;
         IReadOnlyList<FrozenTrial> trials;
         if (!_constantLiar)
         {
-            // The cached read (useCache), as Optuna's _sample makes it. Only read from here on (counted, split, read by
+            // The cached read, as Optuna's _sample makes it. Only read from here on (counted, split, read by
             // the estimators), so it is the shared list of this trial's snapshot rather than a copy per call (plan 15).
-            trials = study.GetTrialsCachedReadOnly(states);
+            trials = study.GetTrialsCachedReadOnly(FinishedStates);
+        }
+        else if (study.Storage.GetType() == typeof(Storages.InMemoryStorage)
+                 && ((Storages.InMemoryStorage)study.Storage).TryReadTpePrefix(study.StudyId, trial.Number) is { } prefix)
+        {
+            trials = prefix;
         }
         else if (study.Storage.HasZeroCopyTrialsView)
         {
@@ -621,16 +677,13 @@ public class TPESampler : BaseSampler
             // its next write (InMemoryStorage, item S4); reading the current trial's record only to drop it made every
             // suggestion of an independent-TPE trial copy that trial. The zero-copy view yields the same records in the
             // same (trial number) order as GetAllTrials(deepcopy: false, states), minus the current trial.
-            trials = ReadOtherTrials(study, trial.Number, states, _otherTrials);
+            trials = ReadOtherTrials(study, trial.Number, _otherTrials);
         }
         else
         {
-            List<FrozenTrial> read = study.GetTrialsInternal(deepcopy: false, states: states, useCache: useCache);
-
-            if (_constantLiar)
-                // For constant_liar, filter out the current trial.
-                read = read.Where(t => trial.Number != t.Number).ToList();
-            trials = read;
+            var states = new[] { TrialState.Complete, TrialState.Pruned, TrialState.Running };
+            List<FrozenTrial> read = study.GetTrialsInternal(deepcopy: false, states: states, useCache: false);
+            trials = read.Where(t => trial.Number != t.Number).ToList();
         }
 
         // Divide data into below and above.
@@ -639,38 +692,57 @@ public class TPESampler : BaseSampler
                 ? TpeTrialSplit.DefaultGamma
                 : TpeTrialSplit.DefaultGammaMultiObjective;
 
-        int n = trials.Count(t => t.State != TrialState.Running);  // Ignore running trials.
+        // The cached read already excludes running trials.
+        int n = !_constantLiar || trials is Storages.InMemoryStorage.SamplerHistory { Running: null }
+            ? trials.Count : trials.Count(t => t.State != TrialState.Running);
 
         // The same split as TpeTrialSplit.SplitTrials, reused while the same records are split again: every parameter
         // of an independent-TPE trial splits the same history (plan 13, item S5; see TpeSplitCache).
         // The groups are only read by the two estimator builds below, so the cache's own lists serve without copies.
         var (belowTrials, aboveTrials) = _splitCache.SplitShared(study, trials, _gamma(n));
 
-        var mpeBelow = BuildParzenEstimator(study, searchSpace, belowTrials, handleBelow: true);
-        var mpeAbove = BuildParzenEstimator(study, searchSpace, aboveTrials, handleBelow: false);
+        // Both fits and the sample matrix share this one column order. Optuna's _untransform
+        // followed by _transform only splits the matrix into named columns and stacks them back.
+        var names = new string[searchSpace.Count];
+        var distributions = new BaseDistribution[searchSpace.Count];
+        int column = 0;
+        foreach (var (name, distribution) in searchSpace)
+        {
+            names[column] = name;
+            distributions[column++] = distribution;
+        }
+        // Each worker owns its buffers. Take them out of circulation through
+        // selection so a nested suggestion cannot overwrite an outer fit.
+        var lower = KernelColumns.Take(ref _belowColumns, distributions, belowTrials.Count);
+        var below = BuildParzenEstimator(study, names, distributions, belowTrials, lower, handleBelow: true);
+        var upper = KernelColumns.Take(ref _aboveColumns, distributions, aboveTrials.Count);
+        var above = BuildParzenEstimator(study, names, distributions, aboveTrials, upper, handleBelow: false);
+        var samples = below.Sample(_rng, _nEiCandidates,
+            System.Threading.Interlocked.Exchange(ref _candidateBuffer, null));
+        int best = above.SelectCandidate(samples, below);
+        _belowColumns = lower.Reusable;
+        _aboveColumns = upper.Reusable;
 
-        var samplesBelow = mpeBelow.Sample(_rng, _nEiCandidates);
-        var acqFuncVals = ComputeAcquisitionFunc(samplesBelow, mpeBelow, mpeAbove);
-        var ret = Compare(samplesBelow, acqFuncVals);
-
-        var result = new OrderedDict<string, object?>(searchSpace.Count);
-        foreach (var (name, dist) in searchSpace)
-            result[name] = dist.ToExternalRepr(ret[name]);
-
+        var result = new OrderedDict<string, object?>(names.Length);
+        for (int i = 0; i < names.Length; i++)
+            result[names[i]] = distributions[i].ToExternalRepr(samples[best, i]);
+        // A conversion can itself trigger a suggestion. Return the matrix only
+        // after the last conversion, and retain at most 64 KiB per worker.
+        if (samples.Length <= 8192)
+            _candidateBuffer = samples;
         return result;
     }
 
     /// <summary>
     ///     The constant-liar history read for a storage whose
     ///     <see cref="OptunaSharp.Storages.BaseStorage.GetTrialsPrefixView" /> is zero-copy:
-    ///     every trial in <paramref name="states" /> by trial number, except trial <paramref name="currentNumber" />, whose
+    ///     every complete, pruned or running trial by number, except trial <paramref name="currentNumber" />, whose
     ///     record is never read.
     /// </summary>
     /// <param name="study">The study being sampled; its storage has a zero-copy view.</param>
     /// <param name="currentNumber">The number of the trial being sampled, which constant liar leaves out.</param>
-    /// <param name="states">The states to keep.</param>
     /// <param name="result">The list to fill (cleared first): the instance's reused <see cref="_otherTrials" />.</param>
-    /// <returns><paramref name="result" />, holding the records <c>GetAllTrials(deepcopy: false, states)</c> returns,
+    /// <returns><paramref name="result" />, holding the records <c>GetAllTrials</c> returns for those states,
     ///     without the current trial's.</returns>
     /// <remarks>
     ///     In-memory trial numbers are positions in the study's trial list, which is the view's index, so skipping a
@@ -679,7 +751,7 @@ public class TPESampler : BaseSampler
     ///     that worker's next write, as before: constant liar uses those records.
     /// </remarks>
     private static List<FrozenTrial> ReadOtherTrials(
-        Study study, int currentNumber, TrialState[] states, List<FrozenTrial> result)
+        Study study, int currentNumber, List<FrozenTrial> result)
     {
         IReadOnlyList<FrozenTrial> view = study.Storage.GetTrialsPrefixView(study.StudyId);
         // The previous suggestion's records go; the list keeps its capacity, and grows by doubling, so a history that grows
@@ -692,116 +764,94 @@ public class TPESampler : BaseSampler
             if (i == currentNumber)
                 continue;
             FrozenTrial other = view[i];
-            if (Array.IndexOf(states, other.State) >= 0)
+            if (other.State is TrialState.Complete or TrialState.Pruned or TrialState.Running)
                 result.Add(other);
         }
         return result;
     }
 
-    /// <summary>Python <c>_build_parzen_estimator</c>.</summary>
-    /// <param name="study">Study supplying trial history, objective directions, and storage.</param>
-    /// <param name="searchSpace">Ordered parameter distributions defining the coordinates used by this operation.</param>
-    /// <param name="trials">Trial history available to the operation, in its existing order.</param>
-    /// <param name="handleBelow">Whether this estimator represents the preferred trial group.</param>
-    /// <returns>The mixture estimator fitted to the selected trial group.</returns>
-    private ParzenEstimator BuildParzenEstimator(
-        Study study, OrderedDict<string, BaseDistribution> searchSpace,
-        IReadOnlyList<FrozenTrial> trials, bool handleBelow)
+    /// <summary>
+    ///     Fits one side of the TPE split using trials that contain every requested parameter.
+    ///     Corresponds to Optuna's <c>_build_parzen_estimator</c>.
+    /// </summary>
+    /// <param name="study">Study used to identify cached observations and determine the objective count.</param>
+    /// <param name="names">Parameter names in the order used by the candidate matrix.</param>
+    /// <param name="distributions">Distribution corresponding to each name.</param>
+    /// <param name="trials">Trials on the selected side of the TPE split.</param>
+    /// <param name="columns">
+    ///     Reusable centers and widths reserved for this fit, including a slot for the prior.
+    /// </param>
+    /// <param name="handleBelow">
+    ///     True for the preferred trials, which receive unit weights in a multi-objective study.
+    /// </param>
+    /// <returns>
+    ///     The fitted product mixture backed by the supplied columns. Keep them reserved while the mixture is in
+    ///     use.
+    /// </returns>
+    private MixtureOfProductDistribution BuildParzenEstimator(
+        Study study, string[] names, BaseDistribution[] distributions, IReadOnlyList<FrozenTrial> trials,
+        KernelColumns columns, bool handleBelow)
     {
-        var observations = GetInternalRepr(trials, searchSpace, study);
+        int rows = GetInternalRepr(trials, names, distributions, study, columns.Centers);
+        double[]? weights = null;
         if (handleBelow && study.IsMultiObjective())
         {
-            int nBelow = observations.Count > 0 ? observations[searchSpace.Keys.First()].Length : 0;
-            var weightsBelow = new double[nBelow];
-            for (int i = 0; i < nBelow; i++)
-                weightsBelow[i] = 1.0;
-            return new ParzenEstimator(observations, searchSpace, _parzenEstimatorParameters, weightsBelow);
+            weights = new double[rows];
+            Array.Fill(weights, 1.0);
         }
-        return new ParzenEstimator(observations, searchSpace, _parzenEstimatorParameters);
+        return new ParzenEstimator(columns.Centers, distributions, _parzenEstimatorParameters, weights,
+            rows, columns.Widths).MixtureDistribution;
     }
 
-    /// <summary>Python <c>_compute_acquisition_func</c>.</summary>
-    /// <param name="samples">Candidate values whose density or acquisition scores are evaluated.</param>
-    /// <param name="mpeBelow">Density estimator fitted to the preferred trial group.</param>
-    /// <param name="mpeAbove">Density estimator fitted to the remaining trial group.</param>
-    /// <returns>Log-density ratios aligned with the candidate samples.</returns>
-    private static double[] ComputeAcquisitionFunc(
-        OrderedDict<string, double[]> samples, ParzenEstimator mpeBelow, ParzenEstimator mpeAbove)
+    // The history can grow by one observation on every suggestion. Only the
+    // contributing prefix and its prior are read, even in conditional spaces.
+    private sealed class KernelColumns
     {
-        var logLikelihoodsBelow = mpeBelow.LogPdf(samples);
-        var logLikelihoodsAbove = mpeAbove.LogPdf(samples);
-        var acqFuncVals = new double[logLikelihoodsBelow.Length];
-        for (int i = 0; i < acqFuncVals.Length; i++)
-            acqFuncVals[i] = logLikelihoodsBelow[i] - logLikelihoodsAbove[i];
-        return acqFuncVals;
-    }
+        /// <summary>One buffer per parameter for the observed centers and the prior.</summary>
+        internal readonly double[][] Centers;
+        /// <summary>Kernel widths by parameter. Numerical parameters acquire buffers as needed.</summary>
+        internal readonly double[][] Widths;
+        private readonly int _capacity;
 
-    /// <summary>Python <c>_compare</c>: pick the candidate maximizing the acquisition function.</summary>
-    /// <param name="samples">Candidate values whose density or acquisition scores are evaluated.</param>
-    /// <param name="acquisitionFuncVals">Acquisition values aligned with the candidate sample rows.</param>
-    /// <returns>The candidate with maximum acquisition value, keyed by parameter name.</returns>
-    /// <exception cref="NumSharp.ValueError">There are no candidates or the candidate and acquisition arrays have different lengths.</exception>
-    private static OrderedDict<string, double> Compare(
-        OrderedDict<string, double[]> samples, double[] acquisitionFuncVals)
-    {
-        int sampleSize = samples.Count == 0 ? 0 : samples.Values.First().Length;
-        if (sampleSize == 0)
-            throw new ValueError(string.Create(CultureInfo.InvariantCulture,
-                $"The size of `samples` must be positive, but got {sampleSize}."));
+        // Bound retention to 8 MiB per fit (two double matrices).
+        /// <summary>This workspace if the two dense matrices fit the retention budget, otherwise null.</summary>
+        internal KernelColumns? Reusable => (long)_capacity * Centers.Length <= 512 * 1024 ? this : null;
 
-        if (sampleSize != acquisitionFuncVals.Length)
-            throw new ValueError(string.Create(CultureInfo.InvariantCulture,
-                $"The sizes of `samples` and `acquisition_func_vals` must be same, but got " +
-                $"(samples.size, acquisition_func_vals.size) = " +
-                $"({sampleSize}, {acquisitionFuncVals.Length})."));
-
-        int bestIdx = ArgMax(acquisitionFuncVals);
-        var result = new OrderedDict<string, double>(samples.Count);
-        foreach (var (k, v) in samples)
-            result[k] = v[bestIdx];
-        return result;
-    }
-
-    /// <summary>
-    ///     NumPy <c>np.argmax</c> for <c>_compare</c>: the first index of the maximum, or the index of the first NaN when
-    ///     there is one — NumPy treats a NaN as maximal and stops at it.
-    /// </summary>
-    /// <param name="values">The acquisition values <c>log l(x) - log g(x)</c> of the candidates; at least one.</param>
-    /// <returns>The index of the first NaN if any value is NaN, else the first index holding the largest value.</returns>
-    /// <remarks>
-    ///     <para>
-    ///         An acquisition value is NaN when a candidate has no mass under either mixture (<c>-inf - -inf</c>), e.g.
-    ///         a log int in the hundreds of trillions and up, where the bin <c>[log(x - 0.5), log(x + 0.5)]</c> can
-    ///         collapse to one double (QA-29). Optuna then picks the first NaN candidate; the former strict <c>&gt;</c>
-    ///         loop skipped NaNs and picked the best finite one.
-    ///     </para>
-    ///     <para>
-    ///         The statements are NumPy's <c>@fname@_argmax</c> loop (<c>if (!(v &lt;= mp))</c>, stopping at a NaN), so a
-    ///         tie keeps the earlier index (<c>-0.0</c> and <c>0.0</c> included). NumSharp's <c>np.argmax</c> returns the
-    ///         same index on every input, but costs about 2.3 µs against about 17 ns here (24 candidates, measured
-    ///         2026-11-11), and this runs once per parameter per trial in independent sampling.
-    ///     </para>
-    /// </remarks>
-    private static int ArgMax(double[] values)
-    {
-        int best = 0;
-        double bestVal = values[0];
-        // NumPy checks the first element on its own: a leading NaN is the answer.
-        if (double.IsNaN(bestVal))
-            return 0;
-        for (int i = 1; i < values.Length; i++)
+        /// <summary>Allocates center columns and leaves width storage to the numerical parameters.</summary>
+        /// <param name="dimensions">Number of parameters in the fitted space.</param>
+        /// <param name="capacity">Slots per column including room for the prior.</param>
+        private KernelColumns(int dimensions, int capacity)
         {
-            double value = values[i];
-            // !(value <= best) is true for a larger value and for a NaN; a NaN ends the search, as in NumPy.
-            if (!(value <= bestVal))
-            {
-                bestVal = value;
-                best = i;
-                if (double.IsNaN(value))
-                    break;
-            }
+            _capacity = capacity;
+            Centers = new double[dimensions][];
+            Widths = new double[dimensions][];
+            for (int i = 0; i < dimensions; i++)
+                Centers[i] = new double[capacity];
         }
-        return best;
+
+        /// <summary>Takes exclusive ownership of a cached workspace or creates one large enough for the fit.</summary>
+        /// <param name="slot">Cache slot cleared atomically before any buffer is used.</param>
+        /// <param name="distributions">
+        ///     Distributions that determine the column count and which columns need widths.
+        /// </param>
+        /// <param name="observations">Maximum observation count before adding the prior.</param>
+        /// <returns>A workspace with sufficient capacity and width buffers for all numerical parameters.</returns>
+        internal static KernelColumns Take(ref KernelColumns? slot, BaseDistribution[] distributions, int observations)
+        {
+            var buffer = System.Threading.Interlocked.Exchange(ref slot, null);
+            int required = observations + 1;
+            if (buffer is null || buffer.Centers.Length != distributions.Length || buffer._capacity < required)
+            {
+                int capacity = (long)distributions.Length * required <= 256 * 1024
+                    ? Math.Max(16, (int)System.Numerics.BitOperations.RoundUpToPowerOf2((uint)required))
+                    : required;
+                buffer = new KernelColumns(distributions.Length, capacity);
+            }
+            for (int i = 0; i < distributions.Length; i++)
+                if (distributions[i] is not CategoricalDistribution)
+                    buffer.Widths[i] ??= new double[buffer._capacity];
+            return buffer;
+        }
     }
 
     /// <inheritdoc />

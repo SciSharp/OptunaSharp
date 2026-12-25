@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using AwesomeAssertions;
 using OptunaSharp.Samplers.ModelBased.Gp;
 
@@ -16,6 +17,27 @@ namespace OptunaSharp.Tests.Samplers;
 public class ModelBasedGpPrimitivesTests
 {
     // ---- DIRECT ----------------------------------------------------------------------------------
+
+    [TestMethod]
+    public void Direct_EqualScoresKeepTheFirstCenterAndOriginalSplitOrder()
+    {
+        // v1.2.0 on a flat box. Each cut leaves three rectangles with the same levels.
+        // Cutting the first sibling again must leave the others in their original size group.
+        var visits = new List<(double X, double Y)>();
+        var best = Direct.Minimize(point =>
+        {
+            visits.Add((point[0], point[1]));
+            return 1.0;
+        }, new[] { 0.0, 0.0 }, new[] { 1.0, 1.0 }, maxEvals: 13);
+
+        const double mid = 0.5, hi = mid + 1.0 / 3, lo = mid - 1.0 / 3;
+        const double left = mid - 1.0 / 9, right = mid + 1.0 / 9;
+        best.X.Should().Equal(mid, mid);
+        visits.Should().Equal(
+            (mid, mid), (hi, mid), (lo, mid), (mid, hi), (mid, lo),
+            (hi, hi), (hi, lo), (lo, hi), (lo, lo),
+            (right, mid), (left, mid), (mid, right), (mid, left));
+    }
 
     [TestMethod]
     public void Direct_FindsShiftedSphereMinimum()

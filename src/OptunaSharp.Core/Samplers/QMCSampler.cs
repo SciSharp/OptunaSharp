@@ -140,8 +140,10 @@ public class QMCSampler : BaseSampler
     /// </remarks>
     private static FrozenTrial? FirstSuggestedTrial(Study study)
     {
-        foreach (FrozenTrial past in study.GetTrialsForSampler(useCache: true))
+        var trials = study.GetTrialsForSampler(useCache: true);
+        for (int i = 0; i < trials.Count; i++)
         {
+            var past = trials[i];
             if (Array.IndexOf(SuggestedStates, past.State) >= 0)
                 return past;
         }
@@ -189,6 +191,8 @@ public class QMCSampler : BaseSampler
 
         // If an initial trial was already made, construct the search space from the first trial.
         var firstDistributions = firstTrial.Distributions;
+        if (firstDistributions is OrderedDict<string, BaseDistribution> ordered)
+            return ordered.ShallowClone();
         var result = new OrderedDict<string, BaseDistribution>(firstDistributions.Count);
         foreach (var (name, dist) in firstDistributions)
             result[name] = dist;
@@ -219,35 +223,42 @@ public class QMCSampler : BaseSampler
         // Map each categorical parameter to FloatDistribution(0, C): it takes one QMC coordinate in
         // [0, C), and int(value) (a floor, since the engines emit values in [0, 1)) gives a uniform
         // choice index in [0, C - 1]. IntDistribution would round to nearest and bias the boundaries.
-        var categoricalSpace = new OrderedDict<string, CategoricalDistribution>();
-        var combined = new OrderedDict<string, BaseDistribution>(searchSpace.Count);
+        OrderedDict<string, BaseDistribution>? combined = null;
         foreach (var (name, dist) in searchSpace)
         {
             if (dist is CategoricalDistribution cat)
             {
-                categoricalSpace[name] = cat;
+                combined ??= searchSpace.ShallowClone();
                 combined[name] = new FloatDistribution(0, cat.Choices.Count);
             }
-            else
-            {
-                combined[name] = dist;
-            }
         }
 
-        double[] qmcPoint = SampleQmc(study, searchSpace);
+        int dim = searchSpace.Count;
+        Span<double> qmcPoint = dim <= 128 ? stackalloc double[dim] : new double[dim];
+        SampleQmc(study, searchSpace, qmcPoint);
+        if (combined is null)
+        {
+            // Each numerical parameter has exactly one column. Decode the unit point
+            // in place in the loop, keeping Unscale's multiply and add in that order.
+            var parameters = new OrderedDict<string, object?>(searchSpace.Count);
+            int i = 0;
+            foreach (var (name, distribution) in searchSpace)
+            {
+                var (low, high) = SearchSpaceTransform.NumericalBounds(distribution, transformLog: true, transformStep: true);
+                double value = low + qmcPoint[i++] * (high - low);
+                parameters[name] = SearchSpaceTransform.UntransformNumericalParam(value, distribution, transformLog: true);
+            }
+            return parameters;
+        }
+
         var trans = new SearchSpaceTransform(combined, transform01: true);
-        // Untransform the managed point as it is: Optuna's trans.untransform(sample), without a NumSharp copy.
         var sample = trans.UntransformValues(qmcPoint);
 
-        var result = new OrderedDict<string, object?>(sample.Count);
-        foreach (var (name, value) in sample)
-        {
-            if (categoricalSpace.TryGetValue(name, out var cat))
-                result[name] = cat.ToExternalRepr((long)(double)value!);  // int(value): truncate.
-            else
-                result[name] = value;
-        }
-        return result;
+        // Untransform owns this dictionary. Replacing existing values preserves column order.
+        foreach (var (name, dist) in searchSpace)
+            if (dist is CategoricalDistribution cat)
+                sample[name] = cat.ToExternalRepr((long)(double)sample[name]!);
+        return sample;
     }
 
     /// <inheritdoc />
@@ -261,8 +272,8 @@ public class QMCSampler : BaseSampler
     /// <summary>Python <c>_sample_qmc</c>: the QMC point at this trial's <c>sample_id</c>.</summary>
     /// <param name="study">Study supplying trial history, objective directions, and storage.</param>
     /// <param name="searchSpace">Ordered parameter distributions defining the coordinates used by this operation.</param>
-    /// <returns>The next low-discrepancy point in the unit cube.</returns>
-    private double[] SampleQmc(Study study, OrderedDict<string, BaseDistribution> searchSpace)
+    /// <param name="point">The next low-discrepancy point in the unit cube.</param>
+    private void SampleQmc(Study study, OrderedDict<string, BaseDistribution> searchSpace, Span<double> point)
     {
         int sampleId = FindSampleId(study, searchSpace);  // `sample_id` starts from 0.
         int d = searchSpace.Count;
@@ -270,7 +281,10 @@ public class QMCSampler : BaseSampler
         if (_qmcType == "sobol")
         {
             if (!_scramble)
-                return QuasiMonteCarlo.SobolPoint(d, (ulong)sampleId);
+            {
+                QuasiMonteCarlo.FillSobolPoint(point, (ulong)sampleId);
+                return;
+            }
             // Scrambled Sobol': `Sobol(d, seed, scramble=True).fast_forward(sample_id).random(1)` is the
             // point at index sample_id of the scrambled sequence (verified bit-exact vs scipy). The engine is
             // a pure function of (d, seed), so it is built once and kept (plan 15); it is immutable, so
@@ -282,11 +296,15 @@ public class QMCSampler : BaseSampler
                 sobol = ScrambledSobol.Create(d, (int)_seed);
                 Volatile.Write(ref _scrambledSobol, sobol);
             }
-            return sobol.Point((ulong)sampleId);
+            sobol.FillPoint((ulong)sampleId, point);
+            return;
         }
         // Halton.
         if (!_scramble)
-            return QuasiMonteCarlo.HaltonPoint(d, (ulong)sampleId);
+        {
+            QuasiMonteCarlo.FillHaltonPoint(point, (ulong)sampleId);
+            return;
+        }
         // Scrambled Halton: `Halton(d, seed, scramble=True).fast_forward(sample_id).random(1)` is the
         // Owen-permuted point at index sample_id (verified bit-exact vs scipy). Like scrambled Sobol' the
         // engine is a pure function of (d, seed) — permutation init is its only rng draw — so it is kept.
@@ -296,7 +314,7 @@ public class QMCSampler : BaseSampler
             halton = ScrambledHalton.Create(d, (int)_seed);
             Volatile.Write(ref _scrambledHalton, halton);
         }
-        return halton.Point((ulong)sampleId);
+        halton.FillPoint((ulong)sampleId, point);
     }
 
     /// <summary>Python <c>_find_sample_id</c>: a per-(engine, search space[, seed]) counter in the study attrs.</summary>
@@ -307,10 +325,10 @@ public class QMCSampler : BaseSampler
     {
         string keyQmcId = QmcIdKey(searchSpace);
 
-        var studyAttrs = study.Storage.GetStudySystemAttrs(study.StudyId);
-        int sampleId = (studyAttrs.TryGetValue(keyQmcId, out var v) && v is not null
-            ? Convert.ToInt32(v)
-            : -1) + 1;
+        object? value = study.Storage.GetType() == typeof(Storages.InMemoryStorage)
+            ? ((Storages.InMemoryStorage)study.Storage).ReadStudySystemAttr(study.StudyId, keyQmcId)
+            : study.Storage.GetStudySystemAttrs(study.StudyId).GetValueOrDefault(keyQmcId);
+        int sampleId = (value is null ? -1 : Convert.ToInt32(value)) + 1;
         study.Storage.SetStudySystemAttr(study.StudyId, keyQmcId, sampleId);
         return sampleId;
     }

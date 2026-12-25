@@ -174,6 +174,7 @@ public class RveaSampler : BaseGASampler
         _referencePoints = referencePoints;
         _dividingParameter = dividingParameter;
 
+        HasCustomChildGeneration = childGenerationStrategy is not null;
         _childGenerationStrategy = childGenerationStrategy
             ?? new NSGAIIChildGenerationStrategy(
                 mutation, mutationProb, crossover, crossoverProb, swappingProb, null, _rng).Generate;
@@ -192,16 +193,7 @@ public class RveaSampler : BaseGASampler
 
     /// <inheritdoc />
     public override OrderedDict<string, BaseDistribution> InferRelativeSearchSpace(Study study, FrozenTrial trial)
-    {
-        var searchSpace = new OrderedDict<string, BaseDistribution>();
-        foreach (var (name, distribution) in _searchSpace.Calculate(study))
-        {
-            if (distribution.Single())
-                continue;
-            searchSpace[name] = distribution;
-        }
-        return searchSpace;
-    }
+        => RelativeSearchSpaceFilter.MultiValued(_searchSpace.Calculate(study));
 
     /// <inheritdoc />
     public override List<FrozenTrial> SelectParent(Study study, int generation)
@@ -212,7 +204,7 @@ public class RveaSampler : BaseGASampler
         RveaApdSurvival survival = GetStudyState(
             study, () => new RveaApdSurvival(referenceVectors, _alpha, _adaptFreq, _nMaxGenerations));
         var combined = GetPopulation(study, generation - 1);
-        combined.AddRange(GetParentPopulation(study, generation - 1));
+        combined.AddRange(ReadParents(study, generation - 1, copy: false));
         // At least as many parents as one mating draws: the NSGA-II parent selection picks them without replacement, and a
         // survival that occupied a single niche (a flat objective) left it short and crashing (QA-92).
         return survival.Select(study, combined, generation, minSurvivors: _parentsPerMating);
@@ -243,7 +235,7 @@ public class RveaSampler : BaseGASampler
         EnsureReferenceVectors(m);
 
         int generation = GetTrialGeneration(study, trial);
-        var parentPopulation = GetParentPopulation(study, generation);
+        var parentPopulation = ReadParents(study, generation, copy: HasCustomChildGeneration);
         if (parentPopulation.Count == 0)
             return new OrderedDict<string, object?>();
 

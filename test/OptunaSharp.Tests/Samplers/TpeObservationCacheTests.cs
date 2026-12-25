@@ -23,6 +23,67 @@ namespace OptunaSharp.Tests.Samplers;
 [TestClass]
 public class TpeObservationCacheTests
 {
+    [TestMethod]
+    public void WarmCache_EqualsColdCache_AcrossObservationBatches()
+    {
+        static string Run(bool cold)
+        {
+            // The above group crosses 256 observations while the selected
+            // trial numbers are scattered and change on each suggestion.
+            var sampler = new TPESampler(seed: 271, multivariate: true, nStartupTrials: 276, nEiCandidates: 8);
+            var study = Optuna.CreateStudy(sampler: sampler);
+            study.Optimize(t =>
+            {
+                if (cold)
+                    sampler.ObservationCache.Reset();
+                double x = t.SuggestFloat("z", -1, 1);
+                double y = t.SuggestFloat("a", 1e-5, 1, log: true);
+                long k = t.SuggestInt("k", 0, 16, step: 2);
+                double w = t.SuggestFloat("w", -4, 4);
+                return x * x + y + k * 0.1 + w * w;
+            }, nTrials: 307);
+            return Dump(study);
+        }
+
+        Run(cold: false).Should().Be(Run(cold: true));
+    }
+
+    [TestMethod]
+    public void NumericLayout_RechecksNamesDistributionsAndTrialIdentities()
+    {
+        var study = Optuna.CreateStudy(sampler: new RandomSampler(seed: 24));
+        study.Optimize(t => t.SuggestFloat("x", -1, 1), nTrials: 3);
+        var trials = study.GetTrials(deepcopy: false);
+        var cache = new TpeObservationCache();
+        var names = new[] { "x", "y" };
+        var distribution = new FloatDistribution(-1, 1);
+        var distributions = new BaseDistribution[] { distribution, distribution };
+        var original = cache.ColumnsFor(study, trials, names, distributions);
+        var x = original[0];
+        x.SetPresent(2, -0.0);
+        x.SetPresent(0, 1.0);
+        x.SetAbsent(1);
+        Assert.AreEqual(1, x.PresentPrefix);
+        x.SetPresent(1, 0.0);
+        Assert.AreEqual(3, x.PresentPrefix);
+        x.SetAbsent(0);
+        Assert.AreEqual(0, x.PresentPrefix);
+        foreach (var trial in trials)
+            cache.RememberTrial(trial);
+
+        Assert.IsTrue(original == cache.ColumnsFor(study, trials, names, distributions));
+        Array.Reverse(names);
+        var reversed = cache.ColumnsFor(study, trials, names, distributions);
+        Assert.AreSame(x, reversed[1]);
+        Assert.AreSame(original[1], reversed[0]);
+        distributions[1] = new FloatDistribution(-2, 2);
+        var changed = cache.ColumnsFor(study, trials, names, distributions);
+        Assert.AreNotSame(x, changed[1]);
+        var recreated = cache.ColumnsFor(study, Rebuilt(trials, 10, TimeSpan.Zero), names, distributions);
+        Assert.AreNotSame(changed[0], recreated[0]);
+        Assert.AreEqual(1, cache.IdentityRestarts);
+    }
+
     /// <summary>Every trial's number, state, parameters (value bits) and values (bits), one line per trial.</summary>
     /// <param name="study">The finished study.</param>
     /// <returns>The study's trials as text.</returns>

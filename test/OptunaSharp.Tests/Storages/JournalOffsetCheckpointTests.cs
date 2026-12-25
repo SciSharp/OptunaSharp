@@ -24,6 +24,79 @@ public class JournalOffsetCheckpointTests
 {
     private string _path = null!;
 
+    [TestMethod]
+    public void ReadLogs_InterleavedEnumeratorsKeepIndependentSnapshotsAndReleaseTheirHandles()
+    {
+        var backend = new JournalFileBackend(_path);
+        var logs = backend.ReadLogs(0);
+        Append(backend, 0, 3);
+        OrderedDict<string, object?> saved;
+        using (var first = logs.GetEnumerator())
+        {
+            Assert.IsTrue(first.MoveNext());
+            saved = first.Current;
+            Append(backend, 3, 1);
+            using (var second = logs.GetEnumerator())
+            {
+                Assert.IsTrue(second.MoveNext());
+                Assert.AreEqual(0L, second.Current["i"]);
+                Assert.IsTrue(first.MoveNext());
+                Assert.AreEqual(1L, first.Current["i"]);
+            }
+
+            // The second reader stopped early. A new read may reuse its buffer.
+            Assert.AreEqual(3L, backend.ReadLogs(3).Single()["i"]);
+            Assert.IsTrue(first.MoveNext());
+            Assert.AreEqual(2L, first.Current["i"]);
+            Assert.IsFalse(first.MoveNext());
+        }
+
+        Assert.AreEqual(4, logs.Count());
+        Assert.AreEqual(0L, saved["i"]);
+        using var exclusive = File.Open(_path, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+        Assert.IsTrue(exclusive.Length > 0);
+    }
+
+    /// <summary>Split UTF-8 and multi-chunk lines must survive reuse of both the read and assembly buffers.</summary>
+    [TestMethod]
+    public void ReadLogs_SplitUtf8AndConsecutiveLongLines_PreserveDecodedValues()
+    {
+        const string prefix = "{\"text\":\"";
+        // Put the first byte of a multibyte character at the very end of the first 64 KiB read.
+        string first = new string('x', 65535 - prefix.Length) + "π";
+        string second = new string('y', 2 * 65536) + "水";
+        File.WriteAllText(_path, prefix + first + "\"}\r\n" + prefix + second + "\"}\n" +
+            "{\"text\":\"third\"}\n{\"text\":\"fourth\"}\n", new UTF8Encoding(false));
+
+        var backend = new JournalFileBackend(_path);
+        var records = backend.ReadLogs(0).ToArray();
+        records.Select(r => (string)r["text"]!).Should().Equal(first, second, "third", "fourth");
+        backend.ReadLogs(4).Should().BeEmpty();
+        backend.ReadLogs(1).Select(r => (string)r["text"]!).Should().Equal(second, "third", "fourth");
+    }
+
+    [TestMethod]
+    public void IncrementalSync_StopsAtSnapshotAndRetriesPartialLinesAcrossChunkBoundaries()
+    {
+        var backend = new JournalFileBackend(_path);
+        Append(backend, 0, 1);
+        Assert.AreEqual(1, backend.ReadLogs(0).Count());
+        Assert.AreEqual(0, backend.ReadLogs(1).Count());
+        string payload = new string('x', 65536);
+        File.AppendAllText(_path, "{\"text\":\"" + payload);
+        Assert.AreEqual(0, backend.ReadLogs(1).Count());
+        File.AppendAllText(_path, "\"}\r\n");
+        using (var current = backend.ReadLogs(1).GetEnumerator())
+        {
+            Assert.IsTrue(current.MoveNext());
+            Assert.AreEqual(payload, current.Current["text"]);
+            Append(backend, 2, 1);
+            Assert.IsFalse(current.MoveNext());
+        }
+        Assert.AreEqual(2L, backend.ReadLogs(2).Single()["i"]);
+        Assert.AreEqual(0, backend.ReadLogs(3).Count());
+    }
+
     /// <summary>Creates a fresh journal path in the temporary folder.</summary>
     [TestInitialize]
     public void SetUp()

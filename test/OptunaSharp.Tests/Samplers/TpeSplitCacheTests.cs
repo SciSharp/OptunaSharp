@@ -19,6 +19,31 @@ namespace OptunaSharp.Tests.Samplers;
 [TestClass]
 public class TpeSplitCacheTests
 {
+    [TestMethod]
+    public void FinishedPrefix_StopsAtGapsAndCanAlternateWithMutableCacheKeys()
+    {
+        var storage = new InMemoryStorage();
+        var study = Optuna.CreateStudy(storage: storage, sampler: new RandomSampler(seed: 0));
+        study.Optimize(t => t.SuggestFloat("x", -1, 1), nTrials: 40);
+        var current = study.Ask();
+        var prefix = storage.TryReadTpePrefix(study.StudyId, current.Number)!;
+        Assert.AreEqual(40, prefix.Count);
+        var cache = new TpeSplitCache();
+        cache.Split(study, prefix, 4);
+        var list = prefix.ToList();
+        cache.Split(study, list, 4);
+        Assert.AreEqual(1, cache.Computed);
+        list.RemoveAt(0);
+        cache.Split(study, list, 4);
+        cache.Split(study, prefix, 4);
+        Assert.AreEqual(3, cache.Computed);
+        var overlapping = study.Ask();
+        Assert.IsNull(storage.TryReadTpePrefix(study.StudyId, current.Number));
+        Assert.IsNull(storage.TryReadTpePrefix(study.StudyId, overlapping.Number));
+        study.Tell(current, state: TrialState.Fail);
+        Assert.IsNull(storage.TryReadTpePrefix(study.StudyId, overlapping.Number));
+    }
+
     /// <summary>
     ///     One- and two-objective histories with completed, pruned, failed-constraint and running trials: the cache's
     ///     split equals <see cref="TpeTrialSplit.SplitTrials" /> for every size of the preferred group, and splitting the

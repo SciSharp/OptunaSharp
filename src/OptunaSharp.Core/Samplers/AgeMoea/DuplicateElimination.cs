@@ -30,7 +30,7 @@ internal sealed class DuplicateElimination
         {
             bool dup = false;
             for (int j = 0; j < i; j++)
-                if (Dist(pop.X[i], pop.X[j]) <= Epsilon) { dup = true; break; }
+                if (AreDuplicates(pop.X[i], pop.X[j])) { dup = true; break; }
             keep[i] = !dup;
         }
         pop = pop.Subset(keep);
@@ -44,7 +44,7 @@ internal sealed class DuplicateElimination
             {
                 bool dup = false;
                 for (int j = 0; j < other.Count; j++)
-                    if (Dist(pop.X[i], other.X[j]) <= Epsilon) { dup = true; break; }
+                    if (AreDuplicates(pop.X[i], other.X[j])) { dup = true; break; }
                 keep2[i] = !dup;
             }
             pop = pop.Subset(keep2);
@@ -53,19 +53,25 @@ internal sealed class DuplicateElimination
         return pop;
     }
 
-    /// <summary>Euclidean distance (scipy <c>cdist</c> default). NaN coordinates propagate to inf (never ≤ eps).</summary>
-    /// <param name="a">First numerical array operand.</param>
-    /// <param name="b">Second numerical array operand.</param>
-    /// <returns>The Euclidean distance between the two decision vectors.</returns>
-    private static double Dist(double[] a, double[] b)
+    /// <summary>Applies the population's Euclidean duplicate test to a pair of candidates.</summary>
+    /// <param name="a">First candidate's coordinates.</param>
+    /// <param name="b">Second candidate in the same coordinate order.</param>
+    /// <returns>True if their Euclidean distance is at most the duplicate tolerance.</returns>
+    private static bool AreDuplicates(double[] a, double[] b)
     {
+        // One well-separated coordinate rules out a duplicate. Leave a factor
+        // of two for rounding near epsilon and keep the original sum and sqrt
+        // for every close pair. A later NaN also makes the pair distinct.
+        const double separated = 2 * Epsilon;
+        if (a.Length != 0 && Math.Abs(a[0] - b[0]) > separated)
+            return false;
+
         double s = 0.0;
         for (int k = 0; k < a.Length; k++)
         {
             double d = a[k] - b[k];
             s += d * d;
         }
-        double dist = Math.Sqrt(s);
-        return double.IsNaN(dist) ? double.PositiveInfinity : dist;
+        return Math.Sqrt(s) <= Epsilon;
     }
 }

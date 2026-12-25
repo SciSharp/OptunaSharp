@@ -1,9 +1,42 @@
 # Methods
 
-This section is the per-method deep-dive reference for OptunaSharp: one page per algorithm, each
-with its paper citation, the idea (with pseudocode), the OptunaSharp class and a runnable example,
-its lineage, and cross-links. It complements the [Guides](../samplers.md) (which explain *how to use*
-a family) by explaining *how each method works*.
+This section is the per-method reference for OptunaSharp: one page per method. A written page retells
+its paper in C#: the idea, the OptunaSharp class with code and the output it prints, the paper's
+defaults next to ours, what our own runs show, and where the implementation departs from the paper.
+It complements the [Guides](../samplers.md), which explain *how to use* a family, by explaining *how
+each method works*. Every page follows the
+[paper-page standard](https://github.com/SciSharp/OptunaSharp/blob/main/docs/METHOD_PAGES.md).
+
+## Written
+
+The pages in the paper-page form. The other written pages, marked ✅ in the tables below, are being
+rewritten to it.
+
+<ul class="os-papers-toc">
+<li><a href="#card-snes">SNES (2014)</a></li>
+<li><a href="#card-xnes">xNES (2014)</a></li>
+<li><a href="#card-openai-es">OpenAI-ES (2017)</a></li>
+<li><a href="#card-nsga-ii">NSGA-II (2002)</a></li>
+<li><a href="#card-sms-emoa">SMS-EMOA (2007)</a></li>
+<li><a href="#card-nsga-iii">NSGA-III (2014)</a></li>
+<li><a href="#card-age-moea">AGE-MOEA (2019)</a></li>
+<li><a href="#card-age-moea-2">AGE-MOEA-2 (2022)</a></li>
+<li><a href="#card-turbo">TuRBO (2019)</a></li>
+<li><a href="#card-rembo">REMBO (2016)</a></li>
+</ul>
+
+<div class="os-papers">
+<a class="os-card" id="card-snes" href="snes.md"><img class="os-card-pic" src="~/images/methods/cards/snes.png" alt=""><span class="os-card-body"><span class="os-card-title">SNES (2014)</span><span class="os-card-sub">One mean and one step size per coordinate, adapted by natural-gradient steps</span></span></a>
+<a class="os-card" id="card-xnes" href="xnes.md"><img class="os-card-pic" src="~/images/methods/cards/xnes.png" alt=""><span class="os-card-body"><span class="os-card-title">xNES (2014)</span><span class="os-card-sub">A full covariance adapted through a matrix exponential, invariant to rotations</span></span></a>
+<a class="os-card" id="card-openai-es" href="openai-es.md"><img class="os-card-pic" src="~/images/methods/cards/openai-es.png" alt=""><span class="os-card-body"><span class="os-card-title">OpenAI-ES (2017)</span><span class="os-card-sub">One mean and one noise scale, moved by a gradient from mirrored perturbations</span></span></a>
+<a class="os-card" id="card-nsga-ii" href="nsga-ii.md"><img class="os-card-pic" src="~/images/methods/cards/nsga-ii.png" alt=""><span class="os-card-body"><span class="os-card-title">NSGA-II (2002)</span><span class="os-card-sub">Nondominated sorting, a crowding distance and an elitist loop</span></span></a>
+<a class="os-card" id="card-sms-emoa" href="sms-emoa.md"><img class="os-card-pic" src="~/images/methods/cards/sms-emoa.png" alt=""><span class="os-card-body"><span class="os-card-title">SMS-EMOA (2007)</span><span class="os-card-sub">One offspring at a time, the least hypervolume contributor discarded</span></span></a>
+<a class="os-card" id="card-nsga-iii" href="nsga-iii.md"><img class="os-card-pic" src="~/images/methods/cards/nsga-iii.png" alt=""><span class="os-card-body"><span class="os-card-title">NSGA-III (2014)</span><span class="os-card-sub">Niching around structured reference points, for many objectives</span></span></a>
+<a class="os-card" id="card-age-moea" href="age-moea.md"><img class="os-card-pic" src="~/images/methods/cards/age-moea.png" alt=""><span class="os-card-body"><span class="os-card-title">AGE-MOEA (2019)</span><span class="os-card-sub">A survival score measured in the norm that fits the front's estimated curvature</span></span></a>
+<a class="os-card" id="card-age-moea-2" href="age-moea-2.md"><img class="os-card-pic" src="~/images/methods/cards/age-moea-2.png" alt=""><span class="os-card-body"><span class="os-card-title">AGE-MOEA-2 (2022)</span><span class="os-card-sub">The front's curvature solved by Newton-Raphson, distances measured along the fitted surface</span></span></a>
+<a class="os-card" id="card-turbo" href="turbo.md"><img class="os-card-pic" src="~/images/methods/cards/turbo.png" alt=""><span class="os-card-body"><span class="os-card-title">TuRBO (2019)</span><span class="os-card-sub">A local Gaussian process in a trust region that grows, shrinks and restarts, sampled by Thompson sampling</span></span></a>
+<a class="os-card" id="card-rembo" href="rembo.md"><img class="os-card-pic" src="~/images/methods/cards/rembo.png" alt=""><span class="os-card-body"><span class="os-card-title">REMBO (2016)</span><span class="os-card-sub">Bayesian optimization over a few random latent coordinates, mapped onto all the parameters by a Gaussian matrix</span></span></a>
+</div>
 
 ## Why "Methods" and not "Algorithms"
 
@@ -90,8 +123,9 @@ isotropic to full-covariance.
 
 | | Method | Paper |
 |---|---|---|
-| ✅ | [TuRBO — Trust-Region Bayesian Optimization (2019)](turbo.md) | [Eriksson et al., NeurIPS 2019 (arXiv:1910.01739)](https://arxiv.org/abs/1910.01739) |
-| ✅ | [REMBO — Random-Embedding Bayesian Optimization (2016)](rembo.md) | [Wang et al., JAIR 55, 2016 (doi:10.1613/jair.4806)](https://doi.org/10.1613/jair.4806) |
+| 🚧 | [SAASBO — Sparse Axis-Aligned Subspace Bayesian Optimization (2021)](saasbo.md) | [Eriksson & Jankowiak, UAI 2021 (arXiv:2103.00349)](https://arxiv.org/abs/2103.00349) |
+| ✅ | [TuRBO (2019)](turbo.md) | [Eriksson et al., NeurIPS 2019 (arXiv:1910.01739)](https://arxiv.org/abs/1910.01739) |
+| ✅ | [REMBO (2016)](rembo.md) | [Wang et al., JAIR 55, 2016 (doi:10.1613/jair.4806)](https://doi.org/10.1613/jair.4806) |
 | 🚧 | [GP-BO — Gaussian-Process Bayesian Optimization (2012)](gp.md) | [Snoek et al., NeurIPS 2012 (arXiv:1206.2944)](https://arxiv.org/abs/1206.2944) |
 | 🚧 | [TPE — Tree-structured Parzen Estimator (2011)](tpe.md) | [Bergstra et al., NeurIPS 2011](https://papers.nips.cc/paper_files/paper/2011/hash/86e8f7ab32cfd12577bc2619bc635690-Abstract.html) |
 

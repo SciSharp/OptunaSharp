@@ -354,6 +354,9 @@ The site source is `docs/website-src/`, built with **DocFX** and deployed to Git
   sitemap, and the `ExtractSearchIndex` postprocessor.
 - Conceptual pages: `docs/website-src/docs/{intro,getting-started,roadmap}.md` (+ `toc.yml`), landing
   `index.md`, `api/index.md`, `filterConfig.yml`.
+- The Methods and Our Methods pages are **paper pages** and follow [`docs/METHOD_PAGES.md`](../docs/METHOD_PAGES.md)
+  (the `method-pages` skill): the whole paper is read first, the code behind every number on a page is kept in
+  `examples/methods/<slug>/`, and paper-vs-code findings go to `docs/qa/PAPER_AUDIT.md` for the owner.
 - `scripts/generate-llms-txt.sh` emits an [llms.txt](https://llmstxt.org/) index of the built site.
 
 Build it locally. The metadata step compiles Core, which restores NumSharp + NumSharp.Interop.OpenBLAS

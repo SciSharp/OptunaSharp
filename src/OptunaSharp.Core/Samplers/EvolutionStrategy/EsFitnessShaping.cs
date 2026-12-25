@@ -5,8 +5,8 @@
 //     "Evolution Strategies as a Scalable Alternative to Reinforcement Learning." arXiv:1703.03864 (2017).
 //     §2.1 "fitness shaping" — a rank transformation applied to the returns before the update.
 //   Daan Wierstra, Tom Schaul, Tobias Glasmachers, Yi Sun, Jan Peters, Jürgen Schmidhuber.
-//     "Natural Evolution Strategies." JMLR 15 (2014) 949–980. §3.1 fitness shaping + the utility
-//     function (eq. after Algorithm 3); Table 1 pins it as a function of the population size.
+//     "Natural Evolution Strategies." JMLR 15 (2014) 949–980. §3.1 fitness shaping and its utility
+//     function; Table 1 (§5.1) pins it as a function of the population size.
 //
 // Both families make the update invariant to order-preserving transformations of the objective by
 // replacing raw fitness with a rank-based surrogate. They use DIFFERENT surrogates: OpenAI-ES uses
@@ -15,7 +15,6 @@
 // kept here so the three optimizers share one audited, byte-reproducible implementation.
 
 using System;
-using System.Linq;
 
 namespace OptunaSharp.Samplers.EvolutionStrategy;
 
@@ -39,15 +38,26 @@ internal static class EsFitnessShaping
     internal static int[] ComputeRanks(double[] scores)
     {
         int n = scores.Length;
-        // Stable ascending order of indices; NaN is coerced to −∞ so it always sorts to rank 0 (worst),
-        // never poisoning the comparison the way a raw NaN would (NaN compares false against everything).
-        int[] order = Enumerable.Range(0, n)
-            .OrderBy(i => double.IsNaN(scores[i]) ? double.NegativeInfinity : scores[i])
-            .ToArray();
         var ranks = new int[n];
-        for (int r = 0; r < n; r++)
-            ranks[order[r]] = r;
+        FillRanks(scores, ranks);
         return ranks;
+    }
+
+    /// <summary>
+    ///     Assigns ascending ranks, treating NaN as negative infinity and resolving ties by input position.
+    /// </summary>
+    /// <param name="scores">Fitness scores in population order.</param>
+    /// <param name="ranks">Zero-based rank for each member at its original index.</param>
+    private static void FillRanks(ReadOnlySpan<double> scores, Span<int> ranks)
+    {
+        int n = scores.Length;
+        Span<(double Score, int Index)> order = n <= 64
+            ? stackalloc (double, int)[n] : new (double, int)[n];
+        for (int i = 0; i < n; i++)
+            order[i] = (double.IsNaN(scores[i]) ? double.NegativeInfinity : scores[i], i);
+        order.Sort();
+        for (int i = 0; i < n; i++)
+            ranks[order[i].Index] = i;
     }
 
     /// <summary>
@@ -73,7 +83,8 @@ internal static class EsFitnessShaping
         // zero; emit the neutral, zero-sum weight 0.0 (the general formula is zero-sum for every n > 1).
         if (n == 1)
             return new[] { 0.0 };
-        int[] ranks = ComputeRanks(scores);
+        Span<int> ranks = n <= 256 ? stackalloc int[n] : new int[n];
+        FillRanks(scores, ranks);
         var y = new double[n];
         double denom = n - 1;
         for (int i = 0; i < n; i++)
@@ -82,7 +93,7 @@ internal static class EsFitnessShaping
     }
 
     /// <summary>
-    ///     NES utility weights (Wierstra 2014, the CMA-derived choice under Algorithm 3, pinned in Table 1):
+    ///     NES utility weights (Wierstra 2014, §3.1, the CMA-derived choice; Table 1 in §5.1 pins it):
     ///     <c>u_k = max(0, ln(λ/2 + 1) − ln k) / Σ_j max(0, ln(λ/2 + 1) − ln j) − 1/λ</c> for rank
     ///     <c>k = 1…λ</c> (rank 1 = best). The raw weights are normalized to sum to one, then shifted by
     ///     <c>−1/λ</c> so the utilities sum to <b>zero</b> — the fitness baseline that keeps the natural
@@ -106,10 +117,9 @@ internal static class EsFitnessShaping
             raw[k - 1] = w;
             sum += w;
         }
-        var u = new double[lambda];
         for (int i = 0; i < lambda; i++)
             // Normalize to a unit-sum distribution, then subtract 1/λ so the utilities sum to zero.
-            u[i] = raw[i] / sum - 1.0 / lambda;
-        return u;
+            raw[i] = raw[i] / sum - 1.0 / lambda;
+        return raw;
     }
 }

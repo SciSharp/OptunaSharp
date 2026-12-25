@@ -106,7 +106,7 @@ internal class SepCma : ICmaOptimizer
         int mu = popsize / 2;
 
         // (eq.49) weights_prime has length mu here (unlike CMA's popsize).
-        var weightsPrime = new double[mu];
+        Span<double> weightsPrime = mu <= 128 ? stackalloc double[mu] : new double[mu];
         for (int i = 0; i < mu; i++)
             weightsPrime[i] = Math.Log(mu + 1) - Math.Log(i + 1);
 
@@ -378,10 +378,9 @@ internal class SepCma : ICmaOptimizer
     private double[] SampleSolution()
     {
         double[] d = EigenDecomposition();
-        double[] z = NumPyDraws.Randn(_rng, _nDim);  // ~ N(0, I)
-        var x = new double[_nDim];
+        double[] x = NumPyDraws.Randn(_rng, _nDim);  // ~ N(0, I)
         for (int i = 0; i < _nDim; i++)
-            x[i] = _mean[i] + _sigma * (d[i] * z[i]);  // y = D * z ; x = m + σ y
+            x[i] = _mean[i] + _sigma * (d[i] * x[i]);
         return x;
     }
 
@@ -431,30 +430,29 @@ internal class SepCma : ICmaOptimizer
         solutions = Cma.CheckTellShapes(solutions, _nDim);
 
         _g += 1;
-        var sorted = solutions.OrderBy(s => s.Value).ToList();
+        Span<(double Value, int Index)> order = _popsize <= 64
+            ? stackalloc (double, int)[_popsize]
+            : new (double, int)[_popsize];
+        MathUtil.OrderByFitness(solutions, order);
 
         int funhistIdx = 2 * (Generation % _funhistTerm);
-        _funhistValues[funhistIdx] = sorted[0].Value;
-        _funhistValues[funhistIdx + 1] = sorted[^1].Value;
+        _funhistValues[funhistIdx] = order[0].Value;
+        _funhistValues[funhistIdx + 1] = order[^1].Value;
 
         double[] d = EigenDecomposition();
         _d = null;
 
         // y_k = (x_k - m) / σ.
-        var yk = new double[_popsize, _nDim];
+        int entries = checked(_popsize * _nDim);
+        Span<double> yk = entries <= 256 ? stackalloc double[entries] : new double[entries];
         for (int k = 0; k < _popsize; k++)
-            for (int i = 0; i < _nDim; i++)
-                yk[k, i] = (sorted[k].X[i] - _mean[i]) / _sigma;
+            VectorMath.Standardize(solutions[order[k].Index].X, _mean, _sigma, yk.Slice(k * _nDim, _nDim));
 
         // y_w = np.sum(y_k[:μ].T * weights[:μ], axis=1) — F-contiguous product → strided → sequential.
-        var yw = new double[_nDim];
-        for (int i = 0; i < _nDim; i++)
-        {
-            double s = 0;
-            for (int k = 0; k < _mu; k++)
-                s += yk[k, i] * _weights[k];
-            yw[i] = s;
-        }
+        Span<double> yw = _nDim <= 128 ? stackalloc double[_nDim] : new double[_nDim];
+        yw.Clear();
+        for (int k = 0; k < _mu; k++)
+            VectorMath.AddScaled(yw, _weights[k], yk.Slice(k * _nDim, _nDim));
 
         for (int i = 0; i < _nDim; i++)
             _mean[i] += _cm * _sigma * yw[i];
@@ -482,21 +480,19 @@ internal class SepCma : ICmaOptimizer
         double deltaHSigma = (1 - hSigma) * _cc * (2 - _cc);
 
         // (eq.47) rank_one = pc**2 (elementwise); rank_mu = Σ_{k<μ} w[k]·y_k[k]²  (axis=0 → sequential).
-        var rankOne = new double[_nDim];
-        for (int i = 0; i < _nDim; i++) rankOne[i] = _pc[i] * _pc[i];
-        var rankMu = new double[_nDim];
-        for (int i = 0; i < _nDim; i++)
-        {
-            double s = 0;
-            for (int k = 0; k < _mu; k++)  // zip(weights, y_k) stops at μ
-                s += _weights[k] * (yk[k, i] * yk[k, i]);
-            rankMu[i] = s;
-        }
-
-        double sumWeights = MathUtil.PairwiseSum(_weights);  // np.sum(weights) — 1-D contiguous → pairwise
+        double sumWeights = MathUtil.PairwiseSum(_weights);
         double cCoef = 1 + _c1 * deltaHSigma - _c1 - _cmu * sumWeights;
         for (int i = 0; i < _nDim; i++)
-            _c[i] = cCoef * _c[i] + _c1 * rankOne[i] + _cmu * rankMu[i];
+        {
+            double rankOne = _pc[i] * _pc[i];
+            double rankMu = 0;
+            for (int k = 0; k < _mu; k++)
+            {
+                double y = yk[k * _nDim + i];
+                rankMu += _weights[k] * (y * y);
+            }
+            _c[i] = cCoef * _c[i] + _c1 * rankOne + _cmu * rankMu;
+        }
     }
 
     /// <summary>Checks numerical and progress criteria that indicate the current optimizer has converged or stalled.</summary>
@@ -536,7 +532,7 @@ internal class SepCma : ICmaOptimizer
     /// <summary>Accumulates values from left to right to preserve the reference reduction order.</summary>
     /// <param name="a">First numerical array operand.</param>
     /// <returns>The left-to-right sum of the entries.</returns>
-    private static double SeqSum(double[] a) { double s = 0; foreach (double v in a) s += v; return s; }
+    private static double SeqSum(ReadOnlySpan<double> a) { double s = 0; foreach (double v in a) s += v; return s; }
 
     /// <summary>
     ///     cmaes' <c>_is_valid_bounds(bounds, mean)</c> (shared by CMA and SepCMA): no bounds, or one <c>[low, high]</c>

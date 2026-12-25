@@ -234,8 +234,8 @@ public static class OptunaLogging
     private static readonly object _lock = new();
     private static ILogHandler? _defaultHandler;
     private static readonly List<ILogHandler> _handlers = new();
-    private static int _level = LogLevel.Info;
-    private static bool _configured;
+    private static volatile int _level = LogLevel.Info;
+    private static volatile bool _configured;
 
     // Each handler's own lock, Python's Handler.lock (created with the handler; Handler.handle holds it around emit).
     // Keyed by the handler instance and created on its first record, so the lock lives exactly as long as the handler:
@@ -250,6 +250,10 @@ public static class OptunaLogging
     /// <summary>Initializes the default handler and Info threshold once under the shared lock.</summary>
     private static void ConfigureLibraryRootLogger()
     {
+        // Publish the handler and level before the configured flag. Checking
+        // verbosity on every completed trial then needs no monitor after setup.
+        if (_configured)
+            return;
         lock (_lock)
         {
             if (_configured)
@@ -360,7 +364,8 @@ public static class OptunaLogging
     internal static bool IsEnabledFor(int level)
     {
         ConfigureLibraryRootLogger();
-        return level >= _level && _level != LogLevel.NotSet;
+        int threshold = _level;
+        return level >= threshold && threshold != LogLevel.NotSet;
     }
 
     /// <param name="message">Text to include in the log record.</param>

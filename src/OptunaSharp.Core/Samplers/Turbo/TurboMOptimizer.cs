@@ -90,11 +90,6 @@ internal readonly struct TrustRegionSample
 /// </summary>
 internal static class TurboMOptimizer
 {
-    /// <summary>Escalating absolute jitter added to a region's covariance diagonal before Cholesky — a verbatim
-    ///     clone of <see cref="TurboOptimizer" />'s ladder so a region's Thompson draw here is numerically the
-    ///     same one TuRBO-1 makes (cloned rather than shared to leave the single-region path provably untouched).</summary>
-    private static readonly double[] JitterLevels = { 1e-10, 1e-8, 1e-6, 1e-4, 1e-2 };
-
     /// <summary>
     ///     The paper's cross-region selection for one candidate slot (§2, turbo_m.py <c>_select_candidates</c>):
     ///     draw one joint posterior realization from <b>each</b> region's local GP over that region's candidate
@@ -110,10 +105,13 @@ internal static class TurboMOptimizer
     /// </summary>
     /// <param name="regions">The ready regions' payloads, supplied in a fixed slot order; each is sampled once, in that order.</param>
     /// <param name="rng">The per-trial MT19937 stream (already advanced by the per-region candidate generation).</param>
+    /// <param name="consumeCovariances">
+    ///     True when the caller relinquishes the region covariance matrices so jitter can be applied in place.
+    /// </param>
     /// <returns>The index (into <paramref name="regions" />) of the winning region and the winning candidate row within it.</returns>
     /// <exception cref="System.ArgumentException"><paramref name="regions" /> is empty (there is nothing to compete).</exception>
     internal static (int RegionIndex, int Candidate) SelectAcrossTrustRegions(
-        IReadOnlyList<TrustRegionSample> regions, NumPyRandom rng)
+        IReadOnlyList<TrustRegionSample> regions, NumPyRandom rng, bool consumeCovariances = false)
     {
         if (regions.Count == 0)
             throw new ArgumentException("At least one ready trust region is required to compete.", nameof(regions));
@@ -128,7 +126,8 @@ internal static class TurboMOptimizer
             // Draw this region's independent Thompson realization on the shared stream, in region order, so the
             // outcome is a pure function of (seed, labels) regardless of how the host schedules trials.
             double[] z = NumPyDraws.Randn(rng, n);
-            double[] sample = ThompsonSample(region.CandidateMean, region.CandidateCov, z);
+            double[] sample = TurboOptimizer.ThompsonSample(
+                region.CandidateMean, region.CandidateCov, z, consumeCovariances);
 
             for (int i = 0; i < n; i++)
             {
@@ -155,7 +154,7 @@ internal static class TurboMOptimizer
     /// <param name="nInit">The per-region initialization budget (Sobol points before the local GP participates).</param>
     /// <returns>The lowest-indexed slot still initializing, or <c>−1</c> if all slots are ready to compete.</returns>
     /// <exception cref="System.ArgumentException"><paramref name="trialsInCurrentRun" /> is empty.</exception>
-    internal static int NextInitSlot(int[] trialsInCurrentRun, int nInit)
+    internal static int NextInitSlot(ReadOnlySpan<int> trialsInCurrentRun, int nInit)
     {
         if (trialsInCurrentRun.Length == 0)
             throw new ArgumentException("At least one trust region is required.", nameof(trialsInCurrentRun));
@@ -163,45 +162,5 @@ internal static class TurboMOptimizer
             if (trialsInCurrentRun[s] < nInit)
                 return s;
         return -1;
-    }
-
-    /// <summary>
-    ///     Draws one joint GP-posterior realization over a region's candidate set, <c>f = mean + L·z</c> with
-    ///     <c>cov = L·Lᵀ</c> — the §E Thompson sample, returning the whole sampled vector (the cross-region
-    ///     competition needs every candidate's value, not just the argmax). Escalating diagonal jitter makes the
-    ///     Cholesky robust to a near-singular joint posterior (tightly-correlated candidates in a small TR); if
-    ///     every jitter level still fails it falls back to the posterior <paramref name="mean" /> (pure
-    ///     exploitation). This is a verbatim clone of <see cref="TurboOptimizer.ThompsonArgmax" />'s draw so the
-    ///     single-region path is left byte-for-byte untouched while the multi-region path samples identically.
-    /// </summary>
-    /// <param name="mean">The standardized joint posterior mean at the candidates, length n.</param>
-    /// <param name="cov">The standardized joint posterior covariance at the candidates, <c>n × n</c> (symmetric PSD).</param>
-    /// <param name="z">The standard-normal draw <c>z ~ N(0, I)</c>, length n (drawn once by the caller so the sample
-    ///     is identical regardless of how many jitter levels the Cholesky needs).</param>
-    /// <returns>The sampled vector <c>mean + L·z</c> (or <paramref name="mean" /> itself if no jitter level factored).</returns>
-    private static double[] ThompsonSample(double[] mean, double[,] cov, double[] z)
-    {
-        int n = mean.Length;
-        double[]? sample = null;
-        foreach (double jitter in JitterLevels)
-        {
-            try
-            {
-                var c = (double[,])cov.Clone();
-                for (int i = 0; i < n; i++) c[i, i] += jitter;
-                double[,] l = LinAlg.Cholesky(c);   // c = L·Lᵀ
-                double[] lz = LinAlg.Dot(l, z);     // L·z
-                sample = new double[n];
-                for (int i = 0; i < n; i++) sample[i] = mean[i] + lz[i];
-                break;
-            }
-            catch (NumSharp.LinAlgError)
-            {
-                // Still not positive definite at this jitter level; escalate and retry.
-            }
-        }
-
-        // Fall back to the posterior mean (pure exploitation) when no jitter level produced a valid factor.
-        return sample ?? mean;
     }
 }

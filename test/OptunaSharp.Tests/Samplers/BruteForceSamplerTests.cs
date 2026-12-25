@@ -74,6 +74,20 @@ public class BruteForceSamplerTests
         => Optuna.CreateStudy(storage: new InMemoryStorage(), sampler: sampler, studyName: name);
 
     [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public void SteppedGrid_FollowsEveryPythonDraw(bool compact)
+    {
+        // Optuna 5.0.0, seed 0. The weights change as each three-point branch fills.
+        var study = Optuna.CreateStudy(storage: new InMemoryStorage(compactFinishedTrials: compact),
+            sampler: new BruteForceSampler(seed: 0));
+        study.Optimize(t => t.SuggestInt("x", 0, 2) + t.SuggestFloat("y", 0, 1, step: 0.5), nTrials: 12);
+        study.Trials.Select(ParamsKey).Should().Equal(
+            "x=1,y=1.0", "x=1,y=0.5", "x=1,y=0.0", "x=0,y=1.0", "x=2,y=0.5",
+            "x=2,y=1.0", "x=0,y=0.5", "x=0,y=0.0", "x=2,y=0.0");
+    }
+
+    [TestMethod]
     public void StudyOptimize_WithSingleSearchSpace_CoversEntireSpace()
     {
         var study = NewStudy(new BruteForceSampler(), "single");

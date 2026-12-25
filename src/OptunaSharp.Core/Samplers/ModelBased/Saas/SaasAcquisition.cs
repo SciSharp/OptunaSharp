@@ -106,9 +106,11 @@ internal sealed class SaasAcquisition
             return (0.0, grad);
 
         double sum = 0.0;
+        Span<double> dMean = _dim <= 128 ? stackalloc double[_dim] : new double[_dim];
+        Span<double> dVar = _dim <= 128 ? stackalloc double[_dim] : new double[_dim];
         foreach (SaasPosterior post in _posteriors)
         {
-            (double mean, double var, double[] dMean, double[] dVar, bool _) = post.PredictWithGrad(x);
+            (double mean, double var, bool _) = post.PredictWithGradInto(x, dMean, dVar);
             (double ei, double dMeanCoef, double dVarCoef) = ExpectedImprovement(mean, var, _incumbent);
             sum += ei;
             for (int d = 0; d < _dim; d++)
@@ -170,11 +172,11 @@ internal sealed class SaasAcquisition
         // ---- Sobol screen: evaluate averaged EI on a scrambled Sobol fill of the unit box ----
         double[,] candidates = ScrambledSobol.Random(_dim, numCandidates, seed);
         var eis = new double[numCandidates];
+        var candidate = new double[_dim];
         for (int i = 0; i < numCandidates; i++)
         {
-            var x = new double[_dim];
-            for (int d = 0; d < _dim; d++) x[d] = candidates[i, d];
-            eis[i] = Value(x);
+            for (int d = 0; d < _dim; d++) candidate[d] = candidates[i, d];
+            eis[i] = Value(candidate);
         }
 
         // Top-K starts by EI (descending). Ties keep Sobol order — deterministic under a fixed seed.
@@ -200,9 +202,8 @@ internal sealed class SaasAcquisition
                     x =>
                     {
                         (double ei, double[] g) = ValueAndGrad(x);
-                        var negGrad = new double[_dim];
-                        for (int d = 0; d < _dim; d++) negGrad[d] = -g[d];   // minimize −EI ⇒ negate the gradient.
-                        return (-ei, negGrad);
+                        for (int d = 0; d < _dim; d++) g[d] = -g[d];   // minimize −EI ⇒ negate the gradient.
+                        return (-ei, g);
                     },
                     start, bounds, m: 10, factr: 1e7, pgtol: 1e-5,
                     maxfun: maxLbfgsEvals, maxiter: maxLbfgsEvals, maxls: 20);

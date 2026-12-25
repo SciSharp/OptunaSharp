@@ -60,8 +60,6 @@ namespace OptunaSharp.Samplers;
 /// <seealso href="https://optuna.readthedocs.io/en/stable/reference/samplers/generated/optuna.samplers.CmaEsSampler.html">Official Optuna CmaEsSampler reference.</seealso>
 public partial class CmaEsSampler : BaseSampler
 {
-    // The value of system_attrs must be less than 2046 characters on RDBStorage.
-    private const int SystemAttrMaxLength = 2045;
     private const double Eps = 1e-10;
 
     private static readonly Logger Logger = OptunaLogging.GetLogger("optuna.samplers._cmaes");
@@ -79,7 +77,8 @@ public partial class CmaEsSampler : BaseSampler
     private readonly bool _withMargin;
     private readonly bool _lrAdapt;
     private readonly List<FrozenTrial>? _sourceTrials;
-    private readonly string _attrPrefix;
+    private string AttrKeyGeneration { get; }
+    private string AttrKeyOptimizer { get; }
 
     /// <summary>
     ///     The history this sampler reads on every ask (Optuna's <c>_get_trials</c>, the latest stored state, a
@@ -226,9 +225,11 @@ public partial class CmaEsSampler : BaseSampler
         _learnCategoricals = learnCategoricals;
         _catCmaEverySpace = catCmaEverySpace;
 
-        _attrPrefix = useSeparableCma ? "sepcma:" : withMargin ? "cmawm:" : "cma:";
-        _history = new CmaTrialHistory(AsSamplerTrial, AttrKeyGeneration, AttrKeyOptimizer);
-        _catHistory = new CmaTrialHistory(AsSamplerTrial, CatAttrKeyGeneration, CatAttrKeyOptimizer);
+        string prefix = useSeparableCma ? "sepcma:" : withMargin ? "cmawm:" : "cma:";
+        AttrKeyGeneration = prefix + "generation";
+        AttrKeyOptimizer = prefix + "optimizer";
+        _history = new CmaTrialHistory(AttrKeyGeneration, AttrKeyOptimizer, _considerPrunedTrials);
+        _catHistory = new CmaTrialHistory(CatAttrKeyGeneration, CatAttrKeyOptimizer, _considerPrunedTrials);
 
         // Optuna raises an ExperimentalWarning (warn_experimental_argument) for consider_pruned_trials,
         // use_separable_cma, source_trials, with_margin and lr_adapt. OptunaSharp targets the Optuna 5.x
@@ -354,13 +355,14 @@ public partial class CmaEsSampler : BaseSampler
         _withMargin = prototype._withMargin;
         _lrAdapt = prototype._lrAdapt;
         _sourceTrials = prototype._sourceTrials;
-        _attrPrefix = prototype._attrPrefix;
+        AttrKeyGeneration = prototype.AttrKeyGeneration;
+        AttrKeyOptimizer = prototype.AttrKeyOptimizer;
         _reuseToldOptimizer = prototype._reuseToldOptimizer;
         _learnCategoricals = prototype._learnCategoricals;
         _catCmaEverySpace = prototype._catCmaEverySpace;
         // A history and an optimizer cache of its own: each worker folds the shared study by itself.
-        _history = new CmaTrialHistory(AsSamplerTrial, AttrKeyGeneration, AttrKeyOptimizer);
-        _catHistory = new CmaTrialHistory(AsSamplerTrial, CatAttrKeyGeneration, CatAttrKeyOptimizer);
+        _history = new CmaTrialHistory(AttrKeyGeneration, AttrKeyOptimizer, _considerPrunedTrials);
+        _catHistory = new CmaTrialHistory(CatAttrKeyGeneration, CatAttrKeyOptimizer, _considerPrunedTrials);
     }
 
     /// <summary>
@@ -397,9 +399,10 @@ public partial class CmaEsSampler : BaseSampler
     public override OrderedDict<string, BaseDistribution> InferRelativeSearchSpace(Study study, FrozenTrial trial)
     {
         var calculated = _searchSpace.Calculate(study);
-        // Sized for the whole calculated space (2026-12-08 perf pass): this runs on every trial, and growing the result
-        // from empty reallocated its entries several times for a few dozen parameters. The loop stays (its filter warns
-        // about categoricals and feeds CatCMA), so the calculated space is never handed out as it is.
+        if (RelativeSearchSpaceFilter.IsAllNumericMultiValued(calculated))
+            return calculated;
+
+        // Mixed spaces still need the categorical warnings and CatCMA eligibility checks.
         var searchSpace = new OrderedDict<string, BaseDistribution>(calculated.Count);
         bool hasCategorical = false;
         foreach (var (name, distribution) in calculated)
@@ -490,13 +493,14 @@ public partial class CmaEsSampler : BaseSampler
         }
 
         // Optuna's `_get_solution_trials(completed_trials, optimizer.generation)`, from the generation index.
-        var solutionTrials = _history.SolutionTrials(optimizer.Generation);
+        var solutionTrials = _history.ReadGeneration(optimizer.Generation);
 
         if (solutionTrials.Count >= optimizer.PopulationSize)
         {
-            var solutions = new List<(double[] X, double Value)>();
-            foreach (var t in solutionTrials.Take(optimizer.PopulationSize))
+            var solutions = new List<(double[] X, double Value)>(optimizer.PopulationSize);
+            for (int i = 0; i < optimizer.PopulationSize; i++)
             {
+                var t = solutionTrials[i];
                 // CMAwM updates its distribution from the RAW x it stashed as `x_for_tell`, not from
                 // the trial's (encoded, grid-snapped) params. Every other backend re-transforms params.
                 double[] x = optimizer is CmaWm
@@ -511,8 +515,7 @@ public partial class CmaEsSampler : BaseSampler
 
             // Store optimizer. Python pickles a restored optimizer differently from a fresh one (see CmaPickle.ToHex).
             string optimizerStr = SerializeOptimizer(optimizer, restored: restoredOptimizer is not null);
-            foreach (var (key, value) in SplitOptimizerStr(optimizerStr))
-                study.Storage.SetTrialSystemAttr(trial.TrialId, key, value);
+            OptimizerStateJson.WriteChunks(study.Storage, trial.TrialId, AttrKeyOptimizer, optimizerStr);
 
             if (_reuseToldOptimizer && restoredOptimizer is not null)
             {
@@ -557,48 +560,6 @@ public partial class CmaEsSampler : BaseSampler
         return trans.UntransformValues(cmaParams);
     }
 
-    private string AttrKeyGeneration => _attrPrefix + "generation";
-    private string AttrKeyOptimizer => _attrPrefix + "optimizer";
-
-    /// <summary>Reassembles serialized optimizer chunks in numeric chunk order.</summary>
-    /// <param name="optimizerAttrs">Stored serialized optimizer chunks keyed by chunk identifier.</param>
-    /// <returns>The full serialized optimizer string in chunk-index order.</returns>
-    /// <exception cref="KeyNotFoundException">A chunk index below the chunk count is missing (a storage edited by hand).</exception>
-    private string ConcatOptimizerAttrs(IReadOnlyDictionary<string, string> optimizerAttrs)
-        => ConcatOptimizerAttrs(optimizerAttrs, AttrKeyOptimizer);
-
-    /// <summary>Reassembles the chunks stored under one key prefix (Optuna's or CatCMA's) in numeric chunk order.</summary>
-    /// <param name="optimizerAttrs">Stored serialized optimizer chunks keyed by chunk identifier.</param>
-    /// <param name="optimizerKey">The chunks' key prefix, without the <c>:{i}</c> index.</param>
-    /// <returns>The full serialized optimizer string in chunk-index order.</returns>
-    /// <exception cref="KeyNotFoundException">A chunk index below the chunk count is missing (a storage edited by hand).</exception>
-    private static string ConcatOptimizerAttrs(IReadOnlyDictionary<string, string> optimizerAttrs, string optimizerKey)
-        => string.Concat(Enumerable.Range(0, optimizerAttrs.Count)
-            .Select(i => optimizerAttrs[string.Create(CultureInfo.InvariantCulture, $"{optimizerKey}:{i}")]));
-
-    /// <summary>Splits a serialized optimizer into storage-sized system-attribute chunks.</summary>
-    /// <param name="optimizerStr">Tagged serialized optimizer state, after any chunk reassembly.</param>
-    /// <returns>Chunk-indexed system attributes within the storage string-length limit.</returns>
-    private Dictionary<string, string> SplitOptimizerStr(string optimizerStr)
-        => SplitOptimizerStr(optimizerStr, AttrKeyOptimizer);
-
-    /// <summary>Splits a serialized optimizer into chunks under one key prefix (Optuna's or CatCMA's).</summary>
-    /// <param name="optimizerStr">The serialized optimizer.</param>
-    /// <param name="optimizerKey">The chunks' key prefix, without the <c>:{i}</c> index.</param>
-    /// <returns>Chunk-indexed system attributes within the storage string-length limit.</returns>
-    private static Dictionary<string, string> SplitOptimizerStr(string optimizerStr, string optimizerKey)
-    {
-        int optimizerLen = optimizerStr.Length;
-        var attrs = new Dictionary<string, string>();
-        int chunks = (int)Math.Ceiling(optimizerLen / (double)SystemAttrMaxLength);
-        for (int i = 0; i < chunks; i++)
-        {
-            int start = i * SystemAttrMaxLength;
-            int end = Math.Min((i + 1) * SystemAttrMaxLength, optimizerLen);
-            attrs[string.Create(CultureInfo.InvariantCulture, $"{optimizerKey}:{i}")] = optimizerStr[start..end];
-        }
-        return attrs;
-    }
 
     // The stored state is Optuna's: the hex of the optimizer's pickle, which names its own class, so restore builds
     // the right type regardless of the sampler's current config (a single-dimensional `use_separable_cma=True` study
@@ -667,10 +628,7 @@ public partial class CmaEsSampler : BaseSampler
             return _cachedOptimizer;
 
         // Restore a previous CMA object.
-        var optimizerAttrs = holder.SystemAttrs
-            .Where(kv => kv.Key.StartsWith(AttrKeyOptimizer, StringComparison.Ordinal))
-            .ToDictionary(kv => kv.Key, kv => (string)kv.Value!);
-        var restored = DeserializeOptimizer(ConcatOptimizerAttrs(optimizerAttrs));
+        var restored = DeserializeOptimizer(OptimizerStateJson.ReadChunks(holder, AttrKeyOptimizer));
         RestoreCount++;
         _cachedOptimizer = restored;
         _cachedHolderTrialId = holder.TrialId;
@@ -708,19 +666,8 @@ public partial class CmaEsSampler : BaseSampler
     private ICmaOptimizer InitOptimizer(
         SearchSpaceTransform trans, StudyDirection direction, OrderedDict<string, BaseDistribution> searchSpace)
     {
-        double[] boundsFlat = trans.Bounds.ToArray<double>();
-        int nDim = boundsFlat.Length / 2;
-        var lower = new double[nDim];
-        var upper = new double[nDim];
-        var boundsArr = new double[nDim, 2];
-        for (int i = 0; i < nDim; i++)
-        {
-            lower[i] = boundsFlat[i * 2];
-            upper[i] = boundsFlat[i * 2 + 1];
-            boundsArr[i, 0] = lower[i];
-            boundsArr[i, 1] = upper[i];
-        }
-
+        double[,] boundsArr = trans.BoundsValues();
+        int nDim = boundsArr.GetLength(0);
         double[,]? cov = null;
         double[] mean;
         double sigma0;
@@ -730,12 +677,13 @@ public partial class CmaEsSampler : BaseSampler
             if (_x0 == null)
             {
                 mean = new double[nDim];
-                for (int i = 0; i < nDim; i++) mean[i] = lower[i] + (upper[i] - lower[i]) / 2;
+                for (int i = 0; i < nDim; i++)
+                    mean[i] = boundsArr[i, 0] + (boundsArr[i, 1] - boundsArr[i, 0]) / 2;
             }
             else
             {
                 // `_x0` is external representations.
-                mean = trans.Transform(_x0).ToArray<double>();
+                mean = trans.TransformValues(_x0);
             }
 
             if (_sigma0 == null)
@@ -744,7 +692,7 @@ public partial class CmaEsSampler : BaseSampler
                 sigma0 = double.PositiveInfinity;
                 for (int i = 0; i < nDim; i++)
                 {
-                    double v = (upper[i] - lower[i]) / 6;
+                    double v = (boundsArr[i, 1] - boundsArr[i, 0]) / 6;
                     if (v < sigma0) sigma0 = v;
                 }
             }
@@ -765,7 +713,7 @@ public partial class CmaEsSampler : BaseSampler
             {
                 if (!expectedStates.Contains(t.State)) continue;
                 if (!IsCompatibleSearchSpace(searchSpace, t.Distributions)) continue;
-                double[] x = trans.Transform(t.Params).ToArray<double>();
+                double[] x = trans.TransformValues(t.Params);
                 sourceSolutions.Add((x, sign * t.Value!.Value));
             }
             if (sourceSolutions.Count == 0)
@@ -903,35 +851,6 @@ public partial class CmaEsSampler : BaseSampler
                 ? "dynamic search space, a categorical parameter searched alone and integer grids too large for " +
                   "CatCMA's state are not supported by `CmaEsSampler`"
                 : "dynamic search space and `CategoricalDistribution` are not supported by `CmaEsSampler`"));
-    }
-
-    /// <summary>
-    ///     The per-trial filter of Optuna's <c>_get_trials</c>: a COMPLETE trial as it is; with
-    ///     <c>consider_pruned_trials</c>, a PRUNED trial that reported values, copied with its value rewritten to the
-    ///     value at its largest step; anything else is ignored.
-    /// </summary>
-    /// <param name="t">A trial snapshot from the history.</param>
-    /// <returns>The snapshot the sampler treats as completed, or null when it ignores the trial.</returns>
-    /// <remarks>
-    ///     <see cref="CmaTrialHistory" /> calls this once per trial when the trial is folded and keeps the result, so a
-    ///     pruned trial's copy is made once per run rather than once per ask; a finished trial cannot change, so the copy
-    ///     stays exact.
-    /// </remarks>
-    private FrozenTrial? AsSamplerTrial(FrozenTrial t)
-    {
-        if (t.State == TrialState.Complete)
-            return t;
-        if (t.State == TrialState.Pruned && t.IntermediateValuesForRead.Count > 0 && _considerPrunedTrials)
-        {
-            // max(t.intermediate_values.items()) — the value at the largest step key.
-            long maxStep = t.IntermediateValuesForRead.Keys.Max();
-            double value = t.IntermediateValuesForRead[maxStep];
-            // We rewrite the value of the trial `t` for sampling, so we need a copy.
-            var copied = t.DeepCopy();
-            copied.Value = value;
-            return copied;
-        }
-        return null;
     }
 
     /// <inheritdoc />

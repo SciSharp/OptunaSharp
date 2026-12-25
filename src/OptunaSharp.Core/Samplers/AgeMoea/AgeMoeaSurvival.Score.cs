@@ -129,7 +129,8 @@ internal partial class AgeMoeaSurvival
         double[] normalization;
         (front, normalization) = Normalize(front, extreme);
 
-        var selected = new bool[m];
+        Span<bool> selected = m <= 256 ? stackalloc bool[m] : new bool[m];
+        selected.Clear();
         foreach (int e in extreme)
         {
             crowdDist[e] = double.PositiveInfinity;
@@ -141,61 +142,57 @@ internal partial class AgeMoeaSurvival
         // nn = np.linalg.norm(front, p, axis=1);  distances = pairwise / nn[:, None]
         double[] nn = RowNorms(front, p);
 
-        double[][] sym = PairwiseDistances(front, p);
-        // distances[a][b] = sym[a][b] / nn[a]
-        var distances = new double[m][];
-        for (int a = 0; a < m; a++)
+        double[][] distances = PairwiseDistances(front, p);
+
+        // Each selection adds just one distance to each remaining point. Keep
+        // the two minima instead of rescanning the entire selected set. As in
+        // the original < comparisons, a NaN never enters either minimum.
+        Span<double> nearest = m <= 128 ? stackalloc double[m] : new double[m];
+        Span<double> second = m <= 128 ? stackalloc double[m] : new double[m];
+        nearest.Fill(double.PositiveInfinity);
+        second.Fill(double.PositiveInfinity);
+        static void AddDistances(double[] row, double norm, ReadOnlySpan<bool> taken,
+            Span<double> nearest, Span<double> second)
         {
-            distances[a] = new double[m];
-            for (int b = 0; b < m; b++)
-                distances[a][b] = sym[a][b] / nn[a];
+            for (int i = 0; i < taken.Length; i++)
+            {
+                if (taken[i]) continue;
+                double v = row[i] / norm;
+                if (v < nearest[i]) { second[i] = nearest[i]; nearest[i] = v; }
+                else if (v < second[i]) second[i] = v;
+            }
         }
 
-        var remaining = new List<int>();
+        int nSelected = 0;
+        int first = -1;
         for (int i = 0; i < m; i++)
-            if (!selected[i]) remaining.Add(i);
-
-        int nSelected = selected.Count(b => b);
-        for (int iter = 0; iter < m - nSelected; iter++)
-        {
-            int[] sel = Enumerable.Range(0, m).Where(i => selected[i]).ToArray();
-
-            // D_mg[r][c] = distances[sel[c]][remaining[r]]  (meshgrid(selected, remaining) indexing)
-            int bestPos = -1;
-            double bestVal = double.NegativeInfinity;
-            for (int r = 0; r < remaining.Count; r++)
+            if (selected[i])
             {
-                double dr;
-                if (sel.Length > 1)
-                {
-                    // sum of the two smallest distances from remaining[r] to the selected set
-                    double m1 = double.PositiveInfinity, m2 = double.PositiveInfinity;
-                    foreach (int c in sel)
-                    {
-                        double v = distances[c][remaining[r]];
-                        if (v < m1) { m2 = m1; m1 = v; }
-                        else if (v < m2) { m2 = v; }
-                    }
-                    dr = m1 + m2;
-                }
-                else
-                {
-                    dr = distances[sel[0]][remaining[r]];
-                }
-
-                if (bestPos == -1 || dr > bestVal) // np.argmax: first occurrence of the maximum
-                {
-                    bestVal = dr;
-                    bestPos = r;
-                }
+                first = i;
+                nSelected++;
+                AddDistances(distances[i], nn[i], selected, nearest, second);
             }
 
-            int best = remaining[bestPos];
-            remaining.RemoveAt(bestPos);
+        for (; nSelected < m; nSelected++)
+        {
+            int best = -1;
+            double bestVal = double.NegativeInfinity;
+            for (int i = 0; i < m; i++)
+            {
+                if (selected[i]) continue;
+                // With one selected point pymoo uses its distance directly,
+                // including NaN. Visit candidates in the original tie order.
+                double dr = nSelected == 1 ? distances[first][i] / nn[first] : nearest[i] + second[i];
+                if (best == -1 || dr > bestVal)
+                {
+                    bestVal = dr;
+                    best = i;
+                }
+            }
             selected[best] = true;
             crowdDist[best] = bestVal;
+            AddDistances(distances[best], nn[best], selected, nearest, second);
         }
-
         return (crowdDist, p, normalization);
     }
 

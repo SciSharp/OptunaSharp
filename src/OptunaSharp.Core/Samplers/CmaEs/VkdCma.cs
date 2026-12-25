@@ -156,7 +156,7 @@ internal sealed class VkdCma : ICmaOptimizer
 
         // Standard positive recombination log-weights, normalized to sum 1 (VkD runs CMA_active=False,
         // so there are no negative weights). Same scheme as `LmCma`. μ_eff = 1 / Σ wᵢ².
-        var weightsPrime = new double[mu];
+        Span<double> weightsPrime = mu <= 128 ? stackalloc double[mu] : new double[mu];
         for (int i = 0; i < mu; i++) weightsPrime[i] = Math.Log(mu + 1) - Math.Log(i + 1);
         double wpSum = 0; foreach (double w in weightsPrime) wpSum += w;
         var weights = new double[mu];
@@ -259,7 +259,7 @@ internal sealed class VkdCma : ICmaOptimizer
     /// <summary>Applies the optimizer proposal transform to supplied standard-normal coordinates for parity checks.</summary>
     /// <param name="z">Standardized observation or standard-normal coordinate array.</param>
     /// <returns>The vector transformed by the current proposal geometry.</returns>
-    internal double[] TransformForParity(double[] z) => Transform(z);
+    internal double[] TransformForParity(double[] z) => Transform((double[])z.Clone());
     /// <summary>Applies the inverse proposal transform to supplied coordinates for parity checks.</summary>
     /// <param name="x">Input numerical coordinates or observation rows.</param>
     /// <returns>The vector mapped back through the inverse proposal geometry.</returns>
@@ -311,13 +311,13 @@ internal sealed class VkdCma : ICmaOptimizer
     /// <returns>The proposed decision vector for the requested population slot.</returns>
     internal double[] AskCandidate(int k)
     {
-        double[] step;
-        if (_flgInjection && k == 1) step = InjectedStep();
-        else if (_flgInjection && k == 2) { var s = InjectedStep(); step = new double[_nDim]; for (int i = 0; i < _nDim; i++) step[i] = -s[i]; }
-        else step = Transform(Randn(_nDim));
-        var x = new double[_nDim];
-        for (int i = 0; i < _nDim; i++) x[i] = _mean[i] + step[i];
-        return x;
+        // Both paths return a fresh vector, so it can hold the final candidate.
+        bool injected = _flgInjection && k is 1 or 2;
+        double[] step = injected ? InjectedStep() : Transform(Randn(_nDim));
+        bool mirror = injected && k == 2;
+        for (int i = 0; i < _nDim; i++)
+            step[i] = _mean[i] + (mirror ? -step[i] : step[i]);
+        return step;
     }
 
     /// <summary>
@@ -336,9 +336,8 @@ internal sealed class VkdCma : ICmaOptimizer
         if (!(mnorm > Eps))
             return Transform(r);   // reuse the just-drawn normals as the fallback sample
         double scale = rn / mnorm;
-        var step = new double[_nDim];
-        for (int i = 0; i < _nDim; i++) step[i] = scale * _dx[i];
-        return step;
+        for (int i = 0; i < _nDim; i++) r[i] = scale * _dx[i];
+        return r;
     }
 
     /// <summary>
@@ -349,11 +348,12 @@ internal sealed class VkdCma : ICmaOptimizer
     /// <returns>The standard-normal vector transformed by the current low-rank correlation factors.</returns>
     private double[] Transform(double[] z)
     {
-        var y = (double[])z.Clone();
+        // All projections finish before the first update. This method owns its draw.
+        var y = z;
         int ka = _kActive;
         if (ka > 0)
         {
-            var coeff = new double[ka];
+            Span<double> coeff = ka <= 128 ? stackalloc double[ka] : new double[ka];
             for (int j = 0; j < ka; j++)
             {
                 double dot = 0; double[] vj = _V[j];
@@ -363,7 +363,7 @@ internal sealed class VkdCma : ICmaOptimizer
             for (int j = 0; j < ka; j++)
             {
                 double cj = coeff[j]; double[] vj = _V[j];
-                for (int i = 0; i < _nDim; i++) y[i] += cj * vj[i];
+                VectorMath.AddScaled(y, cj, vj);
             }
         }
         for (int i = 0; i < _nDim; i++) y[i] *= _D[i] * _sigma;
@@ -383,7 +383,7 @@ internal sealed class VkdCma : ICmaOptimizer
         int ka = _kActive;
         if (ka > 0)
         {
-            var coeff = new double[ka];
+            Span<double> coeff = ka <= 128 ? stackalloc double[ka] : new double[ka];
             for (int j = 0; j < ka; j++)
             {
                 double dot = 0; double[] vj = _V[j];
@@ -393,7 +393,7 @@ internal sealed class VkdCma : ICmaOptimizer
             for (int j = 0; j < ka; j++)
             {
                 double cj = coeff[j]; double[] vj = _V[j];
-                for (int i = 0; i < _nDim; i++) y[i] += cj * vj[i];
+                VectorMath.AddScaled(y, cj, vj);
             }
         }
         return y;
@@ -434,13 +434,16 @@ internal sealed class VkdCma : ICmaOptimizer
         int lam = _popsize, mu = _mu, N = _nDim;
 
         // Sort ascending by value (stable). `sary` = the best-μ steps in D-space (÷ σ_old).
-        var sorted = solutions.OrderBy(s => s.Value).ToList();
-        var sary = new double[mu][];
+        Span<(double Value, int Index)> order = _popsize <= 64
+            ? stackalloc (double, int)[_popsize]
+            : new (double, int)[_popsize];
+        MathUtil.OrderByFitness(solutions, order);
+        int entries = checked(mu * N);
+        Span<double> sary = entries <= 192 ? stackalloc double[entries] : new double[entries];
         for (int l = 0; l < mu; l++)
         {
-            var row = new double[N];
-            for (int i = 0; i < N; i++) row[i] = (sorted[l].X[i] - m[i]) / sigmaOld;
-            sary[l] = row;
+            var row = sary.Slice(l * N, N);
+            VectorMath.Standardize(solutions[order[l].Index].X, m, sigmaOld, row);
         }
         double[] w = _weights;
         var (cc, cone, cmu) = GetParams(_k);
@@ -457,7 +460,8 @@ internal sealed class VkdCma : ICmaOptimizer
             for (int l = 0; l < lam; l++)
             {
                 double yn = 0, dot = 0;
-                for (int i = 0; i < N; i++) { double yi = sorted[l].X[i] - m[i]; yn += yi * yi; dot += yi * _dx[i]; }
+                double[] parent = solutions[order[l].Index].X;
+                for (int i = 0; i < N; i++) { double yi = parent[i] - m[i]; yn += yi * yi; dot += yi * _dx[i]; }
                 double inner = dot / (Math.Sqrt(yn) * dxNorm);
                 if (inner > best) { best = inner; ip = l; }
                 if (inner < worst) { worst = inner; im = l; }
@@ -474,12 +478,13 @@ internal sealed class VkdCma : ICmaOptimizer
         }
 
         // ---- mean recombination:  Δm = Σ wᵢ (x_{i:λ} − m),  dx = Δm / σ_old ----
-        var meanShift = new double[N];
-        for (int i = 0; i < N; i++)
+        Span<double> meanShift = N <= 128 ? stackalloc double[N] : new double[N];
+        meanShift.Clear();
+        for (int l = 0; l < mu; l++)
         {
-            double s = 0;
-            for (int l = 0; l < mu; l++) s += w[l] * (sorted[l].X[i] - m[i]);
-            meanShift[i] = s;
+            double[] parent = solutions[order[l].Index].X;
+            for (int i = 0; i < N; i++)
+                meanShift[i] += w[l] * (parent[i] - m[i]);
         }
         for (int i = 0; i < N; i++) _dx[i] = meanShift[i] / sigmaOld;
 
@@ -508,7 +513,7 @@ internal sealed class VkdCma : ICmaOptimizer
             for (int l = 0; l < mu; l++)
             {
                 double sq = Math.Sqrt(cmu * w[l]);
-                for (int i = 0; i < N; i++) U[i, ka + l] = sq * (sary[l][i] / _D[i]);
+                for (int i = 0; i < N; i++) U[i, ka + l] = sq * (sary[l * N + i] / _D[i]);
             }
         }
         else
@@ -519,7 +524,7 @@ internal sealed class VkdCma : ICmaOptimizer
             for (int l = 0; l < mu; l++)
             {
                 double sq = Math.Sqrt(cmu * w[l]);
-                for (int i = 0; i < N; i++) U[i, ka + l] = sq * (sary[l][i] / _D[i]);
+                for (int i = 0; i < N; i++) U[i, ka + l] = sq * (sary[l * N + i] / _D[i]);
             }
             for (int i = 0; i < N; i++) U[i, rankU - 1] = Math.Sqrt(cone) * (_pc[i] / _D[i]);
         }

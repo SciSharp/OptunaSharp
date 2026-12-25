@@ -224,12 +224,21 @@ internal static class NumPyDraws
     /// <param name="n">The number of draws.</param>
     /// <returns>A new array holding the draws in the order NumPy fills them.</returns>
     /// <remarks>
-    ///     The very NumSharp call the samplers made (<c>rng.randn(n).ToArray&lt;double&gt;()</c>), with the array it returns
-    ///     disposed instead of left to the finalizer: CMA-ES draws one per sampled point, so each ask dropped at least one
-    ///     finalizable array. Whatever NumSharp's <c>randn</c> throws for a bad count propagates unchanged.
+    ///     Small proposals use NumSharp's scalar polar generator, including the cached second value.
+    ///     Hold the generator lock across the vector to keep draws contiguous. Large vectors
+    ///     use the bulk generator, which also handles invalid and empty sizes.
     /// </remarks>
     internal static double[] Randn(NumPyRandom rng, int n)
     {
+        if (n is > 0 and <= 16)
+        {
+            var result = new double[n];
+            lock (rng.get_bit_generator().@lock)
+                for (int i = 0; i < n; i++)
+                    result[i] = rng.randn<double>();
+            return result;
+        }
+
         using NDArray draws = rng.randn(n);
         return draws.ToArray<double>();
     }

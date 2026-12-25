@@ -228,7 +228,7 @@ public sealed class TurboSampler : BaseSampler
         // A fixed base seed makes the per-trial noise a pure function of (base, trial number). Derived
         // through a LazyRandomState so a null seed draws from OS entropy without touching System.Random.
         var seedRng = new LazyRandomState(seed);
-        _baseSeed = (uint)seedRng.Rng.randint(0, int.MaxValue);
+        _baseSeed = (uint)NumPyDraws.RandInt(seedRng.Rng, 0, int.MaxValue);
     }
 
     /// <inheritdoc />
@@ -236,18 +236,7 @@ public sealed class TurboSampler : BaseSampler
 
     /// <inheritdoc />
     public override OrderedDict<string, BaseDistribution> InferRelativeSearchSpace(Study study, FrozenTrial trial)
-    {
-        var searchSpace = new OrderedDict<string, BaseDistribution>();
-        foreach (var (name, distribution) in _searchSpace.Calculate(study))
-        {
-            // Single-valued distributions are sampled inside Trial; the trust-region box is a continuous
-            // construct, so categorical parameters are delegated to the independent sampler (as CmaEsSampler).
-            if (distribution.Single()) continue;
-            if (distribution is not FloatDistribution && distribution is not IntDistribution) continue;
-            searchSpace[name] = distribution;
-        }
-        return searchSpace;
-    }
+        => RelativeSearchSpaceFilter.MultiValued(_searchSpace.Calculate(study), numericOnly: true);
 
     /// <inheritdoc />
     /// <exception cref="NumSharp.ValueError">The study has multiple objectives, but TuRBO-1 requires a scalar objective.</exception>
@@ -294,7 +283,8 @@ public sealed class TurboSampler : BaseSampler
         double sign = study.Direction == StudyDirection.Minimize ? -1.0 : 1.0;
 
         // Maximization-oriented score of every completed trial (higher = better), for the trust-region fold.
-        var foldScores = new double[completed.Count];
+        Span<double> foldScores = completed.Count <= 128
+            ? stackalloc double[completed.Count] : new double[completed.Count];
         for (int i = 0; i < completed.Count; i++)
             foldScores[i] = ToScore(completed[i].Value, sign);
 
@@ -334,9 +324,7 @@ public sealed class TurboSampler : BaseSampler
 
         // Standardize the local run's scores for the GP fit (the paper standardizes objective values before
         // fitting; §C). `clipped` keeps the maximization-oriented observations for the center rule.
-        var rawScore = new double[m];
-        for (int i = 0; i < m; i++) rawScore[i] = ToScore(restartTrials[i].Value, sign);
-        double[] clipped = ClipFinite(rawScore);
+        double[] clipped = ClipFinite(foldScores[state.RestartStart..]);
         double mean = MathUtil.Mean(clipped);
         double std = Math.Max(Eps, MathUtil.Std(clipped));
         var y = new double[m];
@@ -352,7 +340,7 @@ public sealed class TurboSampler : BaseSampler
         double[]? posteriorMean = _deterministicObjective ? null : gpr.Posterior(normalizedParams).Mean;
         int incumbent = TurboOptimizer.SelectCenterIndex(clipped, posteriorMean, _deterministicObjective);
 
-        var xCenter = new double[d];
+        Span<double> xCenter = d <= 128 ? stackalloc double[d] : new double[d];
         for (int j = 0; j < d; j++) xCenter[j] = normalizedParams[incumbent, j];
 
         (double[] lb, double[] ub) = optimizer.TrustRegionBounds(xCenter, gpr.LengthScales, state.Length);
@@ -366,7 +354,7 @@ public sealed class TurboSampler : BaseSampler
         double[,] candidates = optimizer.GenerateCandidates(xCenter, lb, ub, numCandidates, rng);
 
         (double[] postMean, double[,] postCov) = gpr.PosteriorJoint(candidates);
-        int chosen = TurboOptimizer.ThompsonArgmax(postMean, postCov, rng);
+        int chosen = TurboOptimizer.ThompsonArgmax(postMean, postCov, rng, consumeCovariance: true);
 
         var chosenPoint = new double[d];
         for (int j = 0; j < d; j++) chosenPoint[j] = candidates[chosen, j];
@@ -419,10 +407,13 @@ public sealed class TurboSampler : BaseSampler
 
         // Fold every slot independently to its current restart's state + how far its initialization has filled.
         var states = new TurboTrState[m];
-        var trialsInRestart = new int[m];
+        Span<int> trialsInRestart = m <= 128 ? stackalloc int[m] : new int[m];
+        int maxCount = 0;
+        foreach (var slot in slotTrials) maxCount = Math.Max(maxCount, slot.Count);
+        Span<double> scoreBuffer = maxCount <= 128 ? stackalloc double[maxCount] : new double[maxCount];
         for (int s = 0; s < m; s++)
         {
-            var scores = new double[slotTrials[s].Count];
+            var scores = scoreBuffer[..slotTrials[s].Count];
             for (int i = 0; i < scores.Length; i++) scores[i] = ToScore(slotTrials[s][i].Value, sign);
             states[s] = optimizer.ReconstructState(scores, nInit);
             trialsInRestart[s] = slotTrials[s].Count - states[s].RestartStart;
@@ -463,7 +454,8 @@ public sealed class TurboSampler : BaseSampler
         for (int s = 0; s < m; s++)
             regions.Add(BuildRegionSample(s, slotTrials[s], states[s], optimizer, internalSpace, d, numCandidates, sign, rng));
 
-        (int winnerIndex, int winnerCandidate) = TurboMOptimizer.SelectAcrossTrustRegions(regions, rng);
+        (int winnerIndex, int winnerCandidate) = TurboMOptimizer.SelectAcrossTrustRegions(
+            regions, rng, consumeCovariances: true);
         TrustRegionSample winner = regions[winnerIndex];
 
         var chosen = new double[d];
@@ -505,7 +497,7 @@ public sealed class TurboSampler : BaseSampler
 
         // Standardize the run's maximization-oriented scores for the GP fit; keep mean/std to un-standardize the
         // Thompson draw for the cross-region comparison (each region standardizes by its OWN constants).
-        var rawScore = new double[mRestart];
+        Span<double> rawScore = mRestart <= 128 ? stackalloc double[mRestart] : new double[mRestart];
         for (int i = 0; i < mRestart; i++) rawScore[i] = ToScore(restartTrials[i].Value, sign);
         double[] clipped = ClipFinite(rawScore);
         double mean = MathUtil.Mean(clipped);
@@ -520,7 +512,7 @@ public sealed class TurboSampler : BaseSampler
         // §2 center: best observation when noise-free, else the training point with the best posterior mean.
         double[]? posteriorMean = _deterministicObjective ? null : gpr.Posterior(normalizedParams).Mean;
         int incumbent = TurboOptimizer.SelectCenterIndex(clipped, posteriorMean, _deterministicObjective);
-        var xCenter = new double[d];
+        Span<double> xCenter = d <= 128 ? stackalloc double[d] : new double[d];
         for (int j = 0; j < d; j++) xCenter[j] = normalizedParams[incumbent, j];
 
         (double[] lb, double[] ub) = optimizer.TrustRegionBounds(xCenter, gpr.LengthScales, state.Length);
@@ -632,7 +624,7 @@ public sealed class TurboSampler : BaseSampler
     ///     <c>+∞ → max</c>, <c>−∞/NaN → min</c> (over the finite entries; all-non-finite yields all zeros).</summary>
     /// <param name="scores">The maximization-oriented scores of the current local run.</param>
     /// <returns>A finite copy suitable for standardization and incumbent selection.</returns>
-    private static double[] ClipFinite(double[] scores)
+    private static double[] ClipFinite(ReadOnlySpan<double> scores)
     {
         double lo = double.PositiveInfinity, hi = double.NegativeInfinity;
         foreach (double s in scores)

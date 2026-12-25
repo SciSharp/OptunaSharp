@@ -2,7 +2,7 @@
 //
 // Reference:
 //   Daan Wierstra, Tom Schaul, Tobias Glasmachers, Yi Sun, Jan Peters, Jürgen Schmidhuber.
-//     "Natural Evolution Strategies." JMLR 15 (2014) 949–980. §4 Algorithm 4 (Exponential NES) + Table 1
+//     "Natural Evolution Strategies." JMLR 15 (2014) 949–980. §3.4 Algorithm 5 (Exponential NES) + Table 1 in §5.1
 //     (default learning rates and utility function as functions of the dimension d).
 //
 // xNES represents the search distribution with a full covariance factored as A = σ·B (a global step size σ
@@ -14,7 +14,7 @@
 // Optuna counterpart, so this is a native implementation validated by convergence, on NumSharp's
 // NumPy-exact MT19937 and OpenBLAS-backed linear algebra. xNES is UNBOUNDED; `XnesSampler` clamps.
 //
-// [Implementation note] The JMLR Algorithm-4 box writes the SAMPLE as z = µ + σ·Bᵀ·s but the MEAN UPDATE
+// [Implementation note] The JMLR Algorithm-5 box writes the SAMPLE as z = µ + σ·Bᵀ·s but the MEAN UPDATE
 // as µ + η·σB·∇δ; those agree only for symmetric B (a transpose slip in the linearized box). We use B
 // consistently in BOTH places — z = µ + σ·B·s and µ ← µ + η_µ·σ·B·∇δ — matching the reference pybrain /
 // evosax xNES implementations, so the sample map and the mean-gradient map are the same operator σB.
@@ -22,7 +22,6 @@
 using System;
 using System.Collections.Generic;
 using System.Globalization;
-using System.Linq;
 using NumSharp;
 using OptunaSharp.Internal;
 using OptunaSharp.Logging;
@@ -30,7 +29,7 @@ using OptunaSharp.Logging;
 namespace OptunaSharp.Samplers.EvolutionStrategy;
 
 /// <summary>
-///     An Exponential-NES optimizer (Wierstra 2014, Algorithm 4) with the per-generation ask/tell interface
+///     An Exponential-NES optimizer (Wierstra 2014, §3.4, Algorithm 5) with the per-generation ask/tell interface
 ///     the shared <see cref="EvolutionStrategySampler" /> drives. The search distribution is a full Gaussian
 ///     <c>N(µ, σ²·B·Bᵀ)</c>. Each <see cref="Ask" /> proposes <c>µ + σ·(B·s)</c> for <c>s ~ N(0, I)</c>;
 ///     <see cref="Tell" /> forms the rank utilities and takes natural-gradient steps:
@@ -117,10 +116,8 @@ internal sealed class XnesOptimizer : IEvolutionStrategyOptimizer
         // An extra candidate (index >= popsize) draws the (seed, generation) stream further; the members' rows
         // are its prefix, so they are unchanged.
         _rng.seed(EsSampling.Combine(_seed, _generation));
-        double[][] s = EsSampling.StandardNormalMatrix(_rng, Math.Max(_popsize, index + 1), _nDim);
-        double[] si = s[index];
-        double[] bs = LinAlg.Dot(_b, si);   // B·s
-        var x = new double[_nDim];
+        double[] x = EsSampling.StandardNormalRow(_rng, Math.Max(_popsize, index + 1), _nDim, index);
+        double[] bs = LinAlg.Dot(_b, x);   // B·s
         for (int j = 0; j < _nDim; j++)
             x[j] = _mean[j] + _sigma * bs[j];   // candidate = µ + σ·(B·s)
         return x;
@@ -175,9 +172,10 @@ internal sealed class XnesOptimizer : IEvolutionStrategyOptimizer
         }
 
         // Rank ascending by objective (best = lowest); NaN sinks to the worst rank. Utilities aligned by rank.
-        int[] order = Enumerable.Range(0, _popsize)
-            .OrderBy(i => double.IsNaN(solutions[i].Value) ? double.PositiveInfinity : solutions[i].Value)
-            .ToArray();
+        Span<(double Value, int Index)> order = _popsize <= 64
+            ? stackalloc (double, int)[_popsize]
+            : new (double, int)[_popsize];
+        MathUtil.OrderByFitness(solutions, order, nanLast: true);
         double[] utilities = EsFitnessShaping.NesUtilities(_popsize);
 
         // ∇δ = Σ u_k s_k (d-vector); ∇M = Σ u_k (s_k s_kᵀ − I) (symmetric d×d).
@@ -186,14 +184,13 @@ internal sealed class XnesOptimizer : IEvolutionStrategyOptimizer
         for (int r = 0; r < _popsize; r++)
         {
             double u = utilities[r];
-            double[] sr = s[order[r]];
+            double[] sr = s[order[r].Index];
             for (int a = 0; a < _nDim; a++)
             {
-                gradDelta[a] += u * sr[a];
-                for (int b = 0; b < _nDim; b++)
-                    // The −I term is folded in below via the diagonal subtraction of u·(sum of utilities);
-                    // here accumulate u·s_aᵀs_b, then subtract u on the diagonal.
-                    gradM[a, b] += u * sr[a] * sr[b];
+                double weight = u * sr[a];
+                gradDelta[a] += weight;
+                // Subtract the identity contribution on the diagonal below.
+                VectorMath.AddScaled(VectorMath.Row(gradM, a), weight, sr);
             }
         }
         // Subtract Σ u_k on the diagonal to complete Σ u_k (s_k s_kᵀ − I).

@@ -17,6 +17,7 @@ using OptunaSharp.Collections;
 using OptunaSharp.Distributions;
 using OptunaSharp.Internal;
 using OptunaSharp.Logging;
+using OptunaSharp.Samplers.CmaEs;
 using OptunaSharp.SearchSpace;
 
 namespace OptunaSharp.Samplers.EvolutionStrategy;
@@ -34,14 +35,13 @@ namespace OptunaSharp.Samplers.EvolutionStrategy;
 /// </summary>
 public abstract class EvolutionStrategySampler : BaseSampler
 {
-    // The value of a system_attr must be under 2046 characters on RDBStorage (same as CmaEsSampler).
-    private const int SystemAttrMaxLength = 2045;
-
     private readonly BaseSampler _independentSampler;
     private readonly int _nStartupTrials;
     private bool _warnIndependentSampling;
     private readonly LazyRandomState _esRng;
     private readonly IntersectionSearchSpace _searchSpace;
+    private CmaTrialHistory? _history;
+    private CmaTrialHistory History => _history ??= new CmaTrialHistory(AttrKeyGeneration, AttrKeyOptimizer);
 
     /// <param name="nStartupTrials">Independent sampling is used until this many trials complete; the ES
     ///     optimizer starts from its box-center mean once the threshold is reached.</param>
@@ -122,26 +122,7 @@ public abstract class EvolutionStrategySampler : BaseSampler
 
     /// <inheritdoc />
     public override OrderedDict<string, BaseDistribution> InferRelativeSearchSpace(Study study, FrozenTrial trial)
-    {
-        var calculated = _searchSpace.Calculate(study);
-        // Calculate returns a sorted dictionary of its own on every call. When every distribution is a numerical one with
-        // more than one value (the usual case) it already is the result, entry for entry, and is handed out instead of
-        // copied (2026-12-08 perf pass; nothing else holds it, see RelativeSearchSpaceFilter). Otherwise the copy is sized
-        // for the whole calculated space instead of growing from empty on every trial.
-        if (RelativeSearchSpaceFilter.IsAllNumericMultiValued(calculated))
-            return calculated;
-
-        var searchSpace = new OrderedDict<string, BaseDistribution>(calculated.Count);
-        foreach (var (name, distribution) in calculated)
-        {
-            // A single-valued distribution is sampled inside Trial; categorical distributions are
-            // unsupported (as in CmaEsSampler) and delegated to the independent sampler.
-            if (distribution.Single()) continue;
-            if (distribution is not FloatDistribution && distribution is not IntDistribution) continue;
-            searchSpace[name] = distribution;
-        }
-        return searchSpace;
-    }
+        => RelativeSearchSpaceFilter.MultiValued(_searchSpace.Calculate(study), numericOnly: true);
 
     /// <inheritdoc />
     /// <exception cref="NumSharp.ValueError">The study has multiple objectives, but this sampler requires a scalar objective.</exception>
@@ -153,25 +134,23 @@ public abstract class EvolutionStrategySampler : BaseSampler
         if (searchSpace.Count == 0)
             return new OrderedDict<string, object?>();
 
-        var completedTrials = GetTrials(study);
-        if (completedTrials.Count < _nStartupTrials)
+        History.RefreshFromCache(study);
+        int finishedPrefix = History.FinishedPrefixLength;
+        if (History.CompletedCount < _nStartupTrials)
             return new OrderedDict<string, object?>();
 
         var trans = new SearchSpaceTransform(searchSpace, transformStep: true, transform01: true);
-        double[] boundsFlat = trans.Bounds.ToArray<double>();
-        int nDim = boundsFlat.Length / 2;
-        var lower = new double[nDim];
-        var upper = new double[nDim];
-        var boxCenter = new double[nDim];
-        for (int i = 0; i < nDim; i++)
-        {
-            lower[i] = boundsFlat[i * 2];
-            upper[i] = boundsFlat[i * 2 + 1];
-            boxCenter[i] = lower[i] + (upper[i] - lower[i]) / 2;   // [0,1] center = 0.5
-        }
+        // transform01 puts every encoded coordinate in [0, 1].
+        int nDim = trans.RawBounds.GetLength(0);
 
-        var optimizer = RestoreOptimizer(completedTrials)
-                        ?? CreateOptimizer(boxCenter, nDim, (uint)(int)NumPyDraws.RandInt(_esRng.Rng, 1, 2147483646));
+        var snapshot = OptimizerSnapshot<IEvolutionStrategyOptimizer>.Take(ref _snapshot, History.LatestStateHolder, AttrKeyOptimizer, DeserializeOptimizer);
+        var optimizer = snapshot?.Optimizer;
+        if (optimizer is null)
+        {
+            var center = new double[nDim];
+            Array.Fill(center, 0.5);
+            optimizer = CreateOptimizer(center, nDim, (uint)(int)NumPyDraws.RandInt(_esRng.Rng, 1, 2147483646));
+        }
 
         if (optimizer.Dim != nDim)
         {
@@ -189,18 +168,19 @@ public abstract class EvolutionStrategySampler : BaseSampler
 
         // Complete a generation once all `popsize` of its members have finished: reconstruct the population
         // from the stored (clamped, step-snapped) params, tell the optimizer, and re-serialize its state.
-        var solutionTrials = GetSolutionTrials(completedTrials, optimizer.Generation);
+        var solutionTrials = History.ReadGeneration(optimizer.Generation);
         if (solutionTrials.Count >= optimizer.PopulationSize)
         {
             var solutions = new List<(double[] X, double Value)>(optimizer.PopulationSize);
-            foreach (var t in solutionTrials.Take(optimizer.PopulationSize))
+            for (int i = 0; i < optimizer.PopulationSize; i++)
             {
+                var t = solutionTrials[i];
                 // The member as asked when the sampler tells asked candidates and the trial recorded its index (see
                 // TellsAskedCandidates); the optimizer is still in the state that asked this generation, so Ask(index)
                 // re-derives the very vector handed out. Otherwise the member as evaluated, re-transformed.
                 double[] x = TellsAskedCandidates && t.SystemAttrs.TryGetValue(AttrKeyCandidate, out var candidate)
                     ? optimizer.Ask(Convert.ToInt32(candidate))
-                    : trans.Transform(t.Params).ToArray<double>();
+                    : trans.TransformValues(t.Params);
                 double y = study.Direction == StudyDirection.Minimize ? t.Value!.Value : -t.Value!.Value;
                 solutions.Add((x, y));
             }
@@ -208,11 +188,11 @@ public abstract class EvolutionStrategySampler : BaseSampler
             optimizer.Tell(solutions);
 
             string optimizerStr = SerializeOptimizer(optimizer);
-            foreach (var (key, value) in SplitOptimizerStr(optimizerStr))
-                study.Storage.SetTrialSystemAttr(trial.TrialId, key, value);
+            OptimizerStateJson.WriteChunks(study.Storage, trial.TrialId, AttrKeyOptimizer, optimizerStr);
+            snapshot = OptimizerSnapshot<IEvolutionStrategyOptimizer>.FromPersisted(optimizerStr, optimizer);
 
             // Refresh: the new generation has no stamped trials yet, so the next ask is its index 0.
-            solutionTrials = GetSolutionTrials(completedTrials, optimizer.Generation);
+            solutionTrials = History.ReadGeneration(optimizer.Generation);
         }
 
         // Position within the current generation (0-based): every candidate already handed out, finished or still
@@ -223,11 +203,11 @@ public abstract class EvolutionStrategySampler : BaseSampler
         // draws a fresh point there; Tell takes the first `popsize` finished candidates either way. A sequential run
         // has no other running candidate and never passes the population, so its indices, and seeded results, are
         // unchanged.
-        int index = solutionTrials.Count + CountRunningMembers(study, trial, optimizer.Generation);
+        int index = solutionTrials.Count + CountRunningMembers(study, trial, optimizer.Generation, finishedPrefix);
 
         double[] esParams = optimizer.Ask(index);
         for (int i = 0; i < nDim; i++)
-            esParams[i] = Math.Min(Math.Max(esParams[i], lower[i]), upper[i]);   // clamp to the [0,1] box
+            esParams[i] = Math.Min(Math.Max(esParams[i], 0.0), 1.0);   // clamp to the [0,1] box
 
         study.Storage.SetTrialSystemAttr(trial.TrialId, AttrKeyGeneration, optimizer.Generation);
         // The index lets the tell re-derive this member as asked (TellsAskedCandidates). Not for a trial enqueued with
@@ -235,15 +215,13 @@ public abstract class EvolutionStrategySampler : BaseSampler
         if (TellsAskedCandidates && !trial.SystemAttrs.ContainsKey("fixed_params"))
             study.Storage.SetTrialSystemAttr(trial.TrialId, AttrKeyCandidate, index);
 
-        // View the candidate zero-copy; Untransform copies it into a managed dict, so dispose here.
-        using NDArray nd = np.array(esParams, copy: false);
-        return trans.Untransform(nd);
+        // A candidate draw only changes the RNG, which is reseeded on the next ask.
+        _snapshot = snapshot;
+        return trans.UntransformValues(esParams);
     }
 
-    // Built once per sampler (plan 15): GetSolutionTrials and CountRunningMembers read the generation key for every
-    // trial of the history on every ask, and concatenating it there allocated a new string per trial per scan, most of
-    // the sampler's per-trial allocation. AttrPrefix is a constant per sampler type, so the cached keys are the strings
-    // the concatenation produced; a race between two first readers only builds an equal string twice.
+    // The generation index and the scan for running members use the same keys.
+    // AttrPrefix is constant per sampler type, so build each string once.
     private string? _attrKeyGeneration;
     private string? _attrKeyOptimizer;
 
@@ -263,46 +241,7 @@ public abstract class EvolutionStrategySampler : BaseSampler
     /// </summary>
     private string AttrKeyCandidate => _attrKeyCandidate ??= AttrPrefix + "candidate";
 
-    /// <summary>Reassembles serialized optimizer chunks in numeric chunk order.</summary>
-    /// <param name="optimizerAttrs">Stored serialized optimizer chunks keyed by chunk identifier.</param>
-    /// <returns>The full serialized optimizer string in chunk-index order.</returns>
-    private string ConcatOptimizerAttrs(IReadOnlyDictionary<string, string> optimizerAttrs)
-        => string.Concat(Enumerable.Range(0, optimizerAttrs.Count)
-            .Select(i => optimizerAttrs[string.Create(CultureInfo.InvariantCulture, $"{AttrKeyOptimizer}:{i}")]));
-
-    /// <summary>Splits a serialized optimizer into storage-sized system-attribute chunks.</summary>
-    /// <param name="optimizerStr">Tagged serialized optimizer state, after any chunk reassembly.</param>
-    /// <returns>Chunk-indexed system attributes within the storage string-length limit.</returns>
-    private Dictionary<string, string> SplitOptimizerStr(string optimizerStr)
-    {
-        int optimizerLen = optimizerStr.Length;
-        var attrs = new Dictionary<string, string>();
-        int chunks = (int)Math.Ceiling(optimizerLen / (double)SystemAttrMaxLength);
-        for (int i = 0; i < chunks; i++)
-        {
-            int start = i * SystemAttrMaxLength;
-            int end = Math.Min((i + 1) * SystemAttrMaxLength, optimizerLen);
-            attrs[string.Create(CultureInfo.InvariantCulture, $"{AttrKeyOptimizer}:{i}")] = optimizerStr[start..end];
-        }
-        return attrs;
-    }
-
-    /// <summary>Finds the newest stored optimizer snapshot in completed trial history.</summary>
-    /// <param name="completedTrials">Completed trial snapshots used as historical observations.</param>
-    /// <returns>The newest available optimizer, or null when no stored snapshot exists.</returns>
-    private IEvolutionStrategyOptimizer? RestoreOptimizer(List<FrozenTrial> completedTrials)
-    {
-        for (int idx = completedTrials.Count - 1; idx >= 0; idx--)
-        {
-            var t = completedTrials[idx];
-            var optimizerAttrs = t.SystemAttrs
-                .Where(kv => kv.Key.StartsWith(AttrKeyOptimizer, StringComparison.Ordinal))
-                .ToDictionary(kv => kv.Key, kv => (string)kv.Value!);
-            if (optimizerAttrs.Count == 0) continue;
-            return DeserializeOptimizer(ConcatOptimizerAttrs(optimizerAttrs));
-        }
-        return null;
-    }
+    private OptimizerSnapshot<IEvolutionStrategyOptimizer>? _snapshot;
 
     /// <inheritdoc />
     /// <exception cref="NumSharp.ValueError">The study has multiple objectives, but this sampler requires a scalar objective.</exception>
@@ -313,8 +252,8 @@ public abstract class EvolutionStrategySampler : BaseSampler
 
         if (_warnIndependentSampling)
         {
-            var completeTrials = GetTrials(study);
-            if (completeTrials.Count >= _nStartupTrials)
+            History.RefreshFromCache(study);
+            if (History.CompletedCount >= _nStartupTrials)
                 LogIndependentSampling(trial, paramName);
         }
 
@@ -336,20 +275,6 @@ public abstract class EvolutionStrategySampler : BaseSampler
             $"dynamic search space and `CategoricalDistribution` are not supported by `{GetType().Name}`"));
     }
 
-    /// <summary>Collects completed trials — the history this sampler adapts from.</summary>
-    /// <param name="study">Study supplying trial history, objective directions, and storage.</param>
-    /// <returns>Completed trial snapshots.</returns>
-    private static List<FrozenTrial> GetTrials(Study study)
-    {
-        List<FrozenTrial> all = study.GetTrialsInternal(deepcopy: false, states: null, useCache: true);
-        // Sized for the whole history (plan 15): nearly every trial is complete, so the list never regrows on an ask.
-        var completeTrials = new List<FrozenTrial>(all.Count);
-        foreach (var t in all)
-            if (t.State == TrialState.Complete)
-                completeTrials.Add(t);
-        return completeTrials;
-    }
-
     /// <summary>
     ///     Counts the other trials still running a member of <paramref name="generation" />: members handed out but
     ///     not yet evaluated, which the next ask must skip.
@@ -357,6 +282,9 @@ public abstract class EvolutionStrategySampler : BaseSampler
     /// <param name="study">Study supplying trial history; its per-trial snapshot is read, as for the finished members.</param>
     /// <param name="trial">The trial being sampled; it carries no generation stamp yet and is excluded regardless.</param>
     /// <param name="generation">Zero-based generation whose running members are counted.</param>
+    /// <param name="finishedPrefix">
+    ///     Length of the stable finished prefix that can be skipped when checking for running members.
+    /// </param>
     /// <returns>The number of running trials, other than <paramref name="trial" />, stamped with the generation.</returns>
     /// <exception cref="System.FormatException">A stored generation stamp cannot be parsed as an integer.</exception>
     /// <exception cref="System.InvalidCastException">A stored generation stamp does not support integer conversion.</exception>
@@ -367,32 +295,19 @@ public abstract class EvolutionStrategySampler : BaseSampler
     ///     processes stamp concurrently and can still collide, as Optuna's own samplers do across processes. A trial
     ///     whose worker died stays RUNNING and keeps its member reserved until the generation is told.
     /// </remarks>
-    private int CountRunningMembers(Study study, FrozenTrial trial, int generation)
+    private int CountRunningMembers(Study study, FrozenTrial trial, int generation, int finishedPrefix)
     {
         int running = 0;
-        foreach (var t in study.GetTrialsInternal(deepcopy: false, states: null, useCache: true))
+        var trials = study.GetSamplerHistory();
+        for (int i = finishedPrefix; i < trials.Count; i++)
         {
+            var t = trials[i];
             if (t.State != TrialState.Running || t.TrialId == trial.TrialId)
                 continue;
             if (t.SystemAttrs.TryGetValue(AttrKeyGeneration, out var v) && Convert.ToInt64(v) == generation)
                 running++;
         }
         return running;
-    }
-
-    /// <summary>Selects trials belonging to one optimizer generation so adaptation uses a coherent population.</summary>
-    /// <param name="trials">Trial history available to the operation, in its existing order.</param>
-    /// <param name="generation">Zero-based generation whose individuals are requested.</param>
-    /// <returns>Trials stamped with the requested optimizer generation.</returns>
-    private List<FrozenTrial> GetSolutionTrials(List<FrozenTrial> trials, int generation)
-    {
-        var result = new List<FrozenTrial>();
-        foreach (var t in trials)
-        {
-            long g = t.SystemAttrs.TryGetValue(AttrKeyGeneration, out var v) ? Convert.ToInt64(v) : -1;
-            if (generation == g) result.Add(t);
-        }
-        return result;
     }
 
     /// <inheritdoc />

@@ -38,44 +38,25 @@ internal static class TpeTrialSplit
     {
         if (x == 0)
             return Array.Empty<double>();
-        if (x < 25)
+        // np.linspace(1/x, 1, x-25) followed by the flat tail. Write
+        // directly into the final array, including the one-point ramp.
+        var result = new double[x];
+        int ramp = Math.Max(0, x - 25);
+        if (ramp != 0)
         {
-            var ones = new double[x];
-            for (int i = 0; i < x; i++)
-                ones[i] = 1.0;
-            return ones;
+            double start = 1.0 / x;
+            result[0] = start;
+            if (ramp > 1)
+            {
+                double step = (1.0 - start) / (ramp - 1);
+                for (int i = 1; i < ramp - 1; i++)
+                    result[i] = i * step + start;
+                result[ramp - 1] = 1.0;
+            }
         }
-
-        var ramp = Linspace(1.0 / x, 1.0, x - 25);
-        var result = new double[ramp.Length + 25];
-        Array.Copy(ramp, result, ramp.Length);
-        for (int i = ramp.Length; i < result.Length; i++)
-            result[i] = 1.0;  // flat = np.ones(25).
+        result.AsSpan(ramp).Fill(1.0);
         return result;
     }
-
-    /// <summary>NumPy <c>np.linspace(start, stop, num)</c> (endpoint=True) — bit-exact.</summary>
-    /// <param name="start">The inclusive start of the interval or slice.</param>
-    /// <param name="stop">The final value of the generated numerical interval.</param>
-    /// <param name="num">The number of values in the output grid.</param>
-    /// <returns>An evenly spaced grid including both endpoints when at least two values are requested.</returns>
-    private static double[] Linspace(double start, double stop, int num)
-    {
-        if (num <= 0)
-            return Array.Empty<double>();
-        if (num == 1)
-            return new[] { start };
-
-        int div = num - 1;
-        double delta = stop - start;
-        double step = delta / div;
-        var y = new double[num];
-        for (int i = 0; i < num; i++)
-            y[i] = i * step + start;  // arange(num) * step + start.
-        y[^1] = stop;  // endpoint override.
-        return y;
-    }
-
     // -------------------------------------------------------------------------------------------
     // Trial splitting (below / above).
     // -------------------------------------------------------------------------------------------
@@ -88,38 +69,52 @@ internal static class TpeTrialSplit
     internal static (List<FrozenTrial> Below, List<FrozenTrial> Above) SplitTrials(
         Study study, IReadOnlyList<FrozenTrial> trials, int nBelow)
     {
-        // Sized for the common case, where nearly every trial is complete, so the list never regrows (plan 15).
-        var complete = new List<FrozenTrial>(trials.Count);
-        var pruned = new List<FrozenTrial>();
-        var running = new List<FrozenTrial>();
-        var infeasible = new List<FrozenTrial>();
-
+        // A sampler snapshot is usually entirely feasible and complete. Its
+        // completed prefix can be read directly until another state occurs.
+        var snapshot = trials as List<FrozenTrial>;
+        List<FrozenTrial>? complete = snapshot is null && trials is not Storages.InMemoryStorage.SamplerHistory
+            ? new(trials.Count) : null;
+        List<FrozenTrial>? pruned = null, running = null, infeasible = null;
+        int index = 0;
         foreach (var trial in trials)
         {
             if (trial.State == TrialState.Running)
-                // Check RUNNING before feasibility: constraints are not yet set.
-                running.Add(trial);
+                (running ??= new()).Add(trial); // constraints are not yet set
             else if (GetInfeasibleTrialScore(trial) > 0)
-                infeasible.Add(trial);
+                (infeasible ??= new()).Add(trial);
             else if (trial.State == TrialState.Complete)
-                complete.Add(trial);
+            {
+                complete?.Add(trial);
+                index++;
+                continue;
+            }
             else if (trial.State == TrialState.Pruned)
-                pruned.Add(trial);
+                (pruned ??= new()).Add(trial);
             else
                 System.Diagnostics.Debug.Assert(false, "Unexpected trial state in _split_trials.");
+            if (complete is null)
+            {
+                if (snapshot is not null)
+                    complete = snapshot.GetRange(0, index);
+                else
+                {
+                    complete = new List<FrozenTrial>(trials.Count);
+                    for (int i = 0; i < index; i++) complete.Add(trials[i]);
+                }
+            }
+            index++;
         }
 
-        var (belowComplete, aboveComplete) = SplitCompleteTrials(complete, study, nBelow);
-        if (pruned.Count == 0 && infeasible.Count == 0 && running.Count == 0)
+        var (belowComplete, aboveComplete) = SplitCompleteTrials(complete ?? trials, study, nBelow);
+        if (pruned is null && infeasible is null && running is null)
         {
-            // Only complete trials (the common case: every TPE ask of an unconstrained, unpruned study). The pruned and
-            // infeasible splits of empty lists are two empty lists each, so the concatenations below would copy
-            // belowComplete and aboveComplete element for element: they are the same lists, already the caller's own
-            // (2026-12-07 perf pass; each empty split also built its LINQ pipeline). SortByNumber orders them as before.
             SortByNumber(belowComplete);
             SortByNumber(aboveComplete);
             return (belowComplete, aboveComplete);
         }
+        pruned ??= new();
+        infeasible ??= new();
+        running ??= new();
         nBelow = Math.Max(0, nBelow - belowComplete.Count);
         var (belowPruned, abovePruned) = SplitPrunedTrials(pruned, study, nBelow);
         nBelow = Math.Max(0, nBelow - belowPruned.Count);
@@ -578,6 +573,7 @@ internal sealed class TpeSplitCache
     // across misses (2026-12-07 perf pass): a multivariate TPE ask misses on every new trial, and a new history-sized
     // copy per ask was the sampler's largest per-ask reference array. Slots past the count hold no record.
     private FrozenTrial[] _trials = Array.Empty<FrozenTrial>();
+    private Storages.InMemoryStorage.SamplerHistory? _finishedPrefix;
     private int _trialCount;
     private List<FrozenTrial> _below = new();
     private List<FrozenTrial> _above = new();
@@ -646,7 +642,22 @@ internal sealed class TpeSplitCache
         {
             var (below, above) = TpeTrialSplit.SplitTrials(study, trials, nBelow);
             // Stored only after the split succeeded, so a throwing split leaves the previous entry consistent.
-            StoreKey(trials);
+            if (trials is Storages.InMemoryStorage.SamplerHistory { Running: null } prefix)
+            {
+                // The prefix itself is an immutable key. Release any references
+                // from the last mutable snapshot when switching representations.
+                if (_finishedPrefix is null)
+                    Array.Clear(_trials, 0, _trialCount);
+                _finishedPrefix = prefix;
+                _trialCount = prefix.Count;
+            }
+            else
+            {
+                if (_finishedPrefix is not null)
+                    _trialCount = 0;
+                StoreKey(trials);
+                _finishedPrefix = null;
+            }
             _storage = study.Storage;
             _studyId = study.StudyId;
             _nBelow = nBelow;
@@ -668,8 +679,11 @@ internal sealed class TpeSplitCache
             _trials = new FrozenTrial[Math.Max(count, 2 * _trials.Length)];
         else if (count < _trialCount)
             Array.Clear(_trials, count, _trialCount - count);
-        for (int i = 0; i < count; i++)
-            _trials[i] = trials[i];
+        if (trials is List<FrozenTrial> list)
+            list.CopyTo(_trials);
+        else
+            for (int i = 0; i < count; i++)
+                _trials[i] = trials[i];
         _trialCount = count;
     }
 
@@ -683,9 +697,14 @@ internal sealed class TpeSplitCache
         if (_storage is null || !ReferenceEquals(_storage, study.Storage) || _studyId != study.StudyId
             || _nBelow != nBelow || _trialCount != trials.Count)
             return false;
+        // Each parameter of independent TPE sees the same immutable prefix.
+        // Other callers can supply a mutable list, which must still be checked.
+        if (_finishedPrefix is not null && ReferenceEquals(_finishedPrefix, trials))
+            return true;
         for (int i = 0; i < _trialCount; i++)
         {
-            if (!ReferenceEquals(_trials[i], trials[i]))
+            FrozenTrial previous = _finishedPrefix is null ? _trials[i] : _finishedPrefix[i];
+            if (!ReferenceEquals(previous, trials[i]))
                 return false;
         }
         return true;

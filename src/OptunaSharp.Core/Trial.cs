@@ -59,7 +59,11 @@ public class Trial : BaseTrial
     private readonly FrozenTrial _cachedFrozenTrial;
     private OrderedDict<string, BaseDistribution>? _relativeSearchSpace;
     private OrderedDict<string, object?>? _relativeParams;
-    private readonly OrderedDict<string, object?> _fixedParams;
+    // The exact random sampler always produces two empty maps. Keep private
+    // markers until a caller asks for a mutable map owned by this trial.
+    private static readonly OrderedDict<string, BaseDistribution> EmptyRandomSpace = new();
+    private static readonly OrderedDict<string, object?> EmptyRandomParams = new();
+    private readonly OrderedDict<string, object?>? _fixedParams;
 
     // Serializes this trial's operations (suggest, report, prune check, attributes, constraint) when several
     // threads drive one Trial. Optuna's Trial is not thread-safe: its "already reported?" check and the write
@@ -128,14 +132,40 @@ public class Trial : BaseTrial
     ///     was a data race on its dictionaries.
     /// </remarks>
     public Trial(Study study, int trialId)
+        : this(study, trialId, null, null)
+    {
+    }
+
+    /// <summary>
+    ///     Initializes an active trial from a stored record and its private working copy, fetching both when
+    ///     needed.
+    /// </summary>
+    /// <param name="study">Study supplying storage, sampling and pruning behavior.</param>
+    /// <param name="trialId">Storage identifier of the running trial.</param>
+    /// <param name="stored">
+    ///     Optional record identity captured during creation under the in-memory storage lock.
+    /// </param>
+    /// <param name="copy">
+    ///     Private working copy captured with the stored record, or null when both must be read.
+    /// </param>
+    /// <exception cref="NumSharp.KeyError">The requested trial cannot be found in storage.</exception>
+    /// <exception cref="System.Exception">
+    ///     Storage, study filtering and sampler initialization failures propagate.
+    /// </exception>
+    internal Trial(Study study, int trialId, FrozenTrial? stored, FrozenTrial? copy)
     {
         Study = study;
         TrialId = trialId;
 
         Storage = study.Storage;
 
-        FrozenTrial stored;
-        if (Storage.GetType() == typeof(InMemoryStorage))
+        if (stored is not null)
+        {
+            // Fresh from TryCreateForAsk. The copy was taken at version zero
+            // under the storage lock. The stored object is only an identity.
+            _cachedFrozenTrial = copy!;
+        }
+        else if (Storage.GetType() == typeof(InMemoryStorage))
         {
             // Read and copied under the storage's lock, without handing the record out: the storage keeps writing it in
             // place, so this trial's first suggestion no longer copies the whole record (2026-12-07 perf pass). The write
@@ -161,20 +191,35 @@ public class Trial : BaseTrial
         // Sampler monitors are entered through the sampler's EnterMonitor, so a Python-bridged sampler can release the
         // GIL while it waits: an objective that holds Py.GIL() must never block on the monitor (P3-1).
         var sampler = CurrentSampler;
-        // The arguments travel as a value tuple to a static lambda (2026-12-07 perf pass): the capturing lambda allocated a
-        // closure and a delegate for every trial. Same monitor, same call.
-        sampler.Locked((sampler, filteredStudy, trial: _cachedFrozenTrial),
-            static s => s.sampler.BeforeTrial(s.filteredStudy, s.trial));
+        // Exact RandomSampler inherits the empty hook. Keep the normal entry
+        // when a runtime has installed a monitor hook, and for all subclasses.
+        if (sampler.GetType() != typeof(RandomSampler) || MonitorGate.Hook is not null)
+            sampler.Locked((sampler, filteredStudy, trial: _cachedFrozenTrial),
+                static s => s.sampler.BeforeTrial(s.filteredStudy, s.trial));
 
         // NOTE(not522): Evaluate it lazily to get as latest search as possible.
         _relativeSearchSpace = null;
         _relativeParams = null;
-        _fixedParams = _cachedFrozenTrial.SystemAttrsDict.GetValueOrDefault("fixed_params")
-            as OrderedDict<string, object?> ?? new OrderedDict<string, object?>();
+        _fixedParams = _cachedFrozenTrial.HasDeferredFields ? null
+            : _cachedFrozenTrial.SystemAttrsDict.GetValueOrDefault("fixed_params") as OrderedDict<string, object?>;
     }
 
     /// <summary>Gets the inferred relative search space, or null before lazy sampling begins.</summary>
-    internal OrderedDict<string, BaseDistribution>? RelativeSearchSpace => _relativeSearchSpace;
+    internal OrderedDict<string, BaseDistribution>? RelativeSearchSpace
+    {
+        get
+        {
+            var space = _relativeSearchSpace;
+            if (!ReferenceEquals(space, EmptyRandomSpace))
+                return space;
+            using (MonitorGate.Scope(_syncRoot))
+            {
+                if (ReferenceEquals(_relativeSearchSpace, EmptyRandomSpace))
+                    _relativeSearchSpace = new();
+                return _relativeSearchSpace;
+            }
+        }
+    }
 
     /// <summary>Gets and lazily computes the jointly sampled parameter values.</summary>
     /// <exception cref="System.Exception">The configured sampler fails while inferring or sampling its relative search space.</exception>
@@ -184,25 +229,53 @@ public class Trial : BaseTrial
         {
             using (MonitorGate.Scope(_syncRoot))
             {
-                if (_relativeParams is null)
-                {
-                    var study = PrunerHelpers.FilterStudy(Study, _cachedFrozenTrial);
-                    // Inference and sampling form one sampler call, as in Python: a concurrent trial must not
-                    // change the sampler's state between the two.
-                    var sampler = CurrentSampler;
-                    // A static lambda over a value tuple that carries the trial itself, so both fields are still written in
-                    // this order inside the monitor (a SampleRelative that throws leaves the search space set, as before),
-                    // without a closure and a delegate per trial (2026-12-07 perf pass).
-                    sampler.Locked((self: this, sampler, study), static s =>
-                    {
-                        s.self._relativeSearchSpace = s.sampler.InferRelativeSearchSpace(s.study, s.self._cachedFrozenTrial);
-                        s.self._relativeParams = s.sampler.SampleRelative(
-                            s.study, s.self._cachedFrozenTrial, s.self._relativeSearchSpace);
-                    });
-                }
-                return _relativeParams;
+                var values = GetRelativeParamsUnderLock();
+                if (ReferenceEquals(values, EmptyRandomParams))
+                    _relativeParams = values = new();
+                return values;
             }
         }
+    }
+
+    /// <summary>
+    ///     Infers the relative search space and samples it once while the caller holds the trial monitor.
+    /// </summary>
+    /// <returns>
+    ///     The cached relative parameters, or an empty map when the sampler has no relative suggestions.
+    /// </returns>
+    /// <exception cref="System.Exception">
+    ///     Study filtering, search-space inference and relative sampling failures propagate.
+    /// </exception>
+    private OrderedDict<string, object?> GetRelativeParamsUnderLock()
+    {
+        if (_relativeParams is null)
+        {
+            var study = PrunerHelpers.FilterStudy(Study, _cachedFrozenTrial);
+            // Inference and sampling form one sampler call, as in Python: a concurrent trial must not
+            // change the sampler's state between the two.
+            var sampler = CurrentSampler;
+            // The exact random sampler has no relative state. Both markers
+            // belong to this trial, whose monitor the caller already holds.
+            if (sampler.GetType() == typeof(RandomSampler) && MonitorGate.Hook is null)
+            {
+                _relativeSearchSpace = EmptyRandomSpace;
+                return _relativeParams = EmptyRandomParams;
+            }
+            using (MonitorGate.Scope(sampler.SyncRoot))
+            {
+                if (sampler.GetType() == typeof(RandomSampler))
+                {
+                    _relativeSearchSpace = EmptyRandomSpace;
+                    _relativeParams = EmptyRandomParams;
+                }
+                else
+                {
+                    _relativeSearchSpace = sampler.InferRelativeSearchSpace(study, _cachedFrozenTrial);
+                    _relativeParams = sampler.SampleRelative(study, _cachedFrozenTrial, _relativeSearchSpace);
+                }
+            }
+        }
+        return _relativeParams;
     }
 
     /// <summary>
@@ -216,14 +289,26 @@ public class Trial : BaseTrial
     ///     trial: the parameters this trial suggests then go in without reallocating (2026-12-07 perf pass). Capacity is
     ///     not observable; the entries and their order are the stored record's.
     /// </remarks>
-    private static FrozenTrial DetachedCopy(FrozenTrial stored)
+    internal static FrozenTrial DetachedCopy(FrozenTrial stored)
+        => DetachedCopy(stored, stored, TrialRecordGroups.All);
+
+    /// <summary>Copies a stored record while detaching each mutable dictionary from its source.</summary>
+    /// <param name="stored">Record supplying identity, scalar fields and any unshared dictionary groups.</param>
+    /// <param name="current">Working trial supplying the groups that still share the stored version's lineage.</param>
+    /// <param name="shares">Flags selecting which groups to copy from the working trial.</param>
+    /// <returns>A trial with its own dictionaries and the original contained objects.</returns>
+    private static FrozenTrial DetachedCopy(FrozenTrial stored, FrozenTrial current, TrialRecordGroups shares)
     {
         var copy = stored.ShallowCopy();
-        copy.ParamsDict = stored.ParamsDict.ShallowClone(stored.ParamsDict.Capacity);
-        copy.DistributionsDict = stored.DistributionsDict.ShallowClone(stored.DistributionsDict.Capacity);
-        copy.UserAttrsDict = stored.UserAttrsDict.ShallowClone(stored.UserAttrsDict.Capacity);
-        copy.SystemAttrsDict = stored.SystemAttrsDict.ShallowClone(stored.SystemAttrsDict.Capacity);
-        copy.IntermediateValues = stored.IntermediateValues.ShallowClone(stored.IntermediateValues.Capacity);
+        var parameters = (shares & TrialRecordGroups.Params) != 0 ? current : stored;
+        var user = (shares & TrialRecordGroups.UserAttrs) != 0 ? current : stored;
+        var system = (shares & TrialRecordGroups.SystemAttrs) != 0 ? current : stored;
+        var reports = (shares & TrialRecordGroups.IntermediateValues) != 0 ? current : stored;
+        copy.ParamsDict = parameters.ParamsDict.ShallowClone(parameters.ParamsDict.Capacity);
+        copy.DistributionsDict = parameters.DistributionsDict.ShallowClone(parameters.DistributionsDict.Capacity);
+        copy.UserAttrsDict = user.UserAttrsDict.ShallowClone(user.UserAttrsDict.Capacity);
+        copy.SystemAttrsDict = system.SystemAttrsDict.ShallowClone(system.SystemAttrsDict.Capacity);
+        copy.IntermediateValues = reports.IntermediateValues.ShallowClone(reports.IntermediateValues.Capacity);
         return copy;
     }
 
@@ -249,9 +334,26 @@ public class Trial : BaseTrial
     /// <exception cref="NumSharp.TypeError">The stored or sampled value cannot be converted to a float.</exception>
     public override double SuggestFloat(string name, double low, double high, double? step = null, bool log = false)
     {
-        var distribution = new FloatDistribution(low, high, log: log, step: step);
-        var suggestedValue = Suggest(name, distribution);
-        CheckDistribution(name, distribution);
+        FloatDistribution distribution;
+        if (step is null)
+        {
+            // Identical to the numerical sharing rule in InMemoryStorage. Preserve
+            // signed zeros and NaN payloads, which ordinary double equality loses.
+            var local = Study.ThreadLocal;
+            var last = local.LastContinuous;
+            if (last is null || last.Log != log || last.Step is not null
+                || BitConverter.DoubleToInt64Bits(last.Low) != BitConverter.DoubleToInt64Bits(low)
+                || BitConverter.DoubleToInt64Bits(last.High) != BitConverter.DoubleToInt64Bits(high))
+                local.LastContinuous = last = new FloatDistribution(low, high, log: log);
+            distribution = last;
+        }
+        else
+        {
+            distribution = new FloatDistribution(low, high, log: log, step: step);
+        }
+        var suggestedValue = Suggest(name, distribution, out var previous);
+        if (previous is not null)
+            CheckDistribution(name, distribution, previous);
         return PyFloat.TryConvert(suggestedValue, out double v)
             ? v
             : throw new TypeError("float-castable value is expected.");
@@ -276,8 +378,20 @@ public class Trial : BaseTrial
     /// <exception cref="System.InvalidCastException">The value does not support integer conversion.</exception>
     public override long SuggestInt(string name, long low, long high, long step = 1, bool log = false)
     {
-        var distribution = new IntDistribution(low: low, high: high, log: log, step: step);
-        var suggested = Suggest(name, distribution);
+        IntDistribution distribution;
+        if (step == 1)
+        {
+            var local = Study.ThreadLocal;
+            var last = local.LastUnitStepInteger;
+            if (last is null || last.Low != low || last.High != high || last.Log != log)
+                local.LastUnitStepInteger = last = new IntDistribution(low, high, log: log);
+            distribution = last;
+        }
+        else
+        {
+            distribution = new IntDistribution(low, high, log: log, step: step);
+        }
+        var suggested = Suggest(name, distribution, out var previous);
         long suggestedValue = suggested switch
         {
             long l => l,
@@ -285,7 +399,8 @@ public class Trial : BaseTrial
             bool b => b ? 1L : 0L,
             _ => Convert.ToInt64(suggested, System.Globalization.CultureInfo.InvariantCulture),
         };
-        CheckDistribution(name, distribution);
+        if (previous is not null)
+            CheckDistribution(name, distribution, previous);
         return suggestedValue;
     }
 
@@ -392,9 +507,9 @@ public class Trial : BaseTrial
         // the pruner is done reading them. The pruner's monitor keeps its own state whole across trials.
         using (MonitorGate.Scope(_syncRoot))
         {
-            var trial = GetLatestTrial();
+            var trial = GetLatestTrialUnderLock();
             var pruner = Study.Pruner;
-            return pruner.Locked(() => pruner.Prune(Study, trial));
+            return pruner.Locked((pruner, Study, trial), static s => s.pruner.Prune(s.Study, s.trial));
         }
     }
 
@@ -461,6 +576,26 @@ public class Trial : BaseTrial
     /// <exception cref="NumSharp.ValueError">A required parameter is absent, its representation is invalid, or distributions are incompatible.</exception>
     /// <exception cref="System.Exception">A sampler hook or storage operation fails; its original exception propagates.</exception>
     internal object? Suggest(string name, BaseDistribution distribution)
+        => Suggest(name, distribution, out _);
+
+    // Only a repeated suggestion can disagree with the distribution on record. Return the first
+    // distribution from the lookup under the trial monitor so a numeric suggestion needn't enter
+    // it again. The caller still emits any warning outside the monitor, after the int conversion.
+    /// <summary>
+    ///     Reuses an existing suggestion or resolves a new one in fixed, singleton, relative and independent
+    ///     order.
+    /// </summary>
+    /// <param name="name">Parameter name used for the lookup and any storage write.</param>
+    /// <param name="distribution">
+    ///     Requested distribution, checked against any previously recorded distribution.
+    /// </param>
+    /// <param name="previous">The recorded distribution for a repeated suggestion, otherwise null.</param>
+    /// <returns>The external parameter value, including fixed values accepted with a warning.</returns>
+    /// <exception cref="NumSharp.ValueError">
+    ///     The value cannot be represented or the distributions are incompatible.
+    /// </exception>
+    /// <exception cref="System.Exception">Storage, pruning and sampler failures propagate to the caller.</exception>
+    private object? Suggest(string name, BaseDistribution distribution, out BaseDistribution? previous)
     {
         var storage = Storage;
         int trialId = TrialId;
@@ -476,58 +611,68 @@ public class Trial : BaseTrial
             var cached = _cachedFrozenTrial;
 
             object? paramValue;
-            if (cached.DistributionsDict.ContainsKey(name))
+            bool deferred = cached.HasDeferredFields;
+            if (deferred ? cached.HasBufferedParameter(name, out previous)
+                         : cached.DistributionsDict.TryGetValue(name, out previous))
             {
                 // No need to sample if already suggested.
-                Distribution.CheckDistributionCompatibility(cached.DistributionsDict[name], distribution);
+                Distribution.CheckDistributionCompatibility(previous!, distribution);
                 paramValue = cached.ParamsDict[name];
             }
             else
             {
                 // This precedence preserves queued values and singleton distributions before invoking
                 // stochastic samplers, so replay and degenerate ranges do not consume random draws.
-                if (IsFixedParam(name, distribution))
+                double validatedValue = 0.0;
+                bool reuseValue = false;
+                if (TryGetFixedParam(name, distribution, out var fixedValue))
                 {
-                    paramValue = _fixedParams[name];
+                    paramValue = fixedValue;
                 }
                 else if (distribution.Single())
                 {
                     paramValue = Distribution.GetSingleValue(distribution);
                 }
-                else if (IsRelativeParam(name, distribution))
+                else if (_relativeParams is not { Count: 0 }
+                         && TryGetRelativeParam(name, distribution, out var relativeValue, out validatedValue))
                 {
-                    paramValue = RelativeParams[name];
+                    paramValue = relativeValue;
+                    // Only repeat conversions that may run custom distribution or value code.
+                    reuseValue = (paramValue is double && distribution.GetType() == typeof(FloatDistribution))
+                        || (paramValue is long && distribution.GetType() == typeof(IntDistribution));
                 }
                 else
                 {
-                    // Concurrent trials share this sampler and its random generator (see BaseSampler.SyncRoot),
-                    // unless each worker has its own (SamplerConcurrency.PerWorker). The arguments travel as a value tuple
-                    // to a static lambda: no closure or delegate per suggestion.
                     var sampler = CurrentSampler;
-                    Study study;
-                    FrozenTrial trial;
-                    if (sampler.GetType() == typeof(RandomSampler) && !Study.Pruner.FiltersStudy)
+                    if ((sampler.GetType() == typeof(RandomSampler) || sampler.GetType() == typeof(BruteForceSampler))
+                        && !Study.Pruner.FiltersStudy)
                     {
-                        // RandomSampler's own SampleIndependent reads neither its study nor its trial (it draws from the
-                        // distribution alone; RandomSamplerDoesNotReadItsTrialTests pins it), and a pruner that does not
-                        // filter makes FilterStudy return Study itself without reading the trial. So the view would be
-                        // built and never read: the cached trial is passed in its place. The exact type is required, since
-                        // a subclass may override SampleIndependent and read the trial.
-                        study = Study;
-                        trial = cached;
+                        // Random ignores the trial. Brute force reads only its number and
+                        // parameters, which the shallow view would share with this record.
+                        using (MonitorGate.Scope(sampler.SyncRoot))
+                            paramValue = sampler.SampleIndependent(Study, cached, name, distribution);
+                    }
+                    else if (sampler.GetType() == typeof(GridSampler) && storage.GetType() == typeof(InMemoryStorage)
+                        && !Study.Pruner.FiltersStudy)
+                    {
+                        // Grid needs only the current grid_id. Read it where the lazy
+                        // view would, under the sampler monitor, without exposing the record.
+                        using (MonitorGate.Scope(sampler.SyncRoot))
+                        {
+                            bool found = ((InMemoryStorage)storage).TryReadTrialSystemAttr(trialId, "grid_id", out var stamp);
+                            paramValue = ((GridSampler)sampler).SampleGridValue(name, distribution, found, stamp);
+                        }
                     }
                     else
                     {
-                        trial = GetLatestTrial();
-                        study = PrunerHelpers.FilterStudy(Study, trial);
+                        var trial = GetLatestTrialUnderLock();
+                        var study = PrunerHelpers.FilterStudy(Study, trial);
+                        using (MonitorGate.Scope(sampler.SyncRoot))
+                            paramValue = sampler.SampleIndependent(study, trial, name, distribution);
                     }
-                    paramValue = sampler.Locked(
-                        (sampler, study, trial, name, distribution),
-                        static s => s.sampler.SampleIndependent(s.study, s.trial, s.name, s.distribution));
                 }
-
                 // `paramValue` is validated here (invalid value like NaN raises ValueError).
-                double paramValueInInternalRepr = distribution.ToInternalRepr(paramValue);
+                double paramValueInInternalRepr = reuseValue ? validatedValue : distribution.ToInternalRepr(paramValue);
                 if (storage.GetType() == typeof(InMemoryStorage)
                     && ((paramValue is double && distribution.GetType() == typeof(FloatDistribution))
                         || (paramValue is long l && distribution.GetType() == typeof(IntDistribution)
@@ -552,8 +697,11 @@ public class Trial : BaseTrial
                 }
 
                 object? externalValue = paramValue is CategoricalChoice choice ? choice.Value : paramValue;
-                _cachedFrozenTrial.DistributionsDict[name] = distribution;
-                _cachedFrozenTrial.ParamsDict[name] = externalValue;
+                if (!deferred || !cached.TryBufferParameter(name, externalValue, distribution))
+                {
+                    cached.DistributionsDict[name] = distribution;
+                    cached.ParamsDict[name] = externalValue;
+                }
                 MirrorIntoThreadCache(TrialRecordGroups.Params, (name, distribution, externalValue), static (t, s) =>
                 {
                     t.DistributionsDict[s.name] = s.distribution;
@@ -567,14 +715,15 @@ public class Trial : BaseTrial
     /// <summary>Python <c>Trial._is_fixed_param</c>.</summary>
     /// <param name="name">Parameter name; repeated suggestions refer to the same parameter.</param>
     /// <param name="distribution">Distribution defining the parameter representation and allowed values.</param>
+    /// <param name="paramValue">The queued value, including a possible categorical null.</param>
     /// <returns>True when the queued fixed-parameter dictionary contains the name, including out-of-range values after warning.</returns>
     /// <exception cref="NumSharp.ValueError">The fixed value cannot be represented by the requested distribution.</exception>
-    internal bool IsFixedParam(string name, BaseDistribution distribution)
+    private bool TryGetFixedParam(string name, BaseDistribution distribution, out object? paramValue)
     {
-        if (!_fixedParams.ContainsKey(name))
+        paramValue = null;
+        if (_fixedParams is null || !_fixedParams.TryGetValue(name, out paramValue))
             return false;
 
-        var paramValue = _fixedParams[name];
         double paramValueInInternalRepr = distribution.ToInternalRepr(paramValue);
 
         bool contained = distribution.Contains(paramValueInInternalRepr);
@@ -590,37 +739,37 @@ public class Trial : BaseTrial
     /// <summary>Python <c>Trial._is_relative_param</c>.</summary>
     /// <param name="name">Parameter name; repeated suggestions refer to the same parameter.</param>
     /// <param name="distribution">Distribution defining the parameter representation and allowed values.</param>
+    /// <param name="paramValue">The proposed value, used only if it is in range.</param>
+    /// <param name="internalValue">The internal representation used for the range check.</param>
     /// <returns>True when relative sampling supplied an in-range value for this parameter.</returns>
     /// <exception cref="NumSharp.ValueError">The sampler supplied a name outside its relative search space, distributions disagree, or the value cannot be represented.</exception>
     /// <exception cref="System.Exception">Lazy relative sampling or its storage access fails.</exception>
-    internal bool IsRelativeParam(string name, BaseDistribution distribution)
+    private bool TryGetRelativeParam(string name, BaseDistribution distribution, out object? paramValue, out double internalValue)
     {
-        if (!RelativeParams.ContainsKey(name))
+        internalValue = 0.0;
+        // Suggest already holds the trial monitor.
+        if (!(_relativeParams ?? GetRelativeParamsUnderLock()).TryGetValue(name, out paramValue))
             return false;
 
         System.Diagnostics.Debug.Assert(_relativeSearchSpace is not null);
 
-        if (!_relativeSearchSpace!.ContainsKey(name))
+        if (!_relativeSearchSpace!.TryGetValue(name, out var relativeDistribution))
             throw new ValueError(
                 $"The parameter {name} was sampled by `sample_relative` method " +
                 "but it is not contained in the relative search space.");
 
-        var relativeDistribution = _relativeSearchSpace[name];
         Distribution.CheckDistributionCompatibility(relativeDistribution, distribution);
 
-        var paramValue = RelativeParams[name];
-        double paramValueInInternalRepr = distribution.ToInternalRepr(paramValue);
-        return distribution.Contains(paramValueInInternalRepr);
+        internalValue = distribution.ToInternalRepr(paramValue);
+        return distribution.Contains(internalValue);
     }
 
     /// <summary>Python <c>Trial._check_distribution</c>.</summary>
     /// <param name="name">Parameter name; repeated suggestions refer to the same parameter.</param>
     /// <param name="distribution">Distribution defining the parameter representation and allowed values.</param>
-    private void CheckDistribution(string name, BaseDistribution distribution)
+    /// <param name="oldDistribution">The distribution recorded by the first suggestion.</param>
+    private static void CheckDistribution(string name, BaseDistribution distribution, BaseDistribution oldDistribution)
     {
-        BaseDistribution oldDistribution;
-        using (MonitorGate.Scope(_syncRoot))
-            oldDistribution = _cachedFrozenTrial.DistributionsDict.GetValueOrDefault(name, distribution)!;
         if (!oldDistribution.Equals(distribution))
         {
             OptunaWarnings.Warn(
@@ -644,13 +793,17 @@ public class Trial : BaseTrial
     internal FrozenTrial GetLatestTrial()
     {
         using (MonitorGate.Scope(_syncRoot))
-        {
-            var latestTrial = _cachedFrozenTrial.ShallowCopy();
-            // One loader delegate per trial instead of one per call: it reads the storage afresh on every invocation, so
-            // sharing it across the views changes nothing a view sees (2026-12-07 perf pass).
-            latestTrial.SetLazySystemAttrs(_systemAttrsLoader ??= LoadSystemAttrs);
-            return latestTrial;
-        }
+            return GetLatestTrialUnderLock();
+    }
+
+    /// <summary>Builds a view of the cached trial while the caller holds the trial monitor.</summary>
+    /// <returns>A shallow copy with a lazy loader that fetches current system attributes from storage.</returns>
+    private FrozenTrial GetLatestTrialUnderLock()
+    {
+        var latestTrial = _cachedFrozenTrial.ShallowCopy();
+        // The loader reads storage afresh on every invocation, so all views can share one delegate.
+        latestTrial.SetLazySystemAttrs(_systemAttrsLoader ??= LoadSystemAttrs);
+        return latestTrial;
     }
 
     /// <summary>
@@ -670,7 +823,7 @@ public class Trial : BaseTrial
         get
         {
             using (MonitorGate.Scope(_syncRoot))
-                return _cachedFrozenTrial.DeepCopy().ParamsDict;
+                return FrozenTrial.DeepCopyAttrs(_cachedFrozenTrial.ParamsDict);
         }
     }
 
@@ -690,7 +843,7 @@ public class Trial : BaseTrial
         get
         {
             using (MonitorGate.Scope(_syncRoot))
-                return _cachedFrozenTrial.DeepCopy().UserAttrsDict;
+                return FrozenTrial.DeepCopyAttrs(_cachedFrozenTrial.UserAttrsDict);
         }
     }
 
@@ -835,24 +988,13 @@ public class Trial : BaseTrial
         if ((shares & group) == 0)
             return;
 
-        // First write the cache can see: replace the storage record (never mutated) with a private copy holding the
-        // record's own dictionaries, then this trial's current dictionaries for every shared group. Those already carry
-        // this write and every earlier one, as Python's shared dictionaries would.
-        FrozenTrial copy = DetachedCopy(cached);
-        if ((shares & TrialRecordGroups.Params) != 0)
-        {
-            copy.ParamsDict = _cachedFrozenTrial.ParamsDict.ShallowClone(_cachedFrozenTrial.ParamsDict.Capacity);
-            copy.DistributionsDict =
-                _cachedFrozenTrial.DistributionsDict.ShallowClone(_cachedFrozenTrial.DistributionsDict.Capacity);
-        }
-        if ((shares & TrialRecordGroups.UserAttrs) != 0)
-            copy.UserAttrsDict = _cachedFrozenTrial.UserAttrsDict.ShallowClone(_cachedFrozenTrial.UserAttrsDict.Capacity);
-        if ((shares & TrialRecordGroups.SystemAttrs) != 0)
-            copy.SystemAttrsDict = _cachedFrozenTrial.SystemAttrsDict.ShallowClone(_cachedFrozenTrial.SystemAttrsDict.Capacity);
-        if ((shares & TrialRecordGroups.IntermediateValues) != 0)
-            copy.IntermediateValues =
-                _cachedFrozenTrial.IntermediateValues.ShallowClone(_cachedFrozenTrial.IntermediateValues.Capacity);
-        cache[number] = copy;
+        // Clone each group once from its final source. Shared groups already
+        // carry this write and every earlier one in the trial's private record.
+        FrozenTrial copy = DetachedCopy(cached, _cachedFrozenTrial, shares);
+        if (cache is InMemoryStorage.SamplerHistory snapshot)
+            snapshot.MirrorRunning(copy);
+        else
+            ((List<FrozenTrial>)cache)[number] = copy;
         _mirrorCopy = copy;
         _mirrorShares = shares;
     }

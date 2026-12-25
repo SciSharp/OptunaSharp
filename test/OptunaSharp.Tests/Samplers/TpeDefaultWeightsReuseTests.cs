@@ -1,8 +1,6 @@
 using System;
-using System.Collections.Generic;
 using System.Threading.Tasks;
 using AwesomeAssertions;
-using OptunaSharp.Collections;
 using OptunaSharp.Distributions;
 using OptunaSharp.Internal;
 using OptunaSharp.Samplers.Tpe;
@@ -21,10 +19,68 @@ namespace OptunaSharp.Tests.Samplers;
 [TestClass]
 public class TpeDefaultWeightsReuseTests
 {
+    [TestMethod]
+    [DataRow(128, 256, 128)]
+    [DataRow(129, 257, 129)]
+    public void RepeatedChoiceLogPdf_MatchesScalarColumnsAtBufferBoundaries(int kernels, int choices, int count)
+    {
+        var weights = new double[kernels, choices];
+        var mixture = new double[kernels];
+        for (int k = 0; k < kernels; k++)
+        {
+            mixture[k] = 1.0 / kernels;
+            weights[k, 0] = (double)(k + 1) / (kernels + 2);
+            weights[k, choices - 1] = 1.0 - weights[k, 0];
+        }
+        var distribution = new BatchedCategoricalDistributions(weights);
+        var product = new MixtureOfProductDistribution(mixture,
+            new BatchedDistributions[] { distribution, distribution });
+        var x = new double[count, 2];
+        for (int s = 0; s < count; s++)
+        {
+            x[s, 0] = s % 3 == 0 ? choices - 1 : 0;
+            x[s, 1] = s % 5 == 0 ? 1 : choices - 1;
+        }
+        var values = product.LogPdf(x);
+        var row = new double[kernels];
+        var scratch = new double[2 * kernels];
+        for (int s = 0; s < count; s++)
+        {
+            for (int k = 0; k < kernels; k++)
+                row[k] = Math.Log(weights[k, (int)x[s, 0]]) + Math.Log(weights[k, (int)x[s, 1]])
+                    + Math.Log(mixture[k]);
+            double expected = VectorMath.LogSumExp(row, MathUtil.MaxFromNegativeInfinity(row), scratch);
+            BitConverter.DoubleToInt64Bits(values[s]).Should().Be(BitConverter.DoubleToInt64Bits(expected));
+        }
+    }
+
+    [TestMethod]
+    [DataRow(3, 0.0)]
+    [DataRow(11, 1.3)]
+    [DataRow(257, 0.01)]
+    public void RepeatedCategoryRows_KeepThePairwiseDenominatorOfTheirOwnChoice(int size, double prior)
+    {
+        var choices = new CategoricalChoice[size];
+        for (int i = 0; i < size; i++) choices[i] = (long)i;
+        double[] indices = { 0, 1, size - 1, 1, 0, size - 1, 1, 0 };
+        var parameters = new ParzenEstimatorParameters(prior, true, false, TpeTrialSplit.DefaultWeights, false);
+        var estimator = new ParzenEstimator(new[] { indices },
+            new BaseDistribution[] { new CategoricalDistribution(choices) }, parameters);
+        var weights = ((BatchedCategoricalDistributions)estimator.MixtureDistribution.Distributions[0]).Weights;
+        for (int k = 0; k < indices.Length; k++)
+        {
+            var row = new double[size];
+            Array.Fill(row, prior / indices.Length);
+            if (k < indices.Length - 1) row[(int)indices[k]] += 1.0;
+            double sum = MathUtil.PairwiseSum(row);
+            for (int c = 0; c < size; c++)
+                BitConverter.DoubleToInt64Bits(weights[k, c]).Should().Be(
+                    BitConverter.DoubleToInt64Bits(row[c] / (sum == 0.0 ? 1.0 : sum)));
+        }
+    }
     /// <summary>A one-parameter search space on [0, 1].</summary>
     /// <returns>The space, a new instance per call.</returns>
-    private static OrderedDict<string, BaseDistribution> Space()
-        => new() { ["x"] = new FloatDistribution(0.0, 1.0) };
+    private static BaseDistribution[] Space() => new BaseDistribution[] { new FloatDistribution(0.0, 1.0) };
 
     /// <summary>The mixture weights an estimator over <paramref name="n" /> observations must hold.</summary>
     /// <param name="n">The number of observations.</param>
@@ -49,11 +105,11 @@ public class TpeDefaultWeightsReuseTests
     /// <returns>The estimator's mixture weights.</returns>
     private static double[] BuiltWeights(int n)
     {
-        var values = new double[n];
+        var values = new double[n + 1]; // The estimator fills the final slot with the prior.
         for (int i = 0; i < n; i++)
             values[i] = (i * 0.618033988749895) % 1.0;
         var parameters = new ParzenEstimatorParameters(1.0, true, false, TpeTrialSplit.DefaultWeights, false);
-        var estimator = new ParzenEstimator(new Dictionary<string, double[]> { ["x"] = values }, Space(), parameters);
+        var estimator = new ParzenEstimator(new[] { values }, Space(), parameters);
         return estimator.MixtureDistribution.Weights;
     }
 
@@ -103,9 +159,9 @@ public class TpeDefaultWeightsReuseTests
         }
 
         var parameters = new ParzenEstimatorParameters(1.0, true, false, Custom, false);
-        var values = new Dictionary<string, double[]> { ["x"] = new[] { 0.1, 0.5, 0.9 } };
-        _ = new ParzenEstimator(values, Space(), parameters);
-        _ = new ParzenEstimator(values, Space(), parameters);
+        static double[][] Values() => new[] { new[] { 0.1, 0.5, 0.9, 0.0 } };
+        _ = new ParzenEstimator(Values(), Space(), parameters);
+        _ = new ParzenEstimator(Values(), Space(), parameters);
         calls.Should().Be(2);
 
         // A negative weight still reaches the guard: the reuse covers the default function alone.
@@ -119,6 +175,6 @@ public class TpeDefaultWeightsReuseTests
         }
 
         var negative = new ParzenEstimatorParameters(1.0, true, false, Negative, false);
-        ((Action)(() => _ = new ParzenEstimator(values, Space(), negative))).Should().Throw<NumSharp.ValueError>();
+        ((Action)(() => _ = new ParzenEstimator(Values(), Space(), negative))).Should().Throw<NumSharp.ValueError>();
     }
 }

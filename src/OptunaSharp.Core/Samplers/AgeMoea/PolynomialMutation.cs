@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using NumSharp;
+using OptunaSharp.Internal;
 
 namespace OptunaSharp.Samplers.AgeMoea;
 
@@ -137,13 +138,7 @@ internal sealed class PolynomialMutation
             xp[i][j] = y;
         }
 
-        // set_to_bounds_if_outside (very-unlikely final repair).
-        for (int i = 0; i < n; i++)
-            for (int j = 0; j < nVar; j++)
-            {
-                if (xp[i][j] < xl[j]) xp[i][j] = xl[j];
-                if (xp[i][j] > xu[j]) xp[i][j] = xu[j];
-            }
+        VectorMath.ClampRows(xp, xl, xu);
         return xp;
     }
 }

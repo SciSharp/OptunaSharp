@@ -7,6 +7,7 @@
 using System;
 using System.Collections.Generic;
 using NumSharp;
+using OptunaSharp.Internal;
 
 namespace OptunaSharp.Samplers.ModelBased.Saas;
 
@@ -67,7 +68,8 @@ internal static class SaasboOptimizer
     /// <exception cref="System.ArgumentException">The training shapes are inconsistent.</exception>
     internal static double[] Propose(double[,] x, double[] y, SaasboConfig config, NumPyRandom rng)
     {
-        var gp = new SaasGaussianProcess(x, y, config.NoiseVariance);
+        using var views = new LinAlg.CovarianceViews(new double[y.Length, y.Length], y);
+        var gp = new SaasGaussianProcess(x, y, config.NoiseVariance, views);
         int dim = gp.Dim;
 
         // Incumbent: the best standardized (maximization-oriented) observation.
@@ -84,7 +86,7 @@ internal static class SaasboOptimizer
 
         // The EI-maximization Sobol seed is a fresh draw from the per-trial stream, so it is reproducible yet
         // decorrelated from the NUTS momentum draws that preceded it.
-        int seed = (int)rng.randint(0, int.MaxValue);
+        int seed = (int)NumPyDraws.RandInt(rng, 0, int.MaxValue);
         return acq.Maximize(config.NumCandidates, config.NumRestarts, seed, config.MaxLbfgsEvals);
     }
 

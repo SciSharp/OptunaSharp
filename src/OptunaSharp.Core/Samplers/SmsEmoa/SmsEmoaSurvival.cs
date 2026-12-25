@@ -51,35 +51,37 @@ internal static class SmsEmoaSurvival
         int m = mergedLoss[0].Length;
         int[] ranks = MultiObjective.FastNonDominationRank(mergedLoss);
 
-        // Group row indices by nondomination rank (0 = best front), fronts visited best-first.
-        var byRank = new SortedDictionary<int, List<int>>();
+        // Ranks are dense integers. Turn their counts into offsets and scatter in
+        // input order. Only the front straddling the cutoff needs a mutable list.
+        Span<int> offsets = n <= 256 ? stackalloc int[n] : new int[n];
+        offsets.Clear();
+        foreach (int rank in ranks)
+            offsets[rank]++;
+        int full = 0, cutoff = 0;
+        while (full < nSurvive && full + offsets[cutoff] <= nSurvive)
+        {
+            int count = offsets[cutoff];
+            offsets[cutoff++] = full;
+            full += count;
+        }
+
+        var survivors = new int[nSurvive];
+        var split = full == nSurvive ? null : new List<int>(offsets[cutoff]);
         for (int i = 0; i < n; i++)
         {
-            if (!byRank.TryGetValue(ranks[i], out var list))
-            {
-                list = new List<int>();
-                byRank[ranks[i]] = list;
-            }
-            list.Add(i);
+            int rank = ranks[i];
+            if (rank < cutoff)
+                survivors[offsets[rank]++] = i;
+            else if (rank == cutoff)
+                split?.Add(i);
         }
-
-        var survivors = new List<int>();
-        foreach (var front in byRank.Values)
+        if (split is not null)
         {
-            if (survivors.Count + front.Count <= nSurvive)
-            {
-                survivors.AddRange(front);
-                if (survivors.Count == nSurvive) break;
-                continue;
-            }
-            // The one overflowing front: keep only the top-HV-contribution members.
-            int keep = nSurvive - survivors.Count;
-            survivors.AddRange(TrimByHypervolume(front, mergedLoss, ideal, nadir, m, eps, keep));
-            break;
+            TrimByHypervolume(split, mergedLoss, ideal, nadir, m, eps, nSurvive - full);
+            split.CopyTo(survivors, full);
         }
-        return survivors.ToArray();
+        return survivors;
     }
-
     /// <summary>
     ///     Keep <paramref name="keep" /> of <paramref name="front" /> by repeatedly removing the
     ///     least-exclusive-HV-contribution individual (pymoo: <c>while ...: k = hv.hvc.argmin();
@@ -93,48 +95,95 @@ internal static class SmsEmoaSurvival
     /// <param name="m">Number of objective or residual components.</param>
     /// <param name="eps">Positive padding used to place the hypervolume reference beyond the observed front.</param>
     /// <param name="keep">Number of split-front individuals to retain.</param>
-    /// <returns>Indices retained after repeatedly removing the least hypervolume contributor.</returns>
-    private static List<int> TrimByHypervolume(
+    private static void TrimByHypervolume(
         List<int> front, double[][] loss, double[] ideal, double[] nadir, int m, double eps, int keep)
     {
-        var current = new List<int>(front);
         if (m == 1)
         {
             // No hypervolume in 1-D: the least "contribution" is the largest (worst) objective value.
-            current.Sort((a, b) => loss[a][0].CompareTo(loss[b][0]));   // ascending (best first)
-            return current.Take(keep).ToList();
+            front.Sort((a, b) => loss[a][0].CompareTo(loss[b][0]));
+            front.RemoveRange(keep, front.Count - keep);
+            return;
         }
 
         var refPoint = new double[m];
         for (int j = 0; j < m; j++) refPoint[j] = 1.0 + eps;
 
-        while (current.Count > keep)
+        while (front.Count > keep)
         {
-            var norm = new double[current.Count][];
-            for (int i = 0; i < current.Count; i++)
-                norm[i] = Normalize(loss[current[i]], ideal, nadir, refPoint);
-            // A −inf loss survives Normalize as −inf, which no hypervolume can hold; give it a finite place that still
-            // ranks it first on its objective (QA-90).
+            var norm = new double[front.Count][];
+            for (int i = 0; i < front.Count; i++)
+                norm[i] = Normalize(loss[front[i]], ideal, nadir, refPoint);
+            // Recompute the finite floor after each removal (QA-90).
             FloorNegativeInfinity(norm, refPoint);
-
-            double hvAll = Hypervolume.ComputeHypervolume(norm, refPoint);
-            int worst = 0;
-            double minContribution = double.PositiveInfinity;
-            for (int i = 0; i < current.Count; i++)
-            {
-                double hvWithout = Hypervolume.ComputeHypervolume(Without(norm, i), refPoint);
-                double contribution = hvAll - hvWithout;
-                if (contribution < minContribution)
-                {
-                    minContribution = contribution;
-                    worst = i;
-                }
-            }
-            current.RemoveAt(worst);
+            front.RemoveAt(LeastContributor(norm, refPoint));
         }
-        return current;
     }
 
+    /// <summary>Compute each leave-one-out volume in the original tie-breaking order.</summary>
+    /// <param name="rows">Objective vectors in the original front order.</param>
+    /// <param name="reference">Reference point used for both the full and reduced fronts.</param>
+    /// <returns>Index of the first row with the smallest loss of hypervolume on removal.</returns>
+    private static int LeastContributor(double[][] rows, double[] reference)
+    {
+        // A strict staircase stays sorted and nondominated after any deletion.
+        // Normalization can clip points or collapse coordinates, so check *after*
+        // normalization and use general HV if there are ties or dominated rows.
+        double[][]? sorted = null;
+        if (reference.Length == 2 && double.IsFinite(reference[0]))
+        {
+            sorted = (double[][])rows.Clone();
+            Array.Sort(sorted, static (a, b) => a[0].CompareTo(b[0]));
+            for (int i = 1; i < sorted.Length; i++)
+            {
+                if (!(sorted[i - 1][0] < sorted[i][0] && sorted[i - 1][1] > sorted[i][1]))
+                {
+                    sorted = null;
+                    break;
+                }
+            }
+        }
+
+        int[]? inverse = null;
+        if (reference.Length == 3 && double.IsFinite(reference[0]))
+        {
+            var (unique, positions) = MultiObjective.UniqueRows(rows);
+            if (unique.Length == rows.Length &&
+                !MultiObjective.IsParetoFront(unique, assumeUniqueLexsorted: true).Contains(false))
+            {
+                sorted = unique;
+                inverse = positions;
+            }
+        }
+
+        int n = rows.Length - 1;
+        var subset = sorted is null ? new double[n][] : null;
+        double hvAll = sorted is null ? Hypervolume.ComputeHypervolume(rows, reference)
+            : reference.Length == 2 ? Hypervolume.Compute2d(sorted, reference)
+            : Hypervolume.Compute3d(sorted, reference);
+        var volumes = sorted is null ? null : Hypervolume.LeaveOneOut(sorted, reference);
+        int worst = 0;
+        double minContribution = double.PositiveInfinity;
+        for (int i = 0; i < rows.Length; i++)
+        {
+            double hvWithout;
+            if (sorted is not null)
+                hvWithout = volumes![inverse is null ? Array.IndexOf(sorted, rows[i]) : inverse[i]];
+            else
+            {
+                Array.Copy(rows, subset!, i);
+                Array.Copy(rows, i + 1, subset!, i, n - i);
+                hvWithout = Hypervolume.ComputeHypervolume(subset!, reference);
+            }
+            double contribution = hvAll - hvWithout;
+            if (contribution < minContribution)
+            {
+                minContribution = contribution;
+                worst = i;
+            }
+        }
+        return worst;
+    }
     /// <summary>
     ///     pymoo <c>normalize(F, ideal, nadir)</c> = <c>(F − ideal) / (nadir − ideal)</c>, then clamped
     ///     to the reference point so a point outside the reference region satisfies the hypervolume
@@ -201,18 +250,5 @@ internal static class SmsEmoaSurvival
             for (int i = 0; i < norm.Length; i++)
                 if (double.IsNegativeInfinity(norm[i][j])) norm[i][j] = floor;
         }
-    }
-
-    /// <summary>Copies all row references except the row being excluded from a hypervolume calculation.</summary>
-    /// <param name="rows">Observation rows to copy into the result.</param>
-    /// <param name="skip">Zero-based row omitted from the result.</param>
-    /// <returns>The retained row references in their original order.</returns>
-    private static double[][] Without(double[][] rows, int skip)
-    {
-        var result = new double[rows.Length - 1][];
-        int w = 0;
-        for (int i = 0; i < rows.Length; i++)
-            if (i != skip) result[w++] = rows[i];
-        return result;
     }
 }

@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using OptunaSharp.Distributions;
 using OptunaSharp.Storages;
 
@@ -53,6 +54,7 @@ internal sealed class TpeObservationCache
     private const long NoStart = long.MinValue;
 
     private readonly Dictionary<(string Name, BaseDistribution Distribution), Column> _columns = new();
+    private Column[]? _lastSpace;
     private WeakReference<BaseStorage>? _storage;
     private int _studyId;
     // The identity of the trial each cached row was read from, by trial number: its storage id (NoRow where no row is
@@ -71,6 +73,52 @@ internal sealed class TpeObservationCache
     {
         private double[] _values = Array.Empty<double>();
         private byte[] _states = Array.Empty<byte>();
+        private readonly string _name;
+        private readonly BaseDistribution? _numericDistribution;
+
+        /// <summary>
+        ///     Creates a parameter column and records whether its distribution supports reference matching.
+        /// </summary>
+        /// <param name="name">Parameter name used to identify the column.</param>
+        /// <param name="distribution">
+        ///     Distribution for converting observations. Only built-in float and integer distributions qualify
+        ///     for identity matching.
+        /// </param>
+        internal Column(string name, BaseDistribution distribution)
+        {
+            _name = name;
+            // Only the built-in numeric distributions can use the identity shortcut.
+            // Preserve the original hashing/equality calls for custom types and choices.
+            if (distribution?.GetType() == typeof(FloatDistribution) || distribution?.GetType() == typeof(IntDistribution))
+                _numericDistribution = distribution;
+        }
+
+        /// <summary>Tests the shortcut for reusing a previously resolved numeric column.</summary>
+        /// <param name="name">Requested parameter name.</param>
+        /// <param name="distribution">Distribution instance used by the current fit.</param>
+        /// <returns>True when the name matches and the built-in numeric distribution is the same object.</returns>
+        internal bool Matches(string name, BaseDistribution distribution)
+            => _numericDistribution is not null && ReferenceEquals(distribution, _numericDistribution) && name == _name;
+
+        // Rows can arrive out of order (below before above) or have holes.
+        // Only the consecutive, present prefix is safe to read without probing.
+        /// <summary>
+        ///     Number of consecutive trial numbers starting at zero with a known, present value in this column.
+        /// </summary>
+        internal int PresentPrefix { get; private set; }
+
+        // The caller has checked each trial number against every column's prefix.
+        /// <summary>Gathers values in the caller's trial order from a verified complete prefix.</summary>
+        /// <param name="numbers">
+        ///     Trial numbers already checked against every participating column's present prefix.
+        /// </param>
+        /// <param name="destination">Buffer for one internal parameter value per requested trial.</param>
+        internal void CopySelected(ReadOnlySpan<int> numbers, Span<double> destination)
+        {
+            var values = _values;
+            for (int i = 0; i < numbers.Length; i++)
+                destination[i] = values[numbers[i]];
+        }
 
         /// <summary>The state of trial <paramref name="number" />'s entry: <see cref="Unknown" />, <see cref="Present" /> or <see cref="Absent" />.</summary>
         /// <param name="number">The trial's number in its study.</param>
@@ -84,6 +132,21 @@ internal sealed class TpeObservationCache
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         internal double ValueOf(int number) => _values[number];
 
+        // Only a consecutive run of present values can be copied at once.
+        // Never read the unwritten slots of a conditional column.
+        /// <summary>Copies a consecutive range only after verifying that every observation is present.</summary>
+        /// <param name="start">First trial number to read.</param>
+        /// <param name="destination">Target span whose length determines the requested range.</param>
+        /// <returns>True if the entire range was copied. On failure the destination is untouched.</returns>
+        internal bool TryCopy(int start, Span<double> destination)
+        {
+            if ((uint)start > (uint)_states.Length || destination.Length > _states.Length - start
+                || _states.AsSpan(start, destination.Length).ContainsAnyExcept(Present))
+                return false;
+            _values.AsSpan(start, destination.Length).CopyTo(destination);
+            return true;
+        }
+
         /// <summary>Records the internal value a finished trial's parameter converts to.</summary>
         /// <param name="number">The trial's number in its study.</param>
         /// <param name="value">The value <see cref="BaseDistribution.ToInternalRepr" /> returned.</param>
@@ -92,6 +155,13 @@ internal sealed class TpeObservationCache
             EnsureCapacity(number);
             _values[number] = value;
             _states[number] = Present;
+            if (number == PresentPrefix)
+            {
+                int end = number + 1;
+                while (end < _states.Length && _states[end] == Present)
+                    end++;
+                PresentPrefix = end;
+            }
         }
 
         /// <summary>Records that a finished trial lacks the parameter.</summary>
@@ -100,6 +170,8 @@ internal sealed class TpeObservationCache
         {
             EnsureCapacity(number);
             _states[number] = Absent;
+            if (number < PresentPrefix)
+                PresentPrefix = number;
         }
 
         /// <summary>Grows both arrays (doubling) so <paramref name="number" /> is a valid index; new entries are <see cref="Unknown" />.</summary>
@@ -141,7 +213,7 @@ internal sealed class TpeObservationCache
     /// <param name="names">The search space's parameter names, in order.</param>
     /// <param name="distributions">The search space's distributions, in the same order.</param>
     /// <returns>One column per parameter, aligned with <paramref name="names" />.</returns>
-    internal Column[] ColumnsFor(
+    internal ReadOnlySpan<Column> ColumnsFor(
         Study study, IReadOnlyList<FrozenTrial> trials, string[] names, BaseDistribution[] distributions)
     {
         BaseStorage storage = study.Storage;
@@ -162,7 +234,22 @@ internal sealed class TpeObservationCache
         // Only the columns go: the row identities still describe this study's trials, and a row without column entries is
         // never read.
         if (_columns.Count + names.Length > MaxColumns)
+        {
             _columns.Clear();
+            _lastSpace = null;
+        }
+
+        // Both fits and successive joint suggestions usually see the same
+        // ordered name/distribution pairs. Validate the row identities above
+        // even on a hit, and never mutate an array held by an outer fit.
+        if (_lastSpace is { } last && last.Length == names.Length)
+        {
+            int i = 0;
+            while (i < last.Length && last[i].Matches(names[i], distributions[i]))
+                i++;
+            if (i == last.Length)
+                return last;
+        }
 
         var result = new Column[names.Length];
         for (int i = 0; i < names.Length; i++)
@@ -170,11 +257,13 @@ internal sealed class TpeObservationCache
             var key = (names[i], distributions[i]);
             if (!_columns.TryGetValue(key, out Column? column))
             {
-                column = new Column();
+                column = new Column(names[i], distributions[i]);
                 _columns[key] = column;
             }
             result[i] = column;
         }
+        if (names.Length > 1)
+            _lastSpace = result;
         return result;
     }
 
@@ -209,26 +298,43 @@ internal sealed class TpeObservationCache
     /// <returns><c>true</c> when no cached row belongs to another trial.</returns>
     private bool RowsMatch(IReadOnlyList<FrozenTrial> trials)
     {
-        int[] ids = _rowTrialIds;
-        for (int i = 0; i < trials.Count; i++)
+        if (trials is List<FrozenTrial> list)
         {
-            FrozenTrial trial = trials[i];
-            int number = trial.Number;
-            if ((uint)number >= (uint)ids.Length || ids[number] == NoRow)
-                continue;
-            if (ids[number] != trial.TrialId)
-                return false;
-            long cachedStart = _rowStartTicks[number];
-            if (cachedStart != NoStart && trial.DatetimeStart is { } start && start.Ticks != cachedStart)
-                return false;
+            foreach (var trial in CollectionsMarshal.AsSpan(list))
+                if (!RowMatches(trial))
+                    return false;
+            return true;
         }
+        for (int i = 0; i < trials.Count; i++)
+            if (!RowMatches(trials[i]))
+                return false;
         return true;
+    }
+
+    /// <summary>Checks whether a trial is compatible with the cached identity at its trial number.</summary>
+    /// <param name="trial">Trial from the current history snapshot.</param>
+    /// <returns>
+    ///     False if a recorded identifier differs or two known start times disagree. An unrecorded row is
+    ///     compatible.
+    /// </returns>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private bool RowMatches(FrozenTrial trial)
+    {
+        int number = trial.Number;
+        int[] ids = _rowTrialIds;
+        if ((uint)number >= (uint)ids.Length || ids[number] == NoRow)
+            return true;
+        if (ids[number] != trial.TrialId)
+            return false;
+        long cachedStart = _rowStartTicks[number];
+        return cachedStart == NoStart || trial.DatetimeStart is not { } start || start.Ticks == cachedStart;
     }
 
     /// <summary>Drops every column and every row identity; the study and storage the cache answers for stay.</summary>
     private void ForgetRows()
     {
         _columns.Clear();
+        _lastSpace = null;
         _rowTrialIds = Array.Empty<int>();
         _rowStartTicks = Array.Empty<long>();
     }

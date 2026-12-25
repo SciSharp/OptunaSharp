@@ -217,6 +217,8 @@
           href: methods/differential-evolution.md
         - name: Particle Swarm Optimization (1995)
           href: methods/pso.md
+        - name: SAASBO (2021)
+          href: methods/saasbo.md
         - name: TuRBO (2019)
           href: methods/turbo.md
         - name: REMBO (2016)
@@ -305,5 +307,15 @@
           href: methods/reference-directions.md
         - name: QMC Sequences (1967)
           href: methods/qmc-sequences.md
+- name: Our Methods
+  items:
+    - name: Overview
+      href: our-methods/index.md
+    - name: NSGA-III-CPT
+      href: our-methods/nsga-iii-cpt.md
+    - name: AGE-MOEA-2-CPT
+      href: our-methods/age-moea-2-cpt.md
+    - name: JANUS-AGE-MOEA-2-CMIX-CPT
+      href: our-methods/janus-age-moea-2-cmix-cpt.md
 - name: FAQ
   href: faq.md

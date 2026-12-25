@@ -83,13 +83,26 @@ internal static class TellHelpers
     /// <returns>Null when the objective values are valid, otherwise a diagnostic explaining the mismatch.</returns>
     internal static string? CheckValuesAreFeasible(Study study, IReadOnlyList<double> values)
     {
-        var errors = new List<string>();
-        foreach (double v in values)
+        List<string>? errors = null;
+        void CheckValue(double v)
         {
             if (double.IsNaN(v))
-                errors.Add($"The value {PythonRepr.FloatRepr(v)} is not acceptable");
+                (errors ??= new List<string>()).Add($"The value {PythonRepr.FloatRepr(v)} is not acceptable");
         }
-        if (errors.Count > 0)
+
+        // Optimize supplies an array for scalar objectives. Iterate it directly
+        // to avoid allocating an IEnumerator on every successful trial.
+        if (values is double[] array)
+        {
+            foreach (double value in array)
+                CheckValue(value);
+        }
+        else
+        {
+            foreach (double value in values)
+                CheckValue(value);
+        }
+        if (errors is not null)
             return string.Join("; ", errors);
         if (study.Directions.Count != values.Count)
             return

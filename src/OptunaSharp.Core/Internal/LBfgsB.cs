@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 
 namespace OptunaSharp.Internal;
 
@@ -130,13 +131,15 @@ internal sealed class LBfgsB
         _maxls = maxls;
         _g = new double[n];
 
-        _ws = new double[n * m];
-        _wy = new double[n * m];
-        _sy = new double[m * m];
-        _ss = new double[m * m];
-        _wt = new double[m * m];
-        _wn = new double[4 * m * m];
-        _snd = new double[4 * m * m];
+        // These seven matrices dominate allocation across local restarts.
+        // The solver indexes logical extents n and m, never the rental length.
+        _ws = RentCleared(n * m);
+        _wy = RentCleared(n * m);
+        _sy = RentCleared(m * m);
+        _ss = RentCleared(m * m);
+        _wt = RentCleared(m * m);
+        _wn = RentCleared(4 * m * m);
+        _snd = RentCleared(4 * m * m);
         _z = new double[n];
         _r = new double[n];
         _d = new double[n];
@@ -146,6 +149,32 @@ internal sealed class LBfgsB
         _index = new int[n];
         _iwhere = new int[n];
         _indx2 = new int[n];
+    }
+
+    /// <summary>Rents a matrix buffer and clears the portion used by this optimization.</summary>
+    /// <param name="length">Number of elements that must start at zero.</param>
+    /// <returns>A pooled array whose first requested elements are zero. The unused tail is unspecified.</returns>
+    /// <exception cref="System.OverflowException">The requested length is negative.</exception>
+    private static double[] RentCleared(int length)
+    {
+        if (length < 0)
+            throw new OverflowException();
+        double[] matrix = ArrayPool<double>.Shared.Rent(length);
+        matrix.AsSpan(0, length).Clear();
+        return matrix;
+    }
+
+    /// <summary>Returns the solver's matrix buffers to the shared pool after the optimization ends.</summary>
+    private void ReleaseMatrices()
+    {
+        var pool = ArrayPool<double>.Shared;
+        pool.Return(_ws);
+        pool.Return(_wy);
+        pool.Return(_sy);
+        pool.Return(_ss);
+        pool.Return(_wt);
+        pool.Return(_wn);
+        pool.Return(_snd);
     }
 
     /// <summary>The result of a minimization: the optimum, its value, and run statistics.</summary>
@@ -211,36 +240,63 @@ internal sealed class LBfgsB
 
         var x = (double[])x0.Clone();
         var solver = new LBfgsB(n, m, x, low, upp, nbd, factr, pgtol, maxls);
-        solver._task = START;
-        solver._taskMsg = NO_MSG;
+        try
+        {
+            return solver.Run(funcAndGrad, maxfun, maxiter);
+        }
+        finally
+        {
+            // Only private matrices are rented. The input, result and callback
+            // arrays stay independent across nested calls and optimizer restarts.
+            solver.ReleaseMatrices();
+        }
+    }
+
+    /// <summary>
+    ///     Drives the solver through objective requests and accepted iterates until a stopping condition is
+    ///     reached.
+    /// </summary>
+    /// <param name="funcAndGrad">Callback returning the objective and its gradient at the current iterate.</param>
+    /// <param name="maxfun">Evaluation budget checked after each accepted iterate.</param>
+    /// <param name="maxiter">Maximum number of accepted iterations.</param>
+    /// <returns>The final iterate, value, last gradient, counters and termination flag.</returns>
+    /// <exception cref="System.Exception">
+    ///     An exception raised by the objective or gradient callback propagates.
+    /// </exception>
+    private Result Run(Func<double[], (double, double[])> funcAndGrad, int maxfun, int maxiter)
+    {
+        int n = _n;
+        double[] x = _x;
+        _task = START;
+        _taskMsg = NO_MSG;
 
         int nfev = 0;
         int nIterations = 0;
-        double[] lastGrad = new double[n];
+        double[]? lastGrad = null;
 
         while (true)
         {
-            solver.Setulb();
-            if (solver._task == FG)
+            Setulb();
+            if (_task == FG)
             {
                 (double fVal, double[] gVal) = funcAndGrad(x);
                 nfev++;
-                solver._f = fVal;
-                Array.Copy(gVal, solver._g, n);
+                _f = fVal;
+                Array.Copy(gVal, _g, n);
                 lastGrad = gVal;
             }
-            else if (solver._task == NEW_X)
+            else if (_task == NEW_X)
             {
                 nIterations++;
                 if (nIterations >= maxiter)
                 {
-                    solver._task = STOP;
-                    solver._taskMsg = STOP_ITERC;
+                    _task = STOP;
+                    _taskMsg = STOP_ITERC;
                 }
                 else if (nfev > maxfun)
                 {
-                    solver._task = STOP;
-                    solver._taskMsg = STOP_ITER;
+                    _task = STOP;
+                    _taskMsg = STOP_ITER;
                 }
             }
             else
@@ -249,8 +305,8 @@ internal sealed class LBfgsB
             }
         }
 
-        int warnFlag = solver._task == CONVERGENCE ? 0 : (nfev > maxfun || nIterations >= maxiter ? 1 : 2);
-        return new Result(x, solver._f, lastGrad, nIterations, nfev, warnFlag);
+        int warnFlag = _task == CONVERGENCE ? 0 : (nfev > maxfun || nIterations >= maxiter ? 1 : 2);
+        return new Result(x, _f, lastGrad ?? new double[n], nIterations, nfev, warnFlag);
     }
 
     /// <summary>Port of <c>setulb</c> — with the workspace held as named fields, it just drives <see cref="Mainlb" />.</summary>

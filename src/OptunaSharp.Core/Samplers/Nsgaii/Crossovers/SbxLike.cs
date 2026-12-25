@@ -4,8 +4,8 @@ using OptunaSharp.Internal;
 namespace OptunaSharp.Samplers.Nsgaii;
 
 /// <summary>
-///     Shared tail of <see cref="SBXCrossover" /> and <see cref="VSBXCrossover" />: both produce two
-///     candidate children <c>c1</c>/<c>c2</c> from the two parents, then collapse them into one via
+///     Two-child tail of <see cref="VSBXCrossover" />. The equivalent selection in
+///     <see cref="SBXCrossover" /> computes only the winning genes. Both select via
 ///     <c>use_child_gene_prob</c> and <c>uniform_crossover_prob</c>. The RNG draw order — for each
 ///     gene one <c>rand()</c> (use-child decision) then one <c>rand()</c> (swap decision), and a final
 ///     <c>rand()</c> to pick which candidate to return — is preserved exactly.
@@ -26,38 +26,21 @@ internal static class SbxLike
         NumPyRandom rng, double useChildGeneProb, double uniformCrossoverProb)
     {
         int n = c1.Length;
-        var child1 = new double[n];
-        var child2 = new double[n];
-        for (int i = 0; i < n; i++)
+        // Both crossover operators supply fresh child buffers. Reuse them
+        // and take the generator lock once for the uninterrupted draw stream.
+        var generator = rng.get_bit_generator();
+        lock (generator.@lock)
         {
-            if (NumPyDraws.Rand(rng) < useChildGeneProb)
+            for (int i = 0; i < n; i++)
             {
-                if (NumPyDraws.Rand(rng) >= uniformCrossoverProb)
-                {
-                    child1[i] = c1[i];
-                    child2[i] = c2[i];
-                }
-                else
-                {
-                    child1[i] = c2[i];
-                    child2[i] = c1[i];
-                }
+                bool useChild = generator.NextDouble() < useChildGeneProb;
+                bool keepOrder = generator.NextDouble() >= uniformCrossoverProb;
+                double left = useChild ? c1[i] : parent0[i];
+                double right = useChild ? c2[i] : parent1[i];
+                c1[i] = keepOrder ? left : right;
+                c2[i] = keepOrder ? right : left;
             }
-            else
-            {
-                if (NumPyDraws.Rand(rng) >= uniformCrossoverProb)
-                {
-                    child1[i] = parent0[i];
-                    child2[i] = parent1[i];
-                }
-                else
-                {
-                    child1[i] = parent1[i];
-                    child2[i] = parent0[i];
-                }
-            }
+            return generator.NextDouble() < 0.5 ? c1 : c2;
         }
-
-        return NumPyDraws.Rand(rng) < 0.5 ? child1 : child2;
     }
 }

@@ -142,6 +142,8 @@ public class NSGAIIElitePopulationSelectionStrategy
             return manhattanDistances;
 
         int nObjectives = population[0].Values!.Count;
+        int m = population.Count;
+        Span<double> vs = m <= 128 ? stackalloc double[m + 2] : new double[m + 2];
         for (int i = 0; i < nObjectives; i++)
         {
             int obj = i;
@@ -152,8 +154,6 @@ public class NSGAIIElitePopulationSelectionStrategy
                 continue;
 
             // vs = [-inf] + values + [inf].
-            int m = population.Count;
-            var vs = new double[m + 2];
             vs[0] = double.NegativeInfinity;
             for (int j = 0; j < m; j++)
                 vs[j + 1] = population[j].Values![i];

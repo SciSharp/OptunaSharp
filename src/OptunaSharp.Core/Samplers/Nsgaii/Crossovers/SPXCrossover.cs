@@ -34,7 +34,7 @@ public class SPXCrossover : BaseCrossover
         int n = nParents - 1;
 
         // G = np.mean(parents_params, axis=0)  (Equation (1)).
-        var g = new double[nParams];
+        Span<double> g = nParams <= 128 ? stackalloc double[nParams] : new double[nParams];
         for (int c = 0; c < nParams; c++)
         {
             double sum = parentsParams[0][c];
@@ -44,34 +44,27 @@ public class SPXCrossover : BaseCrossover
         }
 
         // rs = np.power(rng.rand(n), 1 / (np.arange(n) + 1))  (Equation (2)).
-        var rand = NumPyDraws.Rand(rng, n);
-        var rs = new double[n];
+        Span<double> rs = n <= 128 ? stackalloc double[n] : new double[n];
+        NumPyDraws.RandomSample(rng, rs);
         for (int i = 0; i < n; i++)
-            rs[i] = Math.Pow(rand[i], 1.0 / (i + 1));
+            rs[i] = Math.Pow(rs[i], 1.0 / (i + 1));
 
         double epsilon = _epsilon ?? Math.Sqrt(nParams + 2);
-
-        // xks = [G + epsilon * (pk - G) for pk in parents_params]  (Equation (3)).
-        var xks = new double[nParents][];
-        for (int k = 0; k < nParents; k++)
-        {
-            xks[k] = new double[nParams];
-            for (int c = 0; c < nParams; c++)
-                xks[k][c] = g[c] + epsilon * (parentsParams[k][c] - g[c]);
-        }
-
-        // ck = 0; for k in 1..n_parents: ck = rs[k-1] * (xks[k-1] - xks[k] + ck)  (Equation (4)).
-        var ck = new double[nParams];
-        for (int k = 1; k < nParents; k++)
-        {
-            for (int c = 0; c < nParams; c++)
-                ck[c] = rs[k - 1] * (xks[k - 1][c] - xks[k][c] + ck[c]);
-        }
-
-        // child_params = xks[-1] + ck  (Equation (5)).
+        // Equations 3–5 use only consecutive vertices of a single
+        // coordinate. Keep the original recurrence and its initial +0.
         var child = new double[nParams];
         for (int c = 0; c < nParams; c++)
-            child[c] = xks[nParents - 1][c] + ck[c];
+        {
+            double previous = g[c] + epsilon * (parentsParams[0][c] - g[c]);
+            double correction = 0.0;
+            for (int k = 1; k < nParents; k++)
+            {
+                double next = g[c] + epsilon * (parentsParams[k][c] - g[c]);
+                correction = rs[k - 1] * (previous - next + correction);
+                previous = next;
+            }
+            child[c] = previous + correction;
+        }
         return child;
     }
 }

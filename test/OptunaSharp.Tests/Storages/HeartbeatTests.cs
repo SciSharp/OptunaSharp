@@ -26,11 +26,13 @@ public class HeartbeatTests
         internal readonly List<int> StaleTrialIds = new();
         internal int? Interval = 1;
         internal Action<Study, FrozenTrial>? StaleCallback;
+        internal ManualResetEventSlim? FirstBeat;
 
         public void RecordHeartbeat(int trialId)
         {
             lock (Recorded)
                 Recorded.Add(trialId);
+            FirstBeat?.Set();
         }
 
         public List<int> GetStaleTrialIds(int studyId) => StaleTrialIds.ToList();
@@ -48,6 +50,27 @@ public class HeartbeatTests
         HeartbeatHelpers.IsHeartbeatEnabled(hb).Should().BeTrue();
         hb.Interval = null;
         HeartbeatHelpers.IsHeartbeatEnabled(hb).Should().BeFalse();
+    }
+
+    private sealed class EnableHeartbeatSampler(HeartbeatStorage storage) : RandomSampler(1)
+    {
+        public override void BeforeTrial(Study study, FrozenTrial trial) => storage.Interval = 60;
+    }
+
+    [TestMethod]
+    public void Optimize_UsesTheHeartbeatIntervalSetByBeforeTrial()
+    {
+        using var firstBeat = new ManualResetEventSlim();
+        var storage = new HeartbeatStorage { Interval = null, FirstBeat = firstBeat };
+        var study = Optuna.CreateStudy(storage: storage, sampler: new EnableHeartbeatSampler(storage));
+
+        study.Optimize(trial =>
+        {
+            Assert.IsTrue(firstBeat.Wait(TimeSpan.FromSeconds(15)));
+            lock (storage.Recorded)
+                Assert.AreEqual(trial.TrialId, storage.Recorded[0]);
+            return 1.0;
+        }, nTrials: 1);
     }
 
     [TestMethod]

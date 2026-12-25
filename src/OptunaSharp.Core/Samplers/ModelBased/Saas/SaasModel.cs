@@ -111,12 +111,12 @@ internal sealed class SaasModel
         double logKernelVar = theta[_dim + 1];
         double kernelVar = Math.Exp(logKernelVar);
 
-        var rho = new double[_dim];
+        Span<double> rho = _dim <= 128 ? stackalloc double[_dim] : new double[_dim];
         for (int i = 0; i < _dim; i++)
             rho[i] = tau * Math.Exp(theta[1 + i]);
 
-        (double mll, double[] dRho, double dKernelVar) =
-            _gp.MarginalLogLikelihoodAndGrad(new SaasHyperparameters(rho, kernelVar));
+        Span<double> dRho = _dim <= 128 ? stackalloc double[_dim] : new double[_dim];
+        var (mll, dKernelVar) = _gp.MarginalLogLikelihoodAndGrad(rho, kernelVar, dRho);
 
         var grad = new double[LatentDim];
 
@@ -198,13 +198,13 @@ internal sealed class SaasModel
         if (!(tau > 0.0))
             throw new ArgumentException("tau must be positive.", nameof(tau));
 
-        var rho = new double[_dim];
+        Span<double> rho = _dim <= 128 ? stackalloc double[_dim] : new double[_dim];
         for (int i = 0; i < _dim; i++)
             rho[i] = Math.Exp(q[i]);
         double kernelVar = Math.Exp(q[_dim]);
 
-        (double mll, double[] dRho, double dKernelVar) =
-            _gp.MarginalLogLikelihoodAndGrad(new SaasHyperparameters(rho, kernelVar));
+        Span<double> dRho = _dim <= 128 ? stackalloc double[_dim] : new double[_dim];
+        var (mll, dKernelVar) = _gp.MarginalLogLikelihoodAndGrad(rho, kernelVar, dRho);
 
         var grad = new double[_dim + 1];
         double obj = mll;

@@ -86,33 +86,9 @@ public class CrossValidationErrorEvaluator : BaseErrorEvaluator
         Debug.Assert(k > 1, "Should be guaranteed by `report_cross_validation_scores`.");
         double scale = 1.0 / k + 1.0 / (k - 1);
 
-        double var = scale * NumpyVar(cvScores);
-        double std = Math.Sqrt(var);
-
-        return std;
-    }
-
-    /// <summary>
-    ///     NumPy <c>np.var(x)</c> (population variance, <c>ddof=0</c>) of the cross-validation scores, computed by
-    ///     NumSharp's <c>np.var</c>, which runs NumPy's <c>_var</c> statements and its pairwise sums, so the error estimate
-    ///     is Optuna's to the last bit for any number of folds.
-    /// </summary>
-    /// <param name="x">The cross-validation scores, as Optuna turns its list into a float64 array.</param>
-    /// <returns>The population variance; NaN for no scores (NumPy's, without its RuntimeWarning).</returns>
-    /// <remarks>
-    ///     This used to be a two-pass left-to-right sum, documented as bit-identical because "NumPy sums sequentially
-    ///     below 128 elements". It does not: NumPy's pairwise sum switches to eight accumulators from eight elements on.
-    ///     Measured 2026-11-11 against NumPy 2.4.2: the old sum matched for every length below 8 and for 7 of the 13
-    ///     lengths 8 to 20 (85 of 305 lengths up to 4,097 overall), so a 10-fold cross-validation could round
-    ///     differently; NumSharp's <c>np.var</c> matched all 305.
-    /// </remarks>
-    private static double NumpyVar(IReadOnlyList<double> x)
-    {
-        // A zero-copy view of the scores; np.var reads it and returns a fresh 0-d array, disposed here.
-        double[] scores = x as double[] ?? x.ToArray();
-        using NDArray view = np.array(scores, copy: false);
-        using NDArray variance = np.var(view);
-        return (double)variance;
+        // NumSharp's flat np.var reduction needs a hardware pairwise-sum kernel.
+        // MathUtil keeps NumPy's two pairwise reductions on either runtime.
+        return Math.Sqrt(scale * MathUtil.Variance(cvScores.ToArray()));
     }
 
     /// <summary>Returns the numeric items of the supplied score sequence, or an empty list for a non-sequence value.</summary>

@@ -129,6 +129,11 @@ jobs:
   #    pip-installed in the container; the packaged OptunaSharp is replayed against their oracles.
   test:
     needs: [ package, deploy ]
+    name: test${{ matrix.simd == '0' && ' (scalar)' || '' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        simd: ['1', '0']
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout the isolated test project + reused service compose (no src/)
@@ -146,6 +151,7 @@ jobs:
       - name: Package-parity via docker compose (test container + real Redis service)
         env:
           OPTUNASHARP_VERSION: ${{ needs.package.outputs.version }}
+          DOTNET_EnableHWIntrinsic: ${{ matrix.simd }}
         run: |
           docker compose -f test/OptunaSharp.Tests.PackageParity/docker-compose.yml \
             up --build --abort-on-container-exit --exit-code-from package-parity

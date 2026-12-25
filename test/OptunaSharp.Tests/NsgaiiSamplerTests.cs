@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Linq;
 using AwesomeAssertions;
 using NumSharp;
+using OptunaSharp.Collections;
 using OptunaSharp.Distributions;
 using OptunaSharp.Internal;
 using OptunaSharp.Samplers;
@@ -18,6 +19,86 @@ namespace OptunaSharp.Tests;
 [TestClass]
 public class NsgaiiSamplerTests
 {
+    [TestMethod]
+    public void CustomChildGeneration_MayClearItsParentsWithoutPoisoningTheCache()
+    {
+        int generated = 0;
+        var sampler = new NSGAIISampler(populationSize: 4, seed: 73, childGenerationStrategy:
+            (_, _, parents) =>
+            {
+                parents.Count.Should().Be(4);
+                generated++;
+                parents.Clear();
+                return new OrderedDict<string, object?>();
+            });
+        var study = Optuna.CreateStudy(sampler: sampler);
+        study.Optimize(t => t.SuggestFloat("x", 0, 1), nTrials: 12);
+        generated.Should().Be(8);
+        var publicCopy = sampler.GetParentPopulation(study, 1);
+        publicCopy.Clear();
+        sampler.GetParentPopulation(study, 1).Count.Should().Be(4);
+    }
+
+    [TestMethod]
+    public void CollapseChildren_PreservesInterleavedDrawsAndTheFollowingRngState()
+    {
+        var expected = np.random.RandomState();
+        expected.seed(91);
+        var actual = np.random.RandomState();
+        actual.seed(91);
+        foreach (int n in new[] { 0, 1, 8, 37, 257 })
+        {
+            var c1 = Enumerable.Range(0, n).Select(i => i + 0.1).ToArray();
+            var c2 = Enumerable.Range(0, n).Select(i => i + 0.2).ToArray();
+            var p0 = Enumerable.Range(0, n).Select(i => i + 0.3).ToArray();
+            var p1 = Enumerable.Range(0, n).Select(i => i + 0.4).ToArray();
+            var left = new double[n];
+            var right = new double[n];
+            for (int i = 0; i < n; i++)
+            {
+                bool useChild = NumPyDraws.Rand(expected) < 0.6;
+                left[i] = useChild ? c1[i] : p0[i];
+                right[i] = useChild ? c2[i] : p1[i];
+                if (NumPyDraws.Rand(expected) < 0.3)
+                    (left[i], right[i]) = (right[i], left[i]);
+            }
+            var chosen = NumPyDraws.Rand(expected) < 0.5 ? left : right;
+            SbxLike.CollapseTwoChildren(c1, c2, p0, p1, actual, 0.6, 0.3).Should().Equal(chosen);
+            NumPyDraws.Rand(actual).Should().Be(NumPyDraws.Rand(expected));
+        }
+    }
+    [TestMethod]
+    [DataRow(1, 0.0)]
+    [DataRow(1, 1.0)]
+    [DataRow(6, 0.15)]
+    [DataRow(40, 0.5)]
+    [DataRow(257, 0.7)]
+    public void MutationWithoutOperator_UsesTheSameMaskAndNextDraw(int count, double probability)
+    {
+        var study = Optuna.CreateStudy();
+        var actualRng = np.random.RandomState();
+        var expectedRng = np.random.RandomState();
+        actualRng.seed(991);
+        expectedRng.seed(991);
+        for (int round = 0; round < 12; round++)
+        {
+            var child = new OrderedDict<string, object?>(count);
+            var expected = new List<string>();
+            for (int j = 0; j < count; j++)
+            {
+                string name = $"p{j}";
+                child[name] = j;
+                if (NumPyDraws.Rand(expectedRng) >= probability)
+                    expected.Add(name);
+            }
+            var result = NsgaiiMutation.Apply(child, new OrderedDict<string, BaseDistribution>(),
+                null, probability, actualRng, study);
+            result.Keys.Should().Equal(expected);
+            Assert.AreEqual(BitConverter.DoubleToInt64Bits(NumPyDraws.Rand(expectedRng)),
+                BitConverter.DoubleToInt64Bits(NumPyDraws.Rand(actualRng)));
+        }
+    }
+
     // ---- bit-exact reference sequence (real Optuna 5.0.0.dev, pop=4, seed=42) -----------------
 
     [TestMethod]
