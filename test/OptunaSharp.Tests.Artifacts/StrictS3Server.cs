@@ -100,7 +100,9 @@ internal sealed class StrictS3Server : IAsyncDisposable
     /// <returns>The client, owned by the caller.</returns>
     public AmazonS3Client NewClient() => new("key", "secret", new AmazonS3Config
     {
-        ServiceURL = _app.Urls.Single().Replace("127.0.0.1", "localhost"),
+        // By its number: "localhost" is tried at ::1 first, where nothing listens, and Windows takes two seconds to report that,
+        // which is more than the time limits that the tests set.
+        ServiceURL = _app.Urls.Single(),
         ForcePathStyle = true,
         AuthenticationRegion = "auto",
         HttpClientFactory = new TrustingClients(),

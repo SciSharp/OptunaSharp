@@ -265,7 +265,10 @@ internal sealed class ProxyConnection : IDisposable
 
     /// <summary>Waits until the server answers.</summary>
     /// <param name="timeout">How long; <see cref="Timeout.InfiniteTimeSpan" /> for as long as it takes.</param>
-    /// <exception cref="TimeoutException">The time is up. The inner exception says what the last attempt met.</exception>
+    /// <exception cref="TimeoutException">
+    ///     The time is up. The inner exception says what was in the way: what the last attempt met, or an earlier one when the end of
+    ///     the time cut the last one short.
+    /// </exception>
     /// <exception cref="ObjectDisposedException">The connection is closed.</exception>
     /// <remarks>
     ///     It asks for a study that cannot exist, and takes any answer for one. An open connection would say less: an ingress accepts
@@ -276,9 +279,9 @@ internal sealed class ProxyConnection : IDisposable
         long started = Stopwatch.GetTimestamp();
         bool forEver = timeout == Timeout.InfiniteTimeSpan;
         var question = new ProtoApi.GetStudyNameFromIdRequest { StudyId = -1 };
+        RpcException? failure = null;
         while (true)
         {
-            RpcException failure;
             try
             {
                 _link.Client.GetStudyNameFromId(question, deadline: forEver ? null : DateTime.UtcNow + (timeout - Stopwatch.GetElapsedTime(started)));
@@ -290,7 +293,10 @@ internal sealed class ProxyConnection : IDisposable
             }
             catch (RpcException e)
             {
-                failure = e;
+                // The attempt that the end of the time cuts short says only that. One before it has met what was in the way, which
+                // happens often on Windows: a refused connection takes two seconds there.
+                if (failure is null || e.StatusCode != StatusCode.DeadlineExceeded)
+                    failure = e;
             }
             TimeSpan pause = TimeSpan.FromSeconds(0.25);
             if (!forEver && timeout - Stopwatch.GetElapsedTime(started) <= pause)

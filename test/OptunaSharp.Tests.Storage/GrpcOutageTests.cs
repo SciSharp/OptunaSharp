@@ -138,6 +138,8 @@ public class GrpcOutageTests
         using var log = new LogCapture();
         var study = Optuna.CreateStudy(storage: proxy, studyName: "study", sampler: new RandomSampler(0));
         Task? outage = null;
+        // Long enough that calls meet a closed port, which Windows takes two seconds to report.
+        var away = TimeSpan.FromSeconds(OperatingSystem.IsWindows() ? 5 : 1.5);
 
         study.Optimize(trial =>
         {
@@ -148,11 +150,11 @@ public class GrpcOutageTests
                 {
                     if (!orderly)
                     {
-                        relay.StopFor(TimeSpan.FromSeconds(1.5));
+                        relay.StopFor(away);
                         return;
                     }
                     server.Stop();
-                    Thread.Sleep(1500);
+                    Thread.Sleep(away);
                     server.Start();
                 });
             }
@@ -545,9 +547,10 @@ public class GrpcOutageTests
             HttpHandler = new HttpClientHandler(), DisposeHttpClient = true,
         });
         var clock = Stopwatch.StartNew();
-        proxy.Invoking(p => p.WaitServerReady(TimeSpan.FromSeconds(1))).Should().Throw<TimeoutException>().WithMessage("GRPC connection timeout")
+        var patience = TimeSpan.FromSeconds(OperatingSystem.IsWindows() ? 5 : 1); // Windows takes two seconds to report a refusal
+        proxy.Invoking(p => p.WaitServerReady(patience)).Should().Throw<TimeoutException>().WithMessage("GRPC connection timeout")
             .Which.InnerException!.ToString().Should().Contain("refused");
-        clock.Elapsed.Should().BeLessThan(TimeSpan.FromSeconds(5));
+        clock.Elapsed.Should().BeLessThan(patience + TimeSpan.FromSeconds(4));
 
         TestServer? server = null;
         Task starting = Task.Delay(700).ContinueWith(_ => server = TestServer.Over(new InMemoryStorage(), port), TaskScheduler.Default);
@@ -563,6 +566,32 @@ public class GrpcOutageTests
         }
         proxy.Dispose();
         proxy.Invoking(p => p.WaitServerReady(TimeSpan.FromSeconds(1))).Should().Throw<ObjectDisposedException>();
+    }
+
+    /// <summary>
+    ///     The attempt that the end of the time cuts short says only that it was cut short. What an attempt before it met says why
+    ///     the server could not be reached, and that is what the caller is told.
+    /// </summary>
+    [TestMethod]
+    public void WaitServerReady_KeepsWhatWasInTheWay_WhenItsLastAttemptIsCutShort()
+    {
+        int port = TestServer.FreePort();
+        // Nothing listens at first. Later something takes connections and never says a word, so the attempt that meets it lasts until
+        // the time is up.
+        var listening = TimeSpan.FromSeconds(OperatingSystem.IsWindows() ? 3 : 0.5);
+        var mute = new TcpListener(IPAddress.Loopback, port);
+        using var proxy = new GrpcStorageProxy(Host, port);
+        Task later = Task.Delay(listening).ContinueWith(_ => mute.Start(), TaskScheduler.Default);
+        try
+        {
+            proxy.Invoking(p => p.WaitServerReady(listening + TimeSpan.FromSeconds(2))).Should().Throw<TimeoutException>()
+                .Which.InnerException!.ToString().Should().Contain("refused");
+        }
+        finally
+        {
+            later.Wait();
+            mute.Stop();
+        }
     }
 
     /// <summary>A storage in memory that cuts the client off after it has carried out a write and before the answer is on its way.</summary>
