@@ -141,6 +141,8 @@ public sealed class WorkerLifecycleTests
 
     [TestMethod]
     [DataRow("interrupt")]
+    [DataRow("partial")]
+    [DataRow("outside")]
     [DataRow("1")]
     [DataRow("2")]
     public void IsolatedWorker_StillMakesProgress(string scenario)
@@ -190,6 +192,124 @@ public sealed class WorkerLifecycleTests
                 source.First.Interrupt();
             worker.Join();
         }
+    }
+
+    [TestMethod]
+    [DoNotParallelize]
+    [DataRow(false)]
+    [DataRow(true)]
+    public void InterruptedHeartbeatJoin_StillStoresTheOutcome(bool fails)
+    {
+        using var release = new ManualResetEventSlim();
+        var storage = new RecordingHeartbeat { OnWrite = () => release.Wait(Limit) };
+        var study = Optuna.CreateStudy(storage: storage, sampler: new RandomSampler(17));
+        var prior = MonitorGate.WaitHook;
+        Thread caller = Thread.CurrentThread;
+        bool interrupted = false;
+        try
+        {
+            MonitorGate.WaitHook = wait =>
+            {
+                if (Thread.CurrentThread != caller || interrupted || !storage.Started.IsSet)
+                {
+                    wait();
+                    return;
+                }
+                interrupted = true;
+                caller.Interrupt();
+                try { wait(); }
+                finally { release.Set(); }
+            };
+            void Run() => study.Optimize(_ =>
+            {
+                if (!storage.Started.Wait(Limit))
+                    throw new TimeoutException();
+                if (fails)
+                    throw new InvalidOperationException("objective error");
+                return 7.25;
+            }, nTrials: 1);
+
+            if (fails)
+                Assert.AreEqual("objective error", Assert.ThrowsExactly<InvalidOperationException>(Run).Message);
+            else
+                Assert.ThrowsExactly<ThreadInterruptedException>(Run);
+            Assert.IsTrue(interrupted);
+            var trial = study.Trials.Single();
+            Assert.AreEqual(fails ? TrialState.Fail : TrialState.Complete, trial.State);
+            if (!fails)
+                Assert.AreEqual(7.25, trial.Value);
+            Assert.IsFalse(storage.First!.IsAlive);
+        }
+        finally
+        {
+            release.Set();
+            MonitorGate.WaitHook = prior;
+            storage.First?.Join(Limit);
+        }
+    }
+
+    [TestMethod]
+    [DoNotParallelize]
+    [DataRow(TrialExecutorKind.DedicatedThreads)]
+    [DataRow(TrialExecutorKind.ThreadPool)]
+    public void InterruptedFinalWait_DrainsTheWorkerBeforeReturning(TrialExecutorKind kind)
+    {
+        var study = Optuna.CreateStudy(sampler: new RandomSampler(17));
+        using var started = new ManualResetEventSlim();
+        using var release = new ManualResetEventSlim();
+        using var waiting = new ManualResetEventSlim();
+        using var retriedOrReturned = new ManualResetEventSlim();
+        var prior = MonitorGate.WaitHook;
+        Exception? error = null;
+        int countAtReturn = -1;
+        var caller = new Thread(() =>
+        {
+            try
+            {
+                study.Optimize(_ =>
+                {
+                    started.Set();
+                    if (!release.Wait(Limit))
+                        throw new TimeoutException();
+                    return 1.0;
+                }, nTrials: 1, nJobs: 2, executorOptions: new TrialExecutorOptions { Executor = kind });
+            }
+            catch (Exception e)
+            {
+                error = e;
+            }
+            finally
+            {
+                countAtReturn = study.Trials.Count(t => t.State == TrialState.Complete);
+                retriedOrReturned.Set();
+            }
+        }) { IsBackground = true };
+
+        try
+        {
+            MonitorGate.WaitHook = wait =>
+            {
+                if (Thread.CurrentThread == caller)
+                {
+                    if (waiting.IsSet)
+                        retriedOrReturned.Set();
+                    waiting.Set();
+                }
+                wait();
+            };
+            caller.Start();
+            Assert.IsTrue(started.Wait(Limit) && waiting.Wait(Limit));
+            caller.Interrupt();
+            Assert.IsTrue(retriedOrReturned.Wait(Limit));
+        }
+        finally
+        {
+            release.Set();
+            MonitorGate.WaitHook = prior;
+            Assert.IsTrue(caller.Join(Limit));
+        }
+        Assert.IsInstanceOfType<ThreadInterruptedException>(error);
+        Assert.AreEqual(1, countAtReturn, "Optimize returned while the submitted trial was still running.");
     }
 
     [TestMethod]
@@ -281,7 +401,7 @@ public sealed class WorkerLifecycleTests
         public override void ReseedRng() => Interlocked.Increment(ref Reseeds);
     }
 
-    private sealed class RecordingHeartbeat : IBaseHeartbeat
+    private sealed class RecordingHeartbeat : InMemoryStorage, IBaseHeartbeat
     {
         public readonly ManualResetEventSlim Started = new();
         public Thread? First;

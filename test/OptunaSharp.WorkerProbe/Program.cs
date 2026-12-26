@@ -26,6 +26,45 @@ if (args.Single() == "interrupt")
     return 0;
 }
 
+if (args.Single() is "partial" or "outside")
+{
+    // Leave a single free pool slot for two cooperating trials. In one case
+    // Optimize occupies the other slot, in the other the caller is the main thread.
+    bool onPool = args.Single() == "partial";
+    int maximum = onPool ? 2 : 1;
+    ThreadPool.GetMaxThreads(out _, out int ioMax);
+    ThreadPool.GetMinThreads(out _, out int ioMin);
+    if (!ThreadPool.SetMinThreads(maximum, ioMin) || !ThreadPool.SetMaxThreads(maximum, ioMax))
+        return 77;
+
+    using var running = new CountdownEvent(2);
+    using var done = new ManualResetEventSlim();
+    int starved = 0;
+    var study = Optuna.CreateStudy(sampler: new RandomSampler(17));
+    void Run()
+    {
+        study.Optimize(_ =>
+        {
+            running.Signal();
+            if (!running.Wait(TimeSpan.FromSeconds(4)))
+                Interlocked.Increment(ref starved);
+            return 1.0;
+        }, nTrials: 2, nJobs: 2, executorOptions: new TrialExecutorOptions { Executor = TrialExecutorKind.ThreadPool });
+        done.Set();
+    }
+
+    if (onPool)
+        ThreadPool.QueueUserWorkItem(_ => Run());
+    else
+        Run();
+    if (!done.Wait(TimeSpan.FromSeconds(12)) || starved > 0 || study.Trials.Count != 2)
+        throw new InvalidOperationException("The first trial starved waiting for a second trial that could never start.");
+    ThreadPool.GetMaxThreads(out int current, out _);
+    if (current != maximum)
+        throw new InvalidOperationException("The optimizer changed the host's pool limit.");
+    return 0;
+}
+
 // Occupy every allowed pool worker with a synchronous Optimize caller.
 // All waiting and timeout checks on the main thread are independent of the pool.
 int callers = int.Parse(args.Single(), CultureInfo.InvariantCulture);

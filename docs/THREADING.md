@@ -144,6 +144,10 @@ At most `nJobs` trials are in flight at once. The loop starts one worker per sub
 above `nTrials` runs `nTrials` trials on as many threads, and `nTrials: 0` runs none, as Python's executor
 starts its threads only on demand.
 
+If `Thread.Interrupt` breaks the final wait, the coordinator resumes waiting for the same workers
+before releasing the run's resources. It reports the interruption after they finish. An exception
+already leaving the submission loop takes precedence.
+
 ### 3.2 What a worker does
 
 A worker is Python's `_optimize_sequential(n_trials=1, reseed_sampler_rng=True)`, step for step:
@@ -282,11 +286,11 @@ How a raised exception travels under `nJobs`:
     a task on the global queue is not there.
   - Queued trials take turns with the host's other pool work instead of jumping ahead of it.
 
-  Normally the pool manages its own idle threads. If the caller is a pool thread and the pool
-  reports zero free workers at its hard limit when scheduling begins, that run uses dedicated
-  workers and the configured `ThreadIdleTimeout`. Otherwise the caller could block the only
-  thread capable of servicing its own queue. This leaves the host's pool limits unchanged.
-  Saturation that develops later can still slow a pool-backed run.
+  When scheduling begins, the executor checks how many workers the pool can still admit under
+  its hard limit. If fewer are available than the trials this call can run at once (the smaller
+  of `nJobs` and the trial count), the run uses dedicated workers and the configured
+  `ThreadIdleTimeout`. Otherwise a trial could wait for a peer that cannot start. This leaves
+  the host's pool limits unchanged. Saturation that develops later can still slow a pool-backed run.
 
 Everything else is the same on both executors:
 
@@ -524,7 +528,9 @@ terms:
   (§7.1), and the Redis backends' disposed flags.
 - A heartbeat worker publishes its thread and stop signal together. A duplicate start is rejected
   until an external join completes. Concurrent joiners wait outside the lifecycle lock. A join
-  inside the heartbeat callback requests shutdown and lets that callback return.
+  inside the heartbeat callback requests shutdown and lets that callback return. If a trial
+  thread is interrupted during that join, it finishes the join and stores the trial outcome.
+  An unhandled objective exception takes precedence over the interruption.
 
 The library uses no concurrent ordered map. OptunaSharp vendored one (`ConcurrentOrderedDict`, over a copy of
 dotnet's `ConcurrentDictionary`) until NumSharp 0.81.0 shipped it publicly as
@@ -1005,8 +1011,11 @@ container disposes a scoped or transient storage twice.
   (not measured).
 - **The GCS and Azure Blob SDKs**, behind those artifact stores, are called through their synchronous
   methods. Whether those need the pool was not measured.
-- **Not pool-dependent:** ServiceStack.Redis (its own synchronous sockets), Microsoft.Data.Sqlite, the
-  synchronous APIs of Npgsql and MySqlConnector, and the journal file backend.
+- **ServiceStack.Redis** uses synchronous commands on open connections. The backend's own pool
+  opens and verifies new connections asynchronously. The synchronous caller has a separate deadline
+  for a timed connection so it can release its slot even when pool continuations cannot run.
+- Microsoft.Data.Sqlite, the synchronous APIs of Npgsql and MySqlConnector, and the journal file
+  backend use synchronous I/O.
 
 **The thread-pool executor** (§3.5) runs every trial on a pool thread, so an `nJobs` at or above the pool's
 minimum brings these stalls back. The "Thread pool" column of §3.6 measured the plain pool this executor

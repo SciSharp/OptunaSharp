@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Globalization;
+using System.Threading;
 using System.Threading.Tasks;
 using NumSharp;                     // ValueError
 using OptunaSharp.Collections;      // OrderedDict<,>
@@ -262,9 +263,8 @@ public class ServiceStackJournalRedisBackend : JournalRedisBackend, IDisposable,
             ConnectTimeout = RedisEndpoint.ToMilliseconds(ep.SocketConnectTimeout),
             SendTimeout = RedisEndpoint.ToMilliseconds(ep.SocketTimeout),
             ReceiveTimeout = RedisEndpoint.ToMilliseconds(ep.SocketTimeout),
-            // The waiting for a server that is away is the storage's (OutageTolerance). The library would try by itself for ten seconds first, for a
-            // wrong password as well, and without a word in the log. One second is enough to replace a connection that was closed while idle, and for
-            // another attempt when connecting fails on a busy machine, where the library can trip over its own time limit.
+            // Limit the resolver's retries while opening a client. Once connected,
+            // the journal handles lost replies and applies its own outage policy.
             RetryTimeout = 1000,
         };
     }
@@ -284,6 +284,87 @@ public class ServiceStackJournalRedisBackend : JournalRedisBackend, IDisposable,
         // replaces it before any client exists, so this placeholder is never connected to.
         => new RedisManagerPool("localhost")
         {
-            RedisResolver = new RedisResolver(new[] { sep }, Array.Empty<SsRedisEndpoint>()),
+            RedisResolver = new ConnectionResolver(sep),
         };
+
+    /// <summary>Uses ServiceStack's cancellable socket connection when the pool opens a client.</summary>
+    /// <param name="endpoint">The configured endpoint shared by the pool.</param>
+    /// <remarks>
+    ///     The synchronous timed connect in ServiceStack.Redis 10.6 disposes the wait handle of Socket.BeginConnect.
+    ///     When connect finishes synchronously, that handle can belong to Task.CompletedTask and be reused by a
+    ///     subsequent connection. The async resolver uses Socket.ConnectAsync with the configured deadline and
+    ///     still verifies the server role. Only a cold pool acquisition waits here.
+    /// </remarks>
+    private sealed class ConnectionResolver(SsRedisEndpoint endpoint)
+        : RedisResolver(new[] { endpoint }, Array.Empty<SsRedisEndpoint>()), IRedisResolverExtended
+    {
+        /// <inheritdoc />
+        RedisClient IRedisResolverExtended.CreateMasterClient(int desiredIndex)
+        {
+            var server = GetReadWriteHost(desiredIndex);
+            using var stop = new CancellationTokenSource();
+            Task<RedisClient> opening = OpenAsync(desiredIndex, stop.Token);
+            if (!opening.IsCompleted)
+            {
+                // A timeout driven only by pool callbacks cannot wake the last
+                // pool worker. Allow the resolver's retry window plus one final
+                // connect attempt. Zero and negative connect timeouts are unlimited.
+                int limit = server.ConnectTimeout <= 0 ? Timeout.Infinite
+                    : (int)Math.Min(int.MaxValue, (long)server.ConnectTimeout + Math.Max(0, server.RetryTimeout));
+                try
+                {
+                    if (!opening.Wait(limit))
+                        throw new TimeoutException($"Redis connection setup exceeded {limit}ms.");
+                }
+                catch (AggregateException)
+                {
+                    // GetResult below propagates the original connection error.
+                }
+                catch (Exception e) when (e is TimeoutException or ThreadInterruptedException)
+                {
+                    // Cancellation can race success. The pool never received this
+                    // client, so it cannot return or dispose it on our behalf.
+                    _ = CloseAbandonedAsync(opening);
+                    stop.Cancel();
+                    throw;
+                }
+            }
+            return opening.GetAwaiter().GetResult();
+        }
+
+        /// <summary>Opens the connection even when the host has disabled the resolver's role check.</summary>
+        /// <param name="index">The server selected by the pool.</param>
+        /// <param name="token">Stops the connection when its caller leaves.</param>
+        /// <returns>A connected client for the pool.</returns>
+        private async Task<RedisClient> OpenAsync(int index, CancellationToken token)
+        {
+            RedisClient client = await CreateMasterClientAsync(index, token).ConfigureAwait(false);
+            try
+            {
+                if (!client.HasConnected)
+                    await client.ConnectAsync(token).ConfigureAwait(false);
+                return client;
+            }
+            catch
+            {
+                client.Dispose();
+                throw;
+            }
+        }
+
+        /// <summary>Observes a late connection failure or closes a client that arrived after the caller left.</summary>
+        /// <param name="opening">The abandoned acquisition.</param>
+        /// <returns>A task that completes after the abandoned connection settles and any late client is closed.</returns>
+        private static async Task CloseAbandonedAsync(Task<RedisClient> opening)
+        {
+            try
+            {
+                using var client = await opening.ConfigureAwait(false);
+            }
+            catch (Exception e) when (e is not OutOfMemoryException)
+            {
+                // The synchronous caller is already reporting its timeout or interruption.
+            }
+        }
+    }
 }

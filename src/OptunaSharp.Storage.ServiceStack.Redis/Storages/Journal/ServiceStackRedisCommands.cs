@@ -36,10 +36,10 @@ internal sealed class ServiceStackRedisCommands : IRedisCommands
 
     /// <inheritdoc />
     /// <remarks>
-    ///     A client whose socket fails sends the command again on a new one, for up to ten seconds (<c>RedisConfig.DefaultRetryTimeout</c>),
-    ///     whether the server had carried it out or not.
+    ///     A caller-supplied manager can retry a command on a new socket before returning control.
+    ///     With our own pool, the journal decides how to repeat an operation after a lost reply.
     /// </remarks>
-    public bool RepeatsCommands => true;
+    public bool RepeatsCommands => !_ownsManager;
 
     /// <inheritdoc />
     /// <remarks>Always 0: the library cannot use a cluster, and only there is this number asked for.</remarks>
@@ -91,7 +91,7 @@ internal sealed class ServiceStackRedisCommands : IRedisCommands
     public StorageFailure Classify(Exception failure) => failure switch
     {
         RedisResponseException response => RedisFailures.IsPassing(response.Message) ? StorageFailure.Outage : StorageFailure.Permanent,
-        // The pool tries for ten seconds to get a client, and reports the time limit whatever the reason was.
+        // The pool may wrap a permanent server error in its connection timeout.
         TimeoutException { InnerException: RedisResponseException response } => Classify(response),
         RedisException or TimeoutException or SocketException => StorageFailure.Outage,
         _ => StorageFailure.Permanent,
@@ -150,7 +150,33 @@ internal sealed class ServiceStackRedisCommands : IRedisCommands
     private T With<T>(Func<IRedisNativeClient, T> command)
     {
         using IRedisClient client = Borrow();
-        return command((IRedisNativeClient)client);
+        if (!_ownsManager)
+            return command((IRedisNativeClient)client);
+
+        // A retry inside a synchronous command would reopen the socket through
+        // BeginConnect and dispose a potentially shared wait handle. Let the journal
+        // reconcile a lost reply and retry on a fresh client from ConnectionResolver.
+        var pooled = (RedisClient)client;
+        int retry = pooled.RetryTimeout;
+        int idle = pooled.IdleTimeOutSecs;
+        try
+        {
+            // Perform the normal idle check here so a stale socket can be retired
+            // instead of reconnected by the same synchronous path.
+            if (!pooled.HasConnected || (pooled.LastConnectedSecs > idle && !pooled.IsSocketConnected()))
+            {
+                pooled.DeactivatedAt = DateTime.UtcNow;
+                throw new RedisException("The pooled Redis connection closed while idle.");
+            }
+            pooled.RetryTimeout = 0;
+            pooled.IdleTimeOutSecs = int.MaxValue;
+            return command(pooled);
+        }
+        finally
+        {
+            pooled.IdleTimeOutSecs = idle;
+            pooled.RetryTimeout = retry;
+        }
     }
 
     /// <summary>
@@ -159,10 +185,8 @@ internal sealed class ServiceStackRedisCommands : IRedisCommands
     /// <returns>A pooled client; disposing it returns it to the pool.</returns>
     /// <exception cref="ObjectDisposedException">The backend has closed the client pool it built.</exception>
     /// <remarks>
-    ///     ServiceStack's <c>RedisManagerPool</c> keeps handing out clients after its own disposal, so without this check
-    ///     a disposed backend went on serving journal operations through the pool it had closed, while the StackExchange
-    ///     and NRedisStack backends fail with their closed multiplexer. An injected manager is the caller's to close, and
-    ///     a backend over one keeps using it after the backend's own disposal.
+    ///     Refuse new commands as soon as the owned backend begins closing. An injected manager is the caller's
+    ///     to close, and a backend over one keeps using it after the backend's own disposal.
     /// </remarks>
     private IRedisClient Borrow()
     {

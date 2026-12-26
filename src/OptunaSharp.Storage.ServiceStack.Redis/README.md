@@ -71,9 +71,10 @@ Constructors 1 to 3 build a `RedisManagerPool` that serves the endpoint itself, 
 its host, port, `Ssl`, `Db`, `Password`, `Username`, client name and its connect, send and receive timeouts
 (5 seconds each for a URL, as in redis-py). Two ServiceStack.Redis specifics:
 
-- `RetryTimeout` says how long the client itself repeats a command after a broken connection, without a
-  word in the log. A URL sets it to 1 second, because the backend does the waiting; the library's own
-  default is 10 seconds.
+- `RetryTimeout` controls the connection resolver's retry window (1 second for a URL). On a timed
+  connection the caller allows this window plus one final connect attempt. If a command loses its
+  socket, the pool replaces that client and the journal handles retries so it can check for a lost reply.
+  An injected manager keeps its own retry policy.
 - Do **not** set the endpoint's `NamespacePrefix`. Use OptunaSharp's `prefix` parameter instead.
 
 For a pool size, another manager type or certificate callbacks, inject a fully-built `IRedisClientsManager`.

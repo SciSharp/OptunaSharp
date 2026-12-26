@@ -126,10 +126,10 @@ internal static class OptimizeLoop
                 SamplerWorkerPool? samplerPool =
                     executor.SamplerConcurrency == SamplerConcurrency.PerWorker ? new SamplerWorkerPool() : null;
 
-                executor = executor.ForBlockingCaller();
+                executor = executor.ForBlockingCaller(Math.Min(nJobs, nTrials ?? nJobs));
                 var timeStart = DateTime.Now;
                 var futures = new HashSet<Task>();
-                OperationCanceledException? finalCancellation;
+                Exception? finalError;
 
                 try
                 {
@@ -186,12 +186,12 @@ internal static class OptimizeLoop
                 finally
                 {
                     // Python's `with ThreadPoolExecutor(...)` exit: wait for every trial still running, on success
-                    // and on failure alike. Report cancellation after the finally so it
+                    // and on failure alike. Report an interrupt or cancellation after the finally so it
                     // cannot replace a failure already propagating from the submit loop.
-                    finalCancellation = DrainWorkers(futures, ct);
+                    finalError = DrainWorkers(futures, ct);
                 }
-                if (finalCancellation is not null)
-                    System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(finalCancellation).Throw();
+                if (finalError is not null)
+                    System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(finalError).Throw();
             }
         }
         catch (OperationCanceledException e) when (ct.IsCancellationRequested && e.CancellationToken != ct)
@@ -427,7 +427,7 @@ internal static class OptimizeLoop
     /// </summary>
     /// <param name="futures">Worker tasks that may still be running.</param>
     /// <param name="ct">The token supplied by the caller.</param>
-    /// <returns>A cancellation to propagate after draining, or null on normal shutdown.</returns>
+    /// <returns>An interruption or cancellation to propagate after draining, or null on normal shutdown.</returns>
     /// <remarks>
     ///     Workers are never inlined into this wait: the dedicated scheduler refuses inlining, and pool workers are
     ///     queued with <see cref="TaskCreationOptions.PreferFairness" /> on the pool's global queue, from which
@@ -435,21 +435,34 @@ internal static class OptimizeLoop
     ///     <see cref="AggregateException" /> marks every failure observed, so none resurfaces later through
     ///     <see cref="TaskScheduler.UnobservedTaskException" />.
     /// </remarks>
-    private static OperationCanceledException? DrainWorkers(IReadOnlyCollection<Task> futures, CancellationToken ct)
+    private static Exception? DrainWorkers(IReadOnlyCollection<Task> futures, CancellationToken ct)
     {
         if (futures.Count == 0)
             return null;
-        try
+
+        Task[] pending = futures.ToArray();
+        ThreadInterruptedException? interruption = null;
+        while (true)
         {
-            // Through MonitorGate.Wait, so a caller holding the Python GIL releases it for the wait (P3-1).
-            MonitorGate.Wait(() => Task.WaitAll(futures.ToArray()));
+            try
+            {
+                // Release the Python GIL on every wait, including after an interruption.
+                MonitorGate.Wait(() => Task.WaitAll(pending));
+                return interruption;
+            }
+            catch (ThreadInterruptedException e)
+            {
+                // Interrupting the coordinator does not stop its workers. Keep the
+                // run's resources alive until every submitted trial has finished.
+                interruption ??= e;
+            }
+            catch (AggregateException error)
+            {
+                if (interruption is null && ct.IsCancellationRequested)
+                    return error.InnerExceptions.OfType<OperationCanceledException>().FirstOrDefault();
+                return interruption;
+            }
         }
-        catch (AggregateException error)
-        {
-            if (ct.IsCancellationRequested)
-                return error.InnerExceptions.OfType<OperationCanceledException>().FirstOrDefault();
-        }
-        return null;
     }
 
     /// <summary>Python <c>_run_trial</c>.</summary>
@@ -462,6 +475,7 @@ internal static class OptimizeLoop
     ///     The objective threw it while <paramref name="ct" /> was cancelled: the trial is stored FAIL first and handed to the
     ///     storage's stale-trial callback, if it has one, and <paramref name="catchTypes" /> cannot swallow it.
     /// </exception>
+    /// <exception cref="ThreadInterruptedException">The heartbeat join was interrupted. The trial outcome has been stored.</exception>
     /// <exception cref="System.Exception">The supplied objective or evaluation callback throws an exception that is not handled by this operation.</exception>
     internal static int RunTrial(Study study, Func<Trial, IReadOnlyList<double>> func, Type[] catchTypes, CancellationToken ct = default)
     {
@@ -477,6 +491,7 @@ internal static class OptimizeLoop
         Exception? funcErr = null;
 
         // Ask may change the heartbeat interval. Create the worker only after it returns.
+        ThreadInterruptedException? interrupted = null;
         var heartbeatThread = HeartbeatHelpers.CreateActiveHeartbeatThread(trial.TrialId, study.Storage);
         heartbeatThread?.Start();
         try
@@ -501,7 +516,8 @@ internal static class OptimizeLoop
         {
             // The heartbeat must finish before Tell changes the trial state, including when the
             // objective throws, so the worker cannot keep advertising a finalized trial as running.
-            heartbeatThread?.Join();
+            if (heartbeatThread is not null)
+                interrupted = JoinHeartbeat(heartbeatThread);
         }
 
         // TellWithWarning may raise during trial post-processing.
@@ -545,6 +561,8 @@ internal static class OptimizeLoop
                 // the worker that gave it up has already asked the storage's callback.
                 if (stopping)
                     System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(funcErr!).Throw();
+                if (interrupted is not null)
+                    System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(interrupted).Throw();
                 return trial.TrialId;
             }
             LogTrialOutcome(study, trial, frozenTrial.State, frozenTrial.Values, funcErr, null, valueOrValues);
@@ -563,7 +581,29 @@ internal static class OptimizeLoop
                 HeartbeatHelpers.HandBack(study, trial.TrialId);
             System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(funcErr).Throw();
         }
+        if (interrupted is not null)
+            System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(interrupted).Throw();
         return trial.TrialId;
+    }
+
+    /// <summary>Finishes the heartbeat before telling, even if the trial thread is interrupted during the join.</summary>
+    /// <param name="heartbeat">The trial's heartbeat worker.</param>
+    /// <returns>The first interruption, reported after storing the outcome unless the objective itself failed.</returns>
+    private static ThreadInterruptedException? JoinHeartbeat(BaseHeartbeatThread heartbeat)
+    {
+        ThreadInterruptedException? interruption = null;
+        while (true)
+        {
+            try
+            {
+                heartbeat.Join();
+                return interruption;
+            }
+            catch (ThreadInterruptedException e)
+            {
+                interruption ??= e;
+            }
+        }
     }
 
     /// <summary>

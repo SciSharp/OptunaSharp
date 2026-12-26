@@ -264,7 +264,7 @@ The adapters' URL and `ConfigurationOptions` constructors therefore turn on Stac
 - StackExchange.Redis reserves `ConnectionMultiplexer.SetFeatureFlag` for support guidance and hides it from IntelliSense.
 - To opt out, pass `dedicatedThreads: false`, which leaves the flag as it is (it never turns it off), or connect a multiplexer yourself and pass it in: the adapters never touch an injected connection.
 - The .NET 8 builds use StackExchange.Redis 2.x, which has no such flag, so the argument has no effect there. 2.x lost no trial under the same load, but took 37.6 s, against 8.2 s once the pool's minimum was raised to 200. If your application calls from many thread-pool threads at once, raise the pool's minimum with `ThreadPool.SetMinThreads`.
-- ServiceStack.Redis uses its own synchronous sockets and does not depend on the pool.
+- ServiceStack.Redis sends commands synchronously on open sockets. New connections in an OptunaSharp-managed pool use asynchronous setup with a separate deadline for the waiting caller. See [ServiceStack.Redis](servicestack-redis.md).
 
 ## Implementation and verification
 

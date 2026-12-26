@@ -49,7 +49,11 @@ var backend = new ServiceStackJournalRedisBackend(
     prefix: "experiments");
 ```
 
-The endpoint and URL paths build a `RedisManagerPool` whose resolver serves the endpoint object itself, so every pooled client copies its host, port, TLS, database, username, password, client name and connect/send/receive timeouts. A URL's timeouts default to redis-py's 5 seconds, and its `RetryTimeout` is 1 second: the client then reports a server that [is away](index.md#when-the-server-is-away), and the storage waits for it. These paths do not expose a manager-configuration callback. Use an injected manager for pool selection, pool sizing, Sentinel, or application-managed connection behavior.
+The endpoint and URL paths build a `RedisManagerPool` whose resolver serves the endpoint object itself. Each client copies its host, port, TLS, database, credentials, client name and connect/send/receive timeouts. A URL's timeouts default to redis-py's 5 seconds.
+
+The pool opens connections asynchronously and checks the server role. For a timed connection, the synchronous caller allows the resolver's retry window (`RetryTimeout`, 1 second for a URL) plus one final connection attempt. The pool discards a client that arrives after the caller times out or is interrupted.
+
+Journal commands use the open socket synchronously. When a connection breaks, the pool retires it and the [journal's outage policy](index.md#when-the-server-is-away) controls recovery. This lets the journal check for a lost reply before repeating an append. An injected manager keeps its own connection and retry behavior. Use one to configure pool sizing, Sentinel, or application-managed connections.
 
 ServiceStack.Redis takes certificate callbacks only process-wide (`RedisConfig.CertificateValidationCallback`), speaks RESP2 only, authenticates only when a password is set, and turns revocation checking on whenever TLS versions are given. So a URL's `ssl_cert_reqs=none`, `ssl_check_hostname=false`, extra certificate authorities, client certificate, `ssl_min_version`, `protocol=3`, or a user name without a password raises `NotSupportedException`. Use the StackExchange or NRedisStack backend for those, or configure ServiceStack yourself. Leave the native endpoint's `NamespacePrefix` unset and use OptunaSharp's `prefix` argument to preserve the shared journal keys.
 
