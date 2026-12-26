@@ -208,9 +208,24 @@ public abstract class EFCoreOutageTestsBase
             second.GetAllStudies().Should().HaveCount(1);
 
         proxy.Stop();
+        using var log = new LogCapture();
         var clock = Stopwatch.StartNew();
-        ((Action)(() => Open(proxy))).Should().Throw<Exception>();
+        string reason = ((Action)(() => Open(proxy))).Should().Throw<Exception>().Which.Message;
         clock.Elapsed.Should().BeLessThan(TimeSpan.FromSeconds(10));
+        (reason + string.Join(' ', log.Lines)).Should().Contain($"127.0.0.1:{proxy.Port}", "MySQL's driver does not say which server it could not reach");
+    }
+
+    /// <summary>A refused password names the user and not the server, so the log says which one it was, once and without the password.</summary>
+    [TestMethod]
+    [TestCategory("Integration")]
+    public void ARefusedPassword_IsLoggedWithTheServersAddress()
+    {
+        using var proxy = NewProxy();
+        using var log = new LogCapture();
+        ((Action)(() => _ = new RDBStorage(Provider, Through(proxy, "optuna", "not-the-password")))).Should().Throw<Exception>();
+        string product = Provider == RdbProvider.PostgreSql ? "PostgreSQL" : "MySQL";
+        log.Lines.Should().ContainSingle(l => l.StartsWith($"{product} at 127.0.0.1:{proxy.Port} could not be opened: "))
+            .Which.Should().NotContain("not-the-password");
     }
 
     /// <summary>

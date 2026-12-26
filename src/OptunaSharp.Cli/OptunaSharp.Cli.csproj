@@ -27,7 +27,7 @@
     <PackageId>OptunaSharp.Cli</PackageId>
     <PackAsTool>true</PackAsTool>
     <ToolCommandName>optunasharp</ToolCommandName>
-    <Description>The OptunaSharp command-line tool — the port of the `optuna` CLI (optuna/cli.py) on System.CommandLine. Create/inspect studies and ask/tell trials against journal-file, SQLite (RDBStorage) and Redis storages from the shell, with byte-identical value/json/table/yaml output. Part of the SciSharp STACK.</Description>
+    <Description>The OptunaSharp command-line tool — the port of the `optuna` CLI (optuna/cli.py) on System.CommandLine. Create/inspect studies and ask/tell trials against SQLite, PostgreSQL, MySQL, Redis and journal-file storages from the shell, with byte-identical value/json/table/yaml output. Part of the SciSharp STACK.</Description>
     <PackageTags>Optuna;OptunaSharp;CLI;Tool;dotnet-tool;HyperparameterOptimization;HPO;SciSharp</PackageTags>
 
     <GenerateDocumentationFile>true</GenerateDocumentationFile>
@@ -55,12 +55,13 @@
   </ItemGroup>
 
   <ItemGroup>
-    <!-- Core (journal-file storage + the study/trial API) plus the two storage satellites the drop-in
-         `optuna` CLI resolves by URL: SQLite (sqlite:/// -> RDBStorage) and StackExchange.Redis
-         (redis:// -> JournalRedisBackend). Optuna's CLI can reach every storage class; these two cover
-         the shipped ones (EF-Core RDB is Phase 4.2). -->
+    <!-- Core (journal-file storage + the study/trial API) plus the storage satellites that the drop-in `optuna`
+         CLI resolves by URL: SQLite (sqlite:/// -> RDBStorage), EF Core (postgresql:// and mysql:// -> RDBStorage;
+         the owner's decision of 2026-12-25, catalog Open item 10) and StackExchange.Redis (redis:// ->
+         JournalRedisBackend). Core finds the two RDB packages by name, so nothing here names the second one. -->
     <ProjectReference Include="..\OptunaSharp.Core\OptunaSharp.Core.csproj" />
     <ProjectReference Include="..\OptunaSharp.Storage.Sqlite\OptunaSharp.Storage.Sqlite.csproj" />
+    <ProjectReference Include="..\OptunaSharp.Storage.EFCore\OptunaSharp.Storage.EFCore.csproj" />
     <ProjectReference Include="..\OptunaSharp.Storage.StackExchange.Redis\OptunaSharp.Storage.StackExchange.Redis.csproj" />
   </ItemGroup>
 

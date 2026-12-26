@@ -78,6 +78,18 @@ internal static class EFCoreDbSession
         }
     }
 
+    /// <summary>Runs a statement that a test needs beside the storage, for example to make a database look old.</summary>
+    /// <param name="provider">The server.</param>
+    /// <param name="sql">The statement.</param>
+    public static void Execute(RdbProvider provider, string sql)
+    {
+        using System.Data.Common.DbConnection conn = provider == RdbProvider.PostgreSql
+            ? new NpgsqlConnection(ConnectionString(provider))
+            : new MySqlConnection(ConnectionString(provider));
+        conn.Open();
+        Exec(conn, sql);
+    }
+
     internal static readonly string[] Tables =
     {
         "trial_heartbeats", "trial_intermediate_values", "trial_values", "trial_params",

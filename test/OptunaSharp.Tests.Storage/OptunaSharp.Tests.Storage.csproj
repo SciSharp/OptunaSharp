@@ -45,6 +45,8 @@
     <!-- The EF Core RDB storage (Phase 4.2, PostgreSQL + MySQL). Its conformance tests need a live
          server (provided by Testcontainers) and self-skip without Docker. -->
     <ProjectReference Include="..\..\src\OptunaSharp.Storage.EFCore\OptunaSharp.Storage.EFCore.csproj" />
+    <!-- The command-line tool, which opens PostgreSQL and MySQL too: its own suite has no servers. -->
+    <ProjectReference Include="..\..\src\OptunaSharp.Cli\OptunaSharp.Cli.csproj" />
     <!-- The gRPC storage proxy (Phase 4.4). Its client↔server round-trip + proto conversions run fully
          in-process (Kestrel on a loopback port), needing no external service or Python, so they run in
          the normal unit-test lane. Brings ASP.NET Core (server host) + Grpc.Net.Client transitively. -->

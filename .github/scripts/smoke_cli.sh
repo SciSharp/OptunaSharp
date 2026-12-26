@@ -19,6 +19,9 @@
 #      stored through `sqlite:///`) and OpenBLAS (every CMA-ES `ask` after the first trial runs LAPACK's
 #      eigendecomposition; without OpenBLAS it throws OpenBlasMissingBackendException).
 #   5. Several processes share one study: nine `ask` + `tell` pairs, each command a new process.
+#   6. The storages that are found by name are in the bundle: a PostgreSQL and a MySQL URL fail because nobody
+#      listens at the address, and not because a package is missing.
+#   7. A number means the same whatever the machine's locale is.
 # It does NOT compare parameter values with Optuna's: that is the parity suites' job, and the last bits
 # of a CMA-ES draw depend on the CPU's OpenBLAS kernel.
 #
@@ -158,7 +161,13 @@ while [ "$i" -lt 9 ]; do
     "{\"number\": $i, \"params\": {\"x\": "*", \"y\": "*"}}") ;;
     *) fail "ask for trial $i printed: $out" ;;
   esac
-  invoke tell --storage "$storage" --study-name smoke --trial-number "$i" --values "$((i + 1))"
+  # Point 7: a German locale once made 25 out of 0.25. A machine without it takes its default, which is fine too.
+  # In a shell of its own, because a variable set in front of a function call may or may not reach the program.
+  (
+    LC_ALL=de_DE.UTF-8
+    export LC_ALL
+    invoke tell --storage "$storage" --study-name smoke --trial-number "$i" --values "$((i + 1)).0"
+  )
   i=$((i + 1))
 done
 
@@ -171,6 +180,17 @@ case "$out" in
   *'"number": 0, "value": 1.0,'*) ;;
   *) fail "best-trial printed: $out" ;;
 esac
+
+# Point 6. Port 1 of the machine itself: refused at once, everywhere.
+for url in postgresql://nobody:none@127.0.0.1:1/none mysql://nobody:none@127.0.0.1:1/none; do
+  if "$binary" studies --storage "$url" >"$work/stdout" 2>"$work/stderr"; then
+    fail "'studies --storage $url' succeeded without a server."
+  fi
+  if grep -q "Failed to import DB access module" "$work/stderr" || ! grep -q "127.0.0.1:1" "$work/stderr"; then
+    cat "$work/stderr" >&2
+    fail "'studies --storage $url' did not fail for want of a server (see above)."
+  fi
+done
 
 # Point 4, the other half: the libraries that ran were the bundled ones, written under the empty home
 # or temp folder. Finding none would mean the binary loaded copies that happen to exist on this

@@ -295,7 +295,7 @@ public sealed class RDBStorage : BaseStorage, ICachedStorageBackend, IOutageAwar
 
     /// <summary>
     ///     Connects for the first time and prepares the schema. Opening does not wait for a server that is away, so that a wrong
-    ///     address, port or password shows when the worker starts.
+    ///     address, port or password shows when the worker starts. When the error does not say which server it is about, the log does.
     /// </summary>
     /// <param name="options">The storage's configuration.</param>
     /// <param name="server">What the log calls the server.</param>
@@ -309,17 +309,29 @@ public sealed class RDBStorage : BaseStorage, ICachedStorageBackend, IOutageAwar
         long started = Stopwatch.GetTimestamp();
         try
         {
-            connect();
-            Initialize(options);
+            try
+            {
+                connect();
+                Initialize(options);
+            }
+            catch (Exception e) when (_watch.Tolerance > TimeSpan.Zero && _classify(e) == StorageFailure.Outage
+                                      && Stopwatch.GetElapsedTime(started) < TimeSpan.FromSeconds(1))
+            {
+                // Once more, and without a pause. An earlier storage on the same address leaves its connections in the pool, and
+                // those died with the server's last restart; the drivers have dropped them by now, so this attempt connects anew.
+                // A server that is really away refuses again at once, and one that took a second to fail is not asked twice.
+                connect();
+                Initialize(options);
+            }
         }
-        catch (Exception e) when (_watch.Tolerance > TimeSpan.Zero && _classify(e) == StorageFailure.Outage
-                                  && Stopwatch.GetElapsedTime(started) < TimeSpan.FromSeconds(1))
+        catch (Exception e)
         {
-            // Once more, and without a pause. An earlier storage on the same address leaves its connections in the pool, and
-            // those died with the server's last restart; the drivers have dropped them by now, so this attempt connects anew.
-            // A server that is really away refuses again at once, and one that took a second to fail is not asked twice.
-            connect();
-            Initialize(options);
+            // The drivers say what is wrong and mostly not where: "Unable to connect to any of the specified MySQL hosts.", "password
+            // authentication failed for user". With two databases nobody could tell from that which one it is.
+            string address = server[(server.IndexOf(" at ", StringComparison.Ordinal) + 4)..];
+            if (!e.Message.Contains(address, StringComparison.Ordinal))
+                _logger.Error($"{server} could not be opened: {OutageWatch.Reason(e)}");
+            throw;
         }
     }
 
