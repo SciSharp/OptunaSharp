@@ -278,18 +278,7 @@ public class NRedisStackJournalRedisBackend : BaseJournalBackend, IBaseJournalSn
 
         for (long logNumber = logNumberFrom; logNumber <= maxLogNumber; logNumber++)
         {
-            // A cluster writer reserves a sequence number before publishing its record. Waiting
-            // preserves replay order when the counter becomes visible before the corresponding log.
-            double sleepSecs = 0.1;
-            RedisValue log;
-            while (true)
-            {
-                log = Db.StringGet(RedisJournalProtocol.LogKey(_prefix, logNumber));
-                if (!log.IsNull)
-                    break;
-                Thread.Sleep(TimeSpan.FromSeconds(sleepSecs));
-                sleepSecs = Math.Min(sleepSecs * 2, 10);
-            }
+            RedisValue log = WaitForLog(logNumber);
 
             OrderedDict<string, object?>? parsed = null;
             bool decoded = true;
@@ -371,23 +360,23 @@ public class NRedisStackJournalRedisBackend : BaseJournalBackend, IBaseJournalSn
     }
 
     /// <summary>
-    ///     Waits until record <paramref name="logNumber" /> exists, polling as Python's reader does: 0.1 s at first,
-    ///     doubling up to 10 s between tries.
+    ///     Allows a concurrent cluster writer up to ten seconds to publish the reserved record.
     /// </summary>
+    /// <exception cref="System.TimeoutException">A reserved record is still missing after the retry window.</exception>
     /// <param name="logNumber">The record the counter already covers.</param>
     /// <returns>The record's JSON, as the bytes Redis returned.</returns>
-    /// <exception cref="RedisConnectionException">The connection fails while waiting; the wait itself never gives up.</exception>
+    /// <exception cref="RedisConnectionException">The connection fails while waiting.</exception>
     /// <exception cref="RedisTimeoutException">One <c>GET</c> exceeds the connection's synchronous timeout.</exception>
     private RedisValue WaitForLog(long logNumber)
     {
-        double sleepSecs = 0.1;
+        long started = Environment.TickCount64;
+        int delay = 100;
         while (true)
         {
             RedisValue log = Db.StringGet(RedisJournalProtocol.LogKey(_prefix, logNumber));
             if (!log.IsNull)
                 return log;
-            Thread.Sleep(TimeSpan.FromSeconds(sleepSecs));
-            sleepSecs = Math.Min(sleepSecs * 2, 10);
+            delay = RedisJournalProtocol.WaitForRecord(logNumber, started, delay);
         }
     }
 
@@ -425,22 +414,23 @@ public class NRedisStackJournalRedisBackend : BaseJournalBackend, IBaseJournalSn
     /// </remarks>
     public override void AppendLogs(IReadOnlyList<OrderedDict<string, object?>> logs)
     {
+        string[] payloads = RedisJournalProtocol.EncodeBatch(logs);
         IDatabase db = Db;
         if (_useCluster || logs.Count == 0)
             db.StringSet(RedisJournalProtocol.LogNumberKey(_prefix), RedisJournalProtocol.InitialLogNumber, when: When.NotExists);
-        foreach (var log in logs)
+        foreach (string json in payloads)
         {
             if (!_useCluster)
             {
                 db.ScriptEvaluate(
                     RedisJournalProtocol.AppendLogScript,
                     keys: Array.Empty<RedisKey>(),
-                    values: new RedisValue[] { _prefix, PyJson.Dumps(log) });
+                    values: new RedisValue[] { _prefix, json });
             }
             else
             {
                 long logNumber = db.StringIncrement(RedisJournalProtocol.LogNumberKey(_prefix), 1);
-                db.StringSet(RedisJournalProtocol.LogKey(_prefix, logNumber), PyJson.Dumps(log));
+                db.StringSet(RedisJournalProtocol.LogKey(_prefix, logNumber), json);
             }
         }
     }

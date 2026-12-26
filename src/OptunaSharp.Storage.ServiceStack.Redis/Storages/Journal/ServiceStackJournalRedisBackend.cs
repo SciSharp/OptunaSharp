@@ -233,18 +233,7 @@ public class ServiceStackJournalRedisBackend : BaseJournalBackend, IBaseJournalS
 
         for (long logNumber = logNumberFrom; logNumber <= maxLogNumber; logNumber++)
         {
-            // Cluster append reserves a sequence number before writing its record. A visible counter
-            // can therefore lead the record; wait for that writer so replay never skips an operation.
-            double sleepSecs = 0.1;
-            string? log;
-            while (true)
-            {
-                log = GetValue(RedisJournalProtocol.LogKey(_prefix, logNumber));
-                if (log is not null)
-                    break;
-                System.Threading.Thread.Sleep(TimeSpan.FromSeconds(sleepSecs));
-                sleepSecs = Math.Min(sleepSecs * 2, 10);
-            }
+            string log = WaitForLog(logNumber);
 
             OrderedDict<string, object?>? parsed = null;
             bool decoded = true;
@@ -333,25 +322,25 @@ public class ServiceStackJournalRedisBackend : BaseJournalBackend, IBaseJournalS
     }
 
     /// <summary>
-    ///     Waits until record <paramref name="logNumber" /> exists, polling as Python's reader does: 0.1 s at first,
-    ///     doubling up to 10 s between tries.
+    ///     Allows a concurrent cluster writer up to ten seconds to publish the reserved record.
     /// </summary>
+    /// <exception cref="System.TimeoutException">A reserved record is still missing after the retry window.</exception>
     /// <param name="logNumber">The record the counter already covers.</param>
     /// <returns>The record's JSON text.</returns>
     /// <exception cref="ObjectDisposedException">This backend has closed the client pool it built.</exception>
     /// <exception cref="ServiceStack.Redis.RedisException">
-    ///     A <c>GET</c> fails (the connection drops or times out); the wait itself never gives up.
+    ///     A <c>GET</c> fails (the connection drops or times out).
     /// </exception>
     private string WaitForLog(long logNumber)
     {
-        double sleepSecs = 0.1;
+        long started = Environment.TickCount64;
+        int delay = 100;
         while (true)
         {
             string? log = GetValue(RedisJournalProtocol.LogKey(_prefix, logNumber));
             if (log is not null)
                 return log;
-            System.Threading.Thread.Sleep(TimeSpan.FromSeconds(sleepSecs));
-            sleepSecs = Math.Min(sleepSecs * 2, 10);
+            delay = RedisJournalProtocol.WaitForRecord(logNumber, started, delay);
         }
     }
 
@@ -390,6 +379,7 @@ public class ServiceStackJournalRedisBackend : BaseJournalBackend, IBaseJournalS
     /// </remarks>
     public override void AppendLogs(IReadOnlyList<OrderedDict<string, object?>> logs)
     {
+        string[] payloads = RedisJournalProtocol.EncodeBatch(logs);
         using IRedisClient client = BorrowClient();
         if (_useCluster || logs.Count == 0)
         {
@@ -398,9 +388,8 @@ public class ServiceStackJournalRedisBackend : BaseJournalBackend, IBaseJournalS
                 RedisJournalProtocol.InitialLogNumber.ToString(CultureInfo.InvariantCulture));
         }
 
-        foreach (var log in logs)
+        foreach (string json in payloads)
         {
-            string json = PyJson.Dumps(log);
             if (!_useCluster)
             {
                 // Atomic incr-then-set in one round trip: EVAL script 0 <prefix> <json> — the shared

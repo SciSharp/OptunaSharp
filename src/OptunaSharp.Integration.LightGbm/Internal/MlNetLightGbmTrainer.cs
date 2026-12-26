@@ -9,6 +9,7 @@ using Microsoft.ML;
 using Microsoft.ML.Data;
 using Microsoft.ML.Trainers.LightGbm;
 using NumSharp;
+using OptunaSharp.Internal;
 
 namespace OptunaSharp.Integration.LightGbm;
 
@@ -892,11 +893,10 @@ public sealed class MlNetLightGbmTrainer : ILightGbmTrainer, ILightGbmBoosterSto
     /// <exception cref="System.UnauthorizedAccessException">Access to the model or metadata path is denied.</exception>
     public void SaveBooster(Booster booster, string path)
     {
-        // A degenerate stump has no ML.NET model (Booster.Model == null); persist only its scores then.
-        if (booster.Model is ITransformer model)
-            new MLContext().Model.Save(model, inputSchema: null, path + ModelExt);
+        // Publish metadata last. Existing readers can finish using the previous generation.
         WriteMeta(path + MetaExt, new BoosterMeta
         {
+            ModelId = SaveModel(new MLContext(), booster.Model, path),
             CurrentIteration = booster.CurrentIteration,
             BestScore = booster.BestScore.ToDictionary(
                 kv => kv.Key, kv => kv.Value.ToDictionary(m => m.Key, m => m.Value)),
@@ -909,10 +909,8 @@ public sealed class MlNetLightGbmTrainer : ILightGbmTrainer, ILightGbmBoosterSto
     /// <exception cref="System.Text.Json.JsonException">The metadata JSON is malformed or incompatible with the expected representation.</exception>
     public Booster LoadBooster(string path)
     {
-        ITransformer? model = File.Exists(path + ModelExt)
-            ? new MLContext().Model.Load(path + ModelExt, out _)
-            : null;   // a stump that was saved score-only
         var meta = ReadMeta<BoosterMeta>(path + MetaExt);
+        var model = LoadModel(new MLContext(), ModelPath(path, meta.ModelId));
         var best = meta.BestScore.ToDictionary(
             kv => kv.Key, kv => (IReadOnlyDictionary<string, double>)kv.Value);
         return new Booster(best, meta.CurrentIteration, model);
@@ -924,11 +922,29 @@ public sealed class MlNetLightGbmTrainer : ILightGbmTrainer, ILightGbmBoosterSto
     public void SaveCvBooster(CvBooster booster, string path)
     {
         var ml = new MLContext();
-        for (int i = 0; i < booster.Boosters.Count; i++)
-            if (booster.Boosters[i] is ITransformer m)   // skip degenerate-stump folds (null model)
-                ml.Model.Save(m, inputSchema: null, string.Create(CultureInfo.InvariantCulture,
-                    $"{path}.fold{i}{ModelExt}"));
-        WriteMeta(path + CvMetaExt, new CvMeta { BestIteration = booster.BestIteration, NumFolds = booster.Boosters.Count });
+        var ids = new Guid[booster.Boosters.Count];
+        try
+        {
+            for (int i = 0; i < ids.Length; i++)
+                ids[i] = SaveModel(ml, booster.Boosters[i], FoldPath(path, i));
+        }
+        catch
+        {
+            // The new manifest has never been visible. No reader can reference these files.
+            for (int i = 0; i < ids.Length; i++)
+            {
+                if (ModelPath(FoldPath(path, i), ids[i]) is not { } file)
+                    continue;
+                try { File.Delete(file); }
+                catch (IOException) { }
+                catch (UnauthorizedAccessException) { }
+            }
+            throw;
+        }
+        WriteMeta(path + CvMetaExt, new CvMeta
+        {
+            BestIteration = booster.BestIteration, NumFolds = ids.Length, ModelIds = ids
+        });
     }
 
     /// <inheritdoc />
@@ -940,17 +956,81 @@ public sealed class MlNetLightGbmTrainer : ILightGbmTrainer, ILightGbmBoosterSto
         var meta = ReadMeta<CvMeta>(path + CvMetaExt);
         var ml = new MLContext();
         var models = new List<object?>();
-        for (int i = 0; i < meta.NumFolds; i++)
-        {
-            string foldPath = string.Create(CultureInfo.InvariantCulture, $"{path}.fold{i}{ModelExt}");
-            models.Add(File.Exists(foldPath) ? ml.Model.Load(foldPath, out _) : null);
-        }
+        foreach (string? modelPath in FoldModels(path, meta))
+            models.Add(LoadModel(ml, modelPath));
         return new CvBooster(models, meta.BestIteration);
     }
 
     /// <inheritdoc />
     public bool BoosterExists(string path)
-        => File.Exists(path + MetaExt) || File.Exists(path + CvMetaExt);
+    {
+        if (File.Exists(path + MetaExt))
+        {
+            var meta = ReadMeta<BoosterMeta>(path + MetaExt);
+            var file = ModelPath(path, meta.ModelId);
+            return file is null || File.Exists(file);
+        }
+        return File.Exists(path + CvMetaExt)
+            && FoldModels(path, ReadMeta<CvMeta>(path + CvMetaExt)).All(file => file is null || File.Exists(file));
+    }
+
+    /// <summary>Saves a model under a unique name before publishing its metadata.</summary>
+    /// <param name="ml">The model serializer.</param>
+    /// <param name="model">A trained model or a score-only stump.</param>
+    /// <param name="path">The booster or fold path.</param>
+    /// <returns>The saved generation, or an empty identifier for an intentional stump.</returns>
+    private static Guid SaveModel(MLContext ml, object? model, string path)
+    {
+        if (model is null)
+            return Guid.Empty;
+        if (model is not ITransformer transformer)
+            throw new ArgumentException("The model must be an ML.NET transformer.", nameof(model));
+        var id = Guid.NewGuid();
+        DurableFile.Publish(ModelPath(path, id)!, s => ml.Model.Save(transformer, null, s), overwrite: false);
+        return id;
+    }
+
+    /// <summary>Resolves legacy optional files and current explicitly named model generations.</summary>
+    /// <param name="path">The booster or fold path.</param>
+    /// <param name="id">Model identifier, absent in legacy metadata.</param>
+    /// <returns>A required path or null for a score-only stump.</returns>
+    private static string? ModelPath(string path, Guid? id)
+    {
+        if (id is null)
+            return File.Exists(path + ModelExt) ? path + ModelExt : null;
+        return id == Guid.Empty ? null : $"{path}.{id:N}{ModelExt}";
+    }
+
+    /// <summary>Reads a saved transformer, reporting a missing required file.</summary>
+    /// <param name="ml">The model serializer.</param>
+    /// <param name="file">A required model file or null for a score-only stump.</param>
+    /// <returns>The transformer or null for a stump.</returns>
+    private static ITransformer? LoadModel(MLContext ml, string? file)
+    {
+        if (file is null)
+            return null;
+        using var stream = File.OpenRead(file);
+        return ml.Model.Load(stream, out _);
+    }
+
+    /// <summary>Builds a culture-independent fold base name.</summary>
+    /// <param name="path">Booster base path.</param>
+    /// <param name="index">Zero-based fold number.</param>
+    /// <returns>Fold base path.</returns>
+    private static string FoldPath(string path, int index)
+        => string.Create(CultureInfo.InvariantCulture, $"{path}.fold{index}");
+
+    /// <summary>Resolves every fold from the same metadata generation.</summary>
+    /// <param name="path">Booster base path.</param>
+    /// <param name="meta">Published fold manifest.</param>
+    /// <returns>Model paths in fold order, including null stumps.</returns>
+    private static IEnumerable<string?> FoldModels(string path, CvMeta meta)
+    {
+        if (meta.ModelIds is not null && meta.ModelIds.Length != meta.NumFolds)
+            throw new InvalidDataException("The model manifest does not match the fold count.");
+        for (int i = 0; i < meta.NumFolds; i++)
+            yield return ModelPath(FoldPath(path, i), meta.ModelIds?[i]);
+    }
 
     /// <summary>Writes model-scoring metadata as a JSON sidecar.</summary>
     /// <param name="path">The model store's extensionless base path, or the concrete JSON path for metadata helpers.</param>
@@ -958,7 +1038,7 @@ public sealed class MlNetLightGbmTrainer : ILightGbmTrainer, ILightGbmBoosterSto
     /// <exception cref="System.IO.IOException">The metadata file cannot be written.</exception>
     /// <exception cref="System.UnauthorizedAccessException">Access to the metadata file is denied.</exception>
     private static void WriteMeta(string path, object meta)
-        => File.WriteAllText(path, JsonSerializer.Serialize(meta));
+        => DurableFile.Publish(path, stream => JsonSerializer.Serialize(stream, meta), overwrite: true);
 
     /// <summary>Reads and deserializes a model-scoring JSON sidecar.</summary>
     /// <param name="path">The model store's extensionless base path, or the concrete JSON path for metadata helpers.</param>
@@ -1073,6 +1153,8 @@ public sealed class MlNetLightGbmTrainer : ILightGbmTrainer, ILightGbmBoosterSto
 
     private sealed class BoosterMeta
     {
+        /// <summary>Generation of the saved transformer. Empty denotes an intentional stump.</summary>
+        public Guid? ModelId { get; set; }
         /// <summary>The boosting-round count persisted with a single fitted model.</summary>
         public int CurrentIteration { get; set; }
         /// <summary>Validation scores grouped by validation-set name and metric name.</summary>
@@ -1081,6 +1163,8 @@ public sealed class MlNetLightGbmTrainer : ILightGbmTrainer, ILightGbmBoosterSto
 
     private sealed class CvMeta
     {
+        /// <summary>Model generation for each fold. Legacy metadata omits this list.</summary>
+        public Guid[]? ModelIds { get; set; }
         /// <summary>The boosting iteration persisted with the cross-validation models.</summary>
         public int BestIteration { get; set; }
         /// <summary>The number of fold model slots described by the metadata.</summary>

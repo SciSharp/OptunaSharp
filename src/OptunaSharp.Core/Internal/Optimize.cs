@@ -89,7 +89,9 @@ internal static class OptimizeLoop
 
         var progressBar = new ProgressBar(showProgressBar, nTrials, timeout);
 
-        study.StopFlag = false;
+        // Never clear another call's stop request. All workers submitted by
+        // this call observe the same version, including workers still queued.
+        long stopVersion = study.StopVersion;
 
         // Set when the token, not the count, the timeout or Stop(), ended the scheduling; the call then throws once every
         // trial in flight is stored.
@@ -103,7 +105,7 @@ internal static class OptimizeLoop
                 using BlasThreadPolicy.Lease blas = BlasThreadPolicy.Hold(executor.BlasThreadsFor(nJobs));
                 cancelled = OptimizeSequential(
                     study, func, nTrials, timeout, catchTypes, callbacks, gcAfterTrial,
-                    reseedSamplerRng: false, timeStart: null, progressBar: progressBar, ct: ct);
+                    reseedSamplerRng: false, timeStart: null, progressBar: progressBar, stopVersion: stopVersion, ct: ct);
             }
             else
             {
@@ -124,12 +126,15 @@ internal static class OptimizeLoop
                 SamplerWorkerPool? samplerPool =
                     executor.SamplerConcurrency == SamplerConcurrency.PerWorker ? new SamplerWorkerPool() : null;
 
+                executor = executor.ForBlockingCaller();
                 var timeStart = DateTime.Now;
                 var futures = new HashSet<Task>();
+                OperationCanceledException? finalCancellation;
 
                 try
                 {
-                    for (int nSubmittedTrials = 0; ; nSubmittedTrials++)
+                    int nSubmittedTrials = 0;
+                    while (true)
                     {
                         // The token first: a run that is both stopped and cancelled reports the cancellation, so a
                         // caller that cancelled always learns that its run was cut short.
@@ -139,7 +144,7 @@ internal static class OptimizeLoop
                             break;
                         }
 
-                        if (study.StopFlag)
+                        if (study.StopVersion != stopVersion)
                             break;
 
                         if (timeout is not null && (DateTime.Now - timeStart).TotalSeconds > timeout.Value)
@@ -164,6 +169,9 @@ internal static class OptimizeLoop
                             foreach (var f in completed)
                                 _ = f.Exception;
                             completed.FirstOrDefault(f => !f.IsCompletedSuccessfully)?.GetAwaiter().GetResult();
+                            // A worker may have stopped the study while we waited. Check
+                            // the token, stop version and deadline again before submitting.
+                            continue;
                         }
 
                         // A worker that starts after the token is cancelled runs no trial, as one that starts after Stop()
@@ -171,17 +179,19 @@ internal static class OptimizeLoop
                         futures.Add(StartWorker(executor, () => OptimizeSequential(
                             study, func, 1, timeout, catchTypes, callbacks, gcAfterTrial,
                             reseedSamplerRng: true, timeStart: timeStart, progressBar: progressBar,
-                            restoreLoopFlag: true, ct: ct, samplerPool: samplerPool)));
+                            stopVersion: stopVersion, restoreLoopFlag: true, ct: ct, samplerPool: samplerPool)));
+                        nSubmittedTrials++;
                     }
                 }
                 finally
                 {
                     // Python's `with ThreadPoolExecutor(...)` exit: wait for every trial still running, on success
-                    // and on failure alike, so Optimize never returns while its trials are in flight. Their
-                    // exceptions are not raised, as Python never calls result() on them; RunTrial already logged
-                    // each failure and the storage holds it as FAIL.
-                    WaitForAllWithoutRaising(futures);
+                    // and on failure alike. Report cancellation after the finally so it
+                    // cannot replace a failure already propagating from the submit loop.
+                    finalCancellation = DrainWorkers(futures, ct);
                 }
+                if (finalCancellation is not null)
+                    System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(finalCancellation).Throw();
             }
         }
         catch (OperationCanceledException e) when (ct.IsCancellationRequested && e.CancellationToken != ct)
@@ -214,6 +224,7 @@ internal static class OptimizeLoop
     /// <param name="reseedSamplerRng">Whether the worker should reseed its sampler before starting sequential trials.</param>
     /// <param name="timeStart">The start time shared by workers when enforcing the overall timeout.</param>
     /// <param name="progressBar">The progress renderer shared with this optimization loop, or null when no progress is displayed.</param>
+    /// <param name="stopVersion">The study's stop version when this run started.</param>
     /// <param name="restoreLoopFlag">
     ///     True for an n_jobs worker: put this thread's <c>InOptimizeLoop</c> back to its previous value on exit.
     ///     False on the caller's own thread, where <see cref="Optimize" /> clears it, as Python does.
@@ -236,6 +247,7 @@ internal static class OptimizeLoop
         bool reseedSamplerRng,
         DateTime? timeStart,
         ProgressBar? progressBar,
+        long stopVersion,
         bool restoreLoopFlag = false,
         CancellationToken ct = default,
         SamplerWorkerPool? samplerPool = null)
@@ -249,6 +261,11 @@ internal static class OptimizeLoop
         BaseSampler? workerSampler = null;
         try
         {
+            // A queued worker can start well after its submission. Do not run
+            // sampler hooks for a trial the coordinator has already cancelled.
+            ct.ThrowIfCancellationRequested();
+            if (study.StopVersion != stopVersion)
+                return false;
             if (samplerPool is not null)
             {
                 // SamplerConcurrency.PerWorker: this worker's own instance for its trial, made from the study's sampler
@@ -268,7 +285,7 @@ internal static class OptimizeLoop
                 sampler.Locked(sampler.ReseedRng);
             }
 
-            return RunTrials(study, func, nTrials, timeout, catchTypes, callbacks, gcAfterTrial, timeStart, progressBar, ct);
+            return RunTrials(study, func, nTrials, timeout, catchTypes, callbacks, gcAfterTrial, timeStart, progressBar, stopVersion, ct);
         }
         finally
         {
@@ -294,6 +311,7 @@ internal static class OptimizeLoop
     }
 
     /// <summary>The trial loop of Python's <c>_optimize_sequential</c>, after its thread-local setup.</summary>
+    /// <param name="stopVersion">The study's stop version when this run started.</param>
     /// <param name="study">The study supplying trial history, objective directions, and storage.</param>
     /// <param name="func">The objective callback returning one value per study objective for each running trial.</param>
     /// <param name="nTrials">The trial-count limit; null leaves the count unlimited.</param>
@@ -316,6 +334,7 @@ internal static class OptimizeLoop
         bool gcAfterTrial,
         DateTime? timeStart,
         ProgressBar? progressBar,
+        long stopVersion,
         CancellationToken ct)
     {
         int iTrial = 0;
@@ -332,7 +351,7 @@ internal static class OptimizeLoop
                 break;
             }
 
-            if (study.StopFlag)
+            if (study.StopVersion != stopVersion)
                 break;
 
             if (nTrials is not null)
@@ -401,10 +420,12 @@ internal static class OptimizeLoop
     private static Task StartWorker(TrialExecutorSnapshot executor, Action work) => executor.Start(work);
 
     /// <summary>
-    ///     Blocks until every worker task has finished, observing (not raising) their failures: the exit of
-    ///     Python's <c>with ThreadPoolExecutor(...)</c> block, which calls <c>shutdown(wait=True)</c> only.
+    ///     Waits for every worker. Ordinary failures in the final batch follow Python's executor shutdown
+    ///     behavior. A worker that observed the caller's cancellation must still report it to the caller.
     /// </summary>
-    /// <param name="futures">Worker tasks that may still be running; failed ones are observed and dropped.</param>
+    /// <param name="futures">Worker tasks that may still be running.</param>
+    /// <param name="ct">The token supplied by the caller.</param>
+    /// <returns>A cancellation to propagate after draining, or null on normal shutdown.</returns>
     /// <remarks>
     ///     Workers are never inlined into this wait: the dedicated scheduler refuses inlining, and pool workers are
     ///     queued with <see cref="TaskCreationOptions.PreferFairness" /> on the pool's global queue, from which
@@ -412,19 +433,21 @@ internal static class OptimizeLoop
     ///     <see cref="AggregateException" /> marks every failure observed, so none resurfaces later through
     ///     <see cref="TaskScheduler.UnobservedTaskException" />.
     /// </remarks>
-    private static void WaitForAllWithoutRaising(IReadOnlyCollection<Task> futures)
+    private static OperationCanceledException? DrainWorkers(IReadOnlyCollection<Task> futures, CancellationToken ct)
     {
         if (futures.Count == 0)
-            return;
+            return null;
         try
         {
             // Through MonitorGate.Wait, so a caller holding the Python GIL releases it for the wait (P3-1).
             MonitorGate.Wait(() => Task.WaitAll(futures.ToArray()));
         }
-        catch (AggregateException)
+        catch (AggregateException error)
         {
-            // Not raised, as in Python (see the summary); each failure was already logged by RunTrial.
+            if (ct.IsCancellationRequested)
+                return error.InnerExceptions.OfType<OperationCanceledException>().FirstOrDefault();
         }
+        return null;
     }
 
     /// <summary>Python <c>_run_trial</c>.</summary>

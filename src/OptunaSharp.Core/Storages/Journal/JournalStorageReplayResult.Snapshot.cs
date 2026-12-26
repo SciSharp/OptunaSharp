@@ -5,6 +5,7 @@ using System.Collections;
 using System.Collections.Generic;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+using System.Security.Cryptography;
 using System.Text;
 using OptunaSharp.Collections;
 using OptunaSharp.Distributions;
@@ -38,7 +39,7 @@ namespace OptunaSharp.Storages.Journal;
 ///         <b>Layout</b> (little-endian; "uint" and "int" are LEB128 variable-length numbers, "int" zigzag-encoded):
 ///     </para>
 ///     <code>
-///     header        "OSJS" u16 version=2 u16 flags=0
+///     header        "OSJS" u16 version=2 u16 flags (0 legacy, 2 checksum, 6 checksum and anchor)
 ///     body          int log_number_read, int next_study_id,
 ///                   uint n, n x string distribution JSON (the table),
 ///                   uint n, n x study: int id, string name, uint n + n x int direction,
@@ -50,6 +51,7 @@ namespace OptunaSharp.Storages.Journal;
 ///                                      uint n + n x (string name, f64 internal value): params,
 ///                                      dict user_attrs, dict system_attrs,
 ///                                      uint n + n x (int step, f64 value): intermediate values, int study_id
+///     trailer       optional 32-byte journal anchor, then SHA-256 over the preceding bytes for checked snapshots
 ///     string        uint (chars &lt;&lt; 1 | utf16), then the chars as Latin-1 bytes or UTF-16 code units
 ///     dict          uint n, n x (string key, value)
 ///     value         u8 tag: 0 null, 1 false, 2 true, 3 int, 4 f64, 5 string, 6 list (uint n + values), 7 dict
@@ -65,6 +67,11 @@ internal sealed partial class JournalStorageReplayResult
 
     /// <summary>The header's size: the magic, the version and the flags.</summary>
     private const int SnapshotV2HeaderSize = 8;
+    private const ushort Checksummed = 2;
+    private const ushort BoundToJournal = 4;
+
+    /// <summary>Digest of the journal origin and the record at the saved cursor, when available.</summary>
+    internal byte[]? SnapshotAnchor;
 
     // The last snapshot's size, so the next save starts with a buffer that fits instead of growing to it.
     private int _snapshotSizeHint;
@@ -119,7 +126,7 @@ internal sealed partial class JournalStorageReplayResult
         {
             writer.WriteRaw(SnapshotV2Magic);
             writer.WriteUInt16(SnapshotV2Version);
-            writer.WriteUInt16(0);
+            writer.WriteUInt16(SnapshotAnchor is null ? Checksummed : (ushort)(Checksummed | BoundToJournal));
             writer.WriteInt(LogNumberRead);
             writer.WriteInt(_nextStudyId);
 
@@ -226,6 +233,8 @@ internal sealed partial class JournalStorageReplayResult
                 writer.WriteInt(_trialIdToStudyId[trialId]);
             }
 
+            if (SnapshotAnchor is not null)
+                writer.WriteRaw(SnapshotAnchor);
             byte[] snapshot = writer.ToArray();
             _snapshotSizeHint = snapshot.Length;
             return snapshot;
@@ -248,13 +257,33 @@ internal sealed partial class JournalStorageReplayResult
     {
         try
         {
+            ushort flags = BinaryPrimitives.ReadUInt16LittleEndian(snapshot[6..]);
+            byte[]? anchor = null;
+            if (flags != 0)
+            {
+                if ((flags != Checksummed && flags != (Checksummed | BoundToJournal))
+                    || snapshot.Length < SnapshotV2HeaderSize + SHA256.HashSizeInBytes)
+                    return null;
+                var body = snapshot[..^SHA256.HashSizeInBytes];
+                Span<byte> digest = stackalloc byte[SHA256.HashSizeInBytes];
+                SHA256.HashData(body, digest);
+                if (!digest.SequenceEqual(snapshot[^SHA256.HashSizeInBytes..]))
+                    return null;
+                if ((flags & BoundToJournal) != 0)
+                {
+                    if (body.Length < SnapshotV2HeaderSize + SHA256.HashSizeInBytes)
+                        return null;
+                    anchor = body[^SHA256.HashSizeInBytes..].ToArray();
+                    body = body[..^SHA256.HashSizeInBytes];
+                }
+                snapshot = body;
+            }
             var reader = new SnapshotReader(snapshot);
-            reader.Skip(4);   // the magic, already checked
-            if (reader.ReadUInt16() != SnapshotV2Version || reader.ReadUInt16() != 0)
-                return null;
+            reader.Skip(SnapshotV2HeaderSize);
 
             var result = new JournalStorageReplayResult(string.Empty)
             {
+                SnapshotAnchor = anchor,
                 LogNumberRead = reader.ReadInt32(),
                 _nextStudyId = reader.ReadInt32(),
                 _snapshotSizeHint = snapshot.Length,
@@ -433,7 +462,13 @@ internal sealed partial class JournalStorageReplayResult
 
         /// <summary>The bytes written so far, as a new array sized exactly.</summary>
         /// <returns>The snapshot.</returns>
-        internal byte[] ToArray() => _buffer.AsSpan(0, _length).ToArray();
+        internal byte[] ToArray()
+        {
+            byte[] bytes = new byte[checked(_length + SHA256.HashSizeInBytes)];
+            _buffer.AsSpan(0, _length).CopyTo(bytes);
+            SHA256.HashData(bytes.AsSpan(0, _length), bytes.AsSpan(_length));
+            return bytes;
+        }
 
         /// <summary>Grows the buffer to hold <paramref name="count" /> more bytes.</summary>
         /// <param name="count">The bytes about to be written.</param>

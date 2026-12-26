@@ -52,7 +52,10 @@ public static class ArtifactFunctions
     /// <exception cref="System.IO.IOException">The local input file cannot be read.</exception>
     /// <exception cref="System.UnauthorizedAccessException">Read access to the input file is denied.</exception>
     /// <exception cref="System.Exception">The artifact or metadata backend fails.</exception>
-    /// <remarks>Metadata is stored before the content is uploaded. An upload failure can leave metadata pointing to absent or partial content; the operation is not transactional.</remarks>
+    /// <remarks>
+    ///     Content is saved before metadata. The two stores cannot commit together, so a metadata failure
+    ///     can leave an unreferenced artifact. Inspect the metadata before attempting cleanup.
+    /// </remarks>
     public static string UploadArtifact(
         IArtifactStore artifactStore,
         string filePath,
@@ -83,8 +86,8 @@ public static class ArtifactFunctions
                 : DefaultMimeType,
             Encoding: !string.IsNullOrEmpty(encoding) ? encoding : guessEncoding);
 
-        // Metadata and bytes live in separate stores. Publishing metadata first preserves Optuna's
-        // ordering, including its nontransactional failure case if the following upload fails.
+        // Publish metadata only after the payload is complete. A metadata failure can be
+        // ambiguous (e.g. a lost reply), so deleting a possibly referenced blob is unsafe.
         string attrKey = ArtifactsAttrPrefix + artifactId;
         string metaJson = PyJson.Dumps(new OrderedDict<string, object?>
         {
@@ -93,6 +96,12 @@ public static class ArtifactFunctions
             ["mimetype"] = artifact.Mimetype,
             ["encoding"] = artifact.Encoding,
         });
+        if (studyOrTrial is not (Trial or FrozenTrial or Study))
+            throw new TypeError(
+                $"study_or_trial must be a Trial, FrozenTrial or Study, but got {studyOrTrial.GetType().Name}.");
+        using (var f = new FileStream(filePath, FileMode.Open, FileAccess.Read))
+            artifactStore.Write(artifactId, f);
+
         switch (studyOrTrial)
         {
             case Trial trial:
@@ -104,14 +113,6 @@ public static class ArtifactFunctions
             case Study study:
                 storage.SetStudySystemAttr(study.StudyId, attrKey, metaJson);
                 break;
-            default:
-                throw new TypeError(
-                    $"study_or_trial must be a Trial, FrozenTrial or Study, but got {studyOrTrial.GetType().Name}.");
-        }
-
-        using (var f = new FileStream(filePath, FileMode.Open, FileAccess.Read))
-        {
-            artifactStore.Write(artifactId, f);
         }
         return artifactId;
     }
@@ -126,7 +127,7 @@ public static class ArtifactFunctions
     /// <exception cref="System.IO.IOException">File copying fails.</exception>
     /// <exception cref="OptunaSharp.Artifacts.ArtifactNotFound">The requested artifact does not exist.</exception>
     /// <exception cref="System.UnauthorizedAccessException">The destination cannot be written.</exception>
-    /// <remarks>Both streams are disposed on failure, but a partially written destination file is retained.</remarks>
+    /// <remarks>The complete file is published only after the source has been copied and the file synced.</remarks>
     public static void DownloadArtifact(IArtifactStore artifactStore, string filePath, string artifactId)
     {
         // Python's os.path.exists is true for a directory too; File.Exists alone let a directory through, and opening it
@@ -135,8 +136,7 @@ public static class ArtifactFunctions
             throw new FileExistsError($"File already exists: {filePath}");
 
         using var reader = artifactStore.OpenReader(artifactId);
-        using var writer = new FileStream(filePath, FileMode.CreateNew, FileAccess.Write);
-        reader.CopyTo(writer);
+        DurableFile.Publish(filePath, reader.CopyTo, overwrite: false);
     }
 
     /// <summary>

@@ -338,7 +338,8 @@ public class ConcurrencyGunTests
     public void LockOrderInversion_IsReportedAsAHang_AndItsShootersAreFreed()
     {
         object a = new(), b = new();
-        CountdownEvent bothHoldTheirFirstLock = null!;
+        using var bothHoldTheirFirstLock = new CountdownEvent(2);
+        using var bothInterrupted = new CountdownEvent(2);
 
         using var gun = new ConcurrencyGun(threads: 2, roundTimeout: TimeSpan.FromSeconds(2));
         GunReport report = gun.Fire(rounds: 3,
@@ -352,12 +353,24 @@ public class ConcurrencyGunTests
                     // reaches for its second.
                     bothHoldTheirFirstLock.Signal();
                     bothHoldTheirFirstLock.Wait(TimeSpan.FromSeconds(10));
-                    lock (second)
+                    try
                     {
+                        lock (second)
+                        {
+                        }
+                    }
+                    catch (ThreadInterruptedException)
+                    {
+                        // Keep holding the first monitor until the peer has also
+                        // observed its interrupt. Otherwise the peer can finish
+                        // normally between the gun's two calls to Interrupt.
+                        bothInterrupted.Signal();
+                        if (!bothInterrupted.Wait(TimeSpan.FromSeconds(4)))
+                            throw new TimeoutException("The other shooter did not observe its interrupt.");
+                        throw;
                     }
                 }
-            },
-            beforeRound: _ => bothHoldTheirFirstLock = new CountdownEvent(2));
+            });
 
         report.Hung.Should().BeTrue();
         report.HungRound.Should().Be(0);

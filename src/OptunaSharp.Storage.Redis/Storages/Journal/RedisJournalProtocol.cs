@@ -1,4 +1,9 @@
+using System;
+using System.Collections.Generic;
 using System.Globalization;
+using System.Threading;
+using OptunaSharp.Collections;
+using OptunaSharp.Internal;
 
 namespace OptunaSharp.Storages.Journal;
 
@@ -20,6 +25,32 @@ namespace OptunaSharp.Storages.Journal;
 /// </remarks>
 public static class RedisJournalProtocol
 {
+    /// <summary>Validates every payload before reserving any Redis sequence numbers.</summary>
+    /// <param name="logs">Ordered records for this append.</param>
+    /// <returns>The same JSON payloads used by individual Redis writers.</returns>
+    internal static string[] EncodeBatch(IReadOnlyList<OrderedDict<string, object?>> logs)
+    {
+        var payloads = new string[logs.Count];
+        for (int i = 0; i < payloads.Length; i++)
+            payloads[i] = PyJson.Dumps(logs[i]);
+        return payloads;
+    }
+
+    /// <summary>Waits for the missing record without skipping it or holding the reader indefinitely.</summary>
+    /// <param name="number">Reserved sequence number.</param>
+    /// <param name="started">Start of this record's poll in monotonic milliseconds.</param>
+    /// <param name="delay">Next backoff delay in milliseconds.</param>
+    /// <returns>The following delay, capped at one second.</returns>
+    /// <exception cref="TimeoutException">A reserved log record has not appeared within ten seconds.</exception>
+    internal static int WaitForRecord(long number, long started, int delay)
+    {
+        long remaining = 10_000 - (Environment.TickCount64 - started);
+        if (remaining <= 0)
+            throw new TimeoutException($"Redis journal record {number} was still missing after 10 seconds. Replay stopped at the gap.");
+        Thread.Sleep((int)Math.Min(delay, remaining));
+        return Math.Min(delay * 2, 1000);
+    }
+
     /// <summary>The integer log-number counter key: <c>{prefix}:log_number</c>.</summary>
     /// <param name="prefix">The journal key namespace, shared by its counter, log records, and snapshot.</param>
     /// <returns>The namespaced Redis journal-counter key.</returns>

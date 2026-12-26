@@ -102,8 +102,13 @@ to recover boosters across tuner instances or processes. The default trainer wri
 files plus JSON score metadata. These files are not Python pickle files and are separate from the
 study database. All participating workers need access to the same model directory.
 
-Use a separate directory for each study: persisted model names are based on trial numbers alone.
-Sharing one directory between different studies can overwrite their models.
+Use a separate directory for each study. The trainer writes uniquely named model files before
+publishing the trial's JSON manifest. The manifest distinguishes a score-only model or fold from
+a missing file. A missing required model fails the load. Older metadata still uses the original
+file naming convention.
+
+When moving a saved study, copy the entire model directory. Repeated saves can leave older
+generations in place for readers. Only remove unreferenced files after all readers have stopped.
 
 `GetBestBooster` first returns the current in-memory winner. If the best stored trial belongs to a
 different run, it needs a persisted model; without `modelDir` or the corresponding files it throws.

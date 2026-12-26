@@ -149,7 +149,9 @@ internal sealed class TrialWorkerScheduler : TaskScheduler
                 IsBackground = true,   // an idle worker must never keep the process alive
                 Name = "OptunaSharp trial worker",
             };
-            thread.Start();
+            // Each task carries its own ExecutionContext. A reusable thread must not
+            // inherit the first submitter's AsyncLocals when later work suppresses flow.
+            thread.UnsafeStart();
         }
     }
 
@@ -160,28 +162,50 @@ internal sealed class TrialWorkerScheduler : TaskScheduler
     {
         while (true)
         {
-            Task task;
-            lock (_gate)
+            Task? task;
+            try
             {
-                while (_queue.Count == 0)
-                {
-                    _waiting++;
-                    bool signalled = Monitor.Wait(_gate, IdleTimeout);
-                    _waiting--;
-                    // A Pulse can race the timeout. A timed-out worker that finds work still takes it, because the
-                    // submitter counted it as awake and started no thread for that trial; only an empty queue retires
-                    // it.
-                    if (!signalled && _queue.Count == 0)
-                    {
-                        _threads--;
-                        return;
-                    }
-                }
-                task = _queue.Dequeue();
+                task = TakeNext();
             }
-
-            // The task captures its own exception; nothing a trial throws can end the worker.
+            catch (ThreadInterruptedException)
+            {
+                // A user can interrupt a thread obtained in a previous trial. Its next
+                // blocking wait can be here, after the trial has already returned.
+                continue;
+            }
+            if (task is null)
+                return;
             TryExecuteTask(task);
+        }
+    }
+
+    /// <summary>Waits for work and removes this worker from the idle count on every exit.</summary>
+    /// <returns>The next trial, or null if the idle timeout retired this worker.</returns>
+    private Task? TakeNext()
+    {
+        lock (_gate)
+        {
+            while (_queue.Count == 0)
+            {
+                _waiting++;
+                bool signalled;
+                try
+                {
+                    signalled = Monitor.Wait(_gate, IdleTimeout);
+                }
+                finally
+                {
+                    _waiting--;
+                }
+
+                // A pulse can race the timeout. The submitter counted us as available.
+                if (!signalled && _queue.Count == 0)
+                {
+                    _threads--;
+                    return null;
+                }
+            }
+            return _queue.Dequeue();
         }
     }
 

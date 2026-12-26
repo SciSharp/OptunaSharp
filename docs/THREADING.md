@@ -104,6 +104,10 @@ how `Activity.Current` and logging scopes travel). Measured: the workers and cal
 numbers the same way under `nJobs` as sequentially. Python's executor threads start without the caller's
 `contextvars`, and Python's locale is process-wide.
 
+The task carries this context. Dedicated threads start with a clean context, so a task submitted
+with `ExecutionContext.SuppressFlow()` cannot inherit a previous submitter’s logging scope.
+Interrupting a dedicated worker in its idle wait leaves it available for later trials.
+
 **Background threads.** Workers and heartbeat threads never keep a process alive. `Optimize` waits for
 its workers before it returns (§3.1), so this matters only when the process ends while `Optimize` runs
 (§3.4).
@@ -128,8 +132,10 @@ for each submission:
     stop when Stop() was called, the timeout has passed, or nTrials trials were submitted
     when nJobs trials are in flight:
         wait for the first to finish (Task.WhenAny) and raise the first failure among the finished ones
+        recheck cancellation, stop version and deadline before another submission
     start a worker for one trial, on the call's executor
-finally: wait for every worker still running, without raising (the exit of Python's `with ThreadPoolExecutor`)
+finally: wait for every worker still running
+report a worker's cancellation if the caller cancelled the run
 ```
 
 At most `nJobs` trials are in flight at once. The loop starts one worker per submission, so an `nJobs`
@@ -188,8 +194,9 @@ How a raised exception travels under `nJobs`:
   still running have finished. It raises the original exception, not an `AggregateException`.
 - When several trials failed by the time of one wait, the first is raised. The others are observed and
   dropped, so none resurfaces through `TaskScheduler.UnobservedTaskException`.
-- Failures among the trials that finish after the last submission are not raised, because Python never
-  calls `result()` on them. They are still stored as `FAIL` and logged.
+- Ordinary objective failures after the last submission are stored as `FAIL` and logged, following
+  Python's executor shutdown behavior. If an objective observes the run's cancellation during
+  this final wait, `Optimize` propagates it with the caller's token after the other workers finish.
 - With `nJobs: 1` the first raised exception ends the run at once.
 
 ### 3.4 Stopping
@@ -206,8 +213,9 @@ How a raised exception travels under `nJobs`:
   Called from any other thread it raises Python's
   ``RuntimeError: `Study.stop` is supposed to be invoked inside an objective function or a callback.``,
   and the run goes on.
-- The stop flag is a `volatile` field of the `Study` object. It stops every `Optimize` call running on
-  that object, and each new `Optimize` call clears it, as Python resets `_stop_flag`.
+- Each `Optimize` call and all its workers share the stop version they observed at the start.
+  `Stop()` increments the version on the `Study` object and stops all calls already running on it.
+  A later call starts normally without clearing the request for older workers still returning.
 - **Cancellation** (plan 10, item 2.4, the owner's choices of 2026-11-07). `Optimize(…, ct:)` takes a
   `CancellationToken`. The submit loop and every worker check it before each trial, ahead of the stop
   flag, so a run that is both stopped and cancelled reports the cancellation.
@@ -268,7 +276,11 @@ How a raised exception travels under `nJobs`:
     a task on the global queue is not there.
   - Queued trials take turns with the host's other pool work instead of jumping ahead of it.
 
-  `ThreadIdleTimeout` does not apply: the pool manages its own threads.
+  Normally the pool manages its own idle threads. If the caller is a pool thread and the pool
+  reports zero free workers at its hard limit when scheduling begins, that run uses dedicated
+  workers and the configured `ThreadIdleTimeout`. Otherwise the caller could block the only
+  thread capable of servicing its own queue. This leaves the host's pool limits unchanged.
+  Saturation that develops later can still slow a pool-backed run.
 
 Everything else is the same on both executors:
 
@@ -482,7 +494,7 @@ plain `lock`s, because no holder of theirs ever waits for the GIL.
 **Shared state without a lock.** A few fields are shared across threads by design, each safe on its own
 terms:
 
-- `Study.StopFlag`, a `volatile` bool (§3.4).
+- `Study.StopVersion`, read with `Volatile.Read` and advanced with `Interlocked.Increment` (§3.4).
 - The executor settings (§3.5): `TrialExecutorOptions.Default`, `Study.ExecutorOptions` and the two
   properties of a `TrialExecutorOptions` are read and written with `Volatile`. The idle timeout is kept as
   64-bit ticks, so it is never torn. A call reads each value once and keeps it for its whole run. A change
@@ -502,7 +514,9 @@ terms:
     opens of one database build one).
 - One-way switches set with `Interlocked`: the default journal lock's switch to the open-file protocol
   (§7.1), and the Redis backends' disposed flags.
-- The heartbeat thread's stop signal, a `ManualResetEventSlim`.
+- A heartbeat worker publishes its thread and stop signal together. A duplicate start is rejected
+  until an external join completes. Concurrent joiners wait outside the lifecycle lock. A join
+  inside the heartbeat callback requests shutdown and lets that callback return.
 
 The library uses no concurrent ordered map. OptunaSharp vendored one (`ConcurrentOrderedDict`, over a copy of
 dotnet's `ConcurrentDictionary`) until NumSharp 0.81.0 shipped it publicly as
@@ -903,10 +917,13 @@ Notes:
   protocol. The first time this process fails to create a symbolic link (Windows without Developer Mode,
   FAT and exFAT volumes, some network shares), it switches for good to the open-file protocol on the
   same path. The two protocols exclude each other too.
-- **Waiting for the lock file.** A waiter backs off from 1 ms to 16 ms, and takes over a lock left
-  unchanged for the grace period (30 s by default).
-- **Redis with `useCluster: true`.** A writer that dies between the `INCR` and the `SET` leaves a gap in
-  the journal. Every reader then waits on that gap forever, backing off to 10 s, as in Python.
+- **Waiting for the lock file.** Writers in one process take turns attempting each absolute lock
+  path in arrival order. Only the first waiter polls the file. The next gets its turn when the
+  acquisition succeeds or fails. An interrupted waiter gives up its place. Other processes still
+  compete through the lock file, so this ordering is local. A live OptunaSharp writer holds a
+  companion handle during the write to prevent takeover after the grace period.
+- **Redis with `useCluster: true`.** A writer that dies between the `INCR` and the `SET` leaves a gap.
+  Readers poll the missing key for up to ten seconds and raise `TimeoutException` at that record.
 - **The gRPC server's thread pool.** A call that waits on the storage's monitor holds its pool thread
   too. A server with many concurrent clients can therefore run out of pool threads, as §7.2 describes
   for clients (not measured).
@@ -1433,7 +1450,7 @@ thread-pool executor option, was built on 2026-11-07 (§3.5). Phase 2 covers the
 | `ThreadPoolExecutor(max_workers=n_jobs)`, threads reused within the call | By default OptunaSharp's own dedicated threads, reused across trials and calls (P3-4, fixed 2026-11-06); on request the .NET thread pool (§3.5) |
 | The executor is fixed | `TrialExecutorOptions`, chosen per call, per study, per DI container or for the process, and read once when the call starts (§3.5) |
 | `wait(FIRST_COMPLETED)`, then `f.result()` | `Task.WhenAny`, then the first failure's original exception |
-| The `with ThreadPoolExecutor(...)` exit | `WaitForAllWithoutRaising` |
+| The `with ThreadPoolExecutor(...)` exit | `DrainWorkers` |
 | Executor threads start without the caller's `contextvars`; the locale is process-wide | Workers inherit the caller's `ExecutionContext`: its culture and `AsyncLocal` values |
 | The interpreter waits for executor threads before it exits | Workers are background threads: `Optimize` waits for them, a process that ends does not |
 | `KeyboardInterrupt` in the objective fails the running trial (`n_jobs=1`), or the running trials finish (more workers); then it propagates | Cancelling `Optimize`'s `ct` is the counterpart (§3.4): no trial starts, the trials in flight finish (an objective that observes the token is stored `FAIL`), then `OperationCanceledException`. Ctrl+C reaches the token only through the opt-in `StopSignals` or a host's `ApplicationStopping`; otherwise it ends the process, and the trials in flight stay `RUNNING` |

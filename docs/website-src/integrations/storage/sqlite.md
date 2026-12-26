@@ -88,6 +88,10 @@ The storage is `IDisposable` and `IAsyncDisposable`, so both `using` and `await 
 
 One connection remains open for the storage's lifetime, and all operations through that instance are serialized by a lock. That lock does not coordinate other processes or other storage instances. SQLite's own locking still governs access to the file. For many competing workers, consider [PostgreSQL / MySQL](ef-core.md) or a [Redis journal](redis/index.md). A gRPC server in front of SQLite retains SQLite's write constraints.
 
+OptunaSharp restores the previous `synchronous` setting before returning a connection it owns
+to the pool. A caller-owned connection keeps its configured settings. A duplicate parameter
+write keeps the first value for that trial and parameter. Other constraint violations propagate.
+
 ## Schema compatibility and upgrades
 
 This implementation targets `schema_version = 12` and Alembic revision `v3.2.0.a`. These are schema identifiers, not the OptunaSharp package version. Normal construction creates missing tables and checks the revision.
@@ -105,7 +109,10 @@ storage.Upgrade();
 Console.WriteLine(storage.GetCurrentVersion());
 ```
 
-Back up the file and stop its writers before applying migrations. DDL is not one atomic transaction; the revision is advanced after each completed migration. An unrecognized revision is rejected. `SkipCompatibilityCheck` bypasses a check, not a migration.
+Stop writers and back up the database before upgrading. The schema changes, data copies and version
+updates share one transaction. A failure rolls back the upgrade. If a previous build left a recovery
+table named `_optunasharp_new_*`, the upgrade refuses to replace it. Preserve the database and any
+sidecar files, then inspect the recovery table on a copy. An unrecognized revision is rejected.
 
 ## Heartbeats and Python interoperability
 

@@ -52,6 +52,12 @@ public class JournalFileBackend : BaseJournalBackend
     // earlier log number (a new storage over a shared backend, a replay from the start) seeks to the nearest checkpoint
     // at or before it and skips forward, never more than OffsetCheckpointInterval - 1 lines.
     private readonly List<long> _offsetCheckpoints = new() { 0 };
+    // The first record includes the writer's unique identifier. Keep a bounded
+    // prefix so a different journal cannot inherit a previous replay cursor.
+    private byte[]? _firstLinePrefix;
+    private readonly byte[] _lastLineSuffix = new byte[256];
+    private int _suffixLength;
+    private string? _activePath;
     private readonly object _offsetLock = new();
 
     /// <summary>How many offset checkpoints are kept, for the tests that check the bookkeeping stays sparse.</summary>
@@ -143,11 +149,13 @@ public class JournalFileBackend : BaseJournalBackend
     {
         // Open lazily for each enumeration, unless the caller already owns a
         // pinned append handle. Offset reads leave that handle's position alone.
+        string path = ResolveJournalPath();
         using var reader = appendHandle is null
-            ? File.OpenHandle(JournalFilePath.Resolve(_filePath, ref _resolved), FileMode.Open, FileAccess.Read, FileShare.ReadWrite)
+            ? File.OpenHandle(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite)
             : null;
         SafeFileHandle file = appendHandle ?? reader!;
-        long remainingLogSize = RandomAccess.GetLength(file);
+        // An explicit replay from zero does not rely on cached offsets.
+        long remainingLogSize = logNumberFrom == 0 ? RandomAccess.GetLength(file) : CheckHistory(file);
         // Byte offset of the line being read. Python reads `_log_number_offset[log_number]` for it, but that entry
         // can be missing here while another reader of this backend is still recording it, so the position is
         // carried by this enumeration instead; it equals the recorded offset whenever both exist.
@@ -187,7 +195,7 @@ public class JournalFileBackend : BaseJournalBackend
                 // A line before the requested range is skipped undecoded, as Python skips it, and its successor's start
                 // is recorded as Python records it.
                 lock (_offsetLock)
-                    RecordLineStart(logNumber + 1, nextOffset);
+                    RecordLineStart(logNumber + 1, nextOffset, lineBytes.Span);
                 logNumber++;
                 continue;
             }
@@ -212,7 +220,7 @@ public class JournalFileBackend : BaseJournalBackend
             if (parsed is not null)
             {
                 lock (_offsetLock)
-                    RecordLineStart(logNumber + 1, nextOffset);
+                    RecordLineStart(logNumber + 1, nextOffset, lineBytes.Span);
                 yield return parsed;
             }
             logNumber++;
@@ -243,18 +251,23 @@ public class JournalFileBackend : BaseJournalBackend
     /// </summary>
     /// <param name="logNumber">The log number whose line starts at <paramref name="offset" />.</param>
     /// <param name="offset">The byte offset of that line's first byte.</param>
+    /// <param name="line">Bytes of the preceding record, including its terminator.</param>
     /// <remarks>
     ///     Readers sharing the backend record the same offsets for the same lines (the file only grows), so the order
     ///     they record in does not matter: the furthest start only moves forward, and a checkpoint is appended by
     ///     whichever reader passes it first. A reader that starts past a checkpoint starts at a line some reader reached by
     ///     reading through every earlier checkpoint, so checkpoints are appended in order.
     /// </remarks>
-    private void RecordLineStart(int logNumber, long offset)
+    private void RecordLineStart(int logNumber, long offset, ReadOnlySpan<byte> line)
     {
+        if (logNumber == 1 && _firstLinePrefix is null)
+            _firstLinePrefix = line[..Math.Min(256, line.Length)].ToArray();
         if (logNumber > _latestLogNumber)
         {
             _latestLogNumber = logNumber;
             _latestLogOffset = offset;
+            _suffixLength = Math.Min(line.Length, _lastLineSuffix.Length);
+            line[^_suffixLength..].CopyTo(_lastLineSuffix);
         }
         if (logNumber % OffsetCheckpointInterval == 0 && logNumber / OffsetCheckpointInterval == _offsetCheckpoints.Count)
             _offsetCheckpoints.Add(offset);
@@ -336,6 +349,7 @@ public class JournalFileBackend : BaseJournalBackend
 
     /// <summary>Appends compact JSON records while holding the interprocess lock, then flushes data to disk.</summary>
     /// <param name="logs">Ordered JSON-serializable records to append as one locked batch.</param>
+    /// <remarks>A failed flush can leave records visible in the journal. Check for them before retrying.</remarks>
     /// <exception cref="System.IO.IOException">Writing or flushing the journal fails.</exception>
     /// <exception cref="System.UnauthorizedAccessException">Journal or lock-file access is denied.</exception>
     /// <exception cref="NumSharp.RuntimeError">Releasing the acquired lock fails.</exception>
@@ -421,7 +435,60 @@ public class JournalFileBackend : BaseJournalBackend
     /// <exception cref="System.IO.IOException">The journal cannot be opened or created.</exception>
     /// <exception cref="System.UnauthorizedAccessException">The process lacks write access to the journal.</exception>
     private FileStream OpenAppend()
-        => new(JournalFilePath.Resolve(_filePath, ref _resolved), FileMode.Append, FileAccess.Write, FileShare.ReadWrite, bufferSize: 1);
+    {
+        string path = ResolveJournalPath();
+        FileMode mode;
+        lock (_offsetLock)
+            mode = _latestLogOffset == 0 ? FileMode.OpenOrCreate : FileMode.Open;
+        return new FileStream(path, mode, FileAccess.ReadWrite, FileShare.ReadWrite, bufferSize: 1);
+    }
+
+    /// <summary>Resolves a relative journal path and keeps its seek offsets local to that file.</summary>
+    /// <returns>The journal path for the current working directory.</returns>
+    private string ResolveJournalPath()
+    {
+        if (Path.IsPathFullyQualified(_filePath))
+            return _filePath;
+        string path = Path.GetFullPath(JournalFilePath.Resolve(_filePath, ref _resolved));
+        lock (_offsetLock)
+        {
+            if (path != _activePath)
+            {
+                _activePath = path;
+                _firstLinePrefix = null;
+                _suffixLength = 0;
+                _latestLogNumber = 0;
+                _latestLogOffset = 0;
+                _offsetCheckpoints.RemoveRange(1, _offsetCheckpoints.Count - 1);
+            }
+        }
+        return path;
+    }
+
+    /// <summary>Checks that the known history still belongs to this open file.</summary>
+    /// <param name="handle">An open journal descriptor.</param>
+    /// <returns>The file size before replay or append.</returns>
+    /// <exception cref="IOException">The file has shrunk or changed underneath an active reader.</exception>
+    private long CheckHistory(SafeFileHandle handle)
+    {
+        byte[]? prefix;
+        long offset;
+        lock (_offsetLock)
+        {
+            prefix = _firstLinePrefix;
+            offset = _latestLogOffset;
+        }
+        long length = RandomAccess.GetLength(handle);
+        if (length < offset)
+            throw new IOException($"Journal '{_filePath}' was truncated. Reopen the correct journal before continuing.");
+        if (prefix is not null)
+        {
+            Span<byte> header = stackalloc byte[prefix.Length];
+            if (RandomAccess.Read(handle, header, 0) != header.Length || !header.SequenceEqual(prefix))
+                throw new IOException($"Journal '{_filePath}' was replaced. Reopen the correct journal before continuing.");
+        }
+        return length;
+    }
 
     // A storage sync immediately follows a single write. On Windows the open
     // handle pins the journal path until replay finishes. Keep that handle for
@@ -463,33 +530,19 @@ public class JournalFileBackend : BaseJournalBackend
                 length = checked(payload.Length + 1);
                 line = ArrayPool<byte>.Shared.Rent(length);
                 EncodePayload(payload, line);
-                try
-                {
-                    file = new FileStream(_filePath, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite, bufferSize: 1);
-                }
-                catch (Exception error) when (error is IOException or UnauthorizedAccessException)
-                {
-                    // A missing journal or a write-only grant must still get the
-                    // original append semantics. A read failure follows the write.
-                    using var append = OpenAppend();
-                    WriteAndFlush(append, line.AsSpan(0, length));
-                }
-                if (file is not null)
-                {
-                    start = file.Seek(0, SeekOrigin.End);
-                    WriteAndFlush(file, line.AsSpan(0, length));
-                }
+                file = OpenAppend();
+                start = WriteAndFlush(file, line.AsSpan(0, length));
             }
             // The just-flushed bytes are the entire unread snapshot only if
             // both ends match. A lagging cursor, an incomplete tail or another
             // writer on either side of our append needs the normal file read.
-            if (file is not null && file.Length == start + length
+            if (file.Length == start + length
                 && TryReplayLine(cursor, start, line.AsSpan(0, length), reuseParameter ? log : null) is { } record)
             {
                 yield return record;
                 yield break;
             }
-            foreach (var entry in file is null ? ReadLogs(cursor) : ReadFromFile(file.SafeFileHandle, cursor))
+            foreach (var entry in ReadFromFile(file.SafeFileHandle, cursor))
                 yield return entry;
         }
         finally
@@ -520,7 +573,7 @@ public class JournalFileBackend : BaseJournalBackend
             {
                 // Only a private, scalar SetTrialParam record can arrive here.
                 // The caller still applies the ordinary distribution and state checks.
-                RecordLineStart(cursor + 1, start + line.Length);
+                RecordLineStart(cursor + 1, start + line.Length, line);
                 return parameter;
             }
         }
@@ -538,19 +591,48 @@ public class JournalFileBackend : BaseJournalBackend
         if (decoded is not null)
         {
             lock (_offsetLock)
-                RecordLineStart(cursor + 1, start + line.Length);
+                RecordLineStart(cursor + 1, start + line.Length, line);
         }
         return decoded;
     }
 
     /// <summary>Writes a complete record and flushes it to disk before releasing the journal lock.</summary>
-    /// <param name="file">Open journal stream positioned at the append offset.</param>
+    /// <param name="file">Open journal stream with read and write access.</param>
     /// <param name="bytes">Encoded record including the line ending.</param>
-    /// <exception cref="System.IO.IOException">Writing or flushing the record fails.</exception>
-    private static void WriteAndFlush(FileStream file, ReadOnlySpan<byte> bytes)
+    /// <returns>Starting offset of this append.</returns>
+    /// <exception cref="System.IO.IOException">The prior tail is incomplete or the write or flush fails.</exception>
+    private long WriteAndFlush(FileStream file, ReadOnlySpan<byte> bytes)
     {
+        // Check the same descriptor under the writer lock. A reader may defer
+        // an incomplete tail, but appending to one would join two records.
+        SafeFileHandle handle = file.SafeFileHandle;
+        long start = CheckHistory(handle);
+        if (start != 0)
+        {
+            // A replacement can share the original creation record. Check the
+            // boundary of the already replayed history, including its line feed.
+            Span<byte> tail = stackalloc byte[_lastLineSuffix.Length];
+            long cursor;
+            lock (_offsetLock)
+            {
+                cursor = _latestLogOffset;
+                if (_suffixLength > 0)
+                {
+                    var known = tail[.._suffixLength];
+                    if (RandomAccess.Read(handle, known, cursor - known.Length) != known.Length
+                        || !known.SequenceEqual(_lastLineSuffix.AsSpan(0, known.Length)))
+                        throw new IOException($"Journal '{file.Name}' changed at the replay cursor.");
+                }
+            }
+            if (cursor != start && (RandomAccess.Read(handle, tail[..1], start - 1) != 1 || tail[0] != (byte)'\n'))
+                throw new IOException($"Journal '{file.Name}' ends in an incomplete record. Recover it before appending.");
+        }
+        file.Position = start;
         file.Write(bytes);
-        file.Flush(flushToDisk: true);
+        DurableFile.Flush(file);
+        if (start == 0)
+            DurableFile.SyncParent(file.Name);
+        return start;
     }
 }
 
@@ -586,7 +668,8 @@ internal readonly struct JournalFileLockScope : IDisposable
     /// <exception cref="System.Exception">The lock implementation fails to acquire ownership.</exception>
     internal static JournalFileLockScope Acquire(BaseJournalFileLock lockObj)
     {
-        lockObj.Acquire();
+        if (!lockObj.Acquire())
+            throw new IOException("The journal writer lock was not acquired.");
         return new JournalFileLockScope(lockObj);
     }
 
@@ -612,6 +695,7 @@ public class JournalFileSymlinkLock : BaseJournalFileLock
     private readonly string _lockTargetFile;
     private readonly string _lockFile;
     private JournalFilePath? _resolved;
+    private JournalWriterLease? _lease;
 
     /// <summary>Grace period before an existing lock is forcibly released.</summary>
     public int? GracePeriod { get; }
@@ -642,12 +726,31 @@ public class JournalFileSymlinkLock : BaseJournalFileLock
     /// <exception cref="System.UnauthorizedAccessException">Lock-file or symbolic-link creation is denied.</exception>
     public override bool Acquire()
     {
+        string path = Path.GetFullPath(JournalFilePath.Resolve(_lockFile, ref _resolved));
+        JournalWriterQueue.Enter(path);
+        try
+        {
+            return AcquireFile(path);
+        }
+        finally
+        {
+            // Queue only the acquisition attempt. The file lease guards the
+            // critical section and can outlive the caller that acquired it.
+            JournalWriterQueue.Exit(path);
+        }
+    }
+
+    /// <summary>Acquires the interprocess lock after reaching the front of the local queue.</summary>
+    /// <param name="path">Absolute lock file name for this acquisition.</param>
+    /// <returns>True when the lock is held.</returns>
+    private bool AcquireFile(string path)
+    {
         double sleepSecs = 0.001;
         const double warningInterval = 10.0;
         long lastUpdateTimestamp = Environment.TickCount64;
         long lastWarningTimestamp = Environment.TickCount64;
         DateTime? mtime = null;
-        while (!TryAcquire())
+        while (!TryAcquire(path))
         {
             if ((Environment.TickCount64 - lastWarningTimestamp) / 1000.0 > warningInterval)
             {
@@ -662,7 +765,7 @@ public class JournalFileSymlinkLock : BaseJournalFileLock
                 DateTime currentMtime;
                 try
                 {
-                    currentMtime = File.GetLastWriteTimeUtc(_lockFile);
+                    currentMtime = File.GetLastWriteTimeUtc(path);
                 }
                 catch (IOException)
                 {
@@ -676,18 +779,11 @@ public class JournalFileSymlinkLock : BaseJournalFileLock
 
                 if ((Environment.TickCount64 - lastUpdateTimestamp) / 1000.0 > GracePeriod.Value)
                 {
-                    _logger.Warning(
-                        "The existing lock file has not been released " +
-                        "for an extended period. Forcibly releasing the lock file.");
                     lastWarningTimestamp = Environment.TickCount64;
-                    try
+                    if (JournalWriterLease.Reclaim(path, currentMtime))
                     {
-                        Release();
                         sleepSecs = 0.001;
-                    }
-                    catch (RuntimeError)
-                    {
-                        continue;
+                        lastUpdateTimestamp = Environment.TickCount64;
                     }
                 }
             }
@@ -699,6 +795,7 @@ public class JournalFileSymlinkLock : BaseJournalFileLock
     }
 
     /// <summary>Attempts one atomic symbolic-link creation without waiting for a competing writer.</summary>
+    /// <param name="lockFile">Absolute file name for this attempt.</param>
     /// <returns>
     ///     True if the lock was acquired, false if the lock path already exists or another writer won the race.
     /// </returns>
@@ -711,27 +808,35 @@ public class JournalFileSymlinkLock : BaseJournalFileLock
     /// <exception cref="System.PlatformNotSupportedException">
     ///     The platform does not support symbolic links.
     /// </exception>
-    private bool TryAcquire()
+    private bool TryAcquire(string lockFile)
     {
-        string lockFile = JournalFilePath.Resolve(_lockFile, ref _resolved);
         // One lookup covers files, symbolic links and directories. A held lock is an ordinary retry.
         if (Path.Exists(lockFile))
+            return false;
+        var lease = JournalWriterLease.TryOpen(lockFile);
+        if (lease is null)
             return false;
         try
         {
             File.CreateSymbolicLink(lockFile, _lockTargetFile);
+            _lease = lease;
             return true;
         }
         catch (IOException e) when (JournalFileLockProtocol.IsAlreadyExists(e))
         {
-            // A competing writer won the atomic create. Re-checking the path here would race its release.
+            lease.Dispose();
             return false;
+        }
+        catch
+        {
+            lease.Dispose();
+            throw;
         }
     }
 
     /// <summary>Release a lock by removing the symbolic link.</summary>
     /// <exception cref="NumSharp.RuntimeError">The lock cannot be renamed and deleted, including when ownership was lost.</exception>
-    public override void Release() => JournalFileLockProtocol.Release(_lockFile, ref _resolved);
+    public override void Release() => JournalWriterLease.Release(ref _lease);
 }
 
 /// <summary>
@@ -748,6 +853,7 @@ public class JournalFileOpenLock : BaseJournalFileLock
 
     private readonly string _lockFile;
     private JournalFilePath? _resolved;
+    private JournalWriterLease? _lease;
 
     // Checked once at backend construction. An alias can safely miss this fast path.
     /// <summary>Checks whether this lock was configured for the exact journal path supplied.</summary>
@@ -790,6 +896,25 @@ public class JournalFileOpenLock : BaseJournalFileLock
     /// </remarks>
     public override bool Acquire()
     {
+        string path = Path.GetFullPath(JournalFilePath.Resolve(_lockFile, ref _resolved));
+        JournalWriterQueue.Enter(path);
+        try
+        {
+            return AcquireFile(path);
+        }
+        finally
+        {
+            // Queue only the acquisition attempt. The file lease guards the
+            // critical section and can outlive the caller that acquired it.
+            JournalWriterQueue.Exit(path);
+        }
+    }
+
+    /// <summary>Acquires the interprocess lock after reaching the front of the local queue.</summary>
+    /// <param name="path">Absolute lock file name for this acquisition.</param>
+    /// <returns>True when the lock is held.</returns>
+    private bool AcquireFile(string path)
+    {
         double sleepSecs = 0.001;
         const double warningInterval = 10.0;
         long lastUpdateTimestamp = Environment.TickCount64;
@@ -801,9 +926,25 @@ public class JournalFileOpenLock : BaseJournalFileLock
         {
             try
             {
-                // os.O_CREAT | os.O_EXCL | os.O_WRONLY.
-                File.OpenHandle(JournalFilePath.Resolve(_lockFile, ref _resolved), FileMode.CreateNew, FileAccess.Write, FileShare.None).Dispose();
-                return true;
+                var lease = JournalWriterLease.TryOpen(path);
+                if (lease is null)
+                {
+                    deniedSince = -1;
+                    Thread.Sleep(TimeSpan.FromSeconds(sleepSecs));
+                    sleepSecs = Math.Min(sleepSecs * 2, JournalFileLockProtocol.MaxRetrySleepSeconds);
+                    continue;
+                }
+                try
+                {
+                    File.OpenHandle(path, FileMode.CreateNew, FileAccess.Write, FileShare.None).Dispose();
+                    _lease = lease;
+                    return true;
+                }
+                catch
+                {
+                    lease.Dispose();
+                    throw;
+                }
             }
             catch (UnauthorizedAccessException) when (OperatingSystem.IsWindows())
             {
@@ -841,7 +982,7 @@ public class JournalFileOpenLock : BaseJournalFileLock
                     DateTime currentMtime;
                     try
                     {
-                        currentMtime = File.GetLastWriteTimeUtc(_lockFile);
+                        currentMtime = File.GetLastWriteTimeUtc(path);
                     }
                     catch (IOException)
                     {
@@ -855,18 +996,11 @@ public class JournalFileOpenLock : BaseJournalFileLock
 
                     if ((Environment.TickCount64 - lastUpdateTimestamp) / 1000.0 > GracePeriod.Value)
                     {
-                        _logger.Warning(
-                            "The existing lock file has not been released " +
-                            "for an extended period. Forcibly releasing the lock file.");
                         lastWarningTimestamp = Environment.TickCount64;
-                        try
+                        if (JournalWriterLease.Reclaim(path, currentMtime))
                         {
-                            Release();
                             sleepSecs = 0.001;
-                        }
-                        catch (RuntimeError)
-                        {
-                            continue;
+                            lastUpdateTimestamp = Environment.TickCount64;
                         }
                     }
                 }
@@ -879,7 +1013,7 @@ public class JournalFileOpenLock : BaseJournalFileLock
 
     /// <summary>Release a lock by removing the created file.</summary>
     /// <exception cref="NumSharp.RuntimeError">The lock cannot be renamed and deleted, including when ownership was lost.</exception>
-    public override void Release() => JournalFileLockProtocol.Release(_lockFile, ref _resolved);
+    public override void Release() => JournalWriterLease.Release(ref _lease);
 }
 
 /// <summary>
@@ -1071,13 +1205,11 @@ internal static class JournalFileLockProtocol
 {
     /// <summary>Rename the held lock out of the way before deleting it so a new writer can acquire the original path.</summary>
     /// <param name="lockFile">Path of the lock file or symbolic link.</param>
-    /// <param name="resolved">Most recent working directory and absolute lock path for this lock instance.</param>
     /// <exception cref="NumSharp.RuntimeError">The lock cannot be renamed and deleted, including when ownership was lost.</exception>
-    internal static void Release(string lockFile, ref JournalFilePath? resolved)
+    internal static void Release(string lockFile)
     {
         try
         {
-            lockFile = JournalFilePath.Resolve(lockFile, ref resolved);
             string lockRenameFile = string.Create(CultureInfo.InvariantCulture,
                 $"{lockFile}{Guid.NewGuid()}{JournalFileBackend.RenameFileSuffix}");
             File.Move(lockFile, lockRenameFile);

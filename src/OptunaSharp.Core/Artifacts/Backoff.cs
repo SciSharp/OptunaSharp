@@ -108,10 +108,10 @@ public class Backoff : IArtifactStore
     /// <param name="contentBody">Readable content stream; ownership stays with the caller.</param>
     /// <summary>Copies artifact content into the store without taking ownership of the input stream.</summary>
     /// <exception cref="System.Exception">The backend or input stream fails during the upload.</exception>
-    /// <exception cref="System.NotSupportedException">A retry attempts to rewind a non-seekable content stream.</exception>
-    /// <remarks>Retries rewind contentBody to position zero, so the stream must be seekable when a retry occurs. A failed attempt can leave partial backend content.</remarks>
+    /// <remarks>Retries start at the original position. A non-seekable stream gets a single attempt.</remarks>
     public void Write(string artifactId, Stream contentBody)
     {
+        long? start = contentBody.CanSeek ? contentBody.Position : null;
         for (int i = 0; i < _maxRetries; i++)
         {
             try
@@ -127,11 +127,11 @@ public class Backoff : IArtifactStore
             {
                 if (i == _maxRetries - 1)
                     throw;
+                if (start is null)
+                    throw;
                 _logger.Warning(string.Create(CultureInfo.InvariantCulture,
-                    $"Failed to open artifact={artifactId} n_retry={i}"), e);
-                // A failed attempt may have consumed part of the stream. Restart from byte zero
-                // so retrying does not silently upload only the unconsumed suffix.
-                contentBody.Seek(0, SeekOrigin.Begin);
+                    $"Failed to write artifact={artifactId} n_retry={i}"), e);
+                contentBody.Seek(start.Value, SeekOrigin.Begin);
                 Thread.Sleep(TimeSpan.FromSeconds(GetSleepSecs(i)));
             }
         }

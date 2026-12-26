@@ -46,6 +46,7 @@ public sealed partial class RDBStorage : BaseStorage, ICachedStorageBackend, IDi
 
     private SqliteConnection _conn = null!;
     private bool _ownsConnection;
+    private long? _originalSynchronous;
     private int? _heartbeatInterval;
     private int? _gracePeriod;
     private Action<Study, FrozenTrial>? _heartbeatStaleTrialCallback;
@@ -235,15 +236,28 @@ public sealed partial class RDBStorage : BaseStorage, ICachedStorageBackend, IDi
         int? busyTimeoutMs = urlBusyTimeoutMs is not null && !options.BusyTimeoutMsSpecified
             ? urlBusyTimeoutMs
             : options.BusyTimeoutMs;
-        ApplyPragmas(options, busyTimeoutMs);
+        try
+        {
+            // Microsoft.Data.Sqlite retains connection-local pragmas across pooled leases.
+            // Caller-owned connections keep their requested configuration.
+            if (ownsConnection && (options.Synchronous is not null || options.AdditionalPragmas is not null
+                || options.ConfigureConnection is not null))
+                _originalSynchronous = ScalarLong("PRAGMA synchronous", null);
+            ApplyPragmas(options, busyTimeoutMs);
 
-        if (!options.SkipTableCreation)
-            CreateSchema();
+            if (!options.SkipTableCreation)
+                CreateSchema();
 
-        InitVersionInfo(options.SkipTableCreation);
-        InitAlembic();
-        if (!options.SkipCompatibilityCheck)
-            CheckTableSchemaCompatibility();
+            InitVersionInfo(options.SkipTableCreation);
+            InitAlembic();
+            if (!options.SkipCompatibilityCheck)
+                CheckTableSchemaCompatibility();
+        }
+        catch
+        {
+            Dispose();
+            throw;
+        }
     }
 
     // Port of the heartbeat validation + warnings block of `RDBStorage.__init__`
@@ -413,7 +427,7 @@ public sealed partial class RDBStorage : BaseStorage, ICachedStorageBackend, IDi
     // Every one of Optuna's upgrade-test databases has version_info, so upgrades are unaffected.
     /// <summary>Creates the informational schema/library version record if it is absent.</summary>
     /// <param name="skipTableCreation">Whether the storage was opened with <c>skip_table_creation</c>: the table is then only read, never created.</param>
-    /// <exception cref="StorageInternalError">A database error other than a constraint violation, such as no version_info table under <paramref name="skipTableCreation" />.</exception>
+    /// <exception cref="StorageInternalError">A database error, such as no version_info table under <paramref name="skipTableCreation" />.</exception>
     private void InitVersionInfo(bool skipTableCreation)
     {
         try
@@ -424,23 +438,17 @@ public sealed partial class RDBStorage : BaseStorage, ICachedStorageBackend, IDi
             if (count > 0)
                 return;
             Exec(
-                "INSERT INTO version_info (version_info_id, schema_version, library_version) VALUES (1, $p0, $p1)",
+                "INSERT INTO version_info (version_info_id, schema_version, library_version) VALUES (1, $p0, $p1) " +
+                "ON CONFLICT(version_info_id) DO NOTHING",
                 null,
                 RdbModels.SchemaVersion,
                 RdbModels.LibraryVersion);
-        }
-        catch (SqliteException e) when (e.SqliteErrorCode == SqliteConstraintError)
-        {
-            // ignore_integrity_error=True: another process inserted the row between the read and the insert.
         }
         catch (SqliteException e)
         {
             throw new StorageInternalError(CommitErrorMessage, e);
         }
     }
-
-    /// <summary>SQLite's <c>SQLITE_CONSTRAINT</c> result code: the errors SQLAlchemy reports as <c>IntegrityError</c>.</summary>
-    private const int SqliteConstraintError = 19;
 
     /// <summary>
     ///     The message of the <see cref="StorageInternalError" /> Optuna's <c>_create_scoped_session</c> raises for any
@@ -507,24 +515,19 @@ public sealed partial class RDBStorage : BaseStorage, ICachedStorageBackend, IDi
             studyName ??= CreateUniqueStudyName();
 
             using var tx = _conn.BeginTransaction();
-            long studyId;
-            try
-            {
-                Exec("INSERT INTO studies (study_name) VALUES ($p0)", tx, studyName);
-                studyId = ScalarLong("SELECT last_insert_rowid()", tx);
-                for (int objective = 0; objective < directions.Count; objective++)
-                {
-                    Exec(
-                        "INSERT INTO study_directions (direction, study_id, objective) VALUES ($p0, $p1, $p2)",
-                        tx, RdbModels.DirectionToDb(directions[objective]), studyId, objective);
-                }
-                tx.Commit();
-            }
-            catch (SqliteException e) when (IsUniqueViolation(e))
-            {
-                tx.Rollback();
+            using var insert = NewCommand(
+                "INSERT INTO studies (study_name) VALUES ($p0) ON CONFLICT(study_name) DO NOTHING", tx, studyName);
+            if (insert.ExecuteNonQuery() == 0)
                 throw new DuplicatedStudyError();
+
+            long studyId = ScalarLong("SELECT last_insert_rowid()", tx);
+            for (int objective = 0; objective < directions.Count; objective++)
+            {
+                Exec(
+                    "INSERT INTO study_directions (direction, study_id, objective) VALUES ($p0, $p1, $p2)",
+                    tx, RdbModels.DirectionToDb(directions[objective]), studyId, objective);
             }
+            tx.Commit();
 
             _logger.Info($"A new study created in RDB with name: {studyName}");
             return (int)studyId;
@@ -937,19 +940,11 @@ public sealed partial class RDBStorage : BaseStorage, ICachedStorageBackend, IDi
         if (previousDistribution is not null)
             Distribution.CheckDistributionCompatibility(previousDistribution, distribution);
 
-        // Optuna inserts (not upserts) under `ignore_integrity_error=True`: a duplicate
-        // (trial_id, param_name) is silently ignored, so the first write for a parameter wins.
-        try
-        {
-            Exec(
-                "INSERT INTO trial_params (trial_id, param_name, param_value, distribution_json) " +
-                "VALUES ($p0, $p1, $p2, $p3)",
-                tx, trialId, paramName, paramValueInternal, Distribution.ToJson(distribution));
-        }
-        catch (SqliteException e) when (IsUniqueViolation(e))
-        {
-            // Timing race among threads/processes — another writer committed the same key first.
-        }
+        // Only the first write to a particular trial parameter wins. Other constraint failures propagate.
+        Exec(
+            "INSERT INTO trial_params (trial_id, param_name, param_value, distribution_json) " +
+            "VALUES ($p0, $p1, $p2, $p3) ON CONFLICT(trial_id, param_name) DO NOTHING",
+            tx, trialId, paramName, paramValueInternal, Distribution.ToJson(distribution));
     }
 
     /// <inheritdoc />
@@ -976,38 +971,30 @@ public sealed partial class RDBStorage : BaseStorage, ICachedStorageBackend, IDi
         lock (_lock)
         {
             using var tx = _conn.BeginTransaction();
-            try
+            var trial = FindTrialOrRaise(trialId, tx);
+            CheckTrialIsUpdatableOrRaise(trial);
+
+            if (values is not null)
             {
-                var trial = FindTrialOrRaise(trialId, tx);
-                CheckTrialIsUpdatableOrRaise(trial);
-
-                if (values is not null)
-                {
-                    for (int objective = 0; objective < values.Count; objective++)
-                        SetTrialValueNoCommit(tx, trialId, objective, values[objective]);
-                }
-
-                if (state == TrialState.Running && trial.State != TrialState.Waiting)
-                {
-                    tx.Rollback();
-                    return false;
-                }
-
-                Exec("UPDATE trials SET state = $p0 WHERE trial_id = $p1", tx, RdbModels.StateToDb(state), trialId);
-                if (state == TrialState.Running)
-                    Exec("UPDATE trials SET datetime_start = $p0 WHERE trial_id = $p1",
-                        tx, RdbModels.FormatDatetime(DateTime.Now), trialId);
-                if (state.IsFinished())
-                    Exec("UPDATE trials SET datetime_complete = $p0 WHERE trial_id = $p1",
-                        tx, RdbModels.FormatDatetime(DateTime.Now), trialId);
-
-                tx.Commit();
+                for (int objective = 0; objective < values.Count; objective++)
+                    SetTrialValueNoCommit(tx, trialId, objective, values[objective]);
             }
-            catch (SqliteException e) when (IsUniqueViolation(e))
+
+            if (state == TrialState.Running && trial.State != TrialState.Waiting)
             {
                 tx.Rollback();
                 return false;
             }
+
+            Exec("UPDATE trials SET state = $p0 WHERE trial_id = $p1", tx, RdbModels.StateToDb(state), trialId);
+            if (state == TrialState.Running)
+                Exec("UPDATE trials SET datetime_start = $p0 WHERE trial_id = $p1",
+                    tx, RdbModels.FormatDatetime(DateTime.Now), trialId);
+            if (state.IsFinished())
+                Exec("UPDATE trials SET datetime_complete = $p0 WHERE trial_id = $p1",
+                    tx, RdbModels.FormatDatetime(DateTime.Now), trialId);
+
+            tx.Commit();
             return true;
         }
     }
@@ -1678,12 +1665,6 @@ public sealed partial class RDBStorage : BaseStorage, ICachedStorageBackend, IDi
     private static bool IsOperationalError(SqliteException e)
         => (e.SqliteErrorCode & 0xFF) is 1 or 3 or 4 or 5 or 6 or 8 or 9 or 10 or 13 or 14 or 15 or 16 or 17;
 
-    /// <summary>Recognizes provider-specific uniqueness failures so duplicate studies can be translated consistently.</summary>
-    /// <param name="e">The provider exception to classify or translate.</param>
-    /// <returns>Whether the exception denotes a uniqueness-constraint violation.</returns>
-    private static bool IsUniqueViolation(SqliteException e)
-        // SQLITE_CONSTRAINT (19) — includes the UNIQUE-constraint sub-code 2067.
-        => e.SqliteErrorCode == 19;
 
     /// <summary>Reads trial child rows in bounded identifier batches to respect SQLite parameter limits.</summary>
     /// <param name="columns">The trusted projection columns selected from the schema.</param>
@@ -1807,8 +1788,26 @@ public sealed partial class RDBStorage : BaseStorage, ICachedStorageBackend, IDi
     /// </summary>
     public void Dispose()
     {
-        if (_ownsConnection)
+        if (!_ownsConnection)
+            return;
+        try
+        {
+            if (_originalSynchronous is long mode && _conn.State == System.Data.ConnectionState.Open)
+            {
+                _originalSynchronous = null;
+                ExecPragma(string.Create(CultureInfo.InvariantCulture, $"synchronous={mode}"));
+            }
+        }
+        catch
+        {
+            // A connection that could not be reset must never return to the pool.
+            SqliteConnection.ClearPool(_conn);
+            throw;
+        }
+        finally
+        {
             _conn.Dispose();
+        }
     }
 
     /// <summary>
@@ -1823,5 +1822,9 @@ public sealed partial class RDBStorage : BaseStorage, ICachedStorageBackend, IDi
     ///     exists so every OptunaSharp storage that owns a resource supports both <c>using</c> and <c>await using</c>.
     ///     A second disposal, by either method, does nothing: <see cref="SqliteConnection" /> ignores it.
     /// </remarks>
-    public ValueTask DisposeAsync() => _ownsConnection ? _conn.DisposeAsync() : default;
+    public ValueTask DisposeAsync()
+    {
+        Dispose();
+        return default;
+    }
 }

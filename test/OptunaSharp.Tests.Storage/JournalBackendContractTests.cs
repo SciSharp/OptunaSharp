@@ -35,6 +35,27 @@ public abstract class JournalBackendContractTests
 
     [TestMethod]
     [TestCategory("Integration")]
+    [DataRow(false)]
+    [DataRow(true)]
+    public void FailedSerialization_DoesNotAdvanceTheCounterOrPublishPartOfABatch(bool cluster)
+    {
+        RedisSession.EnsureReachable();
+        string prefix = RedisSession.UniquePrefix();
+        var backend = Create(prefix, cluster);
+        using var lifetime = backend as IDisposable;
+        using var connection = RedisSession.RawConnection();
+        var db = connection.GetDatabase();
+        backend.AppendLogs(new[] { Log(0, "first") });
+        var invalid = Log(2, "invalid");
+        invalid["value"] = new object();
+        Assert.ThrowsExactly<TypeError>(() => backend.AppendLogs(new[] { Log(1, "second"), invalid }));
+        Assert.AreEqual(0L, (long)db.StringGet(RedisJournalProtocol.LogNumberKey(prefix)));
+        backend.AppendLogs(new[] { Log(1, "recovered") });
+        Assert.AreEqual("recovered", backend.ReadLogs(1).Single()["worker"]);
+    }
+
+    [TestMethod]
+    [TestCategory("Integration")]
     public void AppendThenReadAll_RoundTrips()
     {
         RedisSession.EnsureReachable();

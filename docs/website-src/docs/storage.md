@@ -73,6 +73,15 @@ study.Optimize(trial =>
 
 Run this twice, or from several processes at once, and the trials accumulate in `study.log`.
 
+A journal append checks the previous record's line ending while holding the writer lock. Readers
+can wait for an incomplete final line. A writer that encounters one throws `IOException` before
+appending. Stop all writers, preserve a copy and inspect the tail before attempting recovery.
+Avoid moving, replacing or truncating a journal while a storage instance is open.
+
+On Linux and macOS, the writer checks the disk flush and syncs the parent directory on the
+first append. A failed flush can leave the record visible without guaranteeing it will survive
+a crash. Check the journal before retrying to avoid duplicating the operation.
+
 ### File locking
 
 Concurrent writers coordinate through a lock file. Two implementations are provided, matching Optuna:
@@ -91,7 +100,10 @@ var backend = new JournalFileBackend("study.log", new JournalFileOpenLock("study
 ```
 
 Both accept an optional `gracePeriod` (seconds, default `30`) after which a stale lock left by a
-crashed process is reclaimed.
+crashed process is reclaimed. OptunaSharp writers also hold an exclusive handle on a companion
+`.lock.owner` file so another OptunaSharp writer can recognize a live holder during a long write.
+Python and older writers only consult `.lock`. In mixed deployments set the grace period above
+the longest expected write or disable automatic recovery with `gracePeriod: null`.
 
 Both locks decide "another worker holds the lock" from the error code of the failed create, as Python
 checks `errno == EEXIST`, and wait it out. Any other failure, such as a missing directory or no symlink
@@ -118,7 +130,14 @@ The adapters support `redis://` and `rediss://` (TLS); Unix-socket support and c
 depend on the client. A `prefix` isolates a journal namespace that may contain several studies.
 Journal logs can be shared with Python Optuna. Each language keeps its replay snapshot under a key of
 its own (`{prefix}:snapshot` for Python's pickle, `{prefix}:snapshot:optunasharp` for OptunaSharp's own binary format),
-so a new worker of either language restores its own latest snapshot and reads only the records after it.
+so each language can resume from its own snapshot. OptunaSharp checks a new snapshot's checksum,
+the first journal record and the last record included in the snapshot. An invalid or older
+unverified cache triggers a full replay.
+
+Redis clients serialize the complete batch before reserving sequence numbers. In cluster mode a
+disconnected writer can still leave a missing key between incrementing the counter and publishing
+the record. A reader polls for up to ten seconds, then throws `TimeoutException` identifying the
+missing record. It never skips the gap. Restore the record before resuming.
 The [Redis guide](../integrations/storage/redis/index.md) explains those boundaries and how often each
 backend snapshots.
 

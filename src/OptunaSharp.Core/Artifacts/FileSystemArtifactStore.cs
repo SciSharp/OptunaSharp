@@ -1,6 +1,7 @@
 using System;
 using System.IO;
 using NumSharp;
+using OptunaSharp.Internal;
 
 namespace OptunaSharp.Artifacts;
 
@@ -86,8 +87,7 @@ public class FileSystemArtifactStore : IArtifactStore
     public void Write(string artifactId, Stream contentBody)
     {
         string filepath = GetFilepath(artifactId);
-        using var f = new FileStream(filepath, FileMode.Create, FileAccess.Write);
-        contentBody.CopyTo(f);
+        DurableFile.Publish(filepath, contentBody.CopyTo, overwrite: true);
     }
 
     /// <param name="artifactId">Identifier of the artifact within the configured store.</param>

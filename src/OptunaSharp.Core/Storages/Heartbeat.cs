@@ -99,6 +99,7 @@ public sealed class HeartbeatThread : BaseHeartbeatThread
 {
     private readonly int _trialId;
     private readonly IBaseHeartbeat _heartbeat;
+    private readonly object _lifecycle = new();
     private Thread? _thread;
     private ManualResetEventSlim? _stopEvent;
 
@@ -116,29 +117,65 @@ public sealed class HeartbeatThread : BaseHeartbeatThread
     ///     <see cref="Join" />. It is a background thread, so it never keeps the process alive on its own.
     /// </summary>
     /// <exception cref="System.OutOfMemoryException">There is not enough memory to start the thread.</exception>
+    /// <exception cref="InvalidOperationException">A previous start has not been joined.</exception>
     public override void Start()
     {
-        _stopEvent = new ManualResetEventSlim(false);
-        var stopEvent = _stopEvent;
-        // The name is what a failure report and a debugger show; it identifies the trial the thread served.
-        string name = string.Create(CultureInfo.InvariantCulture, $"OptunaSharp heartbeat (trial_id={_trialId})");
-        _thread = new Thread(() => RecordHeartbeat(_trialId, _heartbeat, stopEvent, name))
+        lock (_lifecycle)
         {
-            IsBackground = true,
-            Name = name,
-        };
-        _thread.Start();
+            if (_thread is not null)
+                throw new InvalidOperationException("Join the active heartbeat before starting another one.");
+
+            var stop = new ManualResetEventSlim(false);
+            try
+            {
+                string name = string.Create(CultureInfo.InvariantCulture, $"OptunaSharp heartbeat (trial_id={_trialId})");
+                var thread = new Thread(() => RecordHeartbeat(_trialId, _heartbeat, stop, name))
+                {
+                    IsBackground = true,
+                    Name = name,
+                };
+                thread.Start();
+                _stopEvent = stop;
+                _thread = thread;
+            }
+            catch
+            {
+                stop.Dispose();
+                throw;
+            }
+        }
     }
 
-    /// <summary>Stops a started worker and blocks until its thread exits.</summary>
-    /// <exception cref="System.NullReferenceException">Start has not initialized the worker.</exception>
+    /// <summary>
+    ///     Stops the current heartbeat. External callers wait for its last write to finish.
+    ///     A call by the heartbeat itself only requests the stop. Safe before Start and after Join.
+    /// </summary>
     /// <exception cref="System.Threading.ThreadInterruptedException">The calling thread is interrupted while joining.</exception>
     public override void Join()
     {
-        System.Diagnostics.Debug.Assert(_stopEvent is not null);
-        System.Diagnostics.Debug.Assert(_thread is not null);
-        _stopEvent!.Set();
-        _thread!.Join();
+        Thread thread;
+        lock (_lifecycle)
+        {
+            if (_thread is null)
+                return;
+            thread = _thread;
+            _stopEvent!.Set();
+        }
+        if (thread == Thread.CurrentThread)
+            return;
+
+        // Do not hold the lifecycle gate while the callback runs. An older joiner
+        // must never dispose the signal belonging to a subsequent start.
+        MonitorGate.Wait(thread.Join);
+        lock (_lifecycle)
+        {
+            if (_thread == thread)
+            {
+                _stopEvent!.Dispose();
+                _stopEvent = null;
+                _thread = null;
+            }
+        }
     }
 
     /// <summary>

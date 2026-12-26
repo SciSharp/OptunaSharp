@@ -1,6 +1,8 @@
 using System;
 using System.Collections.Generic;
 using System.Globalization;
+using System.IO;
+using System.Security.Cryptography;
 using System.Linq;
 using System.Threading;
 using NumSharp;
@@ -131,7 +133,7 @@ public class JournalStorage : BaseStorage
             {
                 var snapshot = snapshotBackend.LoadSnapshot();
                 if (snapshot is not null)
-                    RestoreReplayResult(snapshot);
+                    RestoreSnapshot(snapshot, requireAnchor: true);
             }
             SyncWithBackend();
         }
@@ -191,14 +193,52 @@ public class JournalStorage : BaseStorage
     /// <param name="snapshot">OptunaSharp snapshot bytes, v2 or v1; anything else is ignored with a warning.</param>
     public void RestoreReplayResult(byte[] snapshot)
     {
+        lock (_threadLock)
+            RestoreSnapshot(snapshot, requireAnchor: false);
+    }
+
+    /// <summary>Checks automatic snapshots against the journal before trusting their replay cursor.</summary>
+    /// <param name="snapshot">Encoded replay state.</param>
+    /// <param name="requireAnchor">Require a journal binding for automatic cache loads.</param>
+    private void RestoreSnapshot(byte[] snapshot, bool requireAnchor)
+    {
         var r = JournalStorageReplayResult.TryDeserialize(snapshot);
-        if (r is null)
+        if (r is null || (requireAnchor && r.SnapshotAnchor is null)
+            || (r.SnapshotAnchor is { } saved && !saved.AsSpan().SequenceEqual(SnapshotAnchor(r.LogNumberRead))))
         {
             _logger.Warning("Failed to restore `JournalStorageReplayResult`.");
             return;
         }
         r.ResetWorkerState(_workerIdPrefix);
         _replayResult = r;
+    }
+
+    /// <summary>Identifies the origin and final included record of an append-only journal.</summary>
+    /// <param name="cursor">Index of the first record after the snapshot.</param>
+    /// <returns>The fingerprint, or null if the history no longer reaches the cursor.</returns>
+    private byte[]? SnapshotAnchor(int cursor)
+    {
+        if (cursor <= 0)
+            return null;
+        var last = _backend.ReadLogs(cursor - 1).FirstOrDefault();
+        if (last is null)
+            return null;
+        var first = cursor == 1 ? last : _backend.ReadLogs(0).FirstOrDefault();
+        if (first is null)
+            return null;
+        using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        hash.AppendData(PyJson.DumpCompactLine(first));
+        hash.AppendData(PyJson.DumpCompactLine(last));
+        return hash.GetHashAndReset();
+    }
+
+    /// <summary>Publishes a snapshot only for a cursor present in the backend.</summary>
+    /// <param name="backend">Snapshot store for this journal.</param>
+    private void SaveSnapshot(IBaseJournalSnapshot backend)
+    {
+        _replayResult.SnapshotAnchor = SnapshotAnchor(_replayResult.LogNumberRead);
+        if (_replayResult.SnapshotAnchor is not null)
+            backend.SaveSnapshot(_replayResult.Serialize());
     }
 
     // Reserve the header before constructing the payload so every field retains
@@ -226,28 +266,31 @@ public class JournalStorage : BaseStorage
     /// </exception>
     private void AppendAndSync(OrderedDict<string, object?> log, bool reuseRecord = false)
     {
-        log["worker_id"] = _replayResult.WorkerId;
+        string worker = _replayResult.WorkerId;
+        log["worker_id"] = worker;
         if (_backend is JournalFileBackend { CanReuseHandle: true } file)
         {
-            _replayResult.ApplyLogs(file.AppendAndRead(log, _replayResult.LogNumberRead, reuseRecord));
+            _replayResult.ApplyLogs(file.AppendAndRead(log, _replayResult.LogNumberRead, reuseRecord), worker);
         }
         else if (reuseRecord && _backend is JournalFileBackend { CanVerifyRecord: true } journal)
         {
-            _replayResult.ApplyLogs(journal.AppendAndVerifyRecord(log, _replayResult.LogNumberRead));
+            _replayResult.ApplyLogs(journal.AppendAndVerifyRecord(log, _replayResult.LogNumberRead), worker);
         }
         else
         {
             _backend.AppendLogs(new[] { log });
-            SyncWithBackend();
+            SyncWithBackend(_backend is JournalFileBackend ? worker : null);
         }
     }
 
-    /// <summary>Replays records after the current cursor; callers serialize access with the storage lock.</summary>
+    /// <summary>Replays records after the current cursor under the storage lock.</summary>
+    /// <param name="writer">Writer whose append must be visible, if any.</param>
+    /// <param name="count">Number of records expected from the writer.</param>
     /// <exception cref="System.Exception">Reading or applying a journal record fails.</exception>
-    private void SyncWithBackend()
+    private void SyncWithBackend(string? writer = null, int count = 1)
     {
         var logs = _backend.ReadLogs(_replayResult.LogNumberRead);
-        _replayResult.ApplyLogs(logs);
+        _replayResult.ApplyLogs(logs, writer, count);
     }
 
     /// <param name="directions">Objective directions in the same order as the objective values.</param>
@@ -277,7 +320,7 @@ public class JournalStorage : BaseStorage
                     && studyId != 0
                     && studyId % _snapshotInterval == 0)
                 {
-                    snapshotBackend.SaveSnapshot(_replayResult.Serialize());
+                    SaveSnapshot(snapshotBackend);
                 }
 
                 return studyId;
@@ -472,7 +515,7 @@ public class JournalStorage : BaseStorage
                 && trialId != 0
                 && trialId % _snapshotInterval == 0)
             {
-                snapshotBackend.SaveSnapshot(_replayResult.Serialize());
+                SaveSnapshot(snapshotBackend);
             }
             return trialId;
         }
@@ -753,7 +796,7 @@ public class JournalStorage : BaseStorage
         {
             try
             {
-                SyncWithBackend();
+                SyncWithBackend(_backend is JournalFileBackend && attempt == 0 ? _replayResult.WorkerId : null, batchSize);
                 break;
             }
             catch (Exception exception)
@@ -887,12 +930,16 @@ internal sealed partial class JournalStorageReplayResult
 
     /// <summary>Applies ordered journal operations and advances the consumed-record cursor.</summary>
     /// <param name="logs">Decoded records beginning at the current replay cursor.</param>
+    /// <param name="writer">Expected originating worker for a file append, if any.</param>
+    /// <param name="count">Minimum number of records from that worker.</param>
     /// <exception cref="System.InvalidOperationException">A record uses an unknown operation code.</exception>
     /// <exception cref="System.Exception">A record is malformed or a local operation violates study/trial state constraints.</exception>
-    internal void ApplyLogs(IEnumerable<OrderedDict<string, object?>> logs)
+    internal void ApplyLogs(IEnumerable<OrderedDict<string, object?>> logs, string? writer = null, int count = 1)
     {
         foreach (var log in logs)
         {
+            if (writer is not null && log.TryGetValue("worker_id", out var id) && writer.Equals(id))
+                count--;
             // Consume rejected operations too: a local validation failure must not be rethrown
             // forever on every subsequent synchronization of this append-only journal.
             LogNumberRead += 1;
@@ -936,6 +983,8 @@ internal sealed partial class JournalStorageReplayResult
                     throw new InvalidOperationException("Should not reach.");
             }
         }
+        if (writer is not null && count > 0)
+            throw new IOException("The journal did not replay the appended record. Inspect the file before retrying.");
     }
 
     /// <param name="studyId">Storage identifier of the study; distinct from its name.</param>

@@ -265,9 +265,11 @@ public class JournalStorageTests
         var storage = new JournalStorage(new JournalFileBackend(_path));
         int id = storage.CreateNewStudy(new[] { StudyDirection.Minimize }, "partial");
         File.AppendAllText(_path, "{\"partial\":");
-        storage.SetStudyUserAttr(id, "ignored", 1);
+        var original = File.ReadAllBytes(_path);
+        Assert.ThrowsExactly<IOException>(() => storage.SetStudyUserAttr(id, "ignored", 1));
         Assert.IsFalse(storage.GetStudyUserAttrs(id).ContainsKey("ignored"));
-        Assert.ThrowsExactly<ValueError>(() => storage.SetStudyUserAttr(id, "next", 2));
+        Assert.ThrowsExactly<IOException>(() => storage.SetStudyUserAttr(id, "next", 2));
+        CollectionAssert.AreEqual(original, File.ReadAllBytes(_path));
     }
 
     [TestMethod]

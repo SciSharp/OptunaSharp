@@ -103,8 +103,10 @@ public class Study
     /// <summary>Gets this thread's optimization state and trial cache.</summary>
     internal ThreadLocalStudyAttribute ThreadLocal => _threadLocal.Value!;
 
-    /// <summary>Shared request to stop scheduling trials after active trials finish.</summary>
-    internal volatile bool StopFlag;
+    private long _stopVersion;
+
+    /// <summary>Every stop ends the runs that observed an earlier version on this study.</summary>
+    internal long StopVersion => Volatile.Read(ref _stopVersion);
 
     /// <summary>Storage identifier of the study.</summary>
     internal readonly int StudyId;
@@ -190,8 +192,6 @@ public class Study
 
         Sampler = sampler ?? new TPESampler();
         Pruner = pruner ?? new MedianPruner();
-
-        StopFlag = false;
     }
 
     /// <summary>
@@ -937,7 +937,7 @@ public class Study
             throw new RuntimeError(
                 "`Study.stop` is supposed to be invoked inside an objective function or a callback.");
 
-        StopFlag = true;
+        Interlocked.Increment(ref _stopVersion);
     }
 
     /// <summary>

@@ -21,6 +21,38 @@ public sealed class JournalRecordReplayTests
 
     private JournalStorage Open() => new(new JournalFileBackend(_path));
 
+    [TestMethod]
+    public void FailedDiskFlush_ThrowsBeforeReplayAndReleasesTheLock()
+    {
+        if (!OperatingSystem.IsLinux())
+            Assert.Inconclusive("This test uses Linux /dev/null to accept a write but reject fsync.");
+
+        var storage = Open();
+        int study = storage.CreateNewStudy(Minimize, "durability");
+        byte[] original = File.ReadAllBytes(_path);
+
+        // Keep the lock in the test directory. Only the journal descriptor targets /dev/null.
+        File.Delete(_path);
+        File.CreateSymbolicLink(_path, "/dev/null");
+        // A fresh backend has no prior history to reject before reaching fsync.
+        var failing = Open();
+        const int invalidArgument = 22; // Linux EINVAL from fsync.
+        var ordinary = Assert.ThrowsExactly<IOException>(() => failing.SetStudyUserAttr(study, "lost", 1));
+        Assert.AreEqual(invalidArgument, ordinary.HResult);
+        Assert.IsFalse(Path.Exists(_path + ".lock"));
+
+        // Plain trial creation takes the private, byte-verified append path.
+        var verified = Assert.ThrowsExactly<IOException>(() => failing.CreateNewTrial(study));
+        Assert.AreEqual(invalidArgument, verified.HResult);
+        Assert.IsFalse(Path.Exists(_path + ".lock"));
+
+        File.Delete(_path);
+        File.WriteAllBytes(_path, original);
+        Assert.AreEqual(0, storage.CreateNewTrial(study));
+        Assert.IsFalse(storage.GetStudyUserAttrs(study).ContainsKey("lost"));
+        Assert.AreEqual(1, Open().GetAllTrials(study).Count);
+    }
+
     private static long[] Bits(IEnumerable<double> values)
         => values.Select(BitConverter.DoubleToInt64Bits).ToArray();
 
