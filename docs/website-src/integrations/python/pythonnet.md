@@ -84,6 +84,8 @@ An application that uses Python.NET itself calls `PythonEngine.Initialize()`, an
 the GIL from then on. Release it right away, or no other thread can ever run Python:
 
 ```csharp
+using Python.Runtime;
+
 PythonEngine.Initialize();
 PythonEngine.BeginAllowThreads();   // from here on, every use of Python is inside using (Py.GIL())
 ```

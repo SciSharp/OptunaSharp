@@ -33,6 +33,7 @@ experimentation / consistency with a LightGBM pipeline.
 using OptunaSharp;
 using OptunaSharp.Importance;            // ImportanceFunctions, canonical evaluators
 using OptunaSharp.Integration.LightGbm;  // the experimental LightGBM importance backends
+using OptunaSharp.Samplers;
 
 var study = Optuna.CreateStudy(sampler: new RandomSampler(seed: 42));
 study.Optimize(t => { double x = t.SuggestFloat("x", -10, 10); return x * x; }, nTrials: 100);

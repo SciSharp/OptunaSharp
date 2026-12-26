@@ -426,6 +426,9 @@ int? original = RetryHeartbeatStaleTrialCallback.RetriedTrialNumber(study.Trials
 Stale trials are looked for when any worker of the study starts a trial. Do not pass the callback to
 `Optimize`: it would run after every trial there, and queue each finished one again.
 
+The callback also gets a trial that its own worker breaks off because it is told to stop, so an updated or
+scaled-down service loses none. [In production](production.md) follows a worker from its start to its end.
+
 `RetryFailedTrialCallback` is a deprecated alias of the same type.
 
 ## Resolving a storage from a value or URL

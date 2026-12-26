@@ -39,6 +39,8 @@ A page loads plotly.js from Plotly's content delivery network when somebody open
 A chart shows names from the study: its own, those of parameters and categories, and user attributes. They stay text whatever they contain, in every page of a chart from this package, also through Plotly.NET's own `SaveHtml` or `GenericChart.toEmbeddedHTML`. (Until OptunaSharp 1.2.0 they did not: a name with `</script><script>…` ran as a script in the reader's browser. Pages written by those versions stay as they are; write them again if other people could name things in the study.) Text that you add to a chart yourself, such as `.WithTitle(study.StudyName)`, is protected by `ToHtml` and `WriteHtml` only, so prefer them for pages you serve:
 
 ```csharp
+using OptunaSharp.Storages;   // BaseStorage, from the container
+
 app.MapGet("/studies/{name}/history", (string name, BaseStorage storage) => Results.Content(
     PlotlyVisualization.PlotOptimizationHistory(Optuna.LoadStudy(name, storage)).ToHtml(),
     "text/html; charset=utf-8"));
