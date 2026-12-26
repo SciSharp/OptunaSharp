@@ -133,9 +133,12 @@ using System.Runtime.CompilerServices;
 
 // The cloud artifact stores (satellite packages) move bytes through one internal set of rules in Core
 // (Internal/ArtifactTransfer.cs): what counts as a silent server, what is repeated, and how a download goes
-// on where it broke. Their test project checks those rules without a server.
+// on where it broke. Their test project checks those rules without a server. All four register themselves in a
+// container through Core's SharedRegistration, like every other package.
 [assembly: InternalsVisibleTo("OptunaSharp.Artifacts.S3, PublicKey=" + OptunaSharpFriendKey.PublicKey)]
 [assembly: InternalsVisibleTo("OptunaSharp.Artifacts.Gcs, PublicKey=" + OptunaSharpFriendKey.PublicKey)]
+[assembly: InternalsVisibleTo("OptunaSharp.Artifacts.AzureBlob, PublicKey=" + OptunaSharpFriendKey.PublicKey)]
+[assembly: InternalsVisibleTo("OptunaSharp.Artifacts.R2, PublicKey=" + OptunaSharpFriendKey.PublicKey)]
 [assembly: InternalsVisibleTo("OptunaSharp.Tests.Artifacts, PublicKey=" + OptunaSharpFriendKey.PublicKey)]
 
 // The plotly visualization backend (satellite package OptunaSharp.Visualization.Plotly, Phase 5.2 —

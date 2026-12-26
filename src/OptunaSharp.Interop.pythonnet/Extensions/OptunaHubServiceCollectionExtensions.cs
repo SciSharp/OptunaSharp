@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using Microsoft.Extensions.DependencyInjection;
+using OptunaSharp.Extensions;
 using OptunaSharp.Pruners;
 using OptunaSharp.Samplers;
 
@@ -29,6 +30,11 @@ namespace OptunaSharp.Interop.PythonNet.Extensions;
 ///     is disposed when that scope ends, and one resolved from the root provider at application shutdown.
 ///     A study that keeps optimizing after its scope ends needs the <see cref="ServiceLifetime.Singleton" />
 ///     lifetime (with one study at a time) or a study factory resolved from a longer-lived scope.
+///     </para>
+///     <para>
+///     <b>In a background service give each study a scope of its own</b> (<c>using var scope = provider.CreateScope();</c>, and the study
+///     factory from <c>scope.ServiceProvider</c>). A hosted service has the root provider, which keeps every wrapper with its Python
+///     object and its shadow study until the application ends, however many studies that are.
 ///     </para>
 /// </summary>
 public static class OptunaHubServiceCollectionExtensions
@@ -172,8 +178,7 @@ public static class OptunaHubServiceCollectionExtensions
         Func<IServiceProvider, OptunaHubSampler> factory,
         ServiceLifetime lifetime)
     {
-        services.Add(new ServiceDescriptor(typeof(OptunaHubSampler), factory, lifetime));
-        services.Add(new ServiceDescriptor(typeof(BaseSampler), sp => sp.GetRequiredService<OptunaHubSampler>(), lifetime));
+        services.AddShared(factory, lifetime, typeof(BaseSampler));
         return services;
     }
 
@@ -187,8 +192,7 @@ public static class OptunaHubServiceCollectionExtensions
         Func<IServiceProvider, OptunaHubPruner> factory,
         ServiceLifetime lifetime)
     {
-        services.Add(new ServiceDescriptor(typeof(OptunaHubPruner), factory, lifetime));
-        services.Add(new ServiceDescriptor(typeof(BasePruner), sp => sp.GetRequiredService<OptunaHubPruner>(), lifetime));
+        services.AddShared(factory, lifetime, typeof(BasePruner));
         return services;
     }
 }

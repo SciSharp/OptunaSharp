@@ -1,6 +1,7 @@
 using System;
 using Grpc.Net.Client;
 using Microsoft.Extensions.DependencyInjection;
+using OptunaSharp.Extensions;
 using OptunaSharp.Storages;
 
 namespace OptunaSharp.Storages.Grpc.Extensions;
@@ -101,8 +102,7 @@ public static class GrpcStorageProxyServiceCollectionExtensions
         Func<IServiceProvider, GrpcStorageProxy> factory,
         ServiceLifetime lifetime)
     {
-        services.Add(new ServiceDescriptor(typeof(GrpcStorageProxy), factory, lifetime));
-        services.Add(new ServiceDescriptor(typeof(BaseStorage), sp => sp.GetRequiredService<GrpcStorageProxy>(), lifetime));
+        services.AddShared(factory, lifetime, typeof(BaseStorage));
         return services;
     }
 }

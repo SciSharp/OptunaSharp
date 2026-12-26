@@ -1,6 +1,7 @@
 using System;
 using Amazon.S3;
 using Microsoft.Extensions.DependencyInjection;
+using OptunaSharp.Extensions;
 
 namespace OptunaSharp.Artifacts.Extensions;
 
@@ -105,8 +106,7 @@ public static class R2ArtifactStoreServiceCollectionExtensions
         Func<IServiceProvider, R2ArtifactStore> factory,
         ServiceLifetime lifetime)
     {
-        services.Add(new ServiceDescriptor(typeof(R2ArtifactStore), factory, lifetime));
-        services.Add(new ServiceDescriptor(typeof(IArtifactStore), sp => sp.GetRequiredService<R2ArtifactStore>(), lifetime));
+        services.AddShared(factory, lifetime, typeof(IArtifactStore));
         return services;
     }
 }

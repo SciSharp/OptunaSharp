@@ -1,5 +1,6 @@
 using System;
 using Microsoft.Extensions.DependencyInjection;
+using OptunaSharp.Extensions;
 using OptunaSharp.Storages;
 
 namespace OptunaSharp.Storages.Extensions;
@@ -101,8 +102,7 @@ public static class SqliteRdbStorageServiceCollectionExtensions
         Func<IServiceProvider, RDBStorage> factory,
         ServiceLifetime lifetime)
     {
-        services.Add(new ServiceDescriptor(typeof(RDBStorage), factory, lifetime));
-        services.Add(new ServiceDescriptor(typeof(BaseStorage), sp => sp.GetRequiredService<RDBStorage>(), lifetime));
+        services.AddShared(factory, lifetime, typeof(BaseStorage));
         return services;
     }
 }

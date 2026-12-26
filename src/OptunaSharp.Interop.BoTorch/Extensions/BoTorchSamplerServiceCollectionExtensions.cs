@@ -1,5 +1,6 @@
 using System;
 using Microsoft.Extensions.DependencyInjection;
+using OptunaSharp.Extensions;
 using OptunaSharp.Samplers;
 
 namespace OptunaSharp.Interop.BoTorch.Extensions;
@@ -103,8 +104,7 @@ public static class BoTorchSamplerServiceCollectionExtensions
         Func<IServiceProvider, BoTorchSampler> factory,
         ServiceLifetime lifetime)
     {
-        services.Add(new ServiceDescriptor(typeof(BoTorchSampler), factory, lifetime));
-        services.Add(new ServiceDescriptor(typeof(BaseSampler), sp => sp.GetRequiredService<BoTorchSampler>(), lifetime));
+        services.AddShared(factory, lifetime, typeof(BaseSampler));
         return services;
     }
 }

@@ -1,5 +1,6 @@
 using System;
 using Microsoft.Extensions.DependencyInjection;
+using OptunaSharp.Extensions;
 using OptunaSharp.Importance;
 
 namespace OptunaSharp.Integration.LightGbm.Extensions;
@@ -35,11 +36,8 @@ public static class LightGbmServiceCollectionExtensions
         ServiceLifetime lifetime = ServiceLifetime.Singleton)
     {
         ArgumentNullException.ThrowIfNull(services);
-        services.Add(new ServiceDescriptor(typeof(MlNetLightGbmTrainer), _ => new MlNetLightGbmTrainer(), lifetime));
-        // ILightGbmTrainer and ILightGbmBoosterStore forward to the ONE MlNetLightGbmTrainer instance so a
-        // tuner's trainer and the booster store it persists to are the same object.
-        services.Add(new ServiceDescriptor(typeof(ILightGbmTrainer), sp => sp.GetRequiredService<MlNetLightGbmTrainer>(), lifetime));
-        services.Add(new ServiceDescriptor(typeof(ILightGbmBoosterStore), sp => sp.GetRequiredService<MlNetLightGbmTrainer>(), lifetime));
+        // One object for all three types, so that a tuner's trainer and the booster store it persists to are the same.
+        services.AddShared(_ => new MlNetLightGbmTrainer(), lifetime, typeof(ILightGbmTrainer), typeof(ILightGbmBoosterStore));
         return services;
     }
 
@@ -149,8 +147,7 @@ public static class LightGbmServiceCollectionExtensions
         ServiceLifetime lifetime)
         where TEvaluator : BaseImportanceEvaluator
     {
-        services.Add(new ServiceDescriptor(typeof(TEvaluator), sp => factory(sp), lifetime));
-        services.Add(new ServiceDescriptor(typeof(BaseImportanceEvaluator), sp => sp.GetRequiredService<TEvaluator>(), lifetime));
+        services.AddShared(factory, lifetime, typeof(BaseImportanceEvaluator));
         return services;
     }
 }

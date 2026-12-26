@@ -1,6 +1,7 @@
 using System;
 using Amazon.S3;
 using Microsoft.Extensions.DependencyInjection;
+using OptunaSharp.Extensions;
 
 namespace OptunaSharp.Artifacts.Extensions;
 
@@ -81,10 +82,7 @@ public static class S3ArtifactStoreServiceCollectionExtensions
         Func<IServiceProvider, Boto3ArtifactStore> factory,
         ServiceLifetime lifetime)
     {
-        services.Add(new ServiceDescriptor(typeof(Boto3ArtifactStore), factory, lifetime));
-        // Forward the abstraction to the concrete registration so both resolve the SAME instance for a
-        // singleton (and consistently per-scope otherwise).
-        services.Add(new ServiceDescriptor(typeof(IArtifactStore), sp => sp.GetRequiredService<Boto3ArtifactStore>(), lifetime));
+        services.AddShared(factory, lifetime, typeof(IArtifactStore));
         return services;
     }
 }

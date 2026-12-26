@@ -1,5 +1,6 @@
 using System;
 using Microsoft.Extensions.DependencyInjection;
+using OptunaSharp.Extensions;
 
 namespace OptunaSharp.Storages.Journal.Extensions;
 
@@ -34,7 +35,7 @@ public static class ServiceStackRedisJournalServiceCollectionExtensions
     /// </summary>
     /// <param name="services">The service collection to add to.</param>
     /// <param name="url">The Redis endpoint URL.</param>
-    /// <param name="useCluster">Whether the server is a Redis Cluster (changes key hash-tagging).</param>
+    /// <param name="useCluster">Whether the server is a Redis Cluster of one node; ServiceStack.Redis cannot use a larger one.</param>
     /// <param name="prefix">Key-namespace prefix for this study's journal keys.</param>
     /// <param name="lifetime">The registration lifetime; defaults to <see cref="ServiceLifetime.Singleton" />.</param>
     /// <returns>The same <paramref name="services" />, for chaining.</returns>
@@ -49,7 +50,7 @@ public static class ServiceStackRedisJournalServiceCollectionExtensions
         ArgumentNullException.ThrowIfNull(services);
         ArgumentNullException.ThrowIfNull(url);
         ArgumentNullException.ThrowIfNull(prefix);
-        return Add(services, new ServiceDescriptor(typeof(ServiceStackJournalRedisBackend), _ => new ServiceStackJournalRedisBackend(url, useCluster, prefix), lifetime), lifetime);
+        return services.AddSharedJournal(_ => new ServiceStackJournalRedisBackend(url, useCluster, prefix), lifetime);
     }
 
     /// <summary>Register a pre-built <see cref="ServiceStackJournalRedisBackend" /> (wrapped in a <see cref="JournalStorage" /> and exposed as <see cref="BaseStorage" />).</summary>
@@ -63,10 +64,7 @@ public static class ServiceStackRedisJournalServiceCollectionExtensions
     {
         ArgumentNullException.ThrowIfNull(services);
         ArgumentNullException.ThrowIfNull(backend);
-        // An instance registration: a container never disposes an instance it was handed, so this backend (and
-        // any connection it owns) stays the caller's to dispose. A factory returning it would be disposed with the
-        // container now that backends are IDisposable.
-        return Add(services, new ServiceDescriptor(typeof(ServiceStackJournalRedisBackend), backend), ServiceLifetime.Singleton);
+        return services.AddSharedJournal(backend); // which stays the caller's to dispose
     }
 
     /// <summary>Register a <see cref="ServiceStackJournalRedisBackend" /> produced by a factory (the endpoint / IRedisClientsManager paths go here).</summary>
@@ -82,23 +80,6 @@ public static class ServiceStackRedisJournalServiceCollectionExtensions
     {
         ArgumentNullException.ThrowIfNull(services);
         ArgumentNullException.ThrowIfNull(factory);
-        return Add(services, new ServiceDescriptor(typeof(ServiceStackJournalRedisBackend), factory, lifetime), lifetime);
-    }
-
-    /// <summary>Registers the backend, a <see cref="JournalStorage" /> over it, and a <see cref="BaseStorage" /> forwarder, all under one lifetime.</summary>
-    /// <param name="services">The service collection to add to.</param>
-    /// <param name="backend">The concrete backend's registration: a pre-built instance, or a factory under <paramref name="lifetime" />.</param>
-    /// <param name="lifetime">The lifetime shared by the backend, its journal storage, and the base-storage forwarder.</param>
-    /// <returns>The same <paramref name="services" />, for chaining.</returns>
-    private static IServiceCollection Add(
-        IServiceCollection services,
-        ServiceDescriptor backend,
-        ServiceLifetime lifetime)
-    {
-        services.Add(backend);
-        services.Add(new ServiceDescriptor(typeof(JournalStorage),
-            sp => new JournalStorage(sp.GetRequiredService<ServiceStackJournalRedisBackend>()), lifetime));
-        services.Add(new ServiceDescriptor(typeof(BaseStorage), sp => sp.GetRequiredService<JournalStorage>(), lifetime));
-        return services;
+        return services.AddSharedJournal(factory, lifetime);
     }
 }
