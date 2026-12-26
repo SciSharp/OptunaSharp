@@ -1,7 +1,12 @@
+using System;
 using System.IO;
 using System.Net;
+using System.Threading;
+using System.Threading.Tasks;
 using Amazon.S3;
 using Amazon.S3.Model;
+using Amazon.S3.Transfer;
+using OptunaSharp.Internal;
 
 namespace OptunaSharp.Artifacts;
 
@@ -13,6 +18,11 @@ namespace OptunaSharp.Artifacts;
 ///     <c>Boto3ArtifactStore</c> name so the two cross-reference, even though this package is
 ///     <c>OptunaSharp.Artifacts.S3</c> and it is built on the AWS SDK for .NET.
 /// </summary>
+/// <remarks>
+///     An artifact is never held in memory as a whole, and one of 16 MB or more is sent in parts, which S3 requires above
+///     5 GB; boto3 does the same. A server that falls silent is given up after <see cref="Timeout" /> and asked again, twice, and a
+///     download goes on where it broke. Every other failure is repeated by the client itself, as its configuration says.
+/// </remarks>
 /// <example>
 ///     <code>
 ///     var artifactStore = new Boto3ArtifactStore("my-bucket");
@@ -24,7 +34,7 @@ public class Boto3ArtifactStore : IArtifactStore
 {
     private readonly string _bucket;
     private readonly IAmazonS3 _client;
-    private readonly bool _avoidBufCopy;
+    private TimeSpan _timeout = ArtifactTransfer.DefaultTimeout;
 
     /// <summary>Creates an S3 artifact store using the supplied client or the AWS default client configuration.</summary>
     /// <param name="bucketName">The name of the bucket to store artifacts.</param>
@@ -34,34 +44,71 @@ public class Boto3ArtifactStore : IArtifactStore
     ///     (the analog of Python <c>boto3.client("s3")</c>).
     /// </param>
     /// <param name="avoidBufCopy">
-    ///     If <c>true</c>, skip copying the source stream into a buffer before uploading. Mirrors
-    ///     Python's <c>avoid_buf_copy</c> (there, a workaround for boto3 closing the source file
-    ///     object). The port never lets the SDK close the caller's stream (see
-    ///     <c>AutoCloseStream = false</c> in <see cref="Write" />), so the copy is a faithfulness
-    ///     detail rather than a necessity; it defaults to <c>false</c> as in Optuna.
+    ///     Has no effect, and is there so that code written after Optuna's signature compiles. Python's
+    ///     <c>avoid_buf_copy</c> skips a copy that works around boto3 closing the source file object. The port never
+    ///     lets the SDK close the caller's stream, so it makes no copy in the first place: until 1.2.0 it did by
+    ///     default, which took two to three times the artifact's size in memory and failed above 2 GB.
     /// </param>
     public Boto3ArtifactStore(string bucketName, IAmazonS3? client = null, bool avoidBufCopy = false)
     {
         _bucket = bucketName;
         _client = client ?? new AmazonS3Client();
-        _avoidBufCopy = avoidBufCopy;
     }
 
-    /// <summary>Opens the S3 object's response stream for reading.</summary>
+    /// <summary>
+    ///     How long a transfer may stand still before it is given up and tried again, three times in all: 60 seconds unless
+    ///     changed, as in boto3. <see cref="System.Threading.Timeout.InfiniteTimeSpan" /> waits as long as the client does, which
+    ///     by default is forever.
+    /// </summary>
+    /// <remarks>
+    ///     Counts from the last byte that moved, so a large artifact on a slow line may take as long as it needs. Set it before the
+    ///     store is used.
+    /// </remarks>
+    /// <exception cref="ArgumentOutOfRangeException">The value is zero or negative.</exception>
+    public TimeSpan Timeout
+    {
+        get => _timeout;
+        set => _timeout = ArtifactTransfer.CheckTimeout(value);
+    }
+
+    /// <summary>
+    ///     Sends uploads in the plain form that every S3-compatible server knows: the content is neither signed in chunks nor
+    ///     followed by a checksum. Set it when a server refuses uploads with an error that names <c>STREAMING-…-PAYLOAD</c> or
+    ///     <c>…-TRAILER</c>. <c>false</c> by default, which is right for Amazon S3; the R2 store sets it by itself.
+    /// </summary>
+    /// <remarks>
+    ///     Over HTTPS the content stays protected on its way by the connection. Over plain HTTP the content is still signed, only the
+    ///     checksum at its end is left out.
+    /// </remarks>
+    public bool UnsignedPayload { get; set; }
+
+    /// <summary>Opens the S3 object for reading.</summary>
     /// <param name="artifactId">The object key assigned to the artifact.</param>
-    /// <returns>The response stream; the caller must dispose it after reading.</returns>
+    /// <returns>
+    ///     A stream that reads from the network, front to back; the caller must dispose it after reading. When the connection
+    ///     breaks or stands still, it goes on from where it was with a new request for the rest of the same version.
+    /// </returns>
     /// <exception cref="ArtifactNotFound">S3 reports a missing key or an HTTP 404 response.</exception>
     /// <exception cref="AmazonS3Exception">S3 rejects the download for another reason, such as authorization or a service failure.</exception>
+    /// <exception cref="TimeoutException">The server did not answer within <see cref="Timeout" />, three times.</exception>
     public Stream OpenReader(string artifactId)
     {
+        string? version = null;
         try
         {
-            // IArtifactStore exposes synchronous operations. Unwrap the SDK task directly so callers
-            // receive the original provider exception and can apply Optuna's missing-artifact handling.
-            GetObjectResponse obj = _client
-                .GetObjectAsync(new GetObjectRequest { BucketName = _bucket, Key = artifactId })
-                .ConfigureAwait(false).GetAwaiter().GetResult();
-            return obj.ResponseStream;
+            return new ResumingDownload($"The download of artifact {artifactId} from bucket {_bucket}", _timeout,
+                async (position, stop) =>
+                {
+                    var request = new GetObjectRequest { BucketName = _bucket, Key = artifactId };
+                    if (position > 0)
+                    {
+                        request.ByteRange = new ByteRange(FormattableString.Invariant($"bytes={position}-"));
+                        request.EtagToMatch = version; // two halves of different versions would be worse than an error
+                    }
+                    GetObjectResponse response = await _client.GetObjectAsync(request, stop).ConfigureAwait(false);
+                    version ??= response.ETag;
+                    return (response.ResponseStream, response.ContentLength > 0 ? position + response.ContentLength : null);
+                }, MayPass);
         }
         catch (AmazonS3Exception e) when (IsNotFoundError(e))
         {
@@ -72,52 +119,135 @@ public class Boto3ArtifactStore : IArtifactStore
 
     /// <summary>Uploads bytes from the source's current position, replacing an existing object with the same key.</summary>
     /// <param name="artifactId">The destination object key.</param>
-    /// <param name="contentBody">The readable source stream, which remains owned by the caller.</param>
+    /// <param name="contentBody">
+    ///     The readable source stream, which remains owned by the caller. A file opened for reading is sent in ten parts at once
+    ///     when it is large; any other stream one part after the other. A stream that cannot seek is copied first, above 64 MB
+    ///     into a temporary file.
+    /// </param>
     /// <exception cref="AmazonS3Exception">S3 rejects the upload.</exception>
+    /// <exception cref="TimeoutException">The server did not answer within <see cref="Timeout" />, three times.</exception>
     /// <exception cref="IOException">Reading the source stream fails.</exception>
     /// <exception cref="System.ObjectDisposedException">The source stream has already been disposed.</exception>
     /// <exception cref="System.NotSupportedException">The source stream does not support reading.</exception>
     public void Write(string artifactId, Stream contentBody)
     {
-        Stream fsrc = contentBody;
-        MemoryStream? buf = null;
-        if (!_avoidBufCopy)
-        {
-            buf = new MemoryStream();
-            contentBody.CopyTo(buf);
-            buf.Seek(0, SeekOrigin.Begin);
-            fsrc = buf;
-        }
+        using Stream content = ArtifactTransfer.RestOf(contentBody);
+        ArtifactTransfer.Run($"The upload of artifact {artifactId} to bucket {_bucket}", _timeout, 3,
+            watch => Upload(artifactId, content, watch),
+            mayPass: _ => false, // the client has repeated these by itself
+            undo: () => content.Position = 0);
+    }
 
-        try
+    /// <summary>Makes one attempt at an upload.</summary>
+    /// <param name="artifactId">The destination object key.</param>
+    /// <param name="content">The content, at its start.</param>
+    /// <param name="watch">Gets the progress, and cancels the attempt when there is none.</param>
+    /// <returns>The upload.</returns>
+    private async Task Upload(string artifactId, Stream content, TransferWatch watch)
+    {
+        // Without a signature the content needs the protection of HTTPS, and the client insists on it.
+        bool unsigned = UnsignedPayload, unsignedContent = unsigned && !IsPlainHttp();
+        if (content.Length < PartsFrom)
         {
-            var request = new PutObjectRequest
+            var single = new PutObjectRequest
             {
                 BucketName = _bucket,
                 Key = artifactId,
-                InputStream = fsrc,
-                // Never let the SDK dispose the caller's stream — the caller (or the buffer copy
-                // above) owns it. This is the .NET-side answer to boto3 issue #929.
+                ContentType = Neutral,
+                InputStream = content,
+                // Never let the SDK dispose the caller's stream. This is the .NET-side answer to boto3 issue #929.
                 AutoCloseStream = false,
+                AutoResetStreamPosition = false,
             };
-            _client.PutObjectAsync(request).ConfigureAwait(false).GetAwaiter().GetResult();
+            if (unsigned)
+                (single.DisableDefaultChecksumValidation, single.DisablePayloadSigning) = (true, unsignedContent);
+            single.StreamTransferProgress += (_, _) => watch.Moved();
+            await _client.PutObjectAsync(single, watch.Token).ConfigureAwait(false);
+            return;
         }
-        finally
+
+        var request = new TransferUtilityUploadRequest { BucketName = _bucket, Key = artifactId, ContentType = Neutral };
+        if (FileToRead(content) is { } path)
+            request.FilePath = path;
+        else
+            (request.InputStream, request.AutoCloseStream, request.AutoResetStreamPosition) = (content, false, false);
+        if (unsigned)
+            (request.DisableDefaultChecksumValidation, request.DisablePayloadSigning) = (true, unsignedContent);
+        request.UploadProgressEvent += (_, progress) =>
         {
-            buf?.Dispose();
+            // S3 needs minutes to put a very large artifact's parts together, and nothing moves meanwhile.
+            if (progress.TransferredBytes >= progress.TotalBytes
+                && _timeout != System.Threading.Timeout.InfiniteTimeSpan && _timeout < Assembling)
+                watch.Allow(Assembling);
+            else
+                watch.Moved();
+        };
+        using var transfer = new TransferUtility(_client, new TransferUtilityConfig { MinSizeBeforePartUpload = PartsFrom });
+        await transfer.UploadAsync(request, watch.Token).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    ///     The content type of every object. The artifact's own type is in the study; the client would guess one from the file's
+    ///     name otherwise, and a browser would run an uploaded HTML page.
+    /// </summary>
+    private const string Neutral = "application/octet-stream";
+
+    /// <summary>The size from which an artifact is sent in parts: the AWS client's own default.</summary>
+    private const long PartsFrom = 16 * 1024 * 1024;
+
+    /// <summary>How long S3 may take to put the parts together once the last one has arrived.</summary>
+    private static readonly TimeSpan Assembling = TimeSpan.FromMinutes(10);
+
+    /// <summary>
+    ///     The path of the file behind a stream, when the upload may open it a second time: with a path the client reads several
+    ///     parts at once, each through a handle of its own, and with a stream one after the other.
+    /// </summary>
+    /// <param name="content">The content to upload.</param>
+    /// <returns>The path, or null to upload the stream.</returns>
+    private static string? FileToRead(Stream content)
+    {
+        // A file that is also written to may hold changes that are not on the disk yet.
+        if (content is not StreamRest { Start: 0, Source: FileStream { CanWrite: false } file })
+            return null;
+        try
+        {
+            using var second = File.OpenHandle(file.Name);
+            // On Unix the name may lead to another file by now, or to none.
+            return RandomAccess.GetLength(second) == file.Length ? file.Name : null;
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
+        {
+            return null; // opened for this stream alone, or not by a name
         }
     }
+
+    /// <summary>Whether the client talks to its server without encryption, as to a test server or one inside a cluster.</summary>
+    /// <returns><c>false</c> when it cannot be told.</returns>
+    private bool IsPlainHttp()
+        => _client.Config is { } config
+           && (config.ServiceURL?.StartsWith("http://", StringComparison.OrdinalIgnoreCase) ?? config.UseHttp);
 
     /// <summary>Deletes the object; an already absent key is treated as success by S3.</summary>
     /// <param name="artifactId">The object key to delete.</param>
     /// <exception cref="AmazonS3Exception">S3 rejects the delete request.</exception>
+    /// <exception cref="TimeoutException">The server did not answer within <see cref="Timeout" />, three times.</exception>
     public void Remove(string artifactId)
     {
         // S3 delete_object is idempotent — deleting a missing key succeeds (no ArtifactNotFound),
         // matching boto3's behavior.
-        _client.DeleteObjectAsync(new DeleteObjectRequest { BucketName = _bucket, Key = artifactId })
-            .ConfigureAwait(false).GetAwaiter().GetResult();
+        ArtifactTransfer.Run($"The deletion of artifact {artifactId} from bucket {_bucket}", _timeout, 3,
+            watch => _client.DeleteObjectAsync(new DeleteObjectRequest { BucketName = _bucket, Key = artifactId }, watch.Token),
+            mayPass: _ => false, undo: () => { });
     }
+
+    /// <summary>
+    ///     Whether a request for the rest of a download may succeed after this failure. The client repeats a request by itself, but
+    ///     not one whose answer broke off half way.
+    /// </summary>
+    /// <param name="e">The failure.</param>
+    /// <returns><c>true</c> for a failure of the service or the network.</returns>
+    private static bool MayPass(Exception e)
+        => e is System.Net.Http.HttpRequestException || e is AmazonS3Exception { StatusCode: >= HttpStatusCode.InternalServerError };
 
     /// <summary>Port of <c>optuna/artifacts/_boto3.py: _is_not_found_error</c>.</summary>
     /// <param name="e">The SDK failure to classify.</param>

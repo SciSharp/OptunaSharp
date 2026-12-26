@@ -56,21 +56,15 @@ namespace OptunaSharp.Storages.Journal;
 ///         threads at once.</item>
 ///     </list>
 /// </remarks>
-public class StackExchangeJournalRedisBackend : BaseJournalBackend, IBaseJournalSnapshot, IJournalSnapshotInterval, IDisposable, IAsyncDisposable
+public class StackExchangeJournalRedisBackend : JournalRedisBackend, IDisposable, IAsyncDisposable
 {
-    private readonly string _url;
-    private readonly bool _useCluster;
-    private readonly string _prefix;
-    private readonly IConnectionMultiplexer _connection;
-
-    // True when a constructor opened _connection from a URL or options, so Dispose/DisposeAsync must close it;
-    // false for an injected multiplexer, which stays the caller's. Before Dispose existed, every scoped or transient
-    // DI registration leaked one open Redis connection per scope (40 scopes left 40 connections).
-    private readonly bool _ownsConnection;
+    // Closes the connection when a constructor opened it from a URL or options, and leaves an injected multiplexer open, which stays the
+    // caller's. Before Dispose existed, every scoped or transient DI registration leaked one open Redis connection per scope (40 scopes
+    // left 40 connections).
+    private readonly StackExchangeRedisCommands _commands;
 
     // StackExchange.Redis's feature-flag name; SetFeatureFlag matches names case-insensitively and ignores unknown ones.
     private const string DedicatedThreadsFeatureFlag = "DedicatedThreads";
-    private int _disposed;
 
     // ---------------------------------------------------------------- construction
     //
@@ -86,8 +80,9 @@ public class StackExchangeJournalRedisBackend : BaseJournalBackend, IBaseJournal
     ///   <c>client_name</c>, <c>protocol</c>, <c>ssl_cert_reqs</c>, <c>ssl_ca_certs</c>, …; see
     ///   <see cref="RedisUrl" />); for StackExchange.Redis-specific options use one of the other
     ///   constructors.</param>
-    /// <param name="useCluster">If <c>false</c> (default), a standalone server + one atomic Lua
-    ///   <c>EVAL</c>; if <c>true</c>, a cluster + non-atomic <c>INCR</c>+<c>SET</c>.</param>
+    /// <param name="useCluster">Whether the server is a Redis Cluster. Give <paramref name="prefix" /> a hash tag then, for
+    ///   example <c>{study-42}</c>: the whole journal is on one node, and an append stays one step. Without one a number and its
+    ///   record are written in two steps, as Python does it.</param>
     /// <param name="prefix">Prefix of the preserved keys — useful when many users share one server.</param>
     /// <param name="dedicatedThreads">Whether to turn on StackExchange.Redis's <c>DedicatedThreads</c> feature flag
     ///   before connecting (default <c>true</c>), so the connection's socket reader and writer run on threads of their
@@ -101,7 +96,7 @@ public class StackExchangeJournalRedisBackend : BaseJournalBackend, IBaseJournal
     /// <exception cref="System.Security.Cryptography.CryptographicException">A malformed TLS certificate, key or authority file.</exception>
     /// <remarks>The backend owns the connection it opens here: <see cref="Dispose" /> closes it.</remarks>
     public StackExchangeJournalRedisBackend(string url, bool useCluster = false, string prefix = "", bool dedicatedThreads = true)
-        : this(Connect(ToConfiguration(RedisUrl.Parse(url)), dedicatedThreads), url, useCluster, prefix, ownsConnection: true)
+        : this(Open(ToConfiguration(RedisUrl.Parse(url)), dedicatedThreads), useCluster, prefix)
     {
     }
 
@@ -114,7 +109,7 @@ public class StackExchangeJournalRedisBackend : BaseJournalBackend, IBaseJournal
     /// <param name="url">The <c>redis-py</c>-style base URL (see the URL-only constructor).</param>
     /// <param name="configure">Invoked on the <see cref="ConfigurationOptions" /> parsed from
     ///   <paramref name="url" /> immediately before connecting; mutate it in place.</param>
-    /// <param name="useCluster">Append strategy (see the URL-only constructor).</param>
+    /// <param name="useCluster">Whether the server is a Redis Cluster (see the URL-only constructor).</param>
     /// <param name="prefix">Key prefix (see the URL-only constructor).</param>
     /// <param name="dedicatedThreads">Whether to turn on StackExchange.Redis's <c>DedicatedThreads</c> feature flag
     ///   before connecting (default <c>true</c>), so the connection's socket reader and writer run on threads of their
@@ -123,7 +118,7 @@ public class StackExchangeJournalRedisBackend : BaseJournalBackend, IBaseJournal
     /// <remarks>The backend owns the connection it opens here: <see cref="Dispose" /> closes it.</remarks>
     public StackExchangeJournalRedisBackend(string url, Action<ConfigurationOptions> configure,
         bool useCluster = false, string prefix = "", bool dedicatedThreads = true)
-        : this(Connect(Configure(RedisUrl.Parse(url), configure), dedicatedThreads), url, useCluster, prefix, ownsConnection: true)
+        : this(Open(Configure(RedisUrl.Parse(url), configure), dedicatedThreads), useCluster, prefix)
     {
     }
 
@@ -133,7 +128,7 @@ public class StackExchangeJournalRedisBackend : BaseJournalBackend, IBaseJournal
     ///     <c>CommandMap</c>, TLS settings, and so on) instead of through a URL.
     /// </summary>
     /// <param name="options">The connection options; passed straight to <see cref="ConnectionMultiplexer" />.</param>
-    /// <param name="useCluster">Append strategy (see the URL-only constructor).</param>
+    /// <param name="useCluster">Whether the server is a Redis Cluster (see the URL-only constructor).</param>
     /// <param name="prefix">Key prefix (see the URL-only constructor).</param>
     /// <param name="dedicatedThreads">Whether to turn on StackExchange.Redis's <c>DedicatedThreads</c> feature flag
     ///   before connecting (default <c>true</c>), so the connection's socket reader and writer run on threads of their
@@ -143,8 +138,7 @@ public class StackExchangeJournalRedisBackend : BaseJournalBackend, IBaseJournal
     /// <remarks>The backend owns the connection it opens here: <see cref="Dispose" /> closes it.</remarks>
     public StackExchangeJournalRedisBackend(ConfigurationOptions options, bool useCluster = false, string prefix = "",
         bool dedicatedThreads = true)
-        : this(Connect(options ?? throw new ArgumentNullException(nameof(options)), dedicatedThreads),
-               "", useCluster, prefix, ownsConnection: true)
+        : this(Open(options ?? throw new ArgumentNullException(nameof(options)), dedicatedThreads), useCluster, prefix)
     {
     }
 
@@ -155,12 +149,12 @@ public class StackExchangeJournalRedisBackend : BaseJournalBackend, IBaseJournal
     ///     multiplexer's lifetime</b> — the backend never disposes a connection it did not create.
     /// </summary>
     /// <param name="connection">A connected <see cref="IConnectionMultiplexer" />.</param>
-    /// <param name="useCluster">Append strategy (see the URL-only constructor).</param>
+    /// <param name="useCluster">Whether the server is a Redis Cluster (see the URL-only constructor).</param>
     /// <param name="prefix">Key prefix (see the URL-only constructor).</param>
     /// <exception cref="System.ArgumentNullException"><paramref name="connection" /> is null.</exception>
     /// <remarks><see cref="Dispose" /> leaves an injected multiplexer open: its lifetime stays yours.</remarks>
     public StackExchangeJournalRedisBackend(IConnectionMultiplexer connection, bool useCluster = false, string prefix = "")
-        : this(connection ?? throw new ArgumentNullException(nameof(connection)), "", useCluster, prefix, ownsConnection: false)
+        : this(new StackExchangeRedisCommands(connection ?? throw new ArgumentNullException(nameof(connection))), useCluster, prefix)
     {
     }
 
@@ -188,23 +182,23 @@ public class StackExchangeJournalRedisBackend : BaseJournalBackend, IBaseJournal
         return ConnectionMultiplexer.Connect(options);
     }
 
-    /// <summary>Binds the shared Redis connection, key namespace, and append strategy for all constructor paths.</summary>
-    /// <param name="connection">The database or Redis connection used by the backend.</param>
-    /// <param name="url">The database connection URL to resolve.</param>
-    /// <param name="useCluster">Whether to use separate counter and log writes for a Redis cluster rather than the standalone Lua script.</param>
+    /// <summary>
+    ///     Prepares a connection that a URL or options constructor owns: it is opened now, and once more by itself when a failover has made
+    ///     the server behind it a replica.
+    /// </summary>
+    /// <param name="options">The connection options to connect with.</param>
+    /// <param name="dedicatedThreads">See <see cref="Connect" />.</param>
+    /// <returns>The journal's commands on the connection.</returns>
+    private static StackExchangeRedisCommands Open(ConfigurationOptions options, bool dedicatedThreads)
+        => new(() => Connect(options, dedicatedThreads));
+
+    /// <summary>Binds the Redis connection, append strategy and key namespace for all constructor paths.</summary>
+    /// <param name="commands">The journal's commands on the connection, which know whether to close it.</param>
+    /// <param name="useCluster">Whether the server is a Redis Cluster.</param>
     /// <param name="prefix">The journal key namespace, shared by its counter, log records, and snapshot.</param>
-    /// <param name="ownsConnection">Whether this backend opened <paramref name="connection" /> and must close it on <see cref="Dispose" /> or <see cref="DisposeAsync" />.</param>
-    private StackExchangeJournalRedisBackend(IConnectionMultiplexer connection, string url, bool useCluster, string prefix, bool ownsConnection)
-    {
-        // Optuna decorates JournalRedisBackend with @experimental_class("3.1.0"), which raises an
-        // ExperimentalWarning on construction. OptunaSharp targets the Optuna 5.x surface and treats
-        // it as stable, so that warning is intentionally omitted (deliberate divergence).
-        _url = url;
-        _connection = connection;
-        _useCluster = useCluster;
-        _prefix = prefix;
-        _ownsConnection = ownsConnection;
-    }
+    private StackExchangeJournalRedisBackend(StackExchangeRedisCommands commands, bool useCluster, string prefix)
+        : base(commands, useCluster, prefix)
+        => _commands = commands;
 
     /// <summary>
     ///     Closes the Redis connection this backend opened from a URL or options; an injected multiplexer is left
@@ -222,10 +216,7 @@ public class StackExchangeJournalRedisBackend : BaseJournalBackend, IBaseJournal
     {
         // Only the first call closes, whichever of Dispose and DisposeAsync it is; DI may dispose a forwarded
         // registration and the backend itself.
-        if (Interlocked.Exchange(ref _disposed, 1) != 0)
-            return;
-        if (_ownsConnection)
-            _connection.Dispose();
+        _commands.Dispose();
         GC.SuppressFinalize(this);
     }
 
@@ -245,249 +236,8 @@ public class StackExchangeJournalRedisBackend : BaseJournalBackend, IBaseJournal
     /// </remarks>
     public async ValueTask DisposeAsync()
     {
-        if (Interlocked.Exchange(ref _disposed, 1) != 0)
-            return;
-        if (_ownsConnection)
-            await _connection.DisposeAsync().ConfigureAwait(false);
+        await _commands.DisposeAsync().ConfigureAwait(false);
         GC.SuppressFinalize(this);
-    }
-
-    private IDatabase Db => _connection.GetDatabase();
-
-    /// <inheritdoc />
-    /// <exception cref="NumSharp.ValueError">A nonfinal journal record contains malformed JSON.</exception>
-    /// <remarks>
-    ///     On a standalone server the counter and up to <see cref="RedisJournalProtocol.ReadLogsBatchLimit" /> records
-    ///     arrive in one round trip (<see cref="RedisJournalProtocol.ReadLogsScript" />), where Python sends one
-    ///     <c>GET</c> for the counter and one per record. Cluster mode reads key by key, as Python does, because its keys
-    ///     span hash slots. Either way the read ends at the counter value it saw first and applies Python's rule for a
-    ///     corrupt record: only the last one may be incomplete.
-    /// </remarks>
-    public override IEnumerable<OrderedDict<string, object?>> ReadLogs(int logNumberFrom)
-        => _useCluster ? ReadLogsByKey(logNumberFrom) : ReadLogsByScript(logNumberFrom);
-
-    /// <summary>
-    ///     Reads key by key, as Python's <c>read_logs</c> does: one <c>GET</c> for the counter, then one per record,
-    ///     waiting for a record the counter already covers. Cluster mode's read.
-    /// </summary>
-    /// <param name="logNumberFrom">The first log number to read.</param>
-    /// <returns>The decoded records, in log order.</returns>
-    /// <exception cref="NumSharp.ValueError">A nonfinal journal record contains malformed JSON.</exception>
-    private IEnumerable<OrderedDict<string, object?>> ReadLogsByKey(int logNumberFrom)
-    {
-        RedisValue maxLogNumberBytes = Db.StringGet(RedisJournalProtocol.LogNumberKey(_prefix));
-        if (maxLogNumberBytes.IsNull)
-            yield break;
-        long maxLogNumber = (long)maxLogNumberBytes;
-
-        for (long logNumber = logNumberFrom; logNumber <= maxLogNumber; logNumber++)
-        {
-            RedisValue log = WaitForLog(logNumber);
-
-            OrderedDict<string, object?>? parsed = null;
-            bool decoded = true;
-            try
-            {
-                // The record's bytes go straight to the UTF-8 reader, which gives PyJson's value or error without a
-                // string decode first (plan 10, item 2.7).
-                parsed = (OrderedDict<string, object?>)PyJsonUtf8.Loads(((ReadOnlyMemory<byte>)log).Span)!;
-            }
-            catch (ValueError)
-            {
-                // Only the final record may still be incomplete; corruption earlier in the journal
-                // cannot be deferred without changing the replayed sequence of storage operations.
-                if (logNumber != maxLogNumber)
-                    throw;
-                decoded = false;
-            }
-
-            if (!decoded)
-                yield break;
-            yield return parsed!;
-        }
-    }
-
-    /// <summary>
-    ///     Reads a standalone journal in batches through <see cref="RedisJournalProtocol.ReadLogsScript" />: one round
-    ///     trip per <see cref="RedisJournalProtocol.ReadLogsBatchLimit" /> records, the counter included.
-    /// </summary>
-    /// <param name="logNumberFrom">The first log number to read.</param>
-    /// <returns>The decoded records, in log order.</returns>
-    /// <exception cref="NumSharp.ValueError">A nonfinal journal record contains malformed JSON.</exception>
-    private IEnumerable<OrderedDict<string, object?>> ReadLogsByScript(int logNumberFrom)
-    {
-        long next = logNumberFrom;
-        long maxLogNumber = 0;
-        bool firstCall = true;
-        while (true)
-        {
-            // The first call reads up to the counter's current value and reports it; the later ones stop at that value,
-            // so the read ends where Python's would, however many records other workers append meanwhile.
-            var reply = (RedisResult[]?)Db.ScriptEvaluate(
-                RedisJournalProtocol.ReadLogsScript,
-                keys: Array.Empty<RedisKey>(),
-                values: new RedisValue[]
-                {
-                    _prefix, next, RedisJournalProtocol.ReadLogsBatchLimit,
-                    firstCall ? RedisValue.EmptyString : (RedisValue)maxLogNumber,
-                });
-            if (reply is null || reply.Length == 0)
-                yield break;   // no counter: nothing was ever appended under this prefix
-            if (firstCall)
-            {
-                maxLogNumber = long.Parse((string)reply[0]!, CultureInfo.InvariantCulture);
-                firstCall = false;
-            }
-
-            for (int k = 1; k < reply.Length; k++, next++)
-            {
-                if (!TryParseLog((RedisValue)reply[k], next, maxLogNumber, out var parsed))
-                    yield break;
-                yield return parsed;
-            }
-
-            if (next > maxLogNumber)
-                yield break;
-            if (reply.Length - 1 < RedisJournalProtocol.ReadLogsBatchLimit)
-            {
-                // The script stopped at a record the counter covers but that does not exist yet, which only a cluster-mode
-                // writer sharing this prefix leaves, between its INCR and its SET. Wait for it as Python's reader does,
-                // then go on in batches.
-                if (!TryParseLog(WaitForLog(next), next, maxLogNumber, out var waited))
-                    yield break;
-                yield return waited;
-                next++;
-                if (next > maxLogNumber)
-                    yield break;
-            }
-        }
-    }
-
-    /// <summary>
-    ///     Allows a concurrent cluster writer up to ten seconds to publish the reserved record.
-    /// </summary>
-    /// <exception cref="System.TimeoutException">A reserved record is still missing after the retry window.</exception>
-    /// <param name="logNumber">The record the counter already covers.</param>
-    /// <returns>The record's JSON, as the bytes Redis returned.</returns>
-    /// <exception cref="RedisConnectionException">The connection fails while waiting.</exception>
-    /// <exception cref="RedisTimeoutException">One <c>GET</c> exceeds the connection's synchronous timeout.</exception>
-    private RedisValue WaitForLog(long logNumber)
-    {
-        long started = Environment.TickCount64;
-        int delay = 100;
-        while (true)
-        {
-            RedisValue log = Db.StringGet(RedisJournalProtocol.LogKey(_prefix, logNumber));
-            if (!log.IsNull)
-                return log;
-            delay = RedisJournalProtocol.WaitForRecord(logNumber, started, delay);
-        }
-    }
-
-    /// <summary>Decodes one record, applying Python's rule that only the read's last record may be incomplete.</summary>
-    /// <param name="log">The record's JSON, as the bytes Redis returned (never null: the read script and the wait stop at a missing record).</param>
-    /// <param name="logNumber">The record's log number.</param>
-    /// <param name="maxLogNumber">The last log number of this read.</param>
-    /// <param name="parsed">The decoded record when this returns <c>true</c>.</param>
-    /// <returns><c>false</c> when the last record is incomplete, which ends the read as in Python.</returns>
-    /// <exception cref="NumSharp.ValueError">A record other than the last contains malformed JSON.</exception>
-    private static bool TryParseLog(RedisValue log, long logNumber, long maxLogNumber, out OrderedDict<string, object?> parsed)
-    {
-        try
-        {
-            // PyJson's value or error, read from the bytes without a string decode first (plan 10, item 2.7).
-            parsed = (OrderedDict<string, object?>)PyJsonUtf8.Loads(((ReadOnlyMemory<byte>)log).Span)!;
-            return true;
-        }
-        catch (ValueError)
-        {
-            // Only the final record may still be incomplete; corruption earlier in the journal cannot be deferred
-            // without changing the replayed sequence of storage operations.
-            if (logNumber != maxLogNumber)
-                throw;
-            parsed = null!;
-            return false;
-        }
-    }
-
-    /// <inheritdoc />
-    /// <remarks>
-    ///     On a standalone server each record costs one round trip: <see cref="RedisJournalProtocol.AppendLogScript" />
-    ///     seeds the counter itself, where Python sends a separate <c>SETNX</c> before every append. Cluster mode and an
-    ///     empty append still send the <c>SETNX</c>, so an empty append creates the counter at -1 as Python's does.
-    /// </remarks>
-    public override void AppendLogs(IReadOnlyList<OrderedDict<string, object?>> logs)
-    {
-        string[] payloads = RedisJournalProtocol.EncodeBatch(logs);
-        IDatabase db = Db;
-        if (_useCluster || logs.Count == 0)
-            db.StringSet(RedisJournalProtocol.LogNumberKey(_prefix), RedisJournalProtocol.InitialLogNumber, when: When.NotExists);
-        foreach (string json in payloads)
-        {
-            if (!_useCluster)
-            {
-                db.ScriptEvaluate(
-                    RedisJournalProtocol.AppendLogScript,
-                    keys: Array.Empty<RedisKey>(),
-                    values: new RedisValue[] { _prefix, json });
-            }
-            else
-            {
-                long logNumber = db.StringIncrement(RedisJournalProtocol.LogNumberKey(_prefix), 1);
-                db.StringSet(RedisJournalProtocol.LogKey(_prefix, logNumber), json);
-            }
-        }
-    }
-
-    /// <summary>
-    ///     The snapshot interval a <see cref="JournalStorage" /> over this backend uses when its constructor is not given
-    ///     one: Optuna's 100 in both read modes (<see cref="RedisJournalProtocol.StandaloneSnapshotInterval" /> on a
-    ///     standalone server, <see cref="RedisJournalProtocol.ClusterSnapshotInterval" /> in cluster mode).
-    /// </summary>
-    /// <remarks>
-    ///     The owner's choice of 2026-11-07, after the binary snapshot of plan 10, item 2.7, made a snapshot cheap to save
-    ///     and to restore. Until then a standalone server used 1000. The two constants stay separate so the read modes
-    ///     can diverge again.
-    /// </remarks>
-    public int DefaultSnapshotInterval
-        => _useCluster ? RedisJournalProtocol.ClusterSnapshotInterval : RedisJournalProtocol.StandaloneSnapshotInterval;
-
-    /// <summary>
-    ///     Replaces OptunaSharp's snapshot of this journal (<see cref="RedisJournalProtocol.OwnSnapshotKey" />) with the
-    ///     supplied opaque serialized bytes. Python Optuna's snapshot key is never written.
-    /// </summary>
-    /// <param name="snapshot">The serialized journal-state snapshot to store as opaque bytes.</param>
-    public void SaveSnapshot(byte[] snapshot)
-        => Db.StringSet(RedisJournalProtocol.OwnSnapshotKey(_prefix), snapshot);
-
-    /// <summary>Reads OptunaSharp's latest snapshot of this journal, if one has been saved.</summary>
-    /// <returns>The saved snapshot bytes, or null when there is none of OptunaSharp's.</returns>
-    /// <remarks>
-    ///     When <see cref="RedisJournalProtocol.OwnSnapshotKey" /> is empty, Python Optuna's key is checked too, for a
-    ///     snapshot an older OptunaSharp saved there; the next save goes to the own key. Only its first byte is read at
-    ///     first (<c>GETRANGE 0 0</c>): Python's pickle there counts as no snapshot
-    ///     (<see cref="RedisJournalProtocol.IsOptunaSharpSnapshot" />), so the storage replays the journal without
-    ///     logging a failed restore, and a C# worker that only reads a Python study does not download Python's whole
-    ///     pickle at every start.
-    /// </remarks>
-    public byte[]? LoadSnapshot()
-    {
-        IDatabase db = Db;
-        RedisValue own = db.StringGet(RedisJournalProtocol.OwnSnapshotKey(_prefix));
-        if (!own.IsNull)
-            return (byte[]?)own;
-
-        // A missing key reads back as an empty range, like a pickle's first byte it is not OptunaSharp's.
-        string legacyKey = RedisJournalProtocol.SnapshotKey(_prefix);
-        RedisValue head = db.StringGetRange(legacyKey, 0, 0);
-        if (head.IsNullOrEmpty || !RedisJournalProtocol.IsOptunaSharpSnapshot((byte[])head!))
-            return null;
-        RedisValue legacy = db.StringGet(legacyKey);
-        if (legacy.IsNull)
-            return null;
-        // Checked again: a Python worker may have replaced the old snapshot between the two reads.
-        byte[] bytes = (byte[])legacy!;
-        return RedisJournalProtocol.IsOptunaSharpSnapshot(bytes) ? bytes : null;
     }
 
     /// <summary>
@@ -517,7 +267,15 @@ public class StackExchangeJournalRedisBackend : BaseJournalBackend, IBaseJournal
         // StackExchange.Redis defaults AbortOnConnectFail to true (Connect throws if no server is up);
         // we set false so construction succeeds without a live server, matching redis-py's lazy connect
         // (Optuna's `redis.Redis.from_url(url)` does not dial until the first command).
-        var o = new ConfigurationOptions { AbortOnConnectFail = false };
+        // The waiting for a server that is away is the storage's (OutageTolerance), and only its: the library would hold every command back for five
+        // seconds first, try a refused address three times before the constructor returns, and look for the server ever more rarely.
+        var o = new ConfigurationOptions
+        {
+            AbortOnConnectFail = false,
+            ConnectRetry = 1,
+            BacklogPolicy = BacklogPolicy.FailFast,
+            ReconnectRetryPolicy = new LinearRetry(1000),
+        };
         if (ep.UnixSocketPath is not null)
         {
             o.EndPoints.Add(new UnixDomainSocketEndPoint(ep.UnixSocketPath));

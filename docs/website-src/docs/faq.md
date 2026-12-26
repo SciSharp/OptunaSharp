@@ -172,10 +172,12 @@ model to a file with whatever serializer your framework provides, then upload th
 its id on the trial:
 
 ```csharp
+using System.IO;
 using OptunaSharp;
 using OptunaSharp.Artifacts;
 
-var artifactStore = new FileSystemArtifactStore("./artifacts");   // any directory (created if missing)
+Directory.CreateDirectory("./artifacts");                          // the store does not create it
+var artifactStore = new FileSystemArtifactStore("./artifacts");
 
 double Objective(Trial trial)
 {

@@ -10,21 +10,27 @@ what Optuna draws. **Pure managed** — Plotly.NET pulls only managed dependenci
 ```csharp
 using OptunaSharp;
 using OptunaSharp.Visualization.Plotly;
-using Plotly.NET.CSharp;   // .Show() / .SaveHtml()
+using Plotly.NET;   // .Show()
 
 var study = Optuna.CreateStudy();
 study.Optimize(t => { var x = t.SuggestFloat("x", -10, 10); return (x - 2) * (x - 2); }, nTrials: 50);
 
-PlotlyVisualization.PlotOptimizationHistory(study).SaveHtml("history.html");
-PlotlyVisualization.PlotOptimizationHistory(study).Show();   // opens a browser
+PlotlyVisualization.PlotOptimizationHistory(study).WriteHtml("history.html");   // figure.write_html
+string page = PlotlyVisualization.PlotOptimizationHistory(study).ToHtml();      // to serve it
+PlotlyVisualization.PlotOptimizationHistory(study).Show();                      // opens a browser
 ```
+
+The page loads plotly.js from Plotly's CDN; `WriteHtml(path, includePlotlyJs: true)` writes it into the page
+for readers without network access. Names from the study (parameters, categories, attributes) stay text in the
+page whatever they contain.
 
 ### Customizing (golden-standard Plotly.NET config)
 
 Every `Plot*` returns a Plotly.NET `GenericChart`, so configure it the idiomatic way. Most of the
 fluent surface ships in **Plotly.NET core** (`using Plotly.NET;`) — `.WithConfig`, `.WithLayout`,
-`.WithSize`, `.WithTitle`, … This package adds the two things it's missing: `.WithDisplayOptions` and
-`.WithCustomization` (a one-call bundle), plus a `customization` **overload** on each `Plot*`:
+`.WithSize`, `.WithTitle`, … This package adds what it's missing: `.ToHtml` / `.WriteHtml`,
+`.WithDisplayOptions` and `.WithCustomization` (a one-call bundle), plus a `customization` **overload** on
+each `Plot*`:
 
 ```csharp
 using Plotly.NET;                       // .WithConfig / .WithSize / .WithLayout (Plotly.NET core)

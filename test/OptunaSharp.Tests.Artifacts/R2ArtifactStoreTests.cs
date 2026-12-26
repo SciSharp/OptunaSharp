@@ -54,22 +54,9 @@ public class R2ArtifactStoreTests
 
         captured!.BucketName.Should().Be("r2-bucket");
         captured.Key.Should().Be("art-1");
-    }
-
-    [TestMethod]
-    public void Write_AvoidBufCopyTrue_ForwardsToInner()
-    {
-        var source = new MemoryStream(new byte[] { 7, 7 });
-        PutObjectRequest? captured = null;
-        var client = new Mock<IAmazonS3>();
-        client.Setup(c => c.PutObjectAsync(It.IsAny<PutObjectRequest>(), It.IsAny<CancellationToken>()))
-              .Callback<PutObjectRequest, CancellationToken>((r, _) => captured = r)
-              .ReturnsAsync(new PutObjectResponse());
-        var store = new R2ArtifactStore(client.Object, "r2-bucket", avoidBufCopy: true);
-
-        store.Write("art-2", source);
-
-        captured!.InputStream.Should().BeSameAs(source, "avoidBufCopy must flow through to the inner S3 store");
+        // The two flags that Cloudflare's documentation requires of the AWS client for .NET (CLOUD-1).
+        captured.DisablePayloadSigning.Should().BeTrue();
+        captured.DisableDefaultChecksumValidation.Should().BeTrue();
     }
 
     [TestMethod]

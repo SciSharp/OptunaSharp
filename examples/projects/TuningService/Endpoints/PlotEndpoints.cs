@@ -1,6 +1,7 @@
 using Microsoft.AspNetCore.Http.HttpResults;
 using OptunaSharp;
 using OptunaSharp.Storages;
+using OptunaSharp.Visualization.Plotly;
 using OptunaSharp.Visualization.Plotly.Extensions;
 using Plotly.NET;
 
@@ -51,7 +52,7 @@ public static class PlotEndpoints
         GenericChart? chart = Build(kind, Optuna.LoadStudy(StudyRoute.Name(name), storage), plots);
         return chart is null
             ? TypedResults.NotFound()
-            : TypedResults.Content(GenericChart.toEmbeddedHTML(chart), "text/html; charset=utf-8");
+            : TypedResults.Content(chart.ToHtml(), "text/html; charset=utf-8");
     }
 
     /// <summary><c>GET /api/studies/{name}/plots/{kind}</c>: one chart as a Plotly figure (<c>{"data": …, "layout": …}</c>).</summary>

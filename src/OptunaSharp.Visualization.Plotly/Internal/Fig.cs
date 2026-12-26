@@ -54,11 +54,20 @@ internal static class Fig
     /// <summary>Assemble a figure from bare traces + a layout — <c>go.Figure(data=traces, layout=layout)</c>.</summary>
     /// <param name="traces">Plotly trace objects in display order.</param>
     /// <param name="layout">Plotly layout receiving the axes or attached to the returned chart.</param>
-    /// <returns>A chart assembled from the supplied trace objects and layout.</returns>
+    /// <returns>
+    ///     A chart assembled from the supplied trace objects and layout. Text from the study cannot leave the script of its
+    ///     page (<see cref="ScriptText" />), and the page declares its encoding.
+    /// </returns>
     public static GenericChart Figure(IEnumerable<Trace> traces, Layout layout)
     {
-        var chart = GenericChart.ofTraceObjects(false, ListModule.OfSeq(traces));
-        return GenericChart.setLayout(layout, chart);
+        FSharpList<Trace> list = ListModule.OfSeq(traces);
+        foreach (Trace trace in list)
+            ScriptText.Protect(trace);
+        ScriptText.Protect(layout);
+        var chart = GenericChart.setLayout(layout, GenericChart.ofTraceObjects(false, list));
+        // Without it Plotly.NET writes <meta charset="">, and a browser guesses: a parameter called "λ" reads "Î»" when the
+        // server does not name the encoding either.
+        return GenericChart.addDisplayOptions(DisplayOptions.setDocumentCharset("utf-8").Invoke(new DisplayOptions()), chart);
     }
 
     /// <summary>Set only the non-null keys (see the null semantics in the type summary).</summary>

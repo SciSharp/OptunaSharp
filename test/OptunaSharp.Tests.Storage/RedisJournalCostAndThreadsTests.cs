@@ -140,8 +140,8 @@ public class RedisJournalCostAndThreadsTests
 
         backend.LoadSnapshot().Should().BeNull("Python's pickle is not OptunaSharp's snapshot");
 
-        session.FinishProfiling().Select(c => c.Command).Should().Equal(new[] { "GET", "GETRANGE" },
-            "the own key is read, then only the first byte of Python's");
+        session.FinishProfiling().Select(c => c.Command).Should().Equal(new[] { "GETRANGE", "GETRANGE" },
+            "the own key is read, from its beginning, then only the first byte of Python's");
     }
 
     // ------------------------------------------------------------------ DedicatedThreads (item 2.3)

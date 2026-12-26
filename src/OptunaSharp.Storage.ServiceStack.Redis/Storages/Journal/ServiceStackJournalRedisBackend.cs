@@ -41,17 +41,9 @@ namespace OptunaSharp.Storages.Journal;
 ///     request-quota-limited). Prefer the MIT <c>StackExchange</c>/<c>NRedisStack</c> backends unless
 ///     your app already standardizes on ServiceStack.</para>
 /// </summary>
-public class ServiceStackJournalRedisBackend : BaseJournalBackend, IBaseJournalSnapshot, IJournalSnapshotInterval, IDisposable, IAsyncDisposable
+public class ServiceStackJournalRedisBackend : JournalRedisBackend, IDisposable, IAsyncDisposable
 {
-    private readonly string _url;
-    private readonly bool _useCluster;
-    private readonly string _prefix;
-    private readonly IRedisClientsManager _manager;
-
-    // True when a constructor built _manager (a RedisManagerPool) from a URL or endpoint, so Dispose/DisposeAsync must
-    // close its pooled connections; false for an injected manager, which stays the caller's.
-    private readonly bool _ownsManager;
-    private int _disposed;
+    private readonly ServiceStackRedisCommands _commands;
 
     // ---------------------------------------------------------------- construction
     //
@@ -68,8 +60,8 @@ public class ServiceStackJournalRedisBackend : BaseJournalBackend, IBaseJournalS
     ///   read exactly as <c>redis-py</c>'s <c>Redis.from_url</c> reads it, query options included
     ///   (<c>socket_timeout</c>, <c>client_name</c>, …; see <see cref="RedisUrl" />); for
     ///   ServiceStack.Redis-specific options use one of the other constructors.</param>
-    /// <param name="useCluster">If <c>false</c> (default), standalone + atomic Lua <c>EVAL</c>; if
-    ///   <c>true</c>, cluster + non-atomic <c>INCR</c>+<c>SET</c>.</param>
+    /// <param name="useCluster">Whether the server is a Redis Cluster. It can have one node only: ServiceStack.Redis does not follow a
+    ///   key to the node that has it, and opening a storage on a larger one fails with a message that says so.</param>
     /// <param name="prefix">Prefix of the preserved keys.</param>
     /// <exception cref="ValueError">A URL redis-py rejects, with redis-py's message (see <see cref="RedisUrl.Parse" />), or a <c>unix://</c> URL.</exception>
     /// <exception cref="TypeError">A query argument redis-py's connection class does not take, with redis-py's message.</exception>
@@ -77,7 +69,7 @@ public class ServiceStackJournalRedisBackend : BaseJournalBackend, IBaseJournalS
     /// <exception cref="NotSupportedException">A query argument no .NET client can honor, or one ServiceStack.Redis cannot (see the type-level remarks).</exception>
     /// <remarks>The backend owns the client pool it builds here: <see cref="Dispose" /> closes it.</remarks>
     public ServiceStackJournalRedisBackend(string url, bool useCluster = false, string prefix = "")
-        : this(CreateManager(RedisUrl.Parse(url)), url, useCluster, prefix, ownsManager: true)
+        : this(Open(ToServiceStackEndpoint(RedisUrl.Parse(url))), useCluster, prefix)
     {
     }
 
@@ -91,12 +83,12 @@ public class ServiceStackJournalRedisBackend : BaseJournalBackend, IBaseJournalS
     /// <param name="url">The <c>redis-py</c>-style base URL (see the URL-only constructor).</param>
     /// <param name="configure">Invoked on the <see cref="SsRedisEndpoint" /> parsed from
     ///   <paramref name="url" /> immediately before the client manager is built; mutate it in place.</param>
-    /// <param name="useCluster">Append strategy (see the URL-only constructor).</param>
+    /// <param name="useCluster">Whether the server is a Redis Cluster of one node (see the URL-only constructor).</param>
     /// <param name="prefix">Key prefix (see the URL-only constructor).</param>
     /// <remarks>The backend owns the client pool it builds here: <see cref="Dispose" /> closes it.</remarks>
     public ServiceStackJournalRedisBackend(string url, Action<SsRedisEndpoint> configure,
         bool useCluster = false, string prefix = "")
-        : this(CreateManager(RedisUrl.Parse(url), configure), url, useCluster, prefix, ownsManager: true)
+        : this(Open(Configure(RedisUrl.Parse(url), configure)), useCluster, prefix)
     {
     }
 
@@ -106,12 +98,12 @@ public class ServiceStackJournalRedisBackend : BaseJournalBackend, IBaseJournalS
     ///     manager type or pool config, use the <see cref="IRedisClientsManager" /> constructor.)
     /// </summary>
     /// <param name="endpoint">A ServiceStack.Redis endpoint.</param>
-    /// <param name="useCluster">Append strategy (see the URL-only constructor).</param>
+    /// <param name="useCluster">Whether the server is a Redis Cluster of one node (see the URL-only constructor).</param>
     /// <param name="prefix">Key prefix (see the URL-only constructor).</param>
     /// <exception cref="System.ArgumentNullException"><paramref name="endpoint" /> is null.</exception>
     /// <remarks>The backend owns the client pool it builds here: <see cref="Dispose" /> closes it.</remarks>
     public ServiceStackJournalRedisBackend(SsRedisEndpoint endpoint, bool useCluster = false, string prefix = "")
-        : this(PoolFor(endpoint ?? throw new ArgumentNullException(nameof(endpoint))), "", useCluster, prefix, ownsManager: true)
+        : this(Open(endpoint ?? throw new ArgumentNullException(nameof(endpoint))), useCluster, prefix)
     {
     }
 
@@ -124,32 +116,28 @@ public class ServiceStackJournalRedisBackend : BaseJournalBackend, IBaseJournalS
     /// </summary>
     /// <param name="manager">A ServiceStack.Redis client manager (e.g. <see cref="RedisManagerPool" />,
     ///   <c>PooledRedisClientManager</c>, <c>BasicRedisClientManager</c>).</param>
-    /// <param name="useCluster">Append strategy (see the URL-only constructor).</param>
+    /// <param name="useCluster">Whether the server is a Redis Cluster of one node (see the URL-only constructor).</param>
     /// <param name="prefix">Key prefix (see the URL-only constructor).</param>
     /// <exception cref="System.ArgumentNullException"><paramref name="manager" /> is null.</exception>
     /// <remarks><see cref="Dispose" /> leaves an injected manager open: its lifetime stays yours.</remarks>
     public ServiceStackJournalRedisBackend(IRedisClientsManager manager, bool useCluster = false, string prefix = "")
-        : this(manager ?? throw new ArgumentNullException(nameof(manager)), "", useCluster, prefix, ownsManager: false)
+        : this(new ServiceStackRedisCommands(manager ?? throw new ArgumentNullException(nameof(manager)), ownsManager: false, address: ""), useCluster, prefix)
     {
     }
 
-    /// <summary>Binds the shared Redis connection, key namespace, and append strategy for all constructor paths.</summary>
-    /// <param name="manager">The Redis connection manager retained for journal operations.</param>
-    /// <param name="url">The database connection URL to resolve.</param>
-    /// <param name="useCluster">Whether to use separate counter and log writes for a Redis cluster rather than the standalone Lua script.</param>
+    /// <summary>Builds the client pool that a URL or endpoint constructor owns.</summary>
+    /// <param name="endpoint">The endpoint that every client of the pool connects to.</param>
+    /// <returns>The journal's commands on the pool.</returns>
+    private static ServiceStackRedisCommands Open(SsRedisEndpoint endpoint)
+        => new(PoolFor(endpoint), ownsManager: true, string.Create(CultureInfo.InvariantCulture, $"{endpoint.Host}:{endpoint.Port}"));
+
+    /// <summary>Binds the client manager, append strategy and key namespace for all constructor paths.</summary>
+    /// <param name="commands">The journal's commands on the manager, which know whether to close it.</param>
+    /// <param name="useCluster">Whether to number and store a record in two steps, as for a Redis Cluster.</param>
     /// <param name="prefix">The journal key namespace, shared by its counter, log records, and snapshot.</param>
-    /// <param name="ownsManager">Whether this backend built <paramref name="manager" /> and must close it on <see cref="Dispose" /> or <see cref="DisposeAsync" />.</param>
-    private ServiceStackJournalRedisBackend(IRedisClientsManager manager, string url, bool useCluster, string prefix, bool ownsManager)
-    {
-        // Optuna decorates JournalRedisBackend with @experimental_class("3.1.0"), which raises an
-        // ExperimentalWarning on construction. OptunaSharp targets the Optuna 5.x surface and treats
-        // it as stable, so that warning is intentionally omitted (deliberate divergence).
-        _url = url;
-        _manager = manager;
-        _useCluster = useCluster;
-        _prefix = prefix;
-        _ownsManager = ownsManager;
-    }
+    private ServiceStackJournalRedisBackend(ServiceStackRedisCommands commands, bool useCluster, string prefix)
+        : base(commands, useCluster, prefix)
+        => _commands = commands;
 
     /// <summary>
     ///     Closes the client pool this backend built from a URL or endpoint; an injected manager is left open.
@@ -165,12 +153,7 @@ public class ServiceStackJournalRedisBackend : BaseJournalBackend, IBaseJournalS
     /// </remarks>
     public void Dispose()
     {
-        // Only the first call closes, whichever of Dispose and DisposeAsync it is; DI may dispose a forwarded
-        // registration and the backend itself.
-        if (System.Threading.Interlocked.Exchange(ref _disposed, 1) != 0)
-            return;
-        if (_ownsManager)
-            _manager.Dispose();
+        _commands.Dispose();
         GC.SuppressFinalize(this);
     }
 
@@ -188,304 +171,8 @@ public class ServiceStackJournalRedisBackend : BaseJournalBackend, IBaseJournalS
     /// </remarks>
     public async ValueTask DisposeAsync()
     {
-        if (System.Threading.Interlocked.Exchange(ref _disposed, 1) != 0)
-            return;
-        if (_ownsManager)
-        {
-            // The pool this backend builds (RedisManagerPool) implements IAsyncDisposable, but the interface it is held
-            // through (IRedisClientsManager) does not, so the instance is tested. A manager without an async close is
-            // closed synchronously instead, so disposal never silently skips it.
-            if (_manager is IAsyncDisposable asyncManager)
-                await asyncManager.DisposeAsync().ConfigureAwait(false);
-            else
-                _manager.Dispose();
-        }
+        await _commands.DisposeAsync().ConfigureAwait(false);
         GC.SuppressFinalize(this);
-    }
-
-    /// <inheritdoc />
-    /// <exception cref="NumSharp.ValueError">A nonfinal journal record contains malformed JSON.</exception>
-    /// <exception cref="ObjectDisposedException">This backend has closed the client pool it built.</exception>
-    /// <remarks>
-    ///     On a standalone server the counter and up to <see cref="RedisJournalProtocol.ReadLogsBatchLimit" /> records
-    ///     arrive in one request (<see cref="RedisJournalProtocol.ReadLogsScript" />), where Python sends one
-    ///     <c>GET</c> for the counter and one per record; that also stretches a request-metered licence. Cluster mode
-    ///     reads key by key, as Python does, because its keys span hash slots. Either way the read ends at the counter
-    ///     value it saw first and applies Python's rule for a corrupt record: only the last one may be incomplete.
-    /// </remarks>
-    public override IEnumerable<OrderedDict<string, object?>> ReadLogs(int logNumberFrom)
-        => _useCluster ? ReadLogsByKey(logNumberFrom) : ReadLogsByScript(logNumberFrom);
-
-    /// <summary>
-    ///     Reads key by key, as Python's <c>read_logs</c> does: one <c>GET</c> for the counter, then one per record,
-    ///     waiting for a record the counter already covers. Cluster mode's read.
-    /// </summary>
-    /// <param name="logNumberFrom">The first log number to read.</param>
-    /// <returns>The decoded records, in log order.</returns>
-    /// <exception cref="NumSharp.ValueError">A nonfinal journal record contains malformed JSON.</exception>
-    /// <exception cref="ObjectDisposedException">This backend has closed the client pool it built.</exception>
-    private IEnumerable<OrderedDict<string, object?>> ReadLogsByKey(int logNumberFrom)
-    {
-        string? maxStr = GetValue(RedisJournalProtocol.LogNumberKey(_prefix));
-        if (maxStr is null)
-            yield break;
-        long maxLogNumber = long.Parse(maxStr, CultureInfo.InvariantCulture);
-
-        for (long logNumber = logNumberFrom; logNumber <= maxLogNumber; logNumber++)
-        {
-            string log = WaitForLog(logNumber);
-
-            OrderedDict<string, object?>? parsed = null;
-            bool decoded = true;
-            try
-            {
-                // ServiceStack hands over decoded text; the UTF-8 reader still gives PyJson's value or error for it,
-                // faster (plan 10, item 2.7).
-                parsed = (OrderedDict<string, object?>)PyJsonUtf8.Loads(log)!;
-            }
-            catch (ValueError)
-            {
-                // Only the final record may still be incomplete; corruption earlier in the journal
-                // cannot be deferred without changing the replayed sequence of storage operations.
-                if (logNumber != maxLogNumber)
-                    throw;
-                decoded = false;
-            }
-
-            if (!decoded)
-                yield break;
-            yield return parsed!;
-        }
-    }
-
-    /// <summary>
-    ///     Reads a standalone journal in batches through <see cref="RedisJournalProtocol.ReadLogsScript" />: one request
-    ///     per <see cref="RedisJournalProtocol.ReadLogsBatchLimit" /> records, the counter included.
-    /// </summary>
-    /// <param name="logNumberFrom">The first log number to read.</param>
-    /// <returns>The decoded records, in log order.</returns>
-    /// <exception cref="NumSharp.ValueError">A nonfinal journal record contains malformed JSON.</exception>
-    /// <exception cref="ObjectDisposedException">This backend has closed the client pool it built.</exception>
-    private IEnumerable<OrderedDict<string, object?>> ReadLogsByScript(int logNumberFrom)
-    {
-        long next = logNumberFrom;
-        long maxLogNumber = 0;
-        bool firstCall = true;
-        while (true)
-        {
-            // The first call reads up to the counter's current value and reports it; the later ones stop at that value,
-            // so the read ends where Python's would, however many records other workers append meanwhile. The client
-            // goes back to the pool before any record is yielded, so a slow consumer never holds a connection.
-            RedisText reply;
-            using (IRedisClient client = BorrowClient())
-            {
-                reply = client.ExecLua(RedisJournalProtocol.ReadLogsScript, Array.Empty<string>(), new[]
-                {
-                    _prefix,
-                    next.ToString(CultureInfo.InvariantCulture),
-                    RedisJournalProtocol.ReadLogsBatchLimit.ToString(CultureInfo.InvariantCulture),
-                    firstCall ? string.Empty : maxLogNumber.ToString(CultureInfo.InvariantCulture),
-                });
-            }
-
-            var items = reply?.Children;
-            if (items is null || items.Count == 0)
-                yield break;   // no counter: nothing was ever appended under this prefix
-            if (firstCall)
-            {
-                maxLogNumber = long.Parse(items[0].Text, CultureInfo.InvariantCulture);
-                firstCall = false;
-            }
-
-            for (int k = 1; k < items.Count; k++, next++)
-            {
-                if (!TryParseLog(items[k].Text, next, maxLogNumber, out var parsed))
-                    yield break;
-                yield return parsed;
-            }
-
-            if (next > maxLogNumber)
-                yield break;
-            if (items.Count - 1 < RedisJournalProtocol.ReadLogsBatchLimit)
-            {
-                // The script stopped at a record the counter covers but that does not exist yet, which only a cluster-mode
-                // writer sharing this prefix leaves, between its INCR and its SET. Wait for it as Python's reader does,
-                // then go on in batches.
-                if (!TryParseLog(WaitForLog(next), next, maxLogNumber, out var waited))
-                    yield break;
-                yield return waited;
-                next++;
-                if (next > maxLogNumber)
-                    yield break;
-            }
-        }
-    }
-
-    /// <summary>
-    ///     Allows a concurrent cluster writer up to ten seconds to publish the reserved record.
-    /// </summary>
-    /// <exception cref="System.TimeoutException">A reserved record is still missing after the retry window.</exception>
-    /// <param name="logNumber">The record the counter already covers.</param>
-    /// <returns>The record's JSON text.</returns>
-    /// <exception cref="ObjectDisposedException">This backend has closed the client pool it built.</exception>
-    /// <exception cref="ServiceStack.Redis.RedisException">
-    ///     A <c>GET</c> fails (the connection drops or times out).
-    /// </exception>
-    private string WaitForLog(long logNumber)
-    {
-        long started = Environment.TickCount64;
-        int delay = 100;
-        while (true)
-        {
-            string? log = GetValue(RedisJournalProtocol.LogKey(_prefix, logNumber));
-            if (log is not null)
-                return log;
-            delay = RedisJournalProtocol.WaitForRecord(logNumber, started, delay);
-        }
-    }
-
-    /// <summary>Decodes one record, applying Python's rule that only the read's last record may be incomplete.</summary>
-    /// <param name="log">The record's JSON text.</param>
-    /// <param name="logNumber">The record's log number.</param>
-    /// <param name="maxLogNumber">The last log number of this read.</param>
-    /// <param name="parsed">The decoded record when this returns <c>true</c>.</param>
-    /// <returns><c>false</c> when the last record is incomplete, which ends the read as in Python.</returns>
-    /// <exception cref="NumSharp.ValueError">A record other than the last contains malformed JSON.</exception>
-    private static bool TryParseLog(string log, long logNumber, long maxLogNumber, out OrderedDict<string, object?> parsed)
-    {
-        try
-        {
-            // PyJson's value or error for the decoded text, through the UTF-8 reader (plan 10, item 2.7).
-            parsed = (OrderedDict<string, object?>)PyJsonUtf8.Loads(log)!;
-            return true;
-        }
-        catch (ValueError)
-        {
-            // Only the final record may still be incomplete; corruption earlier in the journal cannot be deferred
-            // without changing the replayed sequence of storage operations.
-            if (logNumber != maxLogNumber)
-                throw;
-            parsed = null!;
-            return false;
-        }
-    }
-
-    /// <inheritdoc />
-    /// <exception cref="ObjectDisposedException">This backend has closed the client pool it built.</exception>
-    /// <remarks>
-    ///     On a standalone server each record costs one request: <see cref="RedisJournalProtocol.AppendLogScript" /> seeds
-    ///     the counter itself, where Python sends a separate <c>SETNX</c> before every append. Cluster mode and an empty
-    ///     append still send the <c>SETNX</c>, so an empty append creates the counter at -1 as Python's does.
-    /// </remarks>
-    public override void AppendLogs(IReadOnlyList<OrderedDict<string, object?>> logs)
-    {
-        string[] payloads = RedisJournalProtocol.EncodeBatch(logs);
-        using IRedisClient client = BorrowClient();
-        if (_useCluster || logs.Count == 0)
-        {
-            client.SetValueIfNotExists(
-                RedisJournalProtocol.LogNumberKey(_prefix),
-                RedisJournalProtocol.InitialLogNumber.ToString(CultureInfo.InvariantCulture));
-        }
-
-        foreach (string json in payloads)
-        {
-            if (!_useCluster)
-            {
-                // Atomic incr-then-set in one round trip: EVAL script 0 <prefix> <json> — the shared
-                // Lua uses ARGV[1]=prefix, ARGV[2]=json (numkeys = 0).
-                client.ExecLua(RedisJournalProtocol.AppendLogScript, Array.Empty<string>(), new[] { _prefix, json });
-            }
-            else
-            {
-                long logNumber = client.IncrementValue(RedisJournalProtocol.LogNumberKey(_prefix));
-                client.SetValue(RedisJournalProtocol.LogKey(_prefix, logNumber), json);
-            }
-        }
-    }
-
-    /// <summary>
-    ///     The snapshot interval a <see cref="JournalStorage" /> over this backend uses when its constructor is not given
-    ///     one: Optuna's 100 in both read modes (<see cref="RedisJournalProtocol.StandaloneSnapshotInterval" /> on a
-    ///     standalone server, <see cref="RedisJournalProtocol.ClusterSnapshotInterval" /> in cluster mode).
-    /// </summary>
-    /// <remarks>
-    ///     The owner's choice of 2026-11-07, after the binary snapshot of plan 10, item 2.7, made a snapshot cheap to save
-    ///     and to restore. Until then a standalone server used 1000. The two constants stay separate so the read modes
-    ///     can diverge again.
-    /// </remarks>
-    public int DefaultSnapshotInterval
-        => _useCluster ? RedisJournalProtocol.ClusterSnapshotInterval : RedisJournalProtocol.StandaloneSnapshotInterval;
-
-    /// <summary>
-    ///     Replaces OptunaSharp's snapshot of this journal (<see cref="RedisJournalProtocol.OwnSnapshotKey" />) with the
-    ///     supplied opaque serialized bytes. Python Optuna's snapshot key is never written.
-    /// </summary>
-    /// <param name="snapshot">The serialized journal-state snapshot to store as opaque bytes.</param>
-    /// <exception cref="ObjectDisposedException">This backend has closed the client pool it built.</exception>
-    public void SaveSnapshot(byte[] snapshot)
-    {
-        using IRedisClient client = BorrowClient();
-        ((IRedisNativeClient)client).Set(RedisJournalProtocol.OwnSnapshotKey(_prefix), snapshot);
-    }
-
-    /// <summary>Reads OptunaSharp's latest snapshot of this journal, if one has been saved.</summary>
-    /// <returns>The saved snapshot bytes, or null when there is none of OptunaSharp's.</returns>
-    /// <exception cref="ObjectDisposedException">This backend has closed the client pool it built.</exception>
-    /// <remarks>
-    ///     When <see cref="RedisJournalProtocol.OwnSnapshotKey" /> is empty, Python Optuna's key is checked too, for a
-    ///     snapshot an older OptunaSharp saved there; the next save goes to the own key. Only its first byte is read at
-    ///     first (<c>GETRANGE 0 0</c>): Python's pickle there counts as no snapshot
-    ///     (<see cref="RedisJournalProtocol.IsOptunaSharpSnapshot" />), so the storage replays the journal without
-    ///     logging a failed restore, and a C# worker that only reads a Python study does not download Python's whole
-    ///     pickle at every start.
-    /// </remarks>
-    public byte[]? LoadSnapshot()
-    {
-        using IRedisClient client = BorrowClient();
-        // ServiceStack's native GET returns null for a missing key — same as the other backends'
-        // RedisValue.IsNull, so an absent snapshot is null and a present one is its exact bytes.
-        var native = (IRedisNativeClient)client;
-        byte[]? own = native.Get(RedisJournalProtocol.OwnSnapshotKey(_prefix));
-        if (own is not null)
-            return own;
-
-        // A missing key reads back as an empty range, like a pickle's first byte it is not OptunaSharp's.
-        string legacyKey = RedisJournalProtocol.SnapshotKey(_prefix);
-        byte[]? head = native.GetRange(legacyKey, 0, 0);
-        if (head is null || !RedisJournalProtocol.IsOptunaSharpSnapshot(head))
-            return null;
-        // Checked again: a Python worker may have replaced the old snapshot between the two reads.
-        byte[]? legacy = native.Get(legacyKey);
-        return legacy is not null && RedisJournalProtocol.IsOptunaSharpSnapshot(legacy) ? legacy : null;
-    }
-
-    /// <summary>
-    ///     Borrows a client from the manager, refusing once this backend has closed a pool it owns.
-    /// </summary>
-    /// <returns>A pooled client; disposing it returns it to the pool.</returns>
-    /// <exception cref="ObjectDisposedException">This backend has closed the client pool it built.</exception>
-    /// <remarks>
-    ///     ServiceStack's <c>RedisManagerPool</c> keeps handing out clients after its own disposal, so without this check
-    ///     a disposed backend went on serving journal operations through the pool it had closed, while the StackExchange
-    ///     and NRedisStack backends fail with their closed multiplexer. An injected manager is the caller's to close, and
-    ///     a backend over one keeps using it after the backend's own disposal.
-    /// </remarks>
-    private IRedisClient BorrowClient()
-    {
-        if (_ownsManager && System.Threading.Volatile.Read(ref _disposed) != 0)
-            throw new ObjectDisposedException(GetType().FullName, "This backend closed the Redis client pool it owned.");
-        return _manager.GetClient();
-    }
-
-    /// <summary>Reads the string value of a Redis key through a borrowed pooled connection.</summary>
-    /// <param name="key">The attribute name or exact storage key to access.</param>
-    /// <returns>The Redis value, or null when the key is absent.</returns>
-    /// <exception cref="ObjectDisposedException">This backend has closed the client pool it built.</exception>
-    private string? GetValue(string key)
-    {
-        using IRedisClient client = BorrowClient();
-        return client.GetValue(key);   // null when the key does not exist
     }
 
     /// <summary>Builds a pooled ServiceStack client manager from the neutral <see cref="RedisEndpoint" />.</summary>
@@ -503,12 +190,20 @@ public class ServiceStackJournalRedisBackend : BaseJournalBackend, IBaseJournalS
     /// <returns>A ServiceStack client pool configured for the parsed endpoint.</returns>
     /// <exception cref="System.ArgumentNullException"><paramref name="configure" /> is null.</exception>
     internal static IRedisClientsManager CreateManager(RedisEndpoint ep, Action<SsRedisEndpoint> configure)
+        => PoolFor(Configure(ep, configure));
+
+    /// <summary>Builds the URL's endpoint, then applies the caller's native <paramref name="configure" /> tweak.</summary>
+    /// <param name="ep">The client-neutral, parsed Redis endpoint.</param>
+    /// <param name="configure">The callback that customizes native connection options before opening the connection.</param>
+    /// <returns>The endpoint after the callback has customized it.</returns>
+    /// <exception cref="System.ArgumentNullException"><paramref name="configure" /> is null.</exception>
+    private static SsRedisEndpoint Configure(RedisEndpoint ep, Action<SsRedisEndpoint> configure)
     {
         if (configure is null)
             throw new ArgumentNullException(nameof(configure));
         SsRedisEndpoint sep = ToServiceStackEndpoint(ep);
         configure(sep);
-        return PoolFor(sep);
+        return sep;
     }
 
     /// <summary>
@@ -567,6 +262,10 @@ public class ServiceStackJournalRedisBackend : BaseJournalBackend, IBaseJournalS
             ConnectTimeout = RedisEndpoint.ToMilliseconds(ep.SocketConnectTimeout),
             SendTimeout = RedisEndpoint.ToMilliseconds(ep.SocketTimeout),
             ReceiveTimeout = RedisEndpoint.ToMilliseconds(ep.SocketTimeout),
+            // The waiting for a server that is away is the storage's (OutageTolerance). The library would try by itself for ten seconds first, for a
+            // wrong password as well, and without a word in the log. One second is enough to replace a connection that was closed while idle, and for
+            // another attempt when connecting fails on a busy machine, where the library can trip over its own time limit.
+            RetryTimeout = 1000,
         };
     }
 

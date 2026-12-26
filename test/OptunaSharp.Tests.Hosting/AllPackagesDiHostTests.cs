@@ -207,6 +207,41 @@ public class AllPackagesDiHostTests
         });
     }
 
+    /// <summary>
+    ///     Two registrations of one kind are two objects, whichever type is asked for. The abstraction used to be forwarded to the concrete type, which gives
+    ///     the last registration, so both stores of an application were the second one.
+    /// </summary>
+    [TestMethod]
+    public void TwoStoresOfOneKind_AreTwoStores()
+    {
+        var services = new ServiceCollection();
+        services.AddR2ArtifactStore("account", "id", "secret", "checkpoints").AddR2ArtifactStore("account", "id", "secret", "reports");
+        services.AddAzureBlobArtifactStore("UseDevelopmentStorage=true", "a").AddAzureBlobArtifactStore("UseDevelopmentStorage=true", "b");
+        services.AddOptunaGrpcStorageProxyClient("one", 13000).AddOptunaGrpcStorageProxyClient("two", 13000, ServiceLifetime.Scoped);
+        services.AddOptunaGrpcStorageProxyClient("three", 13000);
+        services.AddLightGbmTrainer().AddLightGbmTrainer();
+        services.AddFastForestFanovaImportanceEvaluator(nTrees: 1).AddFastForestFanovaImportanceEvaluator(nTrees: 2);
+        using ServiceProvider provider = services.BuildServiceProvider(validateScopes: true);
+
+        provider.GetServices<IArtifactStore>().Should().HaveCount(4).And.OnlyHaveUniqueItems();
+        provider.GetServices<IArtifactStore>().Should().Equal(provider.GetServices<IArtifactStore>(), "they are singletons");
+        provider.GetServices<IArtifactStore>().OfType<R2ArtifactStore>().Should().Equal(provider.GetServices<R2ArtifactStore>());
+        provider.GetRequiredService<IArtifactStore>().Should().BeSameAs(provider.GetServices<AzureBlobArtifactStore>().Last(), "the last one wins");
+
+        // A registration of a scope does not disturb the singletons beside it, which are asked for from the root.
+        provider.GetRequiredService<GrpcStorageProxy>().Should().BeSameAs(provider.GetRequiredService<BaseStorage>());
+        using IServiceScope scope = provider.CreateScope(), other = provider.CreateScope();
+        BaseStorage[] mine = scope.ServiceProvider.GetServices<BaseStorage>().ToArray(), theirs = other.ServiceProvider.GetServices<BaseStorage>().ToArray();
+        mine.Should().HaveCount(3).And.OnlyHaveUniqueItems();
+        mine.Should().Equal(scope.ServiceProvider.GetServices<GrpcStorageProxy>());
+        (mine[0] == theirs[0], mine[1] == theirs[1], mine[2] == theirs[2]).Should().Be((true, false, true));
+
+        // One object for all the types that a trainer serves, and another one for the second call.
+        ILightGbmTrainer[] trainers = provider.GetServices<ILightGbmTrainer>().ToArray();
+        trainers.Should().HaveCount(2).And.OnlyHaveUniqueItems().And.Equal(provider.GetServices<ILightGbmBoosterStore>().Cast<ILightGbmTrainer>());
+        provider.GetServices<BaseImportanceEvaluator>().Should().HaveCount(2).And.OnlyHaveUniqueItems();
+    }
+
     [TestMethod]
     public void InteropSamplerExtensions_RegisterLazily_WithoutInitializingPython()
     {

@@ -1,5 +1,6 @@
 using System;
 using Microsoft.Extensions.DependencyInjection;
+using OptunaSharp.Extensions;
 using OptunaSharp.Importance;
 using OptunaSharp.Importance.Booster;
 using OptunaSharp.Importance.Forests;
@@ -165,8 +166,7 @@ public static class MLNetServiceCollectionExtensions
     {
         ArgumentNullException.ThrowIfNull(services);
         ArgumentNullException.ThrowIfNull(factory);
-        services.Add(new ServiceDescriptor(typeof(MLNetEstimator), sp => factory(sp), lifetime));
-        services.Add(new ServiceDescriptor(typeof(ICrossValidationEstimator), sp => sp.GetRequiredService<MLNetEstimator>(), lifetime));
+        services.AddShared(factory, lifetime, typeof(ICrossValidationEstimator));
         return services;
     }
 
@@ -182,8 +182,7 @@ public static class MLNetServiceCollectionExtensions
         ServiceLifetime lifetime)
         where TEvaluator : BaseImportanceEvaluator
     {
-        services.Add(new ServiceDescriptor(typeof(TEvaluator), sp => factory(sp), lifetime));
-        services.Add(new ServiceDescriptor(typeof(BaseImportanceEvaluator), sp => sp.GetRequiredService<TEvaluator>(), lifetime));
+        services.AddShared(factory, lifetime, typeof(BaseImportanceEvaluator));
         return services;
     }
 }

@@ -1,5 +1,6 @@
 using System;
 using Microsoft.Extensions.DependencyInjection;
+using OptunaSharp.Extensions;
 using OptunaSharp.Samplers;
 
 namespace OptunaSharp.Interop.Pymoo.Extensions;
@@ -95,8 +96,7 @@ public static class PymooSamplerServiceCollectionExtensions
         Func<IServiceProvider, PymooSampler> factory,
         ServiceLifetime lifetime)
     {
-        services.Add(new ServiceDescriptor(typeof(PymooSampler), factory, lifetime));
-        services.Add(new ServiceDescriptor(typeof(BaseSampler), sp => sp.GetRequiredService<PymooSampler>(), lifetime));
+        services.AddShared(factory, lifetime, typeof(BaseSampler));
         return services;
     }
 }

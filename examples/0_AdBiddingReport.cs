@@ -28,7 +28,6 @@ using OptunaSharp.Logging;
 using OptunaSharp.Pruners;
 using OptunaSharp.Samplers;
 using OptunaSharp.Visualization.Plotly;
-using Plotly.NET.CSharp;   // .SaveHtml (importing Plotly.NET too would make SaveHtml ambiguous)
 
 OptunaLogging.SetVerbosity(LogLevel.Warning);   // silence the per-trial INFO lines
 
@@ -64,7 +63,7 @@ Console.WriteLine();
 foreach (var (name, make) in charts)
 {
     string path = Path.Combine(dir, name + ".html");
-    make().SaveHtml(path);
+    make().WriteHtml(path);
     Console.WriteLine($"  {name,-22} {new FileInfo(path).Length / 1024,5} KiB  {path}");
 }
 

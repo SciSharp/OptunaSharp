@@ -12,16 +12,28 @@ backends — a study written by any of them can be read by the others over the s
 ## Usage
 
 ```csharp
-using OptunaSharp.Storages;
+using OptunaSharp;
 using OptunaSharp.Storages.Journal;
 
-var backend = new StackExchangeJournalRedisBackend("redis://localhost:6379");
+using var backend = new StackExchangeJournalRedisBackend("redis://localhost:6379");
 var study = Optuna.CreateStudy(storage: new JournalStorage(backend));
 study.Optimize(t => { var x = t.SuggestFloat("x", -10, 10); return (x - 2) * (x - 2); }, nTrials: 20);
 ```
 
 `redis://`, `rediss://` (TLS) and `unix://` URLs are accepted (optional `[user]:[pass]@`, `/db`,
-`?db=`). For a cluster, pass `useCluster: true`.
+`?db=`). A `/`, `?`, `#`, `@` or `%` in a password must be percent-encoded, as in every URL.
+
+## In production
+
+- **Restarts and failovers:** a worker waits up to 5 minutes for a server that is away, keeps its running
+  trial and stores the result afterwards. `new StackExchangeJournalRedisBackend(url) { OutageTolerance =
+  TimeSpan.FromMinutes(30) }` changes that, and `TimeSpan.Zero` fails at once like Python Optuna. When a
+  failover loses the last records, the workers put them back, and every trial keeps its own values.
+- **Clusters:** pass `useCluster: true` and a prefix with a hash tag, such as `prefix: "{study-42}"`. It keeps
+  the journal on one node, where it is as safe and fast as on a single server.
+- **Memory:** set `maxmemory-policy noeviction`. A server that evicts keys throws away parts of studies.
+
+The [Redis guide](https://scisharp.github.io/OptunaSharp/integrations/storage/redis/index.html) has the details.
 
 ## Native StackExchange.Redis configuration
 
@@ -29,6 +41,9 @@ The URL constructor mirrors Python Optuna, but you are not limited to it — dri
 on its own terms. Four constructors, all taking the same `useCluster` / `prefix`:
 
 ```csharp
+using OptunaSharp.Storages.Journal;
+using StackExchange.Redis;
+
 // 1. redis-py-style URL (Optuna-identical)
 new StackExchangeJournalRedisBackend("redis://localhost:6379");
 

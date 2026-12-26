@@ -19,6 +19,12 @@ namespace OptunaSharp.Extensions;
 ///     wires storage + sampler + factory across three assemblies with no glue code.
 ///     </para>
 ///     <para>
+///     <b>Two of a kind.</b> Every <c>Add…</c> call of every OptunaSharp package registers an object of its own, so an application can
+///     have two databases or two buckets. A constructor that asks for one <see cref="BaseStorage" /> gets the last one; for a choice
+///     give each a key with .NET's keyed services, and a study factory with the same key
+///     (<see cref="AddKeyedOptunaStudyFactory" />).
+///     </para>
+///     <para>
 ///     <b>Lifetimes.</b> Samplers and pruners hold per-study state (RNG streams, generation trackers,
 ///     search-space caches), so their factory registrations default to
 ///     <see cref="ServiceLifetime.Transient" />: every study the factory builds gets its own instance, as
@@ -191,7 +197,8 @@ public static class OptunaServiceCollectionExtensions
     ///     <see cref="StorageFunctions.GetStorage(string)" />, whose cache never disposes the connection.</para>
     ///     <para>The URL is checked when this method runs, so a malformed URL, an unknown dialect or a missing
     ///     package fails at startup. The database is opened on first resolution, so an unreachable server
-    ///     fails then.</para>
+    ///     fails then, and requests that come meanwhile wait behind the first one. A service should therefore ask for the storage
+    ///     once before it takes requests: <c>app.Services.GetRequiredService&lt;BaseStorage&gt;()</c>.</para>
     ///     <para>Journal and Redis journal storages have no URL form in Optuna. Register them with
     ///     <see cref="AddOptunaStorage(IServiceCollection, BaseStorage)" /> or their package's
     ///     <c>Add…JournalStorage</c> method.</para>
@@ -205,13 +212,7 @@ public static class OptunaServiceCollectionExtensions
         ArgumentNullException.ThrowIfNull(storageUrl);
         // Validate before registering anything, so a refused URL leaves the collection untouched.
         Type backendType = StorageUrlResolver.ResolveBackendType(storageUrl);
-        services.Add(new ServiceDescriptor(
-            backendType, _ => StorageUrlResolver.CreateBackend(backendType, storageUrl), lifetime));
-        // Forward the abstraction to the concrete registration rather than registering a second factory: for
-        // the singleton and scoped lifetimes, resolving either one then yields the same instance, which the
-        // container disposes once. A transient registration builds a new storage per resolution either way.
-        services.Add(new ServiceDescriptor(
-            typeof(BaseStorage), sp => sp.GetRequiredService(backendType), lifetime));
+        services.AddShared(backendType, _ => StorageUrlResolver.CreateBackend(backendType, storageUrl), lifetime, typeof(BaseStorage));
         return services;
     }
 
@@ -266,6 +267,45 @@ public static class OptunaServiceCollectionExtensions
 
         services.TryAddSingleton(options);
         services.TryAddTransient<IOptunaStudyFactory>(sp => new OptunaStudyFactory(sp, options));
+        return services;
+    }
+
+    /// <summary>
+    ///     Register a study factory under a key, for an application whose studies are in several databases or use several samplers. It takes the
+    ///     <see cref="BaseSampler" />, <see cref="BasePruner" /> and <see cref="BaseStorage" /> that are registered under the same key; what is
+    ///     missing there is taken from the registrations without a key, and Optuna's defaults come last.
+    /// </summary>
+    /// <param name="services">The service collection to add to.</param>
+    /// <param name="serviceKey">
+    ///     The key. A constructor asks for the factory with <c>[FromKeyedServices("reports")] IOptunaStudyFactory studies</c>.
+    ///     <c>null</c> registers the factory without a key, as <see cref="AddOptunaStudyFactory" /> does.
+    /// </param>
+    /// <param name="configure">Sets the default shape of this factory's studies (direction, name, load-if-exists).</param>
+    /// <returns>The same <paramref name="services" />, for chaining.</returns>
+    /// <exception cref="ArgumentNullException"><paramref name="services" /> is <c>null</c>.</exception>
+    /// <remarks>
+    ///     A second call with the same key changes nothing. The container has to know keyed services: .NET's own does since .NET 8.
+    /// </remarks>
+    /// <example>
+    ///     <code>
+    ///     services.AddKeyedSingleton&lt;BaseStorage&gt;("reports", (_, _) => new RDBStorage("postgresql://…/reports"));
+    ///     services.AddKeyedSingleton&lt;BaseStorage&gt;("trials", (_, _) => new RDBStorage("postgresql://…/trials"));
+    ///     services.AddKeyedOptunaStudyFactory("reports");
+    ///     services.AddKeyedOptunaStudyFactory("trials", o => o.LoadIfExists = true);
+    ///     </code>
+    /// </example>
+    public static IServiceCollection AddKeyedOptunaStudyFactory(
+        this IServiceCollection services,
+        object? serviceKey,
+        Action<OptunaStudyOptions>? configure = null)
+    {
+        ArgumentNullException.ThrowIfNull(services);
+        if (serviceKey is null)
+            return services.AddOptunaStudyFactory(configure);
+
+        var options = new OptunaStudyOptions();
+        configure?.Invoke(options);
+        services.TryAddKeyedTransient<IOptunaStudyFactory>(serviceKey, (sp, _) => new OptunaStudyFactory(sp, options, serviceKey));
         return services;
     }
 }

@@ -63,12 +63,13 @@ public class PlotlyChartCustomizationTests
     [TestMethod]
     public void WithDisplayOptions_AttachesDisplayOptions()
     {
-        // DisplayOptions are HTML-level (not in the figure JSON), so assert the chart carries the exact
-        // object we set — WithDisplayOptions fills the gap Plotly.NET's fluent surface leaves.
-        var display = new DisplayOptions();
+        // DisplayOptions are HTML-level (not in the figure JSON), so assert on the page. They are merged into the
+        // chart's own: replacing those lost the reference to plotly.js, and the page stayed blank (CLOUD-7).
+        var display = DisplayOptions.setDocumentTitle("Search progress").Invoke(new DisplayOptions());
         var chart = PlotlyVisualization.PlotOptimizationHistory(Quadratic()).WithDisplayOptions(display);
 
-        GenericChart.getDisplayOptions(chart).Should().BeSameAs(display);
+        string page = GenericChart.toEmbeddedHTML(chart);
+        page.Should().Contain("<title>Search progress</title>").And.Contain("cdn.plot.ly/plotly-");
     }
 
     [TestMethod]

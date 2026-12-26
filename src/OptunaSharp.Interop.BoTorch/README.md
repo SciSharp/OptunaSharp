@@ -53,6 +53,7 @@ function — all in real BoTorch. The returned candidate is un-transformed back 
 ## Requirements
 
 - A discoverable CPython (set `PYTHONNET_PYDLL` to pin the interpreter) with `pip install botorch`.
+- In a container, `OMP_NUM_THREADS` at the CPU limit or below: torch starts a thread for each processor of the machine.
 - Not AOT-compatible (it hosts CPython). This is a satellite package; OptunaSharp Core stays pure
   managed.
 

@@ -295,6 +295,163 @@ public class PymooSamplerParityTests : OptunaInteropTestBase
         }
     }
 
+    // ---- production: failed trials, parallel workers, restarts, equal points --------------------------------
+
+    /// <summary>What disturbs a study in production, for <see cref="PymooLearnsOnlyWhatWasEvaluated" />.</summary>
+    public enum Disturbance
+    {
+        /// <summary>Nothing; the control.</summary>
+        None,
+        /// <summary>Every seventh trial throws.</summary>
+        FailedTrials,
+        /// <summary>Four workers finish in another order than they started in.</summary>
+        FourWorkers,
+        /// <summary>The process restarts in the middle, and the new sampler has another seed.</summary>
+        RestartWithAnotherSeed,
+    }
+
+    /// <summary>
+    ///     Whatever happens to a study, the pairs of point and value that pymoo is told belong together (ML-1 of the production
+    ///     review of 2026-12-25). The values used to be put on the rows that pymoo asks for now, so one failed trial shifted
+    ///     them, four workers or another seed mixed them up, and SPEA2, whose survival object all instances of a process share,
+    ///     asked for other rows without any disturbance. The search then learned from noise, without an error.
+    /// </summary>
+    /// <param name="algorithm">The algorithm.</param>
+    /// <param name="disturbance">What happens.</param>
+    [TestMethod]
+    [TestCategory("RequiresPython")]
+    [DynamicData(nameof(AlgorithmsAndDisturbances))]
+    public void PymooLearnsOnlyWhatWasEvaluated(PymooAlgorithm algorithm, Disturbance disturbance)
+    {
+        RequirePymooOrInconclusive();
+        const int trials = 60;
+        static IReadOnlyList<double> Objective(Trial t) => Zdt1(t.SuggestFloat("x0", 0, 1), t.SuggestFloat("x1", 0, 1));
+        var study = Optuna.CreateStudy(directions: new[] { StudyDirection.Minimize, StudyDirection.Minimize },
+            sampler: MakeSampler(algorithm, populationSize: 10, seed: 1));
+        switch (disturbance)
+        {
+            case Disturbance.FailedTrials:
+                study.Optimize((Func<Trial, IReadOnlyList<double>>)(t =>
+                {
+                    var values = Objective(t);
+                    return t.Number % 7 == 3 ? throw new InvalidOperationException("a failed trial") : values;
+                }), nTrials: trials, @catch: new[] { typeof(InvalidOperationException) });
+                break;
+            case Disturbance.FourWorkers:
+                study.Optimize((Func<Trial, IReadOnlyList<double>>)(t =>
+                {
+                    var values = Objective(t);
+                    System.Threading.Thread.Sleep(3 + 5 * ((int)t.Number % 4));
+                    return values;
+                }), nTrials: trials, nJobs: 4);
+                break;
+            case Disturbance.RestartWithAnotherSeed:
+                study.Optimize((Func<Trial, IReadOnlyList<double>>)Objective, nTrials: trials / 2);
+                study.Sampler = MakeSampler(algorithm, populationSize: 10, seed: 2);
+                study.Optimize((Func<Trial, IReadOnlyList<double>>)Objective, nTrials: trials / 2);
+                break;
+            default:
+                study.Optimize((Func<Trial, IReadOnlyList<double>>)Objective, nTrials: trials);
+                break;
+        }
+
+        // Everything that pymoo is told during one more ask, which replays the whole history.
+        PyExec("import numpy as np\nimport pymoo.core.algorithm as _A\n" +
+               "_told, _tell = [], _A.Algorithm.tell\n" +
+               "def _recording(self, infills=None, **kw):\n" +
+               "    _told.append((np.array(infills.get('X'), dtype=float), np.array(infills.get('F'), dtype=float)))\n" +
+               "    return _tell(self, infills=infills, **kw)\n" +
+               "_A.Algorithm.tell = _recording\n");
+        try
+        {
+            Objective(study.Ask());
+        }
+        finally
+        {
+            PyExec("_A.Algorithm.tell = _tell\n");
+        }
+        PyExec("def _f(X):\n" +
+               "    g = 1.0 + 9.0 * X[:, 1]\n" +
+               "    return np.column_stack([X[:, 0], g * (1.0 - np.sqrt(X[:, 0] / g))])\n" +
+               "_rows = sum(len(X) for X, F in _told)\n" +
+               "_wrong = sum(int((np.abs(_f(X) - F).max(axis=1) > 1e-9).sum()) for X, F in _told)\n");
+        int.Parse(PyStr("str(_wrong)")).Should().Be(0, "every row carries the values of its own point");
+        // Whole generations only, of the population size that the algorithm has.
+        int.Parse(PyStr("str(_rows)")).Should().BeGreaterThan(20);
+    }
+
+    /// <summary>All algorithms undisturbed and with failed trials; the slower disturbances with three of them.</summary>
+    /// <returns>The cases.</returns>
+    public static IEnumerable<object[]> AlgorithmsAndDisturbances()
+    {
+        foreach (PymooAlgorithm algorithm in Enum.GetValues<PymooAlgorithm>())
+        {
+            yield return new object[] { algorithm, Disturbance.None };
+            yield return new object[] { algorithm, Disturbance.FailedTrials };
+        }
+        foreach (PymooAlgorithm algorithm in new[] { PymooAlgorithm.Nsga2, PymooAlgorithm.Spea2, PymooAlgorithm.AgeMoea2 })
+        {
+            yield return new object[] { algorithm, Disturbance.FourWorkers };
+            yield return new object[] { algorithm, Disturbance.RestartWithAnotherSeed };
+        }
+    }
+
+    /// <summary>
+    ///     Equal points in the first generation (ML-8): pymoo drops them from its own population, and every ask of the second
+    ///     generation then failed with "Number of values and population size do not match!", also after a restart, so the study
+    ///     could never go on. Small integer and categorical spaces have them, and so does a configuration enqueued twice.
+    /// </summary>
+    /// <param name="algorithm">The algorithm.</param>
+    [TestMethod]
+    [TestCategory("RequiresPython")]
+    [DataRow(PymooAlgorithm.Nsga2)]
+    [DataRow(PymooAlgorithm.Nsga3)]
+    [DataRow(PymooAlgorithm.AgeMoea2)]
+    [DataRow(PymooAlgorithm.SmsEmoa)]
+    [DataRow(PymooAlgorithm.Spea2)]
+    public void EqualPointsInTheFirstGeneration_DoNotStopTheStudy(PymooAlgorithm algorithm)
+    {
+        RequirePymooOrInconclusive();
+        var study = Optuna.CreateStudy(directions: new[] { StudyDirection.Minimize, StudyDirection.Minimize },
+            sampler: MakeSampler(algorithm, populationSize: 12, seed: 3));
+        for (int i = 0; i < 2; i++)
+            study.EnqueueTrial(new OptunaSharp.Collections.OrderedDict<string, object?> { ["layers"] = 2L, ["units"] = 3L, ["act"] = "relu" });
+        study.Optimize((Func<Trial, IReadOnlyList<double>>)(t =>
+        {
+            long layers = t.SuggestInt("layers", 1, 4), units = t.SuggestInt("units", 1, 4);
+            bool relu = t.SuggestCategorical("act", new CategoricalChoice[] { "relu", "tanh" }).Equals((CategoricalChoice)"relu");
+            return new[] { (double)layers * units, 10.0 / (layers + units) + (relu ? 0 : 0.5) };
+        }), nTrials: 60);
+        study.Trials.Should().HaveCount(60).And.OnlyContain(t => t.State == TrialState.Complete);
+    }
+
+    /// <summary>
+    ///     A pymoo that cannot work with the installed NumPy is refused when the sampler is made (ML-2). It used to run the
+    ///     first generation and then end the study with "module 'numpy' has no attribute 'row_stack'".
+    /// </summary>
+    [TestMethod]
+    [TestCategory("RequiresPython")]
+    public void APymooThatDoesNotFitNumPy_IsRefusedByTheConstructor()
+    {
+        RequirePymooOrInconclusive();
+        PyExec("import numpy as _n\n_alias = getattr(_n, 'row_stack', None)\n" +
+               "if _alias is not None: del _n.row_stack\n");
+        try
+        {
+            string version = PyStr("__import__('pymoo').__version__");
+            Action make = () => _ = new PymooSampler(seed: 0);
+            if (Version.Parse(version) < new Version(0, 6, 1, 6))
+                make.Should().Throw<OptunaSharp.Interop.PythonNet.PythonInteropException>()
+                    .WithMessage($"pymoo {version} does not work with NumPy *pip install*");
+            else
+                make.Should().NotThrow("newer versions do without it");
+        }
+        finally
+        {
+            PyExec("if _alias is not None: _n.row_stack = _alias\n");
+        }
+    }
+
     // ---- maximize: the objective-sign-flip path (pymoo minimizes; MAXIMIZE negates) ----------------
 
     [TestMethod]

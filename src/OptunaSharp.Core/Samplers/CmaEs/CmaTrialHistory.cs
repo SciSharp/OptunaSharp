@@ -49,8 +49,11 @@ internal sealed class CmaTrialHistory
     /// <summary>The prefix of the stored optimizer-state chunks, e.g. <c>cma:optimizer</c>.</summary>
     private readonly string _optimizerKeyPrefix;
 
-    /// <summary>The storage the fold describes; trial ids and positions mean nothing in another one.</summary>
-    private BaseStorage? _storage;
+    /// <summary>
+    ///     The storage the fold describes, or rather its history (<see cref="BaseStorage.History" />); trial ids and positions mean
+    ///     nothing in another one.
+    /// </summary>
+    private object? _storage;
 
     /// <summary>The study the fold describes.</summary>
     private int _studyId = -1;
@@ -183,13 +186,13 @@ internal sealed class CmaTrialHistory
         // The fold is valid only for the history it was built from: same storage, same study, and the folded
         // positions still hold the same trials. Anything else (a new study under a reused id, a fresh storage) starts
         // over. The last folded trial anchors that prefix.
-        bool sameHistory = ReferenceEquals(_storage, storage) && _studyId == studyId
+        bool sameHistory = ReferenceEquals(_storage, storage.History) && _studyId == studyId
             && history.Count >= _foldedCount
             && (_foldedCount == 0 || _lastFolded.Matches(history[_foldedCount - 1]));
         WasReset = !sameHistory;
         if (!sameHistory)
         {
-            _storage = storage;
+            _storage = storage.History;
             _studyId = studyId;
             _foldedCount = 0;
             _lastFolded = default;

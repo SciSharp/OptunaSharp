@@ -21,11 +21,11 @@ CPython + pymoo). Core stays pure managed. It is the sibling of `OptunaSharp.Int
 dotnet add package OptunaSharp.Interop.Pymoo
 ```
 
-and, into a CPython that the host process can discover (`pip install pymoo` — nothing else; you do
+and, into a CPython that the host process can discover (`pip install pymoo`, and `numba` for the two AGE-MOEA algorithms; you do
 **not** need any Python glue package):
 
 ```bash
-pip install pymoo
+pip install "pymoo==0.6.2" numba
 ```
 
 Pin a specific interpreter with `PYTHONNET_PYDLL=/path/to/libpython3.x.{dll,so,dylib}` if several
@@ -150,11 +150,12 @@ var sampler = new PymooSampler(
 pymoo has a native `ask()` / `tell()` interface, so `PymooSampler` uses the same
 **reconstruct-from-trials** bridge as `PyCmaSampler`: inside each `SampleRelative`, it builds the
 pymoo algorithm fresh, seeds it, **replays** the study's completed trials generation by generation
-(`ask()` the infill population → stamp its objectives `F` (and constraints `G`) from the trials'
-stored values → `tell()`), then `ask()`s once more and hands out one individual's parameters for the
+(`ask()`, which advances pymoo, then `tell()` with the trials' own points, objectives `F` and constraints
+`G`), then `ask()`s once more and hands out one individual's parameters for the
 current trial — the same one-row-per-trial doling as the native `NSGAIISampler` / `AgeMoea2Sampler`.
 Nothing pymoo-side persists between trials; the study storage is the single source of truth, which
-keeps the sampler correct under resumption and reproducible under a fixed seed.
+keeps the sampler correct after a restart, with failed trials and with several workers, and an undisturbed
+run reproducible under a fixed seed.
 
 Like every relative sampler under Optuna's define-by-run model (and the native `NSGAIISampler` /
 `AgeMoea2Sampler`), the first `population_size` trials — **generation 0** — are sampled by the

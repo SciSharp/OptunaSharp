@@ -2,8 +2,8 @@
 
 **`OptunaSharp.Cli`** exposes the `optunasharp` command for creating and inspecting studies and
 coordinating ask/tell optimization from scripts or another process. It is a .NET global tool,
-not a Python wrapper. The tool targets .NET 8 and .NET 10 and bundles Core, the SQLite backend,
-and the StackExchange.Redis journal adapter.
+not a Python wrapper. The tool targets .NET 8 and .NET 10 and opens SQLite, PostgreSQL, MySQL, Redis and
+journal files.
 
 ```bash
 dotnet tool install --global OptunaSharp.Cli
@@ -65,7 +65,7 @@ CMA-ES study in a SQLite file.
 
 What to know about it:
 
-- **Size.** About 57 to 67 MB to download and 152 to 178 MB on disk, depending on the platform. The archive is the compressed form; the
+- **Size.** About 72 to 83 MB to download and 189 to 220 MB on disk, depending on the platform. The archive is the compressed form; the
   executable itself is not compressed, because a compressed one is unpacked into memory on every start.
 - **Start-up.** The binary is compiled ahead of time (ReadyToRun), which matters for a tool that starts a
   process per command: an `ask` and a `tell` on a SQLite study driven by TPE took 0.78 s, against 1.06 s
@@ -75,10 +75,12 @@ What to know about it:
   (22 MB on Windows x64, 28 MB on Linux x64) to `~/.net/optunasharp/` on Linux and macOS, or `%TEMP%\.net\optunasharp\` on Windows.
   Set `DOTNET_BUNDLE_EXTRACT_BASE_DIR` to put them elsewhere, for example when the home folder is
   read-only. Each version writes a folder of its own; the folders of older versions can be deleted.
-- **Linux: glibc.** The `linux-x64` and `linux-arm64` binaries need glibc 2.34 or newer, which the bundled
-  SQLite library requires: Ubuntu 22.04, Debian 12, RHEL 9 and their successors. On glibc 2.28 (RHEL 8)
-  the tool starts, and any `sqlite:///` storage fails to load. The .NET tool ships the same library and
-  has the same limit.
+  The folder's file system must allow programs. Docker's `--tmpfs /tmp` does not; write `--tmpfs /tmp:exec`.
+- **Linux: glibc.** The `linux-x64` and `linux-arm64` binaries need glibc 2.28 or newer: RHEL 8, Debian 10,
+  Ubuntu 20.04 and their successors.
+- **Linux: OpenSSL.** .NET takes its random numbers from it, so `ask` needs it, and so do PostgreSQL, MySQL and Redis
+  storages. Servers have it. Debian 12's container images do not (`apt-get install libssl3`), and the tool then stops with
+  "No usable version of libssl was found".
 - **Linux: ICU.** .NET looks for the ICU libraries at start. Desktop and server installations have them;
   minimal container images do not, and the tool then stops with "Couldn't find a valid ICU package".
   Install ICU (`libicu` on RHEL, a versioned package such as `libicu76` on Debian and Ubuntu, `icu-libs`
@@ -99,7 +101,13 @@ precedence over the environment variable.
 |---|---|
 | URL beginning with `redis` (including `rediss`) | `JournalStorage` with `StackExchangeJournalRedisBackend` |
 | Existing file path | `JournalStorage` with `JournalFileBackend` |
-| Other input, such as `sqlite:///study.db` | SQLite `RDBStorage`; invalid input fails with a CLI usage error |
+| `sqlite:///study.db` | SQLite `RDBStorage` |
+| `postgresql://user:password@host/db`, `mysql://…`, `mariadb://…` | [EF Core](storage/ef-core.md) `RDBStorage` |
+| Anything else | A usage error; `oracle://` and `mssql://` fail with Optuna's `ImportError` text |
+
+The URLs are Python Optuna's, so one URL serves both commands. Characters such as `/`, `@` and `:` in a password
+must be percent-encoded. Prefer `OPTUNA_STORAGE` for a URL with a password: other users of the machine can read a
+command line.
 
 An existing SQLite file should be supplied as `sqlite:///study.db`, not just `study.db`, because
 the plain existing-file path selects the journal backend. To create a new journal file, explicitly
@@ -109,9 +117,19 @@ alternative lock implementation.
 
 `--storage-class` accepts `RDBStorage`, `JournalFileBackend`, `JournalRedisBackend`, and the
 deprecated `JournalFileStorage` / `JournalRedisStorage` aliases. Redis class names select the
-StackExchange adapter. The CLI does not resolve EF Core, gRPC, or the other Redis client adapters;
+StackExchange adapter. The CLI does not resolve gRPC or the other Redis client adapters;
 use their [.NET APIs](storage/index.md) for those integrations. Its URL resolution is also separate
 from Core's `StorageFunctions.GetStorage(string)`.
+
+## In scripts and containers
+
+- **Exit status.** 0 for success, 1 when a command has failed, 2 when it was called wrongly, as with Optuna's command.
+- **Numbers** are read as Python reads them, whatever the machine's locale: `0.25`, `1e-3`, `inf`. Until 1.2.0 a
+  German locale made 25 out of `0.25`.
+- **A storage that is away.** `ask` and `tell` fail at once when they cannot open the storage. When it goes away in
+  between, they wait for it, up to five minutes ([outages](../docs/production.md#when-the-server-is-away)).
+- **Containers.** The portable binary needs a folder that it can write to and run programs from; see
+  [First run](#portable-binary).
 
 ## Ask/tell from an external training process
 
@@ -164,7 +182,7 @@ through `--sampler-kwargs`. This is separate from `ask`'s distribution-based `--
 | `best-trials` | Inspect the multi-objective Pareto front |
 | `ask` | Allocate a trial and suggest from an explicit search space |
 | `tell` | Record trial values or a terminal state |
-| `storage upgrade` | Run the SQLite schema migration chain |
+| `storage upgrade` | Upgrade an older SQLite schema; check a PostgreSQL or MySQL one |
 
 Common options include `--storage`, `--storage-class`, `-v` / `--verbose`, `-q` / `--quiet`,
 `--log-file`, and `--debug`. Use subcommand help for accepted state names and argument cardinality.
@@ -185,8 +203,9 @@ validation come from System.CommandLine rather than Python's argparse.
 
 The CLI uses the same [SQLite schema](storage/sqlite.md) as the library. Python Optuna can open
 compatible database files created through either entry point. `storage upgrade` invokes the
-SQLite backend's migration chain; it is not an EF Core migration command. It changes the database,
-so plan upgrades as part of your database lifecycle.
+SQLite backend's migration chain. It changes the database, so plan upgrades as part of your database
+lifecycle. A PostgreSQL or MySQL database with an older schema has to be upgraded once with Python's
+`optuna storage upgrade`; for those the command only says whether that is needed.
 
 For Redis, [journal log compatibility and snapshot limitations](storage/redis/index.md) apply to
 the CLI too. The command-line interface does not broaden a backend's compatibility contract.

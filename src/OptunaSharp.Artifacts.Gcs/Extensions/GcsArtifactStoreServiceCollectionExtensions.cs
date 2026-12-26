@@ -1,6 +1,7 @@
 using System;
 using Google.Cloud.Storage.V1;
 using Microsoft.Extensions.DependencyInjection;
+using OptunaSharp.Extensions;
 
 namespace OptunaSharp.Artifacts.Extensions;
 
@@ -76,8 +77,7 @@ public static class GcsArtifactStoreServiceCollectionExtensions
         Func<IServiceProvider, GCSArtifactStore> factory,
         ServiceLifetime lifetime)
     {
-        services.Add(new ServiceDescriptor(typeof(GCSArtifactStore), factory, lifetime));
-        services.Add(new ServiceDescriptor(typeof(IArtifactStore), sp => sp.GetRequiredService<GCSArtifactStore>(), lifetime));
+        services.AddShared(factory, lifetime, typeof(IArtifactStore));
         return services;
     }
 }

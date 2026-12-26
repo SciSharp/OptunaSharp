@@ -68,7 +68,9 @@ The documented backing-storage path is RDB storage. `InMemoryStorage` is exercis
 
 The protobuf service has no heartbeat RPCs, and the proxy does not implement `IBaseHeartbeat`. Setting a heartbeat interval on the server's RDB backend does not make remote workers record heartbeats. The transport also does not upload model artifacts; use an artifact integration for file contents.
 
-The client and blocking server runner emit experimental warnings, following the upstream API introduced in Optuna 4.2.0. Defaults use cleartext HTTP/2 with no application authentication configured. The [server guide](server.md) describes host configuration and the [client guide](client.md) covers channel ownership and message limits.
+Workers outlast a server that is replaced or away: they keep their trials, wait up to five minutes and go on ([client guide](client.md#when-the-server-is-away)). Python Optuna's client does not wait.
+
+Defaults use cleartext HTTP/2 with no application authentication configured. The [server guide](server.md) shows TLS, authentication and what matters [in production](server.md#in-production); the [client guide](client.md) covers channels, forward proxies and errors.
 
 ## Read next
 

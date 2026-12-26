@@ -22,7 +22,7 @@ pip install optuna optunahub
 using OptunaSharp;
 using OptunaSharp.Interop.PythonNet;
 
-using var bbob = OptunaHub.LoadModule("benchmarks/bbob");
+using var bbob = OptunaHub.LoadModule("benchmarks/bbob");   // needs `pip install coco-experiment`, too
 var problem = bbob.CreateProblem("Problem", new() { ["function_id"] = 1, ["dimension"] = 2 });
 
 var study = Optuna.CreateStudy(directions: problem.Directions);   // Sphere is single-objective
@@ -63,5 +63,20 @@ samplers and pruners give the same trials as when run natively
   `optunahub.load_module`; `baseUrl`/`repoOwner`/`repoName` reach third-party registries.
 - `OptunaHub.LoadLocalModule(package, registryRoot)` — mirrors `optunahub.load_local_module` against a
   local registry checkout (e.g. the pinned `refs/optunahub-registry` submodule; no network).
+
+`import optunahub` needs `git` on the `PATH`. In production give `gitRef` a full commit hash: by default a new
+container downloads and runs what the public registry's `main` holds at that moment.
+
+## Containers
+
+A .NET image needs the interpreter, its shared library and the packages, for example on Ubuntu:
+
+```dockerfile
+RUN apt-get update && apt-get install -y --no-install-recommends python3 python3-venv libpython3.12t64 git \
+ && python3 -m venv /venv && /venv/bin/pip install --no-cache-dir optuna optunahub
+ENV PYTHON=/venv/bin/python
+```
+
+More in the [documentation](https://scisharp.github.io/OptunaSharp/integrations/python/pythonnet.html#containers).
 
 Part of the [SciSharp STACK](https://github.com/SciSharp).

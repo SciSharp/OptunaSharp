@@ -35,7 +35,9 @@
   pinned (§6.3; [plan 12](plans/12-parallel-read-duplicates.md));
 - 2026-11-12: the genetic samplers redraw a child only when a running trial asked on *another thread* holds it, so a
   batch one caller asks on one thread before telling it (Optuna's batch-optimization pattern) draws Optuna's
-  children again (owner's decision, QA-57 of `docs/qa/PARITY_QA_2026-11-10.md`; §6.3).
+  children again (owner's decision, QA-57 of `docs/qa/PARITY_QA_2026-11-10.md`; §6.3);
+- 2026-12-26 (1.3.0): a storage waits for a server that is away (§7.4), the gRPC server carries out its calls on
+  a fixed number of workers (§7.5), and a journal in Redis survives a server that loses its last records (§7.6).
 
 No threading item is open. §12 lists the known limits.
 
@@ -88,7 +90,7 @@ on the Storage page. This file is the design behind it.
 | `nJobs` worker on the thread pool, opt-in (§3.5) | `OptimizeLoop.StartWorker`: a task queued to the .NET thread pool's global queue | one trial; the pool keeps the thread for its other work | the same |
 | Heartbeat | `HeartbeatThread.Start`, for each trial of an RDB storage whose heartbeat interval is set (§6.7) | the trial's objective | the trial's heartbeat, once at the start and then once per interval. A background thread named `OptunaSharp heartbeat (trial_id=N)`. |
 | Storage client I/O | StackExchange.Redis, NRedisStack, Grpc.Net.Client, the AWS SDK | the connection | socket reads and writes, on the .NET thread pool (§7.2) |
-| gRPC proxy server | Kestrel | one request | the wrapped storage's operation, synchronously, on a pool thread |
+| gRPC storage server | `StorageCallInterceptor`, on a `TrialWorkerScheduler` of its own: background threads named `OptunaSharp storage call`, at most `MaxWorkers` at work per server (10 by default, Python's `max_workers`) | until it has waited 30 s for a call | the wrapped storage's operation, synchronously (§7.5); Kestrel reads and writes the network on the .NET thread pool |
 | OpenBLAS | the native library | the process | LAPACK and BLAS internals (§9) |
 | The Python thread | `PythonRuntime.Initialize`, on first use of any Python bridge: a background thread named `OptunaSharp Python`, with a 16 MB stack | the process | every bridge call (`PythonRuntime.Run` body), one at a time under the GIL, on one CPython thread state that is never freed; it also starts the embedded engine (§8) |
 
@@ -186,7 +188,7 @@ Optuna does the same except where a row says otherwise. `OptimizeEdgeCaseTests` 
 | the sampler's `AfterTrial`, inside the tell | stored, because the state is written in a `finally` | yes, whatever `catch` holds |
 | a callback | stays `COMPLETE`, because callbacks run after the trial is stored | yes, whatever `catch` holds |
 | the storage, writing the final state | stays `RUNNING` | yes: the storage's own exception, which `catch` never covers. A documented divergence (`[Misaligned]`): Optuna 5.0 raises `AssertionError('Should not reach.')` instead. The logging `finally` of `_run_trial` finds no objective error and no warning to log, and hits `assert False`. |
-| the tell, because `FailStaleTrials` failed the trial while its objective ran (§6.7) | `FAIL` | yes: `ValueError: Cannot tell a FAIL trial.` The same divergence (`[Misaligned]`, `TrialFailedAsStaleWhileItsObjectiveRuns_RaisesCannotTellAFailTrial`): Optuna 5.0 raises `AssertionError('Should not reach.')` by the same route, with the `ValueError` as its context, and the `ValueError` itself under `python -O` (measured 2026-10-30 sequentially and at `n_jobs=2`, again 2026-11-07). The owner chose to keep the clearer error (plan 10, item 2.1). |
+| the tell, or a suggestion, because `FailStaleTrials` failed the trial while its objective ran (§6.7) | `FAIL` | no: the worker logs a warning and goes on (since 1.3.0). With waiting for outages switched off (§7.4), yes: `ValueError: Cannot tell a FAIL trial.` The same divergence (`[Misaligned]`, `TrialFailedAsStaleWhileItsObjectiveRuns_RaisesCannotTellAFailTrial`): Optuna 5.0 raises `AssertionError('Should not reach.')` by the same route, with the `ValueError` as its context, and the `ValueError` itself under `python -O` (measured 2026-10-30 sequentially and at `n_jobs=2`, again 2026-11-07). The owner chose to keep the clearer error (plan 10, item 2.1). |
 
 How a raised exception travels under `nJobs`:
 
@@ -227,6 +229,10 @@ How a raised exception travels under `nJobs`:
   - An `OperationCanceledException` that escapes an objective while the token is cancelled stores that
     trial `FAIL`, whatever `catch` holds, and the callbacks skip it. This is Python's
     `KeyboardInterrupt`, which is no `Exception` subclass, so `catch` can never hold it.
+  - Such a trial then goes to the storage's stale-trial callback, if it has one (§6.7), as if its worker had been
+    killed: with `RetryHeartbeatStaleTrialCallback` it is queued again (since 1.3.0). Each worker loop does this for
+    its own trial, before the exception leaves it. A callback that fails is logged. In Python the trial of a killed
+    worker is run again and the one of an interrupted worker is not.
   - An objective may cancel through a token linked to the trial's. `Optimize` then reports the caller's
     token and keeps the objective's exception as the cause.
   - A cancellation exception while the token is not cancelled (an HTTP timeout, say) is an ordinary
@@ -487,9 +493,11 @@ trial, and the others skip it.
 
 Every monitor is a .NET monitor, so a thread can re-enter a monitor it already holds. The four that come
 before the GIL in the lock order (§5.2) are entered through `MonitorGate` instead of a C# `lock`: the tell
-stripes, the trial monitor, and the sampler and pruner monitors. Without a Python bridge that is a plain
-`Monitor.Enter`; with one, a thread that holds the GIL releases it while it waits (§8). The others stay
-plain `lock`s, because no holder of theirs ever waits for the GIL.
+stripes, the trial monitor, and the sampler and pruner monitors. So are the storage monitors that are held
+while a server answers: `CachedStorage`'s, `JournalStorage`'s and the gRPC client cache's, whose holder may
+have to take the GIL back after an outage (§7.4). Without a Python bridge that is a plain `Monitor.Enter`;
+with one, a thread that holds the GIL releases it while it waits (§8). The others stay plain `lock`s,
+because no holder of theirs ever waits for the GIL.
 
 **Shared state without a lock.** A few fields are shared across threads by design, each safe on its own
 terms:
@@ -545,7 +553,7 @@ lock, but on the thread that logs, which may hold any of the locks above: a jour
 study from inside its monitor. Each handler runs under its own lock, the last in the order: its holder runs
 only the handler, which takes no lock and not the GIL (§5.3). It is a plain monitor on purpose, not a
 `MonitorGate` entry: a storage monitor's holder logs, and a GIL-releasing entry would make that holder wait to
-take the GIL back, which no storage-lock holder may do.
+take the GIL back, which the holder of a plain storage monitor (in memory, SQLite) may not do.
 
 Three locks stand outside the order because their holders take no other lock: the worker pool's `_gate`
 (taken before a trial and after it, never inside one) and `BlasThreadPolicy._gate` (taken when a call starts
@@ -558,8 +566,9 @@ and ends, around one native call to OpenBLAS).
   that is telling. A wrapper that drives private shadow studies may tell those: their storages and
   stripes are its own.
 - **Code that holds the GIL never blocks on a lock that comes before it** (§8). OptunaSharp keeps this
-  rule itself: the tell stripes, the trial monitor and the sampler and pruner monitors are entered through
-  `MonitorGate`, and `Optimize(nJobs > 1)` waits for its workers through it too. Once a Python bridge has
+  rule itself: the tell stripes, the trial monitor, the sampler and pruner monitors and the monitors of
+  storages that wait for a server are entered through `MonitorGate`, and `Optimize(nJobs > 1)` waits for its
+  workers through it too. Once a Python bridge has
   started (`PythonRuntime.Initialize`), a thread that holds the GIL releases it while it waits. Suggest,
   report, should-prune, ask, tell and optimize are therefore safe inside `using (Py.GIL())`. A lock of your
   own that a GIL-taking sampler or pruner holds while it takes the GIL must never be waited for by code that
@@ -879,21 +888,29 @@ sampler:
 - Each running trial then gets a background thread (§2). It beats at once, then once per interval,
   until the objective returns. It is joined before the tell, so a finished trial is never advertised as
   running.
-- A failed heartbeat write ends only that thread. It is reported in the layout of Python's
-  `threading.excepthook` (`Exception in thread OptunaSharp heartbeat (trial_id=N):`, then the
-  exception) on standard error, and the trial goes on without heartbeats, as in Optuna.
+- A failed heartbeat write is repeated every five seconds (or once per interval, if that is shorter)
+  until it succeeds, so a trial shows itself as alive as soon as its database is back. The first failure
+  of a row is logged, unless the storage has said that its server is away (§7.4). In Python the thread
+  ends at its first failed write.
 - With heartbeats on, every trial start first runs `FailStaleTrials`, so any worker may fail another
   worker's stale trial.
+  - It looks twice: a trial is failed only when its heartbeat is still missing one beat later, at most
+    six seconds. After an outage every heartbeat is old, and the first worker to come back would
+    otherwise fail the live trials of all others. Python fails them at the first look.
   - It writes `FAIL` straight to the storage, as Python's `fail_stale_trials` does: no tell stripe, and
     no `AfterTrial`.
   - The storage arbitrates two workers failing one trial, and the loser's `UpdateFinishedTrialError` is
     swallowed.
   - The stale-trial callback (`RetryFailedTrialCallback`, for example) runs on the worker that failed
     the trial.
-- A trial whose heartbeat stopped while its objective was still running (a failed write, a long pause)
-  can be failed under it. Its own tell then raises `ValueError: Cannot tell a FAIL trial.`, and
-  `Optimize` raises that. Optuna raises `AssertionError('Should not reach.')` there instead, a pinned
-  divergence (§3.3).
+- A trial whose heartbeat was missing for too long while its objective was still running (a network that
+  was away for longer than the grace period) can be failed under it. Its result is then refused. The
+  worker logs a warning and goes on with its next trial (§3.3).
+- A trial that its own worker breaks off because the run is told to stop goes to the stale-trial callback, too (§3.4).
+- All of this holds while waiting for outages is on, the default. With a tolerance of zero (§7.4) the
+  heartbeat thread ends at its first failed write and reports it in the layout of Python's
+  `threading.excepthook`, one look decides about stale trials, a broken-off trial is only stored as failed, and a
+  refused result ends the run with `ValueError: Cannot tell a FAIL trial.`
 - `Ask` and `Tell` outside `Optimize` start no heartbeat thread. When heartbeats are on, `Ask` there warns
   `Heartbeat of storage is supposed to be used with Study.optimize.`
 
@@ -905,7 +922,7 @@ sampler:
 |---|---|---|
 | `InMemoryStorage` | one monitor; every operation is short; records are replaced on update, never changed (§6.1) | — (one process only) |
 | `JournalStorage` over `JournalFileBackend` | one monitor, held across each operation's sync and append, as in Python | the lock file around each append, on the same path and protocol as Python's, so C# and Python workers exclude each other. Reads take no lock. More in the notes below the table. |
-| `JournalStorage` over a Redis backend | the same monitor | on a standalone server, Redis's atomic Lua append (the counter's `SETNX`, then `INCR` and `SET`, in one script). With `useCluster: true` the commands are separate, as in Python (see below the table). |
+| `JournalStorage` over a Redis backend | the same monitor | one Lua script per append: it makes sure that the server still has what this storage has read (§7.6), numbers the records and stores them, in one step. In a cluster that needs a prefix with a hash tag, such as `{study-42}`; without one the commands are separate, as in Python (see below the table). |
 | SQLite `RDBStorage` (inside `CachedStorage`) | one connection under one lock | SQLite's database lock. A writer waits up to the busy timeout, 30 s by default (`SqliteRdbOptions.BusyTimeoutMs`, or the URL's `?timeout=`). |
 | EF Core `RDBStorage` (PostgreSQL, MySQL) | a `DbContext` per operation and no instance lock. PostgreSQL storages built from a URL or a connection string share one `NpgsqlDataSource` (one connection pool) per connection string for the life of the process; it is never disposed. MySQL storages use MySqlConnector's pool, also one per connection string. | the database: `SELECT … FOR UPDATE` where Optuna locks rows (trial creation holds the study's row), and PostgreSQL schema creation under an advisory lock |
 | `GrpcStorageProxy` | the client's trial cache under one lock, held across its remote read | the server's storage. Each call runs synchronously and holds a Kestrel pool thread until the storage returns. |
@@ -918,12 +935,14 @@ Notes:
   FAT and exFAT volumes, some network shares), it switches for good to the open-file protocol on the
   same path. The two protocols exclude each other too.
 - **Waiting for the lock file.** Writers in one process take turns attempting each absolute lock
-  path in arrival order. Only the first waiter polls the file. The next gets its turn when the
-  acquisition succeeds or fails. An interrupted waiter gives up its place. Other processes still
-  compete through the lock file, so this ordering is local. A live OptunaSharp writer holds a
-  companion handle during the write to prevent takeover after the grace period.
-- **Redis with `useCluster: true`.** A writer that dies between the `INCR` and the `SET` leaves a gap.
-  Readers poll the missing key for up to ten seconds and raise `TimeoutException` at that record.
+  path in arrival order. Only the first waiter polls the file, backing off from 1 ms to 16 ms.
+  The next gets its turn when acquisition succeeds or fails. An interrupted waiter gives up its
+  place. Other processes still compete through the lock file. A live OptunaSharp writer holds a
+  companion handle during the write to prevent takeover after the grace period (30 s by default).
+- **A Redis Cluster without a hash tag in the prefix.** A writer that dies between the `INCR` and the `SET`
+  leaves a gap in the journal. Python's readers wait indefinitely. After 15 s, `JournalStorage`
+  can fill an abandoned reservation with a record that changes nothing. A direct `ReadLogs` call
+  stops at the gap after 10 s with a `TimeoutException` and leaves the key untouched.
 - **The gRPC server's thread pool.** A call that waits on the storage's monitor holds its pool thread
   too. A server with many concurrent clients can therefore run out of pool threads, as §7.2 describes
   for clients (not measured).
@@ -1014,8 +1033,9 @@ table above repeats the measurement on 2026-11-07, after the flag became the bac
   (8 syncs, 4 appends), against 20 before (12 `GET`, 4 `SETNX`, 4 appends), counted with
   StackExchange.Redis's profiler. Against a local Redis (0.66 ms median `PING`), a journal ran 92–127
   trials/s at `nJobs` 1 and 8, against 62–69 before, and a new storage over 400 trials started in
-  24–49 ms instead of 312–391 ms. Cluster mode still reads key by key, as Python does, because the keys
-  sit in different hash slots. On 2026-10-29, at a 1.1 ms round trip, the old code ran 47–49 trials/s at
+  24–49 ms instead of 312–391 ms. In a cluster this needs a hash tag in the prefix. Without one the keys sit in
+  different hash slots and are read one by one, though a hundred at a time without waiting in between (since
+  1.3.0). On 2026-10-29, at a 1.1 ms round trip, the old code ran 47–49 trials/s at
   `nJobs` 1 and 8 and 23 at 16, and one `JournalStorage` per worker thread (separate monitors, one
   journal) reached 138–153 trials/s.
 - **Snapshots.** A Redis journal storage saves OptunaSharp's replay snapshot under its own key,
@@ -1025,17 +1045,17 @@ table above repeats the measurement on 2026-11-07, after the flag became the bac
   monitor, as Python saves its pickle under its lock, so it stalls that process's other operations and
   grows with the study. The backend states the interval (`IJournalSnapshotInterval`): Optuna's 100 in both
   read modes, the owner's choice on 2026-11-07 after the binary format below (a standalone server used 1000
-  from item 2.2 until then). `JournalStorage(…, snapshotInterval:)` overrides it. Measured at 20,000
-  two-parameter trials with one string attribute each (Release build, local Redis):
+  from item 2.2 until then). `JournalStorage(…, snapshotInterval:)` overrides it. Measured on 2026-12-26 at 20,000
+  trials with two parameters and one short attribute (Redis 7, no delay on the network, .NET 10):
 
-  | Interval | Writer, ms per trial | Cold start, standalone | Cold start, cluster mode |
-  |---|---|---|---|
-  | 100 (the default) | 9.76 | 109 ms | 0.43 s |
-  | 1000 | 14.81* | 170 ms | 3.3 s |
-  | none | 10.74 | 927 ms | 70.8 s |
+  | Interval | Writer, ms per trial: one server, or cluster with a hash tag | Writer, cluster without one | Cold start: one server, or cluster with a hash tag | Cold start, cluster without one |
+  |---|---|---|---|---|
+  | 100 (the default) | 3.7–4.1 | 5.9 | 0.14–0.15 s | 0.16 s |
+  | 1000 | 3.6–3.8 | 5.9 | 0.22 s | 0.28 s |
+  | none | 3.5–3.8 | 6.0 | 0.83–0.86 s | 0.86 s |
 
-  \* Builds ran on the machine during that phase; other work shared the machine throughout. Within noise,
-  a snapshot every 100 trials costs the writer nothing: one of this study saves in about 20 ms.
+  Within noise, a snapshot every 100 trials costs the writer nothing. In a cluster without a hash tag the cold start without
+  a snapshot took 70.8 s before 1.3.0, when each record was a round trip of its own.
 
   - **The snapshot format (plan 10, item 2.7).** Snapshots are OptunaSharp's own binary format, v2: each
     distribution's JSON once in a table, doubles as their eight bytes, integers as variable-length numbers,
@@ -1056,6 +1076,87 @@ table above repeats the measurement on 2026-11-07, after the flag became the bac
 - The file journal syncs every append to disk. 16 contending workers sustained about 80–150 appends per
   second on an SSD.
 - Sampling is serial per sampler (§6.3).
+
+### 7.4 Outages of the server
+
+A server storage waits for its server instead of ending the worker (`StorageOutage`, since 1.3.0; Python
+Optuna raises at once, and the result just computed is lost with the run).
+
+- **One watch per storage.** `OutageWatch` (Core, internal) decides whether a failed operation is repeated,
+  makes the pause, and logs one warning when the server is away and one line when it is back. Its threads
+  share it. What counts as an outage is the storage's business; a mistake is thrown at once, and so is
+  everything that fails while a storage is being opened.
+- **How long.** `StorageOutage.DefaultTolerance`, five minutes, or the storage's own setting. The time
+  counts from an operation's first failure. Once a storage has given up, its operations fail at once, so
+  that a run ends quickly, until the server answers or nobody has asked for a minute: the next run of a
+  service gets the full time again. Zero switches the waiting off, and with it §6.7's additions.
+- **The pause** starts at a tenth of a second and grows to about three seconds. It holds the locks its
+  caller holds, so other threads of the same storage wait behind it, as they would have to anyway. It runs
+  through `MonitorGate.Wait`, so a thread that holds the GIL gives it up meanwhile (§8). It needs the GIL
+  back before it lets go of the storage's monitor. A storage that holds a monitor while it waits therefore
+  enters it through `MonitorGate`: with a plain `lock`, a second objective inside `Py.GIL()` would take the GIL
+  during the pause and wait for the monitor with it in hand, and both threads would wait for ever
+  (`StorageOutageTests.WithPythonObjectives_AnOutageDoesNotLockTheWorkersUp`).
+- **Stopping.** A worker loop makes its cancellation token known to the storage calls below it
+  (`OutageWatch.UseStopToken`, one `AsyncLocal` per loop). A run that is told to stop does not sit out an
+  outage: the operation's own failure is thrown.
+- **Doing it twice.** A write whose answer was lost may have happened. Each storage makes sure that
+  repeating it is the same as doing it once.
+
+### 7.5 The gRPC storage server
+
+`StorageCallInterceptor` carries out the calls of `GrpcProxyServer` and of `AddOptunaStorageProxy` (since 1.3.0;
+before, each call ran on the pool thread it arrived on).
+
+- **A fixed number of workers.** A storage call blocks its thread for as long as its SQL takes. On the thread
+  pool, which begins with one thread per processor and adds one or two per second, 48 workers that started
+  together against a server with one processor waited up to 50 s for the first finished trial, and up to 15 of
+  them ended with a time limit of the database's driver (production review, NET-13). Python's server has ten
+  threads from the start, and so has this one; a semaphore hands them out in the order of arrival. The pool
+  stays free for the network, so a busy server still answers its clients' pings.
+- **Once.** The client gives its creating and finishing calls an id. A second call with the same id waits for
+  the first one or gets its answer; answers are kept for 15 minutes, 100,000 at most. Only what succeeded is
+  remembered.
+- **A database that is away** (§7.4) holds up no worker of the server for OptunaSharp's clients: they wait
+  themselves, so their operations fail at the first outage (`OutageWatch.LeaveWaitingToCaller`) and the client
+  is told. For Python's clients the operation waits on the server's thread. The token under which it waits is
+  cancelled when the client has gone or the server is told to stop, so that no call is carried out for nobody,
+  and a stopping server is not held up.
+
+### 7.6 A journal on a server that loses records
+
+Redis acknowledges a record before its replicas have it. A replica that takes over can lack the last records, and a
+server without persistence comes back empty. A journal's readers go by record numbers, so Python's workers skip
+what others write under the old numbers, and store their values in other workers' trials. Since 1.3.0 a
+`JournalStorage` over Redis notices the loss at its next operation and repairs the journal.
+
+- **Noticing it.** A storage keeps the last records it has read, byte for byte (`JournalTail`: 10,000 records or
+  16 MB), and every script call carries the number and the SHA-1 of the last eight. A server with another
+  history answers that, and writes nothing. A storage's own record counts as stored when it has been read back:
+  a server can acknowledge a record and die before its replica has it.
+- **Putting it back as it was.** For four seconds nobody writes anything new. The workers append what they
+  remember, but only right behind the records they remember it to follow, so any number of them can do it at once.
+- **Comparing.** Where somebody has written in between, the storage replays the server's journal anew and
+  compares the two states (`JournalStorageReplayResult.CompareWith`): a study is the same when name and a trial
+  agree, a trial when start time and worker do. What is missing is appended, deletions included, and everything
+  the caller holds an id of is found again (`JournalPlaces`): the caller's ids and trial numbers stay valid.
+- **Empty studies.** A study without a trial has nothing to be recognized by, so its lost deletion is not repeated. When
+  the storage that deleted it wants the name again, it clears the old study away: the state knows who created it.
+- **Switched off.** With a waiting time of zero (§7.4) nothing is put back: a worker that had read the lost records
+  ends with a `StorageInternalError`, and one that starts reads the journal as the server has it.
+- **Races.** Repairs take turns (the key `{prefix}:repair`), which only saves work. What makes them safe is that a
+  repair is written only while the journal is still the one it was worked out from; the script tests that.
+- **Locks.** All of it runs under the storage's monitor, so that storage's other threads wait. The pauses give up
+  the GIL (§7.4).
+- **What is out of reach.** A record that nobody alive has read is gone. A Python worker on the same journal does not
+  notice the loss, so it has to be restarted.
+
+Most of this only matters when two rare things meet, which tests on a real server hardly ever see.
+`RedisSimulationTests` runs whole fleets on a server in memory, with one worker at a time and a clock of its own. A
+seeded random number decides after every command who goes on, when the server fails over and how much it forgets,
+which answers get lost and which workers die. So one seed always gives the same run, and thousands take a
+minute. After each run every result that a worker was told is stored must be there, once, under its own
+parameters, for every worker.
 
 ## 8. Python bridges and the GIL
 
@@ -1121,7 +1222,8 @@ table above repeats the measurement on 2026-11-07, after the flag became the bac
     with the GIL held, and the workers needed it.
   - The fix is the rule CPython's C extensions follow: never block on a lock while holding the GIL. Core
     enters the four locks that come before the GIL (tell stripe, trial, sampler, pruner) through
-    `Internal/MonitorGate`, and runs the `nJobs` waits for its workers through `MonitorGate.Wait`.
+    `Internal/MonitorGate`, and runs the `nJobs` waits for its workers through `MonitorGate.Wait`. Since
+    1.3.0 the monitors of the storages that wait out a server's outage are entered through it, too (§7.4).
     `PythonRuntime.Initialize` installs `GilAwareMonitor` as the gate's hooks, also when the host started
     CPython itself. The hook tries the monitor first, so an uncontended call costs one `TryEnter`. Only
     when the monitor is contended and the thread holds the GIL does it release the GIL around the wait, as
@@ -1334,6 +1436,9 @@ table above repeats the measurement on 2026-11-07, after the flag became the bac
 | `RedisJournalCostAndThreadsTests` (Storage suite) | plan 10, items 2.2 and 2.3: a two-parameter trial costs 12 client commands, all script calls; snapshots at the configured interval under OptunaSharp's key only; with no snapshot of its own a backend reads only the first byte of Python's pickle; the owning constructors turn the `DedicatedThreads` flag on by default, `false` leaves it alone, an injected multiplexer is untouched (Inconclusive on 2.x, which has no flag); more thread-pool callers than twice the pool's minimum ask and tell without losing a trial, on 3.x and on 2.x |
 | `JournalBackendContractTests` (Storage suite, all three clients) | batched reads across batches, ending at the counter seen first and waiting for a record missing inside a batch; the counter seeded inside the append script after the journal's keys are deleted; snapshots written to OptunaSharp's key only, an older one found once in Python's key, a pickle there ignored; each backend's snapshot interval (Optuna's 100 in both read modes), taken by a storage built without one |
 | `JournalStorageTests` | the snapshot interval: saves at its multiples, a cold start that reads only the records after the snapshot, the backend's interval when the constructor is not given one (read once), Optuna's 100 otherwise, and invalid values refused from either source |
+| `JournalRepairTests` | the repair of a journal that has lost records (§7.6), rule by rule: what is remembered, what is missing, whose trial it is, deleted studies, and where the caller's ids lead |
+| `RedisSimulationTests` (Storage suite) | the same with whole fleets in simulated time (§7.6); `OPTUNASHARP_SIMULATION_RUNS` sets how many, and `OPTUNASHARP_SIMULATION_FIRST` with one run shows a seed command by command |
+| `RedisOutageTests`, `RedisFailoverTests`, `RedisServerKindsTests` (Storage suite, all three clients) | real servers: away, silent, full, read-only or busy; every kind of write whose answer is lost is stored once; the last records cut off under a working fleet; a cluster, an evicting cache, a user with few rights, large snapshots |
 | `PyJsonUtf8Tests` | plan 10, item 2.7: the UTF-8 record reader against `PyJson`, strictly (runtime types, key order, double bits, exception type and message): every literal and number form, lenient and refused ones included; every escape; raw UTF-8 text, valid and invalid; non-ASCII bytes outside strings; malformed structure; repeated keys; the depth limit; journal records of every operation in three separator styles; 18,000 random documents; 4,500 corrupted ones; decoded text; eight threads at once; the state after a failed or huge parse. Valid documents must take the fast path, and refused ones must not |
 | `JournalSnapshotV2Tests` | plan 10, item 2.7: for random journals of every record kind, restoring the binary v2 snapshot gives the original state and what restoring v1 gives (v1's bytes, then every field strictly), and the v2 bytes survive a round trip; empty states; deleted studies keeping their enumeration order; shared distribution objects, never the deprecated ones, and the lookup's capacity; v1 snapshots restoring; every truncation and 6,000 corruptions restoring nothing without throwing; values a record cannot carry taking v1's normalization; v1's exception kept; attributes at the depth limit; a storage restoring v2 seeing what a full replay sees |
 | `JournalCodecParityInteropTests` (Interop suite) | plan 10, item 2.7: journals live Optuna writes with every value kind, every trial state and every distribution type parse through the fast path to `PyJson`'s values (file and Redis forms), and replay, directly or through a v1 or v2 snapshot, into the studies Python sees |
@@ -1413,13 +1518,13 @@ of them failed at least one test it should:
 thread-pool executor option, was built on 2026-11-07 (§3.5). Phase 2 covers the items marked "plan 10, 2.x".
 
 - **Journal throughput:** one monitor across all of an operation's round trips, as in Python (§7.3).
-  On a standalone Redis server a two-parameter trial costs 12 round trips (plan 10, 2.2, done); cluster
-  mode still reads key by key.
+  On a Redis server a two-parameter trial costs 12 round trips (plan 10, 2.2, done); in a cluster without a hash
+  tag in the prefix it costs more.
 - **Snapshot cost:** a snapshot is still saved under the storage's monitor, as Python saves its pickle
   under its lock, but the binary format takes about 20 ms at 20,000 trials (§7.3; plan 10, 2.7, done).
   Older OptunaSharp versions on the same Redis prefix cannot read it and replay the whole journal.
-- **The Redis cluster append** (§7.1): a writer that dies between `INCR` and `SET` stalls every reader,
-  as in Python.
+- **The append in a Redis Cluster without a hash tag** (§7.1): a writer that dies between `INCR` and `SET` stalls
+  every reader for 15 s. Python's readers stall for ever.
 - **Ctrl+C without a handler** still ends the process and leaves the trials in flight `RUNNING` (§3.4),
   as .NET does by default. `StopSignals` or a host's `ApplicationStopping` token stops gracefully; both
   are opt-in (plan 10, 2.4, done).

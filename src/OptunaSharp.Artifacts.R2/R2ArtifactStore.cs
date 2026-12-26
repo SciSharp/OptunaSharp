@@ -1,3 +1,4 @@
+using System;
 using System.IO;
 using Amazon.S3;
 
@@ -10,7 +11,9 @@ namespace OptunaSharp.Artifacts;
 ///     R2 exposes an S3-compatible API and Cloudflare publishes no official .NET SDK for it; their
 ///     guidance is to use the AWS S3 SDK against <c>https://&lt;accountId&gt;.r2.cloudflarestorage.com</c>.
 ///     This store therefore delegates to <see cref="Boto3ArtifactStore" /> (the
-///     <c>OptunaSharp.Artifacts.S3</c> backend) with an S3 client pre-configured for the R2 endpoint.
+///     <c>OptunaSharp.Artifacts.S3</c> backend) with an S3 client pre-configured for the R2 endpoint, and
+///     sends uploads the way R2 accepts them (<see cref="Boto3ArtifactStore.UnsignedPayload" />): R2 refuses the
+///     AWS client's usual form with "STREAMING-AWS4-HMAC-SHA256-PAYLOAD-TRAILER not implemented".
 /// </summary>
 /// <example>
 ///     <code>
@@ -31,7 +34,7 @@ public class R2ArtifactStore : IArtifactStore
     /// <param name="accessKeyId">The R2 access key id.</param>
     /// <param name="secretAccessKey">The R2 secret access key.</param>
     /// <param name="bucketName">The name of the R2 bucket to store artifacts.</param>
-    /// <param name="avoidBufCopy">See <see cref="Boto3ArtifactStore" />.</param>
+    /// <param name="avoidBufCopy">Has no effect; see <see cref="Boto3ArtifactStore" />.</param>
     public R2ArtifactStore(
         string accountId,
         string accessKeyId,
@@ -48,10 +51,17 @@ public class R2ArtifactStore : IArtifactStore
     /// </summary>
     /// <param name="client">An S3 client already configured for the R2 endpoint.</param>
     /// <param name="bucketName">The name of the R2 bucket to store artifacts.</param>
-    /// <param name="avoidBufCopy">See <see cref="Boto3ArtifactStore" />.</param>
+    /// <param name="avoidBufCopy">Has no effect; see <see cref="Boto3ArtifactStore" />.</param>
     public R2ArtifactStore(IAmazonS3 client, string bucketName, bool avoidBufCopy = false)
     {
-        _inner = new Boto3ArtifactStore(bucketName, client, avoidBufCopy);
+        _inner = new Boto3ArtifactStore(bucketName, client, avoidBufCopy) { UnsignedPayload = true };
+    }
+
+    /// <inheritdoc cref="Boto3ArtifactStore.Timeout" />
+    public TimeSpan Timeout
+    {
+        get => _inner.Timeout;
+        set => _inner.Timeout = value;
     }
 
     /// <summary>Creates the AWS SDK client configured for the selected R2 account.</summary>

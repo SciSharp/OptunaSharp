@@ -114,9 +114,9 @@ jobs:
           #   os                 a runner of the binary's own OS and architecture, so it can be RUN there.
           #   host               run the smoke test on the runner itself. False for musl: the runner is glibc.
           #   container          also run it in this bare image (no .NET, no build tools), "" for none.
-          #                      almalinux:9 has glibc 2.34, the lowest version the bundled SQLite library
-          #                      loads on (it binds symbols versioned GLIBC_2.34; on RHEL 8's 2.28 every
-          #                      sqlite:/// storage fails), so this run guards that floor too.
+          #                      almalinux:8 has glibc 2.28, the lowest version the bundled SQLite library
+          #                      loads on (it binds symbols versioned GLIBC_2.28), so this run guards that
+          #                      floor too.
           #   container_prepare  what that image needs first. The glibc images get nothing installed and
           #                      run without ICU (the documented switch for minimal images); Alpine gets
           #                      the three packages .NET needs there. The runners themselves cover ICU on glibc.
@@ -129,9 +129,9 @@ jobs:
           CLI=$(jq -c --argjson all "$CLI_ALL" 'map(select($all or .every_run) | del(.every_run))' <<'JSON'
           [
             {"rid": "linux-x64",        "os": "ubuntu-24.04",     "host": true,  "every_run": true,
-             "container": "almalinux:9", "container_prepare": "export DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1"},
+             "container": "almalinux:8", "container_prepare": "export DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1"},
             {"rid": "linux-arm64",      "os": "ubuntu-24.04-arm", "host": true,  "every_run": false,
-             "container": "almalinux:9", "container_prepare": "export DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1"},
+             "container": "almalinux:8", "container_prepare": "export DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1"},
             {"rid": "linux-musl-x64",   "os": "ubuntu-24.04",     "host": false, "every_run": false,
              "container": "alpine:3.22", "container_prepare": "apk add --no-cache libstdc++ libgcc icu-libs"},
             {"rid": "linux-musl-arm64", "os": "ubuntu-24.04-arm", "host": false, "every_run": false,

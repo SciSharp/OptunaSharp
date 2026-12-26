@@ -43,6 +43,7 @@ public sealed class OptunaStudyFactory : IOptunaStudyFactory
 {
     private readonly IServiceProvider _services;
     private readonly OptunaStudyOptions _options;
+    private readonly object? _serviceKey;
 
     /// <summary>Creates a factory that draws its algorithm/storage from <paramref name="services" /> and its defaults from <paramref name="options" />.</summary>
     /// <param name="services">The provider queried (per call) for the optional sampler, pruner, and storage.</param>
@@ -54,6 +55,24 @@ public sealed class OptunaStudyFactory : IOptunaStudyFactory
         _options = options ?? throw new ArgumentNullException(nameof(options));
     }
 
+    /// <summary>
+    ///     Creates a factory that prefers the services registered under a key, for an application with several databases
+    ///     (<see cref="OptunaServiceCollectionExtensions.AddKeyedOptunaStudyFactory" />).
+    /// </summary>
+    /// <param name="services">The provider queried (per call) for the optional sampler, pruner, and storage.</param>
+    /// <param name="options">The default study shape applied when a <see cref="CreateStudy" /> argument is omitted.</param>
+    /// <param name="serviceKey">The key; <c>null</c> asks for services without one only.</param>
+    /// <exception cref="ArgumentNullException"><paramref name="services" /> or <paramref name="options" /> is <c>null</c>.</exception>
+    public OptunaStudyFactory(IServiceProvider services, OptunaStudyOptions options, object? serviceKey) : this(services, options)
+        => _serviceKey = serviceKey;
+
+    /// <summary>Asks the container for an optional piece of a study.</summary>
+    /// <typeparam name="T">The abstraction.</typeparam>
+    /// <returns>What is registered under the factory's key, otherwise what is registered without one, otherwise <c>null</c>.</returns>
+    /// <exception cref="InvalidOperationException">The factory has a key, and the container does not know keyed services.</exception>
+    private T? Find<T>() where T : class
+        => (_serviceKey is null ? null : _services.GetKeyedService<T>(_serviceKey)) ?? _services.GetService<T>();
+
     /// <inheritdoc />
     public Study CreateStudy(
         string? studyName = null,
@@ -64,9 +83,9 @@ public sealed class OptunaStudyFactory : IOptunaStudyFactory
         // Pull the pieces from the container; a missing one stays null so Optuna.CreateStudy applies its
         // own default (TPESampler / MedianPruner / InMemoryStorage) — the DI story must not change the
         // behavior of an un-configured study.
-        var sampler = _services.GetService<BaseSampler>();
-        var pruner = _services.GetService<BasePruner>();
-        var storage = _services.GetService<BaseStorage>();
+        var sampler = Find<BaseSampler>();
+        var pruner = Find<BasePruner>();
+        var storage = Find<BaseStorage>();
 
         // Merge call arguments over the option defaults. direction and directions are mutually exclusive
         // (Optuna raises if both are set), so only fill from options when BOTH call arguments are absent,

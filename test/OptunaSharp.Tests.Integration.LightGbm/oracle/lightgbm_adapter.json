@@ -1,0 +1,399 @@
+{
+ "lightgbm": "4.6.0",
+ "rows": 600,
+ "valid": 200,
+ "columns": 5,
+ "cases": [
+  {
+   "name": "defaults",
+   "kind": "regression",
+   "metric": "l2",
+   "rounds": 25,
+   "params": {
+    "objective": "regression"
+   },
+   "score": 0.053768803379295266,
+   "kept": 25
+  },
+  {
+   "name": "binary defaults",
+   "kind": "binary",
+   "metric": "binary_logloss",
+   "rounds": 25,
+   "params": {
+    "objective": "binary"
+   },
+   "score": 0.1374025695200725,
+   "kept": 25
+  },
+  {
+   "name": "multiclass defaults",
+   "kind": "classes",
+   "metric": "multi_logloss",
+   "rounds": 25,
+   "params": {
+    "objective": "multiclass",
+    "num_class": 4
+   },
+   "score": 0.44232403085606475,
+   "kept": 25
+  },
+  {
+   "name": "ranking defaults",
+   "kind": "ranking",
+   "metric": "ndcg",
+   "rounds": 25,
+   "params": {
+    "objective": "lambdarank",
+    "eval_at": [
+     5
+    ]
+   },
+   "score": 0.9782723096670969,
+   "kept": 25
+  },
+  {
+   "name": "learning rate",
+   "kind": "regression",
+   "metric": "l2",
+   "rounds": 25,
+   "params": {
+    "objective": "regression",
+    "eta": 0.3
+   },
+   "score": 0.04122172463647084,
+   "kept": 25
+  },
+  {
+   "name": "leaves",
+   "kind": "regression",
+   "metric": "l2",
+   "rounds": 25,
+   "params": {
+    "objective": "regression",
+    "max_leaves": 7
+   },
+   "score": 0.07549939145177116,
+   "kept": 25
+  },
+  {
+   "name": "depth",
+   "kind": "regression",
+   "metric": "l2",
+   "rounds": 25,
+   "params": {
+    "objective": "regression",
+    "max_depth": 2
+   },
+   "score": 0.14488633324622024,
+   "kept": 25
+  },
+  {
+   "name": "rows per leaf",
+   "kind": "regression",
+   "metric": "l2",
+   "rounds": 25,
+   "params": {
+    "objective": "regression",
+    "min_data_in_leaf": 80
+   },
+   "score": 0.10680772862738415,
+   "kept": 25
+  },
+  {
+   "name": "hessian per leaf",
+   "kind": "binary",
+   "metric": "binary_logloss",
+   "rounds": 25,
+   "params": {
+    "objective": "binary",
+    "min_child_weight": 20.0
+   },
+   "score": 0.23023073519978918,
+   "kept": 25
+  },
+  {
+   "name": "gain to split",
+   "kind": "regression",
+   "metric": "l2",
+   "rounds": 25,
+   "params": {
+    "objective": "regression",
+    "min_split_gain": 5.0
+   },
+   "score": 0.1111763605856301,
+   "kept": 25
+  },
+  {
+   "name": "l1",
+   "kind": "regression",
+   "metric": "l2",
+   "rounds": 25,
+   "params": {
+    "objective": "regression",
+    "reg_alpha": 30.0
+   },
+   "score": 0.22532043526831724,
+   "kept": 25
+  },
+  {
+   "name": "l2",
+   "kind": "regression",
+   "metric": "l2",
+   "rounds": 25,
+   "params": {
+    "objective": "regression",
+    "reg_lambda": 30.0
+   },
+   "score": 0.11690143750010193,
+   "kept": 25
+  },
+  {
+   "name": "bins",
+   "kind": "regression",
+   "metric": "l2",
+   "rounds": 25,
+   "params": {
+    "objective": "regression",
+    "max_bins": 8
+   },
+   "score": 0.05737136753737002,
+   "kept": 25
+  },
+  {
+   "name": "bagging",
+   "kind": "regression",
+   "metric": "l2",
+   "rounds": 25,
+   "params": {
+    "objective": "regression",
+    "subsample": 0.5,
+    "subsample_freq": 1
+   },
+   "score": 0.06383908918029196,
+   "kept": 25
+  },
+  {
+   "name": "columns",
+   "kind": "regression",
+   "metric": "l2",
+   "rounds": 25,
+   "params": {
+    "objective": "regression",
+    "colsample_bytree": 0.4
+   },
+   "score": 0.17378348047386413,
+   "kept": 25
+  },
+  {
+   "name": "another seed",
+   "kind": "regression",
+   "metric": "l2",
+   "rounds": 25,
+   "params": {
+    "objective": "regression",
+    "colsample_bytree": 0.4,
+    "random_state": 11
+   },
+   "score": 0.15361945672035476,
+   "kept": 25
+  },
+  {
+   "name": "rounds in the parameters",
+   "kind": "regression",
+   "metric": "l2",
+   "rounds": 25,
+   "params": {
+    "objective": "regression",
+    "n_estimators": 5
+   },
+   "score": 0.4394424325933474,
+   "kept": 5
+  },
+  {
+   "name": "dart",
+   "kind": "regression",
+   "metric": "l2",
+   "rounds": 25,
+   "params": {
+    "objective": "regression",
+    "boosting": "dart"
+   },
+   "score": 0.23284970881100506,
+   "kept": 25
+  },
+  {
+   "name": "dart with its options",
+   "kind": "regression",
+   "metric": "l2",
+   "rounds": 25,
+   "params": {
+    "objective": "regression",
+    "boosting_type": "dart",
+    "rate_drop": 0.3,
+    "max_drop": 3,
+    "skip_drop": 0.2,
+    "uniform_drop": true,
+    "xgboost_dart_mode": true
+   },
+   "score": 0.10266465213849217,
+   "kept": 25
+  },
+  {
+   "name": "goss",
+   "kind": "regression",
+   "metric": "l2",
+   "rounds": 25,
+   "params": {
+    "objective": "regression",
+    "data_sample_strategy": "goss",
+    "top_rate": 0.3,
+    "other_rate": 0.2
+   },
+   "score": 0.05452305665619073,
+   "kept": 25
+  },
+  {
+   "name": "goss, the older name",
+   "kind": "regression",
+   "metric": "l2",
+   "rounds": 25,
+   "params": {
+    "objective": "regression",
+    "boosting": "goss"
+   },
+   "score": 0.060139071014710395,
+   "kept": 25
+  },
+  {
+   "name": "unbalanced",
+   "kind": "binary",
+   "metric": "binary_logloss",
+   "rounds": 25,
+   "params": {
+    "objective": "binary",
+    "is_unbalance": true
+   },
+   "score": 0.14110418338635808,
+   "kept": 25
+  },
+  {
+   "name": "weight of the positive class",
+   "kind": "binary",
+   "metric": "binary_logloss",
+   "rounds": 25,
+   "params": {
+    "objective": "binary",
+    "scale_pos_weight": 4.0
+   },
+   "score": 0.15826118473991094,
+   "kept": 25
+  },
+  {
+   "name": "sigmoid",
+   "kind": "binary",
+   "metric": "binary_logloss",
+   "rounds": 25,
+   "params": {
+    "objective": "binary",
+    "sigmoid": 2.0
+   },
+   "score": 0.14032190251262167,
+   "kept": 25
+  },
+  {
+   "name": "labels -1 and +1",
+   "kind": "signs",
+   "metric": "binary_logloss",
+   "rounds": 25,
+   "params": {
+    "objective": "binary"
+   },
+   "score": 0.1374025695200725,
+   "kept": 25
+  },
+  {
+   "name": "area under the curve",
+   "kind": "signs",
+   "metric": "auc",
+   "rounds": 25,
+   "params": {
+    "objective": "binary"
+   },
+   "score": 0.9913390313390313,
+   "kept": 25
+  },
+  {
+   "name": "one against the rest",
+   "kind": "classes",
+   "metric": "multi_error",
+   "rounds": 25,
+   "params": {
+    "objective": "multiclassova",
+    "num_class": 4
+   },
+   "score": 0.205,
+   "kept": 25
+  },
+  {
+   "name": "gains of the labels",
+   "kind": "ranking",
+   "metric": "ndcg",
+   "rounds": 25,
+   "params": {
+    "objective": "lambdarank",
+    "eval_at": [
+     5
+    ],
+    "label_gain": [
+     0,
+     1,
+     5,
+     30
+    ]
+   },
+   "score": 0.9753451391698205,
+   "kept": 25
+  },
+  {
+   "name": "early stopping",
+   "kind": "regression",
+   "metric": "l2",
+   "rounds": 400,
+   "params": {
+    "objective": "regression",
+    "early_stopping_round": 5,
+    "learning_rate": 0.3
+   },
+   "score": 0.04073374800967721,
+   "kept": 18
+  },
+  {
+   "name": "early stopping, binary",
+   "kind": "binary",
+   "metric": "auc",
+   "rounds": 400,
+   "params": {
+    "objective": "binary",
+    "n_iter_no_change": 5,
+    "learning_rate": 0.3
+   },
+   "score": 0.9952136752136752,
+   "kept": 10
+  },
+  {
+   "name": "early stopping, classes",
+   "kind": "classes",
+   "metric": "multi_error",
+   "rounds": 400,
+   "params": {
+    "objective": "multiclass",
+    "num_class": 4,
+    "early_stopping_rounds": 4,
+    "learning_rate": 0.3
+   },
+   "score": 0.16,
+   "kept": 9
+  }
+ ]
+}

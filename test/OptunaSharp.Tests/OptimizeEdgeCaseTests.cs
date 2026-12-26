@@ -567,12 +567,15 @@ public class OptimizeEdgeCaseTests
     ///     <c>assert False</c>. Under <c>python -O</c> the assert is stripped and the <c>ValueError</c> propagates, as
     ///     here. Both runs were observed on 2026-11-07 with this objective over an in-memory heartbeat storage: trials 0
     ///     and 1 COMPLETE, trial 2 FAIL, and the run ended there. The owner chose to keep the clearer error and pin it
-    ///     (plan 10, item 2.1), as for the failing final write above, which has the same root.
+    ///     (plan 10, item 2.1), as for the failing final write above, which has the same root. Since 1.3.0 that is the behavior
+    ///     with waiting for outages switched off; by default the worker logs a warning and goes on.
     /// </remarks>
     [TestMethod]
     [Misaligned]
     public void TrialFailedAsStaleWhileItsObjectiveRuns_RaisesCannotTellAFailTrial()
     {
+        // With waiting for outages on, the default, the worker goes on instead (HeartbeatOutageTests).
+        using var off = new Storages.OutageToleranceScope(TimeSpan.Zero);
         var storage = new NamedStaleTrialsStorage();
         var study = Optuna.CreateStudy(storage: storage, sampler: new RandomSampler(1));
 

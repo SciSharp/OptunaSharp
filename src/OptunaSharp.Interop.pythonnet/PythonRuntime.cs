@@ -1,9 +1,12 @@
 using System;
 using System.Collections.Concurrent;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
+using System.Reflection;
 using System.Threading;
 using Python.Runtime;
+using OptunaSharp.Logging;
 
 namespace OptunaSharp.Interop.PythonNet;
 
@@ -28,12 +31,28 @@ namespace OptunaSharp.Interop.PythonNet;
 ///     libraries (scipy, torch) kept using the freed one: <c>PymooSampler</c> crashed off the main thread and torch hung.
 ///     A body must therefore not wait for another thread that may be waiting for the Python thread.
 ///     </para>
+///     <para><b>The end of the process.</b> An engine that this class started does not hold the process up when it ends (see
+///     <see cref="TakeOverProcessExit" />). One that the application started keeps pythonnet's own shutdown, which works for
+///     2 to 23 seconds after <c>Main</c> has returned, depending on how many Python objects there are.
+///     </para>
 /// </summary>
 public static class PythonRuntime
 {
+    private static readonly Logger _logger = OptunaLogging.GetLogger("optunasharp.python");
+
     private static readonly object _gate = new();
     private static int _initialized;
     private static string? _sitePackages;   // discovered by ResolvePythonDll, injected after Initialize
+
+    // Why the interpreters that were tried could not be used, for the error when none could.
+    private static readonly List<string> _probeNotes = new();
+
+    // pythonnet's private "run the registered shutdown handlers", once its own handler for the process's end is taken off.
+    private static Action? _runShutdownHandlers;
+
+    // How long the end of the process waits for the Python call that is running to stop, and then for the shutdown handlers. A
+    // container has 10 to 30 seconds from the signal to the kill, and the application has handlers of its own.
+    private static readonly TimeSpan _exitLimit = TimeSpan.FromSeconds(2);
 
     private static readonly ConcurrentDictionary<string, PyObject> _importCache = new();
 
@@ -93,20 +112,88 @@ public static class PythonRuntime
         try
         {
             ResolvePythonDll();
+            // Before pythonnet registers its own in Initialize: such handlers run in the order in which they were registered.
+            AppDomain.CurrentDomain.ProcessExit += OnProcessExit;
             PythonEngine.Initialize();
             // At once, before anything else can fail: the starting thread holds the GIL until it releases it, and a
             // start that failed here would otherwise end the thread with the GIL held, hanging every later call.
             PythonEngine.BeginAllowThreads();
+            TakeOverProcessExit();
             InjectSitePackages();   // add the probed interpreter's site-packages to sys.path
         }
         catch (Exception ex) when (ex is not PythonInteropException)
         {
+            AppDomain.CurrentDomain.ProcessExit -= OnProcessExit;
+            string found = _probeNotes.Count > 0 ? string.Join(" ", _probeNotes) + " " : "";
             throw new PythonInteropException(
-                "Could not initialize an embedded CPython engine. Install a CPython with the packages " +
+                "Could not initialize an embedded CPython engine. " + found + "Install a CPython with the packages " +
                 "your bridge needs, and if it cannot be found automatically set PYTHONNET_PYDLL to the " +
                 "libpython path (e.g. /usr/lib/x86_64-linux-gnu/libpython3.12.so, or " +
                 "C:\\...\\python312.dll).", ex);
         }
+    }
+
+    /// <summary>
+    ///     Takes pythonnet's own handler for the end of the process off, so that a service ends when its <c>Main</c> does.
+    /// </summary>
+    /// <remarks>
+    ///     <para>
+    ///         That handler (<c>PythonEngine.OnProcessExit</c>) collects garbage in .NET and in Python 80 times each, to free
+    ///         objects that the end of the process frees anyway; it never finalizes CPython, so nothing in Python waits for it.
+    ///         Measured on one processor, it works for 2 s with pycma, 3.4 s with pymoo and 20 to 23 s with BoTorch, and longer in
+    ///         an application with a large heap. It also waits for the GIL, that is for the model fit that is running at that
+    ///         moment. Docker and Cloud Run kill a container after 10 s and Kubernetes a pod after 30 s, and what the
+    ///         application had registered for its end, flushing a log for example, was then lost.
+    ///     </para>
+    ///     <para>
+    ///         Handlers registered with <c>PythonEngine.AddShutdownHandler</c> still run. pythonnet offers no public way for
+    ///         either step. When a later version has renamed its private methods, its handler stays, and
+    ///         <see cref="OnProcessExit" /> makes its collections cheap instead.
+    ///     </para>
+    /// </remarks>
+    private static void TakeOverProcessExit()
+    {
+        const BindingFlags anyStatic = BindingFlags.Static | BindingFlags.NonPublic | BindingFlags.Public;
+        MethodInfo? theirs = typeof(PythonEngine).GetMethod(
+            "OnProcessExit", anyStatic, new[] { typeof(object), typeof(EventArgs) });
+        MethodInfo? handlers = typeof(PythonEngine).GetMethod("ExecuteShutdownHandlers", anyStatic, Type.EmptyTypes);
+        if (theirs is null || handlers is null)
+            return;
+
+        // Delegates to the same method are equal, so this one takes off the one that pythonnet registered.
+        AppDomain.CurrentDomain.ProcessExit -= theirs.CreateDelegate<EventHandler>();
+        _runShutdownHandlers = handlers.CreateDelegate<Action>();
+    }
+
+    /// <summary>
+    ///     What an engine that this class started does when the process ends: it stops the Python call that is running, lets no
+    ///     other one begin, and runs the registered shutdown handlers. It takes milliseconds as a rule, and never much more than
+    ///     twice <see cref="_exitLimit" />.
+    /// </summary>
+    /// <param name="sender">Not used.</param>
+    /// <param name="e">Not used.</param>
+    private static void OnProcessExit(object? sender, EventArgs e)
+    {
+        // On a thread of its own, because it has to wait for the GIL and this one must not wait for ever. The GIL has to be free
+        // afterwards: torch takes it once more when the C runtime destroys its global objects.
+        var last = new Thread(() =>
+        {
+            try
+            {
+                PythonThread.Stop(_exitLimit);
+                if (_runShutdownHandlers is { } run)
+                    run();
+                else if (PythonEngine.IsInitialized)
+                    using (Py.GIL())
+                        PythonEngine.Exec("import gc; gc.freeze()"); // nothing is left for pythonnet's 80 collections to look at
+            }
+            catch (Exception)
+            {
+                // The process ends either way, and an exception here would turn its exit code into a crash.
+            }
+        }) { IsBackground = true, Name = "OptunaSharp Python exit" };
+        last.Start();
+        last.Join(2 * _exitLimit);
     }
 
     /// <summary>
@@ -210,14 +297,28 @@ public static class PythonRuntime
         if (!string.IsNullOrEmpty(Environment.GetEnvironmentVariable("PYTHONNET_PYDLL")))
             return; // the user pinned the interpreter with PYTHONNET_PYDLL; honor it as-is.
 
-        foreach (string? exe in new[] { Environment.GetEnvironmentVariable("PYTHON"), "python3", "python" })
+        _probeNotes.Clear();
+        string? named = Environment.GetEnvironmentVariable("PYTHON");
+        foreach (string? exe in new[] { named, "python3", "python" })
         {
             if (string.IsNullOrEmpty(exe))
                 continue;
 
             (string? dll, string? sitePackages) = ProbeEnvironment(exe!);
             if (dll is null || !File.Exists(dll))
+            {
+                string? note = dll is not null
+                    // Debian and Ubuntu install the interpreter without it, so `python3` works and embedding does not.
+                    ? $"{exe} is installed, but its shared library {dll} is not; on Debian and Ubuntu that is a package of its "
+                      + "own (apt-get install libpython3.12t64, or libpython3.X for another version)."
+                    : exe == named ? $"The environment variable PYTHON names {exe}, which cannot be run." : null;
+                if (note is not null)
+                    _probeNotes.Add(note);
+                // The user chose this one. Taking the next Python on the PATH without a word would import other packages.
+                if (exe == named)
+                    _logger.Warning(note + " The next Python on the PATH is used instead.");
                 continue;
+            }
 
             Runtime.PythonDLL = dll;
             _sitePackages = sitePackages;   // pushed onto sys.path after Initialize (InjectSitePackages)

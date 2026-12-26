@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using AwesomeAssertions;
 using OptunaSharp;
@@ -9,10 +10,10 @@ using OptunaSharp.Storages;
 namespace OptunaSharp.Tests.Cli;
 
 /// <summary>
-///     Open parity bugs in the <c>optunasharp</c> CLI, found by the 2026-11-02 parity QA run
+///     Parity bugs in the <c>optunasharp</c> CLI, most of them found by the 2026-11-02 parity QA run
 ///     (<c>docs/qa/PARITY_QA_2026-11-02.md</c>, D52: 50 commands run through both <c>optuna</c> and
 ///     <c>optunasharp</c> on fresh SQLite storages, comparing exit codes, stdout and the user-visible stderr lines).
-///     Each test fails today and passes once fixed, at which point its <c>OpenBugs</c> category should be removed.
+///     A test of the category <c>OpenBugs</c> fails today; the category goes when it is fixed.
 /// </summary>
 [TestClass]
 public class CliParityBugTests
@@ -71,8 +72,8 @@ public class CliParityBugTests
 
     /// <summary>
     ///     QA-35: <c>tell --values</c> must accept what Python's <c>float()</c> accepts, including <c>inf</c>; the port
-    ///     parses the option as <see cref="double" /> with .NET's rules, which reject <c>inf</c>, so the command prints
-    ///     its help and exits 1 without telling the trial.
+    ///     parsed the option as <see cref="double" /> with .NET's rules, which reject <c>inf</c>, so the command printed
+    ///     its help and exited 1 without telling the trial. <b>Fixed 2026-12-26.</b>
     /// </summary>
     /// <remarks>
     ///     Optuna: <c>optuna tell --study-name m --trial-number 0 --values 0.25 inf</c> logs "Told trial 0 with values
@@ -83,7 +84,6 @@ public class CliParityBugTests
     ///     option), so only positive spellings matter.
     /// </remarks>
     [TestMethod]
-    [TestCategory("OpenBugs")]
     public void Tell_InfValue_AcceptedLikePythonFloat()
     {
         string url = FreshDbUrl();
@@ -127,8 +127,77 @@ public class CliParityBugTests
     }
 
     /// <summary>
-    ///     QA-37: a command-line usage error must exit with code 2, as argparse does; the port exits 1 and prints the
-    ///     command's help to standard output instead of a usage line and an error on standard error.
+    ///     The numbers of a command line mean the same on every machine. With a German locale <c>--values 0.25</c> was stored as 25, a hundred times too
+    ///     large and without a sign of it, and with a French one it was refused and the trial stayed <c>RUNNING</c> (review pass 2B of 2026-10-27, B-1).
+    /// </summary>
+    /// <param name="culture">The machine's locale.</param>
+    [TestMethod]
+    [DataRow("de-DE")]
+    [DataRow("fr-FR")]
+    [DataRow("sv-SE")]
+    [DataRow("ar-SA")]
+    public void Tell_ReadsNumbersAsPythonDoes_WhateverTheLocale(string culture)
+    {
+        string url = FreshDbUrl();
+        CultureInfo before = CultureInfo.CurrentCulture;
+        try
+        {
+            CultureInfo.CurrentCulture = CultureInfo.GetCultureInfo(culture);
+            Run(out _, "create-study", "--study-name", "m", "--directions", "minimize", "minimize", "minimize", "--storage", url);
+            Run(out _, "ask", "--study-name", "m", "--storage", url, "--sampler", "RandomSampler", "--sampler-kwargs", "{\"seed\": 1}", "--search-space", FloatSpace);
+            Run(out int exitCode, "tell", "--study-name", "m", "--storage", url, "--trial-number", "0", "--values", "0.25", "-1.5e-3", "1_000.5");
+            exitCode.Should().Be(0);
+        }
+        finally
+        {
+            CultureInfo.CurrentCulture = before;
+        }
+        using var storage = new RDBStorage(url);
+        Optuna.LoadStudy(studyName: "m", storage: storage).Trials[0].Values.Should().Equal(0.25, -0.0015, 1000.5);
+    }
+
+    /// <summary>A value that Python's <c>float()</c> or <c>int()</c> refuses is a wrong call, in argparse's words, and nothing is told.</summary>
+    /// <param name="option">The option.</param>
+    /// <param name="value">Its value.</param>
+    /// <param name="message">What stderr has to say.</param>
+    [TestMethod]
+    [DataRow("--values", "0,25", "argument --values: invalid float value: '0,25'")]
+    [DataRow("--values", "1.000,5", "argument --values: invalid float value: '1.000,5'")]
+    [DataRow("--trial-number", "1.0", "argument --trial-number: invalid int value: '1.0'")]
+    [DataRow("--trial-number", "99999999999", "argument --trial-number: invalid int value: '99999999999'")]
+    public void Tell_RefusesWhatPythonRefuses(string option, string value, string message)
+    {
+        TextWriter original = Console.Error;
+        var errors = new StringWriter();
+        Console.SetError(errors);
+        try
+        {
+            Run(out int exitCode, "tell", "--study-name", "m", "--storage", "sqlite:///never-opened.db", option, value);
+            exitCode.Should().Be(2);
+        }
+        finally
+        {
+            Console.SetError(original);
+        }
+        errors.ToString().Should().Contain("optunasharp tell: error: " + message);
+        File.Exists("never-opened.db").Should().BeFalse();
+    }
+
+    /// <summary>
+    ///     A log file that cannot be opened fails the command with status 1, as in Python. It used to end the process like a crash, with status 134 and a core
+    ///     dump (production review 2026-12-25, CLOUD-16).
+    /// </summary>
+    [TestMethod]
+    public void LogFileInAMissingFolder_FailsTheCommand()
+    {
+        string file = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N"), "run.log");
+        Run(out int exitCode, "study-names", "--storage", FreshDbUrl(), "--log-file", file);
+        exitCode.Should().Be(1);
+    }
+
+    /// <summary>
+    ///     QA-37: a command-line usage error must exit with code 2, as argparse does; the port exited 1 and printed the
+    ///     command's help to standard output instead of an error on standard error. <b>Fixed 2026-12-26.</b>
     /// </summary>
     /// <remarks>
     ///     Optuna: <c>optuna create-study --direction up</c> prints the usage and
@@ -138,14 +207,24 @@ public class CliParityBugTests
     ///     differently.
     /// </remarks>
     [TestMethod]
-    [TestCategory("OpenBugs")]
     public void UsageError_ExitsWith2LikeArgparse()
     {
         string url = FreshDbUrl();
 
-        Run(out int exitCode, "create-study", "--study-name", "s", "--direction", "up", "--storage", url);
-
+        Run(out int exitCode, "create-study", "--study-name", "s", "--direction", "up", "--storage", url).Should().BeEmpty();
         exitCode.Should().Be(2);
+        foreach (string[] wrong in new[] { new[] { "tell", "--state", "running" }, new[] { "no-such-command" }, new[] { "trials", "--storage", url }, new[] { "--no-such-option" } })
+        {
+            Run(out exitCode, wrong);
+            exitCode.Should().Be(2, string.Join(' ', wrong));
+        }
+
+        // Asking for help is not a mistake, whatever else is on the line, and neither is no command at all.
+        foreach (string[] right in new[] { new[] { "tell", "--help" }, Array.Empty<string>(), new[] { "help" }, new[] { "--version" } })
+        {
+            Run(out exitCode, right).Should().NotBeEmpty();
+            exitCode.Should().Be(0, string.Join(' ', right));
+        }
     }
 
     /// <summary>

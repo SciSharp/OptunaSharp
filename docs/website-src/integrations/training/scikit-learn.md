@@ -79,7 +79,8 @@ appear when requested. Its column names are taken from the first trial's user at
 not the complete scikit-learn `cv_results_` schema with ranks and parameter columns.
 
 Scores use NaN-aware mean/std aggregation. Fold errors in the native backend receive `errorScore`
-(default `double.NaN`); an all-NaN objective cannot become a completed best trial. A numeric fallback
+(default `double.NaN`) and are logged as one warning per trial; an all-NaN objective cannot become a
+completed best trial, and a search without any throws with the last fold's error. A numeric fallback
 score participates in optimization like any other score, so choose it consistently with maximization.
 The search also reports fold scores to the terminator. `callbacks` run after trials, and `@catch`
 specifies exception types for which the study continues. `verbose` is accepted but reserved.
@@ -145,7 +146,8 @@ parameters, fits an independent model on each training split, and returns exactl
 `CrossValidationFoldResult(TestScore, TrainScore, FitTimeSeconds, ScoreTimeSeconds)` per fold.
 `TrainScore` should be null when it was not requested. Report loss metrics negated. The backend owns
 its fold-level error policy and any preprocessing needed to avoid fitting transforms on validation
-data.
+data. A backend that gives a failed fold a score instead of throwing sets the result's `Error`, so
+that the search can log the reason.
 
 `Refit` trains the best parameters on the full training data and retains the model for prediction.
 The search invokes it only when refit is enabled. Keep prediction as an API of the concrete backend,

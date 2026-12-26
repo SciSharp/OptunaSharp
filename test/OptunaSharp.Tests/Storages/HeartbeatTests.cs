@@ -300,6 +300,8 @@ public class HeartbeatTests
     [TestMethod]
     public void HeartbeatThread_FailedWrite_EndsOnlyTheThread_AndReportsLikePythonExcepthook()
     {
+        // Python's behavior, which holds while waiting for outages is switched off; HeartbeatOutageTests has the default.
+        using var off = new OutageToleranceScope(TimeSpan.Zero);
         var hb = new FailingHeartbeat();
         var thread = new HeartbeatThread(7, hb);
 
@@ -324,6 +326,7 @@ public class HeartbeatTests
     [TestMethod]
     public void Optimize_CompletesTrials_WhenEveryHeartbeatWriteFails()
     {
+        using var off = new OutageToleranceScope(TimeSpan.Zero);
         var storage = new FailingHeartbeatStorage();
         var study = Optuna.CreateStudy(storage: storage, sampler: new RandomSampler(1));
 

@@ -79,9 +79,12 @@ internal static class LibpqService
         return found;
     }
 
-    /// <summary>libpq's <c>pqGetHomeDirectory</c>.</summary>
+    /// <summary>
+    ///     libpq's <c>pqGetHomeDirectory</c>: where the user's service file and root certificate are looked for. On Windows it is
+    ///     PostgreSQL's own folder, elsewhere the home folder itself.
+    /// </summary>
     /// <returns>The directory, or <see langword="null" /> when there is none.</returns>
-    private static string? HomeDirectory()
+    internal static string? HomeDirectory()
     {
         if (OperatingSystem.IsWindows())
         {

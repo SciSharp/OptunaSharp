@@ -55,6 +55,7 @@ public static partial class CrossValidation
             double? trainScore = null;
             double fitTime;
             double scoreTime;
+            Exception? error = null;
 
             try
             {
@@ -70,9 +71,10 @@ public static partial class CrossValidation
                 if (returnTrainScore)
                     trainScore = scorer(fold, xTrain, yTrain);
             }
-            catch
+            catch (Exception e)
             {
                 // scikit-learn's error_score: assign the fold the configured score instead of failing.
+                error = e;
                 fitTime = stopwatch.Elapsed.TotalSeconds;
                 testScore = errorScore;
                 scoreTime = 0.0;
@@ -80,7 +82,7 @@ public static partial class CrossValidation
                     trainScore = errorScore;
             }
 
-            results.Add(new CrossValidationFoldResult(testScore, trainScore, fitTime, scoreTime));
+            results.Add(new CrossValidationFoldResult(testScore, trainScore, fitTime, scoreTime) { Error = error });
         }
 
         return results;

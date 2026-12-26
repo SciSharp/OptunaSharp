@@ -13,8 +13,8 @@ namespace OptunaSharp.Cli;
 ///     (or the <c>OPTUNA_STORAGE</c> environment variable) and an optional <c>--storage-class</c> hint
 ///     to a <see cref="BaseStorage" />. The <c>optuna</c> command can reach every storage class from the
 ///     one <c>optuna</c> package; OptunaSharp splits them into satellite packages, so the CLI references
-///     the two shipped ones: SQLite (<see cref="RDBStorage" />, chosen by the URL's dialect as
-///     <c>get_storage</c> chooses it — see <see cref="CreateRdbStorage" />) and StackExchange.Redis
+///     one for every class: SQLite and EF Core (PostgreSQL, MySQL), chosen by the URL's dialect as
+///     <c>get_storage</c> chooses it (see <see cref="CreateRdbStorage" />), and StackExchange.Redis
 ///     (<see cref="StackExchangeJournalRedisBackend" />). Journal-file storage is in Core.
 /// </summary>
 internal static class StorageResolver
@@ -57,7 +57,7 @@ internal static class StorageResolver
     /// <param name="storageUrl">The explicit storage URL, or null to consult OPTUNA_STORAGE.</param>
     /// <param name="storageClass">An optional supported storage-class hint.</param>
     /// <param name="logger">The logger used for environment-fallback diagnostics.</param>
-    /// <returns>The resolved SQLite or journal storage backend.</returns>
+    /// <returns>The resolved database or journal storage.</returns>
     /// <exception cref="CLIUsageError">The storage configuration is absent, unsupported, or cannot be inferred.</exception>
     internal static BaseStorage GetStorage(string? storageUrl, string? storageClass, Logger logger)
     {
@@ -100,16 +100,15 @@ internal static class StorageResolver
     /// <summary>
     ///     Opens the RDB storage a URL names. Python's one <c>RDBStorage</c> class serves every dialect; OptunaSharp
     ///     splits them into packages, so the URL's dialect picks the package (as <c>optuna.storages.get_storage</c>
-    ///     does in Core): SQLite, which this tool references, or EF Core for PostgreSQL and MySQL, whose assembly
-    ///     the tool does not ship — such a URL fails with Optuna's <c>ImportError</c> text, as a Python install
-    ///     without the database driver does.
+    ///     does in Core): SQLite, or EF Core for PostgreSQL and MySQL. The tool has both.
     /// </summary>
     /// <param name="url">The storage URL.</param>
     /// <returns>The open storage, uncached as Python's <c>RDBStorage(url)</c> is.</returns>
     /// <exception cref="ArgumentException">The URL does not parse, or names a dialect, driver or plugin SQLAlchemy does not know (SQLAlchemy's <c>ArgumentError</c>).</exception>
     /// <exception cref="NumSharp.ValueError">A template, port or driver-argument error, with Python's message.</exception>
-    /// <exception cref="NotSupportedException">No package serves the URL's driver, or its assembly is not available.</exception>
+    /// <exception cref="NotSupportedException">No package serves the URL's dialect or driver (<c>oracle</c>, <c>mssql</c>, <c>mysql+pyodbc</c>).</exception>
     /// <exception cref="SqliteException">SQLite cannot open the database the URL names.</exception>
+    /// <exception cref="StorageInternalError">The database server cannot be reached or refuses the login; the message says why.</exception>
     internal static BaseStorage CreateRdbStorage(string url)
         => StorageUrlResolver.CreateBackend(StorageUrlResolver.RdbBackendType(url), url);
 }

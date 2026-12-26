@@ -41,9 +41,9 @@ The multiplexer is application-owned. Keep it alive for all workers that use it,
 | `ConfigurationOptions options` | Connect using the supplied native options |
 | `IConnectionMultiplexer connection` | Borrow an existing connection |
 
-All overloads also take `bool useCluster = false, string prefix = ""`. URL database selection sets `ConfigurationOptions.DefaultDatabase`; an injected connection uses its configured default database because the backend calls `GetDatabase()` without a database argument.
+All overloads also take `bool useCluster = false, string prefix = ""`. URL database selection sets `ConfigurationOptions.DefaultDatabase`; an injected connection uses its configured default database because the backend calls `GetDatabase()` without a database argument. On a Redis Cluster pass `useCluster: true` and a prefix with a [hash tag](index.md#clusters).
 
-The URL path sets `AbortOnConnectFail = false` before invoking any callback. This permits constructing the connection while the server is unavailable, but the subsequent journal load or write still needs a working Redis connection. The native-options and injected-client paths preserve the configuration you supplied.
+The URL path prepares the connection for a server that [goes away](index.md#when-the-server-is-away) and comes back: `ConnectRetry = 1`, `BacklogPolicy.FailFast` and a new attempt every second (`LinearRetry(1000)`). A callback can change that. The native-options and injected-client paths preserve the configuration you supplied. In all of them a new `JournalStorage` fails at once, with the reason in its message, when the server cannot be reached.
 
 A URL callback can configure client timeouts or naming:
 
@@ -61,12 +61,12 @@ var backend = new StackExchangeJournalRedisBackend(
     prefix: "experiments");
 ```
 
-This convenience form creates an internal multiplexer. Use the injected-client form from the first example for deterministic shutdown. Native options expose TLS configuration, endpoint lists, and the other StackExchange.Redis connection settings; they do not alter the journal data model.
+This convenience form creates a multiplexer of the backend's own, which `Dispose()` closes. Native options expose TLS configuration, endpoint lists, Sentinel, and the other StackExchange.Redis connection settings; they do not alter the journal data model.
 
 ## Behavior and limits
 
-On standalone Redis, `ReadLogs` and the append both go through `ScriptEvaluate`: one read-only script call per batch of up to 1,000 records, and one append script call per record, which seeds the counter itself. Cluster mode reads with `StringGet`, seeds the counter with `StringSet(..., When.NotExists)` and appends with `StringIncrement` followed by `StringSet`. Snapshots use raw Redis byte values under `{prefix}:snapshot:optunasharp`. The URL and options constructors turn on StackExchange.Redis's `DedicatedThreads` flag before connecting unless you pass `dedicatedThreads: false`; the [Redis overview](index.md#thread-pool-callers-and-the-dedicatedthreads-flag) explains why, and what that flag affects.
+Reads and appends go through `ScriptEvaluate`: one read-only script call per batch of up to 1,000 records, and one append script call per operation. Only a cluster without a hash tag needs single commands. The URL and options constructors turn on StackExchange.Redis's `DedicatedThreads` flag before connecting unless you pass `dedicatedThreads: false`; the [Redis overview](index.md#thread-pool-callers-and-the-dedicatedthreads-flag) explains why, and what that flag affects.
 
-Read the [Redis overview](index.md) for prefix isolation, non-atomic cluster writes, missing-record waits, and runtime-specific snapshots. NRedisStack and ServiceStack.Redis can access the same logs when pointed at the same database and prefix.
+Read the [Redis overview](index.md#in-production) for what the workers do when the server is away or has lost records, for clusters, Sentinel, rights, and the settings of the server. NRedisStack and ServiceStack.Redis can access the same logs when pointed at the same database and prefix.
 
 Implementation: [StackExchangeJournalRedisBackend](https://github.com/SciSharp/OptunaSharp/blob/main/src/OptunaSharp.Storage.StackExchange.Redis/Storages/Journal/StackExchangeJournalRedisBackend.cs). Verification covers [all constructor forms](https://github.com/SciSharp/OptunaSharp/blob/main/test/OptunaSharp.Tests.Storage/RedisBackendTests.cs), [cross-library bytes](https://github.com/SciSharp/OptunaSharp/blob/main/test/OptunaSharp.Tests.Storage/CrossLibraryParityTests.cs), and [Python read/write interoperability](https://github.com/SciSharp/OptunaSharp/blob/main/test/OptunaSharp.Tests.Interop/JournalRedisInteropTests.cs).

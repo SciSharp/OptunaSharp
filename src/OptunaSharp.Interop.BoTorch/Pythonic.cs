@@ -58,8 +58,8 @@ internal static class Python
         ///     lookup), so re-running this per candidates_func call is cheap.
         /// </summary>
         private const string Imports =
+            "import re\n" +
             "import torch\n" +
-            "from packaging import version\n" +
             "import botorch.version\n" +
             "from botorch.utils.transforms import normalize, unnormalize\n" +
             "from botorch.models import SingleTaskGP, ModelListGP\n" +
@@ -114,17 +114,35 @@ internal static class Python
             "        return _constraint\n" +
             "    return [_make_func(i) for i in range(n_constraints)]\n" +
             "def _validate_botorch_version_for_constrained_opt(func_name):\n" +
-            "    if version.parse(botorch.version.version) < version.parse('0.9.0'):\n" +
+            // botorch.py compares with packaging.version, a package that Optuna brings along and BoTorch does not: with nothing
+            // but BoTorch installed, the first modelled trial failed on that import (ML-18).
+            "    if tuple(int(n) for n in re.findall(r'\\d+', botorch.version.version)[:3]) < (0, 9, 0):\n" +
             "        raise ImportError(\n" +
             "            f'{func_name} requires botorch>=0.9.0 for constrained problems, but got '\n" +
             "            f'botorch={botorch.version.version}.\\n'\n" +
             "            'Please run ``pip install botorch --upgrade``.')\n";
 
-        /// <summary>Ensure torch + botorch import (botorch.py's <c>_imports.check()</c>). Under the GIL.</summary>
+        /// <summary>
+        ///     Ensure that everything the acquisitions need can be imported (botorch.py's <c>_imports.check()</c>, which looks at
+        ///     each name). The study would otherwise run its random start-up trials and fail at the first modelled one.
+        ///     Under the GIL.
+        /// </summary>
+        /// <exception cref="PythonInteropException">torch or botorch is missing, or one of their own requirements.</exception>
         internal static void check()
         {
             _ = PythonRuntime.Import("torch");
             _ = PythonRuntime.Import("botorch");
+            try
+            {
+                using PyModule scope = Py.CreateScope();
+                scope.Exec(Imports);
+            }
+            catch (PythonException e)
+            {
+                throw new PythonInteropException(
+                    $"BoTorch is installed, but not everything it needs: {e.Message}. Run `pip install botorch --upgrade` in the "
+                    + "Python that hosts this process.", e);
+            }
         }
 
         /// <summary>

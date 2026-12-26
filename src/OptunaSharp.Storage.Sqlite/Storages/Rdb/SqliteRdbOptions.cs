@@ -5,12 +5,13 @@ using Microsoft.Data.Sqlite;
 namespace OptunaSharp.Storages;
 
 /// <summary>
-///     SQLite journal mode (<c>PRAGMA journal_mode</c>). <see cref="Wal" /> (write-ahead logging) is
-///     the usual choice for better concurrency; the SQLite default is <see cref="Delete" />.
+///     SQLite journal mode (<c>PRAGMA journal_mode</c>). The SQLite default, <see cref="Delete" />, is right for
+///     most studies; <see cref="Wal" /> (write-ahead logging) lets readers and a writer work at the same time, but
+///     only on a local disk. The mode is a property of the file: it stays when the file is opened again, also by Python.
 /// </summary>
 public enum SqliteJournalMode
 {
-    /// <summary>Deletes the rollback journal after committing.</summary>
+    /// <summary>Deletes the rollback journal after committing. The database is one file whenever no write is under way.</summary>
     Delete,
     /// <summary>Truncates the rollback journal after committing.</summary>
     Truncate,
@@ -18,7 +19,21 @@ public enum SqliteJournalMode
     Persist,
     /// <summary>Keeps the rollback journal in memory.</summary>
     Memory,
-    /// <summary>Uses a write-ahead log rather than a rollback journal.</summary>
+    /// <summary>
+    ///     Uses a write-ahead log rather than a rollback journal: a reader, such as a dashboard, no longer blocks the worker that
+    ///     writes. Not for a network volume, and not for a file that is copied while a storage is open.
+    /// </summary>
+    /// <remarks>
+    ///     <para>
+    ///         <b>Never on a network file system</b> (NFS, Amazon EFS, Google Filestore, SMB, Azure Files). The log's index is
+    ///         shared memory, which machines do not share: workers fail with "disk I/O error", and finished trials can disappear.
+    ///         SQLite's manual forbids the combination. The storage logs a warning when it sees it.
+    ///     </para>
+    ///     <para>
+    ///         <b>The newest trials are in a second file</b>, <c>study.db-wal</c>, until the last connection to the database is
+    ///         closed. Dispose the storage before you copy or upload <c>study.db</c>; a copy taken earlier lacks them.
+    ///     </para>
+    /// </remarks>
     Wal,
     /// <summary>Disables rollback-journal creation.</summary>
     Off,
@@ -118,7 +133,10 @@ public sealed class SqliteRdbOptions
     /// <summary>Cache mode (<c>Cache=</c>) — e.g. <see cref="SqliteCacheMode.Shared" /> for a shared in-memory database.</summary>
     public SqliteCacheMode? Cache { get; set; }
 
-    /// <summary>Connection pooling (<c>Pooling=</c>).</summary>
+    /// <summary>
+    ///     Connection pooling (<c>Pooling=</c>). There is rarely a reason to set it: a storage keeps one connection open for its
+    ///     whole life, and closes the file for good when it is disposed, pooled or not.
+    /// </summary>
     public bool? Pooling { get; set; }
 
     /// <summary>Encryption key (<c>Password=</c>) — requires an encryption-capable SQLite provider (e.g. SQLCipher).</summary>
@@ -149,7 +167,10 @@ public sealed class SqliteRdbOptions
 
     // ------------------------------------------------------------------ PRAGMA options
 
-    /// <summary><c>PRAGMA journal_mode</c> — e.g. <see cref="SqliteJournalMode.Wal" />.</summary>
+    /// <summary>
+    ///     <c>PRAGMA journal_mode</c>. <c>null</c>, the default, leaves the file's own mode: SQLite's rollback journal, unless
+    ///     somebody has switched it before. Read the limits of <see cref="SqliteJournalMode.Wal" /> before you choose it.
+    /// </summary>
     public SqliteJournalMode? JournalMode { get; set; }
 
     /// <summary><c>PRAGMA synchronous</c>.</summary>

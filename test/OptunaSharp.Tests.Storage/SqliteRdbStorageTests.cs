@@ -622,6 +622,36 @@ public class SqliteRdbStorageTests
     }
 
     /// <summary>
+    ///     Two caches over one database, as two gRPC storage servers behind one address have them: a trial created through one
+    ///     can be given its parameters and its result through the other. The cache used to know only the trials it had created
+    ///     or listed itself, so such a trial failed at its first parameter, and two servers finished no trial at all (NET-7).
+    /// </summary>
+    [TestMethod]
+    public void ATrialCreatedThroughOneCache_IsContinuedThroughAnother()
+    {
+        string url = $"sqlite:///{TempDbPath().Replace('\\', '/')}";
+        using var firstBackend = new RDBStorage(url);
+        using var secondBackend = new RDBStorage(url);
+        var first = new CachedStorage(firstBackend);
+        var second = new CachedStorage(secondBackend);
+        int studyId = first.CreateNewStudy(new[] { StudyDirection.Minimize }, "s");
+        int trialId = first.CreateNewTrial(studyId);
+
+        second.SetTrialParam(trialId, "x", 0.5, new FloatDistribution(0, 1));
+        second.SetTrialStateValues(trialId, TrialState.Complete, new[] { 2.0 });
+
+        FrozenTrial stored = first.GetTrial(trialId);
+        stored.State.Should().Be(TrialState.Complete);
+        stored.Params["x"].Should().Be(0.5);
+
+        // The backend still checks what the cache could not: the distribution, and whether the trial exists.
+        int next = first.CreateNewTrial(studyId);
+        ((Action)(() => second.SetTrialParam(next, "x", 0, new IntDistribution(0, 10))))
+            .Should().Throw<ValueError>();
+        ((Action)(() => second.SetTrialParam(12345, "x", 0.5, new FloatDistribution(0, 1)))).Should().Throw<KeyError>();
+    }
+
+    /// <summary>
     ///     Plan 14: <see cref="CachedStorage" />'s refresh asks the SQLite storage for <c>trial_id &gt; watermark</c> plus the
     ///     running trials it tracks below it, now as a <c>UNION ALL</c> of two indexable halves instead of Optuna's OR. Two
     ///     workers share one database file: the other worker leaves trials running below the watermark, completes trials

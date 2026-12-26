@@ -46,7 +46,7 @@ sampler; a multi-objective study raises an error. Construction imports `cma` imm
 | `x0` | Initial values keyed by parameter name, in the objective's external representation |
 | `sigma0` | Initial global step size in CMA coordinates |
 | `cmaStds` | Per-parameter multipliers of the global step size; unspecified entries use 1 |
-| `seed` | Seeds CMA-ES and the default independent sampler |
+| `seed` | Seeds CMA-ES and the default independent sampler. Not 0: pycma takes it as "use the clock", so every run differs, as in Python; a warning says so |
 | `cmaOpts` | Additional Python `CMAEvolutionStrategy` options, such as `popsize` or `verbose` |
 | `nStartupTrials` | Completed-trial threshold before CMA sampling; default 1 |
 | `independentSampler` | Startup and out-of-intersection sampler; seeded `RandomSampler` by default |

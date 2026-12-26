@@ -1,5 +1,6 @@
 using System;
 using Microsoft.Extensions.DependencyInjection;
+using OptunaSharp.Extensions;
 using OptunaSharp.Samplers;
 
 namespace OptunaSharp.Interop.PyCma.Extensions;
@@ -91,8 +92,7 @@ public static class PyCmaSamplerServiceCollectionExtensions
         Func<IServiceProvider, PyCmaSampler> factory,
         ServiceLifetime lifetime)
     {
-        services.Add(new ServiceDescriptor(typeof(PyCmaSampler), factory, lifetime));
-        services.Add(new ServiceDescriptor(typeof(BaseSampler), sp => sp.GetRequiredService<PyCmaSampler>(), lifetime));
+        services.AddShared(factory, lifetime, typeof(BaseSampler));
         return services;
     }
 }

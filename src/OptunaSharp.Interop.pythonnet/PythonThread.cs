@@ -3,6 +3,7 @@ using System.Collections.Concurrent;
 using System.Runtime.ExceptionServices;
 using System.Threading;
 using Python.Runtime;
+using OptunaSharp.Logging;
 
 namespace OptunaSharp.Interop.PythonNet;
 
@@ -66,6 +67,19 @@ internal static class PythonThread
     // Set once a Python thread is running calls; it then runs them for the life of the process.
     private static volatile bool _started;
 
+    // True while the Python thread waits for the GIL. When that lasts, some other thread keeps it, which is worth a line in the
+    // log: without one the application just stands still.
+    private static volatile bool _waitingForGil;
+    private static int _toldAboutGil;
+
+    /// <summary>How long a call waits before it says that the Python thread cannot get the GIL.</summary>
+    internal static TimeSpan GilPatience { get; set; } = TimeSpan.FromSeconds(30);
+
+    // For Stop: the call that runs at this moment, the Python thread's name in CPython, and whether the process is ending.
+    private static volatile WorkItem? _current;
+    private static ulong _pythonThreadId;
+    private static volatile bool _ending;
+
     // Keeps the GIL state the Python thread took when a host had already started CPython on another thread. Never
     // released: dropping it would free the thread state, the very churn this thread exists to prevent.
     private static Py.GILState? _hostEngineAnchor;
@@ -102,8 +116,54 @@ internal static class PythonThread
         thread.Start(started);
         // Not disposed: the Python thread may still be inside Set when the wait returns, and Dispose must not race it.
         // The event allocates a kernel handle only for a long wait, and the finalizer releases that one.
-        started.Ready.Wait();
+        // An application that has called PythonEngine.Initialize() itself holds the GIL from then on, and the Python thread
+        // needs it for its first thread state.
+        WaitWithoutGil(started.Ready);
         started.Error?.Throw();
+    }
+
+    /// <summary>
+    ///     Waits for the Python thread, releasing the GIL meanwhile when this thread holds it. Holding it through the wait would
+    ///     keep the Python thread from ever taking it: a deadlock on the first call.
+    /// </summary>
+    /// <param name="signal">What the Python thread sets.</param>
+    private static void WaitWithoutGil(ManualResetEventSlim signal)
+    {
+        if (!GilAwareMonitor.CurrentThreadHoldsGil())
+        {
+            Wait(signal);
+            return;
+        }
+
+        IntPtr threadState = PythonEngine.BeginAllowThreads();
+        try
+        {
+            Wait(signal);
+        }
+        finally
+        {
+            PythonEngine.EndAllowThreads(threadState);
+        }
+    }
+
+    /// <summary>Waits for a signal, and says once per process when the Python thread cannot run because the GIL is taken.</summary>
+    /// <param name="signal">What the Python thread sets.</param>
+    private static void Wait(ManualResetEventSlim signal)
+    {
+        if (!signal.Wait(GilPatience))
+        {
+            // A long call of another caller is no reason to speak: then the Python thread has the GIL, or has had it.
+            if (_waitingForGil && Interlocked.Exchange(ref _toldAboutGil, 1) == 0)
+                OptunaLogging.GetLogger("optunasharp.python").Warning(
+                    "A Python sampler has been waiting for Python's global lock (the GIL) for a while: another thread holds it. "
+                    + "An application that calls PythonEngine.Initialize() itself has to release it right after that with "
+                    + "PythonEngine.BeginAllowThreads(); otherwise nothing but that thread can ever run Python.");
+            signal.Wait();
+        }
+        // Stop has interrupted the call, and the caller ends with the process, as a thread that waits always did. An exception
+        // would reach the log as an unhandled one, and could replace the program's exit code by that of a crash.
+        if (_ending)
+            Thread.Sleep(Timeout.Infinite);
     }
 
     /// <summary>
@@ -114,6 +174,7 @@ internal static class PythonThread
     /// <param name="body">The work to run under the GIL; it must not wait for a thread that waits for the Python thread.</param>
     /// <returns>The body's result.</returns>
     /// <exception cref="Exception">Whatever <paramref name="body" /> throws, with its original stack trace.</exception>
+    /// <exception cref="PythonInteropException">The process is ending (<see cref="Stop" />).</exception>
     /// <remarks>
     ///     Requires a started Python thread (<see cref="Start" />, through <see cref="PythonRuntime.Initialize" />):
     ///     otherwise the call waits for one.
@@ -126,6 +187,9 @@ internal static class PythonThread
             using (Py.GIL())
                 return body();
         }
+        // Only an application's own handler for the end of the process comes here this late. Waiting would keep the process.
+        if (_ending)
+            throw new PythonInteropException("The process is ending, and OptunaSharp has stopped Python.");
 
         var item = new WorkItem(() => body(), ExecutionContext.Capture());
         _queue.Add(item);
@@ -144,26 +208,32 @@ internal static class PythonThread
         // Done is never disposed: the Python thread may still be inside Set when this wait returns, and Dispose must not
         // race it (an ObjectDisposedException there would end the Python thread). The event allocates a kernel handle
         // only for a long wait, and the finalizer releases that one.
-        if (!GilAwareMonitor.CurrentThreadHoldsGil())
-        {
-            item.Done.Wait();
-        }
-        else
-        {
-            // The caller is inside its own Py.GIL() (an objective running Python, say). Holding the GIL through the wait
-            // would keep the Python thread from ever taking it: a deadlock on the first call.
-            IntPtr threadState = PythonEngine.BeginAllowThreads();
-            try
-            {
-                item.Done.Wait();
-            }
-            finally
-            {
-                PythonEngine.EndAllowThreads(threadState);
-            }
-        }
+        // A caller inside its own Py.GIL() (an objective running Python, say) gives the GIL up for the wait.
+        WaitWithoutGil(item.Done);
 
         item.Error?.Throw();
+    }
+
+    /// <summary>
+    ///     Brings the Python thread to rest, for the end of the process: interrupts the call that runs, as Ctrl+C does in Python,
+    ///     and lets no further one begin.
+    /// </summary>
+    /// <param name="limit">How long to wait for it. A single long operation inside a C library cannot be interrupted.</param>
+    /// <returns><c>true</c> when no Python code of a bridge runs any more.</returns>
+    /// <remarks>
+    ///     A process that ends while Python computes crashes now and then on the way out: the operating system unloads torch or
+    ///     OpenBLAS under a thread that is still inside (8 of 12 runs with BoTorch and pycma, exit code 139 instead of the
+    ///     program's own; none of 42 since). Whoever waits for the interrupted call waits until the process is gone.
+    /// </remarks>
+    internal static bool Stop(TimeSpan limit)
+    {
+        _ending = true;
+        WorkItem? running = _current;
+        if (running is null)
+            return true;
+        using (Py.GIL())
+            PythonEngine.Interrupt(_pythonThreadId);
+        return running.Done.Wait(limit);
     }
 
     /// <summary>
@@ -187,9 +257,13 @@ internal static class PythonThread
             {
                 // A host started CPython on a thread of its own. Take a thread state here and release the GIL, not the
                 // state: later scopes on this thread then nest on it instead of creating and freeing one each time.
+                _waitingForGil = true;
                 _hostEngineAnchor = Py.GIL();
+                _waitingForGil = false;
                 PythonEngine.BeginAllowThreads();
             }
+            using (Py.GIL())
+                _pythonThreadId = PythonEngine.GetPythonThreadID();
         }
         catch (Exception e)
         {
@@ -203,7 +277,14 @@ internal static class PythonThread
         _started = true;
         started.Ready.Set();
         foreach (WorkItem item in _queue.GetConsumingEnumerable())
+        {
+            _current = item;
+            // Read after _current is set, as Stop does the two in the other order: either it sees this call, or this sees it.
+            if (_ending)
+                Thread.Sleep(Timeout.Infinite);
             item.Run();
+            _current = null;
+        }
     }
 
     /// <summary>The start handshake between <see cref="Start" /> and the Python thread.</summary>
@@ -259,8 +340,12 @@ internal static class PythonThread
         /// <exception cref="Exception">Whatever the body throws; <see cref="Run" /> hands it to the caller.</exception>
         private void RunUnderGil()
         {
+            _waitingForGil = true;
             using (Py.GIL())
+            {
+                _waitingForGil = false;
                 Result = body();
+            }
         }
     }
 }

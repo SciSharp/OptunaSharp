@@ -284,6 +284,79 @@ public class SqliteRdbOptionsTests
 
     // ------------------------------------------------------------------ persistent (fresh-db) PRAGMAs
 
+    /// <summary>
+    ///     With a write-ahead log the database file is complete, and nobody holds it open, once the storage is disposed: a job
+    ///     that copies it to object storage as its last step used to upload an empty database (production review, DB-7).
+    /// </summary>
+    /// <param name="asynchronous">Whether the storage is disposed through <c>DisposeAsync</c>.</param>
+    /// <returns>The asynchronous test.</returns>
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task WithAWriteAheadLog_TheFileIsCompleteAfterTheStorageIsDisposed(bool asynchronous)
+    {
+        string path = TempDbPath(), copy = TempDbPath();
+        string url = "sqlite:///" + path.Replace('\\', '/');
+        var storage = new RDBStorage(url, new SqliteRdbOptions { JournalMode = SqliteJournalMode.Wal });
+        var neighbor = new RDBStorage(url);
+        Optuna.CreateStudy(storage: storage, studyName: "nightly", sampler: new RandomSampler(0))
+            .Optimize(t => t.SuggestFloat("x", 0, 1), nTrials: 5);
+
+        if (asynchronous)
+            await storage.DisposeAsync();
+        else
+            storage.Dispose();
+        neighbor.GetAllStudies().Should().ContainSingle("a second storage on the file goes on");
+        neighbor.Dispose();
+
+        File.Exists(path + "-wal").Should().BeFalse();
+        File.Copy(path, copy);
+        File.Delete(path); // which Windows refuses while anything has the file open
+        using var copied = new RDBStorage("sqlite:///" + copy.Replace('\\', '/'));
+        Optuna.LoadStudy("nightly", copied).Trials.Should().HaveCount(5);
+    }
+
+    /// <summary>
+    ///     A program that ends without disposing its storage merges the log at exit, without closing the connection under the
+    ///     threads that may still use it. The test runs the step itself; that it runs at exit is checked by the review's
+    ///     reproduction DB-7, in a process of its own.
+    /// </summary>
+    [TestMethod]
+    public void MergingTheLog_CompletesTheFile_AndLeavesTheStorageUsable()
+    {
+        string path = TempDbPath(), copy = TempDbPath();
+        using var storage = new RDBStorage("sqlite:///" + path.Replace('\\', '/'),
+            new SqliteRdbOptions { JournalMode = SqliteJournalMode.Wal });
+        int study = storage.CreateNewStudy(new[] { StudyDirection.Minimize }, "unfinished");
+        storage.CreateNewTrial(study);
+
+        storage.MergeLog();
+        File.Copy(path, copy);
+        using (var copied = new RDBStorage("sqlite:///" + copy.Replace('\\', '/')))
+            copied.GetAllTrials(study).Should().ContainSingle();
+
+        storage.CreateNewTrial(study);
+        storage.GetAllTrials(study).Should().HaveCount(2);
+        storage.Dispose();
+        storage.Invoking(s => s.MergeLog()).Should().NotThrow("at exit nothing may throw, disposed or not");
+    }
+
+    /// <summary>
+    ///     Only a volume that machines share counts as a network; an in-memory database, a URI and a path that cannot be read
+    ///     do not, because a wrong warning would be worse than none.
+    /// </summary>
+    [TestMethod]
+    public void ALocalFile_IsNotTakenForANetworkVolume()
+    {
+        RDBStorage.IsOnNetwork(TempDbPath()).Should().BeFalse();
+        RDBStorage.IsOnNetwork("").Should().BeFalse();
+        RDBStorage.IsOnNetwork(":memory:").Should().BeFalse();
+        RDBStorage.IsOnNetwork("file:x.db?mode=memory").Should().BeFalse();
+        RDBStorage.IsOnNetwork("/no/such/folder/x.db").Should().BeFalse();
+        if (OperatingSystem.IsWindows())
+            RDBStorage.IsOnNetwork(@"\\server\share\x.db").Should().BeTrue();
+    }
+
     [TestMethod]
     public void JournalMode_Wal_IsApplied_OnFileDatabase()
     {

@@ -27,6 +27,10 @@ ArtifactFunctions.UploadArtifact(artifactStore, filePath, trial);
 Before running, install the Google Cloud SDK and run `gcloud auth application-default login` so the
 client can find credentials, or pass your own `StorageClient`.
 
+The store repeats what Google asks clients to repeat (408, 429 and 5xx answers, broken connections), up to
+five attempts in all, and gives up on a download that stands still for 60 seconds (`Timeout`).
+`DownloadArtifact` writes straight to its file, whatever the artifact's size.
+
 ## License
 
 MIT. OptunaSharp is a derivative of Optuna (© Preferred Networks, Inc.) — see `LICENSE`.

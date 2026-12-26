@@ -149,6 +149,97 @@ public class DependencyInjectionTests
         otherScope.ServiceProvider.GetRequiredService<BaseStorage>().GetAllStudies().Should().BeEmpty();
     }
 
+    /// <summary>
+    ///     An application with two databases gives each a key, and a study factory with the same key builds its studies there. What has no registration of
+    ///     that key comes from the ones without a key.
+    /// </summary>
+    [TestMethod]
+    public void AKeyedStudyFactory_UsesTheServicesOfItsKey()
+    {
+        var reports = new InMemoryStorage();
+        var trials = new InMemoryStorage();
+        var shared = new InMemoryStorage();
+        var sampler = new RandomSampler(seed: 1);
+        using ServiceProvider provider = new ServiceCollection()
+            .AddKeyedSingleton<BaseStorage>("reports", reports)
+            .AddKeyedSingleton<BaseStorage>("trials", trials)
+            .AddKeyedSingleton<BaseSampler>("trials", sampler)
+            .AddOptunaStorage(shared)
+            .AddOptunaPruner(new NopPruner())
+            .AddOptunaStudyFactory()
+            .AddKeyedOptunaStudyFactory("reports", o => o.DefaultDirection = StudyDirection.Maximize)
+            .AddKeyedOptunaStudyFactory("reports", o => o.DefaultDirection = StudyDirection.Minimize)
+            .AddKeyedOptunaStudyFactory("trials")
+            .AddKeyedOptunaStudyFactory("neither")
+            .BuildServiceProvider(validateScopes: true);
+
+        Study report = provider.GetRequiredKeyedService<IOptunaStudyFactory>("reports").CreateStudy("r");
+        Study trial = provider.GetRequiredKeyedService<IOptunaStudyFactory>("trials").CreateStudy("t");
+        provider.GetRequiredKeyedService<IOptunaStudyFactory>("neither").CreateStudy("n");
+        provider.GetRequiredService<IOptunaStudyFactory>().CreateStudy("u");
+
+        reports.GetAllStudies().Select(s => s.StudyName).Should().Equal("r");
+        trials.GetAllStudies().Select(s => s.StudyName).Should().Equal("t");
+        shared.GetAllStudies().Select(s => s.StudyName).Should().Equal("n", "u");
+        report.Direction.Should().Be(StudyDirection.Maximize, "the first registration of a key counts");
+        trial.Sampler.Should().BeSameAs(sampler);
+        report.Sampler.Should().NotBeSameAs(sampler);
+        trial.Pruner.Should().BeOfType<NopPruner>();
+
+        // Without a key it is the ordinary factory.
+        new ServiceCollection().AddKeyedOptunaStudyFactory(null).BuildServiceProvider().GetRequiredService<IOptunaStudyFactory>().Should().NotBeNull();
+    }
+
+    /// <summary>
+    ///     What the packages register is built once for each application or scope, whichever of its types is asked for, and once for every call of an
+    ///     <c>Add…</c> method. Building that fails is tried again, because a database may only have been away for a moment.
+    /// </summary>
+    /// <param name="lifetime">The lifetime of both registrations.</param>
+    [TestMethod]
+    [DataRow(ServiceLifetime.Singleton)]
+    [DataRow(ServiceLifetime.Scoped)]
+    [DataRow(ServiceLifetime.Transient)]
+    public void EveryRegistration_HasAnObjectOfItsOwn(ServiceLifetime lifetime)
+    {
+        int failures = 1;
+        var services = new ServiceCollection();
+        services.AddShared<ThrowawayStorage>(
+            _ => failures-- > 0 ? throw new TimeoutException("the database is away") : new ThrowawayStorage("a"), lifetime, typeof(BaseStorage));
+        services.AddShared<ThrowawayStorage>(_ => new ThrowawayStorage("b"), lifetime, typeof(BaseStorage));
+        using ServiceProvider provider = services.BuildServiceProvider(validateScopes: true);
+        ThrowawayStorage[] all;
+        using (IServiceScope scope = provider.CreateScope())
+        {
+            IServiceProvider sp = scope.ServiceProvider;
+            ((Action)(() => _ = sp.GetServices<BaseStorage>().ToList())).Should().Throw<TimeoutException>();
+            all = sp.GetServices<BaseStorage>().Cast<ThrowawayStorage>().ToArray();
+            all.Select(s => s.Name).Should().Equal("a", "b");
+            if (lifetime == ServiceLifetime.Transient)
+                sp.GetServices<ThrowawayStorage>().Should().NotIntersectWith(all);
+            else
+                sp.GetServices<ThrowawayStorage>().Should().Equal(all);
+            using IServiceScope second = provider.CreateScope();
+            (second.ServiceProvider.GetServices<BaseStorage>().First() == all[0]).Should().Be(lifetime == ServiceLifetime.Singleton);
+        }
+        all.Should().OnlyContain(s => s.Disposed == (lifetime != ServiceLifetime.Singleton), "a scope disposes what it has built");
+        provider.Dispose();
+        all.Should().OnlyContain(s => s.Disposed);
+    }
+
+    /// <summary>A storage that tells whether it was disposed.</summary>
+    /// <param name="name">Tells two of them apart.</param>
+    private sealed class ThrowawayStorage(string name) : InMemoryStorage, IDisposable
+    {
+        /// <summary>Its name.</summary>
+        public string Name => name;
+
+        /// <summary>Whether the container has disposed it.</summary>
+        public bool Disposed { get; private set; }
+
+        /// <inheritdoc />
+        public void Dispose() => Disposed = true;
+    }
+
     [TestMethod]
     public void AddOptunaPlotlyVisualization_Registers_FacadeAndDefaultCustomization()
     {

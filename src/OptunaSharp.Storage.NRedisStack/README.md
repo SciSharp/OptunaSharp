@@ -20,12 +20,24 @@ interop). Choose this package when your app already standardizes on NRedisStack.
 ## Usage
 
 ```csharp
-using OptunaSharp.Storages;
+using OptunaSharp;
 using OptunaSharp.Storages.Journal;
 
-var backend = new NRedisStackJournalRedisBackend("redis://localhost:6379");
+using var backend = new NRedisStackJournalRedisBackend("redis://localhost:6379");
 var study = Optuna.CreateStudy(storage: new JournalStorage(backend));
 ```
+
+## In production
+
+- **Restarts and failovers:** a worker waits up to 5 minutes for a server that is away, keeps its running
+  trial and stores the result afterwards. `new NRedisStackJournalRedisBackend(url) { OutageTolerance =
+  TimeSpan.FromMinutes(30) }` changes that, and `TimeSpan.Zero` fails at once like Python Optuna. When a
+  failover loses the last records, the workers put them back, and every trial keeps its own values.
+- **Clusters:** pass `useCluster: true` and a prefix with a hash tag, such as `prefix: "{study-42}"`. It keeps
+  the journal on one node, where it is as safe and fast as on a single server.
+- **Memory:** set `maxmemory-policy noeviction`. A server that evicts keys throws away parts of studies.
+
+The [Redis guide](https://scisharp.github.io/OptunaSharp/integrations/storage/redis/index.html) has the details.
 
 ## Native configuration
 
@@ -33,6 +45,9 @@ The URL constructor mirrors Python Optuna, but you are not limited to it. Four c
 taking the same `useCluster` / `prefix`:
 
 ```csharp
+using OptunaSharp.Storages.Journal;
+using StackExchange.Redis; // NRedisStack's connection and configuration types
+
 // 1. redis-py-style URL (Optuna-identical)
 new NRedisStackJournalRedisBackend("redis://localhost:6379");
 

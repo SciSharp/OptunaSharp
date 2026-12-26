@@ -88,7 +88,7 @@ internal sealed class GroupDecomposedSearchSpace
     private readonly SearchSpaceGroup _searchSpace = new();
     private int? _studyId;
     private readonly bool _includePruned;
-    private BaseStorage? _storage;
+    private object? _storage; // its history: another object once the server behind it has lost records
     private int _finishedPrefix;
     private TrialAnchor _anchor;
 
@@ -125,13 +125,13 @@ internal sealed class GroupDecomposedSearchSpace
         // Groups can only split. Reapplying an observed distribution set cannot
         // split a group again, even after further refinements. Skip the immutable
         // prefix and revisit the tail in order until the earliest gap finishes.
-        if (!ReferenceEquals(_storage, study.Storage) || trials.Count < _finishedPrefix
+        if (!ReferenceEquals(_storage, study.Storage.History) || trials.Count < _finishedPrefix
             || (_finishedPrefix > 0 && !_anchor.Matches(trials[_finishedPrefix - 1])))
         {
             // Replay the full list against the existing groups, as before, when
             // a different history has the same study id.
             _finishedPrefix = 0;
-            _storage = study.Storage;
+            _storage = study.Storage.History;
         }
         for (int i = _finishedPrefix; i < trials.Count; i++)
         {

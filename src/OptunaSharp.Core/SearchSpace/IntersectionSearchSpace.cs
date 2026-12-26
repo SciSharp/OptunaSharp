@@ -181,6 +181,7 @@ public class IntersectionSearchSpace
     private int _cachedTrialNumber = -1;
     private OrderedDict<string, BaseDistribution>? _searchSpace;
     private int? _studyId;
+    private WeakReference<object>? _history; // only set once the study's server has lost records
 
     private readonly bool _includePruned;
 
@@ -225,6 +226,17 @@ public class IntersectionSearchSpace
             // InMemoryStorage.CreateNewStudy always returns the same study ID.
             if (_studyId != study.StudyId)
                 throw new ValueError("`IntersectionSearchSpace` cannot handle multiple studies.");
+        }
+
+        // A server that has come back without its last records may have other trials below the cached number than before. The cached space is
+        // then intersected with all of them once more. Any other storage only ever adds trials and is its own history; for it nothing
+        // changes, also not for one instance that is used with one in-memory study after another, as in Optuna.
+        object history = study.Storage.History;
+        if (!ReferenceEquals(history, study.Storage)
+            && (_history is null || !_history.TryGetTarget(out object? known) || !ReferenceEquals(known, history)))
+        {
+            _history = new WeakReference<object>(history);
+            _cachedTrialNumber = -1;
         }
 
         (_searchSpace, _cachedTrialNumber) = SearchSpaceFunctions.Calculate(

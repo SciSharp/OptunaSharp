@@ -1,5 +1,7 @@
 using System;
 using System.Data.Common;
+using System.Threading;
+using System.Threading.Tasks;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Infrastructure;
 using Npgsql.EntityFrameworkCore.PostgreSQL.Infrastructure;
@@ -8,8 +10,9 @@ namespace OptunaSharp.Storages.EFCore;
 
 /// <summary>
 ///     Configuration for the EF Core <see cref="RDBStorage" /> — the Optuna
-///     (<c>optuna.storages.RDBStorage</c>) knobs plus a connection-string escape hatch. Every option
-///     is opt-in; a <c>null</c> value leaves the provider default in place.
+///     (<c>optuna.storages.RDBStorage</c>) knobs, what the storage does by itself on a server that restarts, fails
+///     over or changes its passwords, and a connection-string escape hatch. A <c>null</c> value leaves the
+///     provider's or the library's default in place.
 /// </summary>
 public sealed class EFCoreRdbOptions
 {
@@ -42,6 +45,58 @@ public sealed class EFCoreRdbOptions
     /// </summary>
     public Action<Study, FrozenTrial>? FailedTrialCallback { get; set; }
 
+    // ------------------------------------------------------------------ running against a server
+
+    /// <summary>
+    ///     How long an operation waits for a server that does not answer, or that refuses writes during a failover, before it
+    ///     fails. <c>null</c>, the default, follows <see cref="StorageOutage.DefaultTolerance" /> (5 minutes);
+    ///     <see cref="TimeSpan.Zero" /> fails at the first error, as Python Optuna does.
+    /// </summary>
+    /// <remarks>
+    ///     Covers every read and write, heartbeats included, but not the opening of a storage, so that a wrong address or password
+    ///     shows at once. A write whose answer was lost is looked up before it is repeated, so no result is stored twice and no
+    ///     trial is created twice. <c>EnableRetryOnFailure()</c> is not needed for any of this; where an application sets it,
+    ///     EF Core's own attempts come first, and the wait begins when they are used up.
+    /// </remarks>
+    public TimeSpan? OutageTolerance { get; set; }
+
+    /// <summary>
+    ///     Supplies the password each time a new connection to the server is opened: for a secret that is rotated, and for access
+    ///     tokens that expire, such as AWS IAM and Microsoft Entra ID issue them. <c>null</c>, the default, uses the password of
+    ///     the URL or connection string for as long as the storage lives.
+    /// </summary>
+    /// <remarks>
+    ///     <para>
+    ///         Called for new physical connections only, not for each operation, because connections are pooled; a connection
+    ///         that is open already keeps working after a rotation. The provider should cache what is expensive to get, and it has
+    ///         to be safe to call from several threads. A password in the URL is ignored once a provider is set. Applies when
+    ///         OptunaSharp builds the connections from a URL or connection string; a data source that you pass in brings its own.
+    ///     </para>
+    ///     <para>
+    ///         A password that the server refuses is asked for again as long as <see cref="OutageTolerance" /> allows, which
+    ///         covers the moment in a rotation when the secret and the server disagree, and so is a provider that throws.
+    ///     </para>
+    ///     <para>
+    ///         Pass the same delegate to every storage (a static method, or a method of one long-lived object): connections are
+    ///         shared between storages with the same address and provider. Opening a new storage with a new URL for each
+    ///         password is the wrong way round: its pool stays open for the life of the process.
+    ///     </para>
+    /// </remarks>
+    public Func<CancellationToken, ValueTask<string>>? PasswordProvider { get; set; }
+
+    /// <summary>
+    ///     Whether a MySQL server is made to refuse a value that does not fit its column. <c>true</c> by default. Ignored on
+    ///     PostgreSQL, which always refuses.
+    /// </summary>
+    /// <remarks>
+    ///     [Misaligned] A server without strict mode, which is how Amazon Aurora MySQL 3 starts, cuts such a value and reports
+    ///     success. One attribute above 65,535 bytes then makes the study unreadable for every worker, in Python as well. With
+    ///     this option the write fails with a <see cref="StorageInternalError" /> instead. It costs one query when the storage is
+    ///     opened, and one short statement per operation on a server that is not strict. Set it to <c>false</c> for a proxy that
+    ///     does not allow session settings.
+    /// </remarks>
+    public bool EnforceStrictMode { get; set; } = true;
+
     // ------------------------------------------------------------------ connection-string escape hatch
 
     /// <summary>
@@ -66,17 +121,22 @@ public sealed class EFCoreRdbOptions
 
     /// <summary>
     ///     Configure the Npgsql (PostgreSQL) provider — the golden-standard Npgsql/EF surface:
-    ///     <c>EnableRetryOnFailure()</c> (resilient connections; this storage wraps its transactions in
-    ///     the execution strategy, so retry is safe), <c>CommandTimeout</c>, <c>MigrationsHistoryTable</c>,
-    ///     etc. Ignored on MySQL. OptunaSharp's own enum mapping is applied first, then this.
+    ///     <c>CommandTimeout</c>, <c>MigrationsHistoryTable</c>, <c>EnableRetryOnFailure()</c> (allowed, since
+    ///     this storage wraps its transactions in the execution strategy, but not needed: see
+    ///     <see cref="OutageTolerance" />), etc. Ignored on MySQL. OptunaSharp's own enum mapping is applied
+    ///     first, then this.
     /// </summary>
     public Action<NpgsqlDbContextOptionsBuilder>? ConfigureNpgsql { get; set; }
 
     /// <summary>
-    ///     Configure the Pomelo (MySQL) provider — <c>EnableRetryOnFailure()</c> (safe; see
-    ///     <see cref="ConfigureNpgsql" />), <c>CommandTimeout</c>, <c>EnableStringComparisonTranslations</c>,
-    ///     etc. Ignored on PostgreSQL.
+    ///     Configure the Pomelo (MySQL) provider — <c>CommandTimeout</c>, <c>EnableStringComparisonTranslations</c>,
+    ///     <c>EnableRetryOnFailure()</c> (allowed, not needed; see <see cref="ConfigureNpgsql" />), etc. Ignored on
+    ///     PostgreSQL.
     /// </summary>
+    /// <remarks>
+    ///     On MySQL <c>EnableRetryOnFailure()</c> alone would leave gaps: it does not repeat a statement or a commit during which
+    ///     the connection breaks, nor a write that a server refuses during a failover. <see cref="OutageTolerance" /> covers both.
+    /// </remarks>
     public Action<MySqlDbContextOptionsBuilder>? ConfigureMySql { get; set; }
 
     /// <summary>

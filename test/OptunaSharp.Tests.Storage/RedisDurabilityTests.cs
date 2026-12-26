@@ -1,7 +1,6 @@
 using System;
 using System.Linq;
 using System.Reflection;
-using System.Threading.Tasks;
 using OptunaSharp.Storages.Journal;
 using StackExchange.Redis;
 using Row = OptunaSharp.Collections.OrderedDict<string, object?>;
@@ -16,7 +15,6 @@ public sealed class RedisDurabilityTests
     {
         internal IDatabase? Db;
         internal int Increments;
-        internal volatile bool SupplyMissingRecord;
         protected override object? Invoke(MethodInfo? method, object?[]? args)
         {
             switch (method!.Name)
@@ -24,10 +22,7 @@ public sealed class RedisDurabilityTests
                 case "GetDatabase": return Db;
                 case "StringIncrement": return (long)Increments++;
                 case "StringSet": return true;
-                case "StringGet":
-                    if (args![0]!.ToString()!.EndsWith(":log_number", StringComparison.Ordinal))
-                        return (RedisValue)0L;
-                    return SupplyMissingRecord ? (RedisValue)"{}" : RedisValue.Null;
+                case "GetEndPoints": return Array.Empty<System.Net.EndPoint>();
                 default: throw new InvalidOperationException(method.Name);
             }
         }
@@ -60,20 +55,80 @@ public sealed class RedisDurabilityTests
     }
 
     [TestMethod]
-    public async Task MissingRecord_StopsAtTheGapAndCanBeReadAfterRecovery()
+    [DataRow(false)]
+    [DataRow(true)]
+    public void ReplacedSnapshot_CannotChangeTheStudyAtTheSameCursor(bool cluster)
     {
-        var backend = Backend(false, out var commands);
-        var pending = Task.Run(() => backend.ReadLogs(0).Count());
-        try
+        var clock = new Simulation(2);
+        var server = new SimulatedRedis(clock);
+        var commands = new SimulatedCommands(clock, server, repeats: false);
+        clock.Start("reader", () =>
         {
-            Assert.AreSame(pending, await Task.WhenAny(pending, Task.Delay(TimeSpan.FromSeconds(14))));
-            var failure = await Assert.ThrowsExactlyAsync<TimeoutException>(async () => { await pending; });
-            StringAssert.Contains(failure.Message, "0");
-        }
-        finally
+            SimulatedBackend Backend(string prefix) => new(commands, clock, prefix, cluster, TimeSpan.Zero);
+            foreach (string prefix in new[] { "old", "current" })
+            {
+                var storage = new JournalStorage(Backend(prefix), snapshotInterval: 1);
+                int study = storage.CreateNewStudy(new[] { StudyDirection.Minimize }, prefix);
+                for (int i = 0; i < 10; i++)
+                    storage.CreateNewTrial(study);
+            }
+            byte[] snapshot = commands.Get(RedisJournalProtocol.OwnSnapshotKey("old"))!;
+            Assert.IsNotNull(snapshot);
+            commands.Set(RedisJournalProtocol.OwnSnapshotKey("current"), snapshot);
+            var reopened = new JournalStorage(Backend("current"));
+            Assert.AreEqual("current", reopened.GetStudyNameFromId(0));
+        });
+        clock.Run();
+        Assert.AreEqual(0, clock.Errors.Count, string.Join(Environment.NewLine, clock.Errors));
+    }
+
+    [TestMethod]
+    [TestCategory("Integration")]
+    [DataRow(false)]
+    [DataRow(true)]
+    public void LostJournal_CanStillRecoverFromACheckedSnapshot(bool cluster)
+    {
+        RedisSession.EnsureReachable();
+        string prefix = RedisSession.UniquePrefix();
+        using var connection = RedisSession.RawConnection();
+        IDatabase db = connection.GetDatabase();
+        var commands = new HookedCommands(db);
+        var writer = new JournalStorage(new HookedBackend(commands, prefix, cluster), snapshotInterval: 1);
+        int study = writer.CreateNewStudy(new[] { StudyDirection.Minimize }, "kept");
+        writer.CreateNewTrial(study);
+        writer.CreateNewTrial(study);
+        string counter = RedisJournalProtocol.LogNumberKey(prefix);
+        long last = (long)db.StringGet(counter);
+        for (long i = 0; i <= last; i++)
+            db.KeyDelete(RedisJournalProtocol.LogKey(prefix, i));
+        db.KeyDelete(counter);
+        commands.Disruptions++;
+        var reopened = new JournalStorage(new HookedBackend(commands, prefix, cluster));
+        Assert.AreEqual("kept", reopened.GetStudyNameFromId(0));
+        Assert.AreEqual(2, reopened.GetAllTrials(0).Count);
+    }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public void MissingRecord_StopsAtTheGapAndCanBeReadAfterRecovery(bool cluster)
+    {
+        var clock = new Simulation(1);
+        var server = new SimulatedRedis(clock);
+        var commands = new SimulatedCommands(clock, server, repeats: false);
+        var backend = new SimulatedBackend(commands, clock, "p", cluster, TimeSpan.Zero);
+        clock.Start("reader", () =>
         {
-            commands.SupplyMissingRecord = true;
-        }
-        Assert.AreEqual(1, backend.ReadLogs(0).Count());
+            string key = RedisJournalProtocol.LogKey("p", 0);
+            commands.Set(RedisJournalProtocol.LogNumberKey("p"), "0"u8.ToArray());
+            var failure = Assert.ThrowsExactly<TimeoutException>(() => backend.ReadLogs(0).Count());
+            StringAssert.Contains(failure.Message, "record 0");
+            Assert.IsTrue(clock.Time.TotalSeconds is >= 10 and < 11);
+            Assert.IsNull(commands.Get(key));
+            commands.Set(key, "{\"op\": 23}"u8.ToArray());
+            Assert.AreEqual(23L, backend.ReadLogs(0).Single()["op"]);
+        });
+        clock.Run();
+        Assert.AreEqual(0, clock.Errors.Count, string.Join(Environment.NewLine, clock.Errors));
     }
 }

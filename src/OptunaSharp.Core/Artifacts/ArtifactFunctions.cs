@@ -127,7 +127,11 @@ public static class ArtifactFunctions
     /// <exception cref="System.IO.IOException">File copying fails.</exception>
     /// <exception cref="OptunaSharp.Artifacts.ArtifactNotFound">The requested artifact does not exist.</exception>
     /// <exception cref="System.UnauthorizedAccessException">The destination cannot be written.</exception>
-    /// <remarks>The complete file is published only after the source has been copied and the file synced.</remarks>
+    /// <remarks>
+    ///     [Misaligned] The file appears under its name only when it is complete and on the disk; until then it is a temporary file in the
+    ///     same directory. Python writes into the file itself: after a failed download the part that arrived stays, looks like the
+    ///     artifact, and makes the next attempt fail with "File already exists".
+    /// </remarks>
     public static void DownloadArtifact(IArtifactStore artifactStore, string filePath, string artifactId)
     {
         // Python's os.path.exists is true for a directory too; File.Exists alone let a directory through, and opening it
@@ -135,6 +139,13 @@ public static class ArtifactFunctions
         if (File.Exists(filePath) || Directory.Exists(filePath))
             throw new FileExistsError($"File already exists: {filePath}");
 
+        if (artifactStore is IArtifactDownload direct)
+        {
+            // Straight into the file: what OpenReader returns would have to be complete in memory or on disk first.
+            DurableFile.Publish(filePath, destination => direct.Download(artifactId, destination), overwrite: false);
+            return;
+        }
+        // The reader first, so that an artifact that does not exist touches nothing on the disk.
         using var reader = artifactStore.OpenReader(artifactId);
         DurableFile.Publish(filePath, reader.CopyTo, overwrite: false);
     }

@@ -73,9 +73,6 @@ Notes from running them:
 - A file-based app needs `#:property PublishAot=false`. The .NET 10 default (`PublishAot=true`) turns off
   dynamic code, and NumSharp's IL kernels then throw `PlatformNotSupportedException` on the first
   suggestion.
-- `0_LoanDefaultLightGbmTunerCv` sets LightGBM's `seed` explicitly. Without one, the ML.NET adapter is not
-  reproducible: native LightGBM falls back to fixed default seeds, the adapter draws a random one. That is
-  an open bug, tracked by `LightGbmRealWorldBugTests`.
 - The progress bar shows the best value as a full float repr (`0.9303817601391925`); Optuna prints it with
   `:.6g` (`0.930382`). Open bug, tracked by `QA/RealWorldExampleBugTests`.
 - `0_GpuFineTunePlanner` fails most of its trials on purpose. Samplers learn nothing from a FAIL trial, so

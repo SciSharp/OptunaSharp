@@ -31,8 +31,30 @@ study.Optimize(trial =>
 Console.WriteLine(study.BestValue);
 ```
 
-Construction imports BoTorch immediately, so missing dependencies fail before optimization starts.
-The sampler emits an experimental warning, matching the ported integration.
+Construction imports everything that the acquisition functions use, so an incomplete environment fails
+before optimization starts.
+
+## In a container or on a large machine
+
+- **Threads.** torch starts one thread for each processor of the machine, also in a container that may use
+  two of them, and the threads then wait for each other. Set `OMP_NUM_THREADS` to the container's CPU limit or
+  below. With a limit of 2 CPUs on a machine with 12, `OMP_NUM_THREADS=1` made the same trials 1.4 to 1.8 times faster.
+- **Two or three objectives.** An ask can take minutes, in Python Optuna as well: BoTorch repeats its search for
+  starting points with 2, 3 and 4 times the samples as long as it sees a warning of its own, which these
+  acquisition functions always give. Without that warning the same asks were 4 to 13 times faster, and proposed the
+  same points to six digits:
+
+  ```csharp
+  using OptunaSharp.Interop.PythonNet;
+  using Python.Runtime;
+
+  PythonRuntime.Run(() => PythonEngine.Exec("""
+      import warnings
+      from botorch.exceptions.warnings import BadInitialCandidatesWarning
+      warnings.filterwarnings("ignore", category=BadInitialCandidatesWarning)
+      """));
+  ```
+- **Memory.** The process needs about 420 MB.
 
 ## Acquisition functions
 

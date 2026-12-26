@@ -90,8 +90,9 @@ When enabling parallel trials, ensure your pipeline factory, scorer, and capture
 can be invoked concurrently. Refit happens after the search.
 
 `OptunaSearchCV` aggregates fold results using a NaN-aware mean. A mixture of valid and failed folds
-can therefore produce a score from fewer folds. Inspect trial attributes and `CvResults` when
-diagnosing failures. Refitting is not covered by the per-fold `errorScore` handler.
+can therefore produce a score from fewer folds. Each trial with failed folds logs one warning with
+the number of them and their exceptions, and a search in which no trial completes throws with the last
+of these reasons. Refitting is not covered by the per-fold `errorScore` handler.
 
 The [native scikit-learn-style guide](scikit-learn.md) describes the shared `OptunaSearchCV` result
 surface and `ICrossValidationEstimator` contract. This ML.NET backend uses ML.NET's trainers and

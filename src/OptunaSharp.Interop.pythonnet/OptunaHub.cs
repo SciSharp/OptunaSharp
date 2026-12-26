@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
 using Python.Runtime;
 
 namespace OptunaSharp.Interop.PythonNet;
@@ -74,7 +75,10 @@ public static class OptunaHub
     ///     <c>refs/optunahub-registry</c> submodule (no network).
     /// </summary>
     /// <param name="package">The package name, e.g. <c>"samplers/simple"</c>.</param>
-    /// <param name="registryRoot">The registry root directory that contains the <c>package/</c> tree.</param>
+    /// <param name="registryRoot">
+    ///     The checkout of the registry, or the <c>package</c> folder in it, which is what Python's function wants. Python's error
+    ///     for the checkout itself is a missing <c>__init__.py</c>, so both are taken here.
+    /// </param>
     /// <returns>An owned wrapper around the locally loaded Python module.</returns>
     /// <exception cref="ArgumentException"><paramref name="package" /> or <paramref name="registryRoot" /> is empty or whitespace.</exception>
     /// <exception cref="PythonInteropException">CPython or a required module cannot be initialized.</exception>
@@ -85,6 +89,10 @@ public static class OptunaHub
             throw new ArgumentException("package must be non-empty.", nameof(package));
         if (string.IsNullOrWhiteSpace(registryRoot))
             throw new ArgumentException("registryRoot must be non-empty.", nameof(registryRoot));
+
+        string packages = Path.Combine(registryRoot, "package");
+        if (Directory.Exists(packages))
+            registryRoot = packages;
 
         return PythonRuntime.Run(() =>
         {

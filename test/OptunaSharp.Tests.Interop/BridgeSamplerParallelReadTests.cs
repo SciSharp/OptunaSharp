@@ -18,9 +18,10 @@ namespace OptunaSharp.Tests.Interop;
 
 /// <summary>
 ///     The four Python bridges under parallel reads, measured and pinned: what each repeats when eight trials read at
-///     once. Unlike the Core samplers (<c>SamplerParallelReadTests</c> in the unit suite), the bridges are not changed to
-///     steer concurrent asks apart: each hands out what the Python code it drives hands out, so its repeats are that
-///     code's, and these tests record them so a change to a bridge, or to the Python package under it, shows.
+///     once. Unlike the Core samplers (<c>SamplerParallelReadTests</c> in the unit suite), a bridge to a sampler that
+///     exists in Python is not changed to steer concurrent asks apart: it hands out what that sampler hands out, so its
+///     repeats are that code's, and these tests record them so a change to a bridge, or to the Python package under it,
+///     shows. The pymoo bridge has no such model and gives every trial an offspring of its own.
 /// </summary>
 /// <remarks>
 ///     <para>
@@ -33,9 +34,8 @@ namespace OptunaSharp.Tests.Interop;
 ///     <para>
 ///         Measured (8 rounds of 8 reads; collisions/history repeats): PyCma lockstep 49/0 (every trial of a round after
 ///         the startup receives one point, as <c>optuna_integration.PyCmaSampler</c> does, which counts only the
-///         running trials whose parameters are stored), threaded 0-1/0. pymoo NSGA-II and AGE-MOEA-2 lockstep 42/0
-///         (one offspring per round), threaded 0-2 collisions and 7-8 history repeats: under real threads the bridge
-///         re-hands offspring a told trial already evaluated, which one trial at a time never happens. OptunaHub
+///         running trials whose parameters are stored), threaded 0-1/0. pymoo NSGA-II and AGE-MOEA-2 0/0 in both since
+///         2026-12-25 (lockstep 42/0, one offspring per round, and threaded 0-2/7-8 before). OptunaHub
 ///         <c>random_search</c> and <c>pso</c> 0/0 in both, the hub's <c>differential_evolution</c> 0/4 in both since the
 ///         persistent shadow study of 2026-11-12, as native Optuna (QA-72; 49/0 before, see the test). BoTorch 0/0 in
 ///         both, with and without <c>considerRunningTrials</c>.
@@ -123,37 +123,34 @@ public class BridgeSamplerParallelReadTests : OptunaInteropTestBase
     }
 
     /// <summary>
-    ///     In lockstep the pymoo bridge hands every trial of a round one offspring once generation 0 is told (rounds 2
-    ///     to 7: 42 collisions), for both algorithms: it gives a trial the offspring whose index is the count of trials
-    ///     asked since the last told generation, and none of the round's other trials stored parameters yet.
+    ///     In lockstep the pymoo bridge hands every trial of a round an offspring of its own: the one whose index is the
+    ///     number of older trials since the last told generation, those included that run and have stored nothing yet.
     /// </summary>
     /// <param name="algorithm">The pymoo algorithm the bridge drives.</param>
     [TestMethod]
     [TestCategory("RequiresPython")]
     [DataRow(PymooAlgorithm.Nsga2)]
     [DataRow(PymooAlgorithm.AgeMoea2)]
-    public void Pymoo_InLockstep_HandsEveryTrialOfARoundOneOffspring(PymooAlgorithm algorithm)
+    public void Pymoo_InLockstep_HandsEveryTrialAnOffspringOfItsOwn(PymooAlgorithm algorithm)
     {
         RequirePymooOrInconclusive();
 
         ParallelReads.Outcome outcome = ParallelReads.ReadInLockstep(
             new PymooSampler(algorithm, populationSize: 12, seed: 1), true, ParallelReads.Space.Continuous, Rounds);
 
-        outcome.Collisions.Should().Be(42, "rounds 2 to 7 each hand one offspring to all 8 trials: {0}", outcome);
-        outcome.HistoryRepeats.Should().Be(0, "{0}", outcome);
+        outcome.Duplicates.Should().Be(0, "{0}", outcome);
     }
 
     /// <summary>
-    ///     The pymoo bridge under eight real threads completes every trial and collides at most as in lockstep. Not
-    ///     asserted, because it varies with the interleaving: it also re-hands offspring that told trials already
-    ///     evaluated (7-8 of 64 trials measured), which read one at a time it never does.
+    ///     The same under eight real threads: every trial completes and none gets a point that another one had (0 in 12
+    ///     volleys of 64 trials measured on 2026-12-25; 0-2 collisions and 7-8 repeats of told trials before).
     /// </summary>
     /// <param name="algorithm">The pymoo algorithm the bridge drives.</param>
     [TestMethod]
     [TestCategory("RequiresPython")]
     [DataRow(PymooAlgorithm.Nsga2)]
     [DataRow(PymooAlgorithm.AgeMoea2)]
-    public void Pymoo_ParallelReads_CompleteEveryTrial_AndCollideAtMostAsInLockstep(PymooAlgorithm algorithm)
+    public void Pymoo_ParallelReads_CompleteEveryTrial_WithAPointOfItsOwn(PymooAlgorithm algorithm)
     {
         RequirePymooOrInconclusive();
 
@@ -161,7 +158,7 @@ public class BridgeSamplerParallelReadTests : OptunaInteropTestBase
             new PymooSampler(algorithm, populationSize: 12, seed: 1), true, ParallelReads.Space.Continuous, Rounds);
 
         outcome.Trials.Should().Be(Rounds * 8);
-        outcome.Collisions.Should().BeLessThanOrEqualTo(42, "{0}", outcome);
+        outcome.Duplicates.Should().Be(0, "{0}", outcome);
     }
 
     /// <summary>

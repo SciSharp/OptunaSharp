@@ -43,6 +43,12 @@
     <PackageReference Include="Microsoft.Extensions.DependencyInjection.Abstractions" Version="$(MicrosoftExtensionsDIVersion)" />
   </ItemGroup>
 
+  <!-- The journal's commands on StackExchange.Redis, on which NRedisStack builds: one source for both packages. -->
+  <ItemGroup>
+    <Compile Include="..\OptunaSharp.Storage.StackExchange.Redis\Storages\Journal\StackExchangeRedisCommands.cs"
+             Link="Storages\Journal\StackExchangeRedisCommands.cs" />
+  </ItemGroup>
+
   <ItemGroup>
     <ProjectReference Include="..\OptunaSharp.Storage.Redis\OptunaSharp.Storage.Redis.csproj" />
     <ProjectReference Include="..\OptunaSharp.Core\OptunaSharp.Core.csproj" />

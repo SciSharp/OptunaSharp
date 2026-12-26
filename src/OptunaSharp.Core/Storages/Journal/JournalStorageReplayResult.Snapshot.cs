@@ -41,7 +41,8 @@ namespace OptunaSharp.Storages.Journal;
 ///     <code>
 ///     header        "OSJS" u16 version=2 u16 flags (0 legacy, 2 checksum, 6 checksum and anchor)
 ///     body          int log_number_read, int next_study_id,
-///                   uint n, n x string distribution JSON (the table),
+///                   uint n, n x string distribution JSON (the table; the last entry can be the names of deleted
+///                                      studies, to which no trial refers: versions up to 1.2.0 never look at it),
 ///                   uint n, n x study: int id, string name, uint n + n x int direction,
 ///                                      dict user_attrs, dict system_attrs, uint n + n x int trial_id
 ///                   uint n, n x trial: int id, int number, int state,
@@ -153,6 +154,8 @@ internal sealed partial class JournalStorageReplayResult
                     tableByObject[distribution] = index;
                 }
             }
+            if (NotesForSnapshot() is { } notes)
+                table.Add(notes);
             writer.WriteUInt((ulong)table.Count);
             foreach (string json in table)
                 writer.WriteString(json);
@@ -293,6 +296,7 @@ internal sealed partial class JournalStorageReplayResult
             var tableJson = new string[tableCount];
             for (int i = 0; i < tableCount; i++)
                 tableJson[i] = reader.ReadString();
+            result.ReadNotes(tableJson);
             // Each table entry is parsed through the result's cache: a shareable distribution is then handed to every
             // trial that refers to it, as replaying the records would; any other is parsed per use, as v1 did.
             var shared = new BaseDistribution?[tableCount];

@@ -2,6 +2,7 @@ using System;
 using System.Globalization;
 using System.IO;
 using System.Threading;
+using OptunaSharp.Internal;
 using OptunaSharp.Logging;
 
 namespace OptunaSharp.Artifacts;
@@ -15,7 +16,7 @@ namespace OptunaSharp.Artifacts;
 ///     var artifactStore = new Backoff(new FileSystemArtifactStore("./artifacts"));
 ///     </code>
 /// </example>
-public class Backoff : IArtifactStore
+public class Backoff : IArtifactStore, IArtifactDownload
 {
     private static readonly Logger _logger = OptunaLogging.GetLogger("optuna.artifacts._backoff");
 
@@ -108,7 +109,10 @@ public class Backoff : IArtifactStore
     /// <param name="contentBody">Readable content stream; ownership stays with the caller.</param>
     /// <summary>Copies artifact content into the store without taking ownership of the input stream.</summary>
     /// <exception cref="System.Exception">The backend or input stream fails during the upload.</exception>
-    /// <remarks>Retries start at the original position. A non-seekable stream gets a single attempt.</remarks>
+    /// <remarks>
+    ///     Retries start at the position at which the stream was handed over. A stream that cannot seek gets a single attempt. A failed
+    ///     attempt can leave partial backend content.
+    /// </remarks>
     public void Write(string artifactId, Stream contentBody)
     {
         long? start = contentBody.CanSeek ? contentBody.Position : null;
@@ -131,7 +135,49 @@ public class Backoff : IArtifactStore
                     throw;
                 _logger.Warning(string.Create(CultureInfo.InvariantCulture,
                     $"Failed to write artifact={artifactId} n_retry={i}"), e);
+                // A failed attempt may have consumed part of the stream. Restart where the first one
+                // did, so retrying does not silently upload only the unconsumed suffix.
                 contentBody.Seek(start.Value, SeekOrigin.Begin);
+                Thread.Sleep(TimeSpan.FromSeconds(GetSleepSecs(i)));
+            }
+        }
+    }
+
+    /// <summary>
+    ///     Downloads into a file with the same retries. Unlike those of <see cref="OpenReader" /> they cover the whole transfer,
+    ///     since what a failed attempt has written can be taken back here.
+    /// </summary>
+    /// <param name="artifactId">Identifier of the artifact within the configured store.</param>
+    /// <param name="destination">An empty stream that can be written and truncated; stays open.</param>
+    /// <exception cref="OptunaSharp.Artifacts.ArtifactNotFound">The backend reports that the artifact is absent.</exception>
+    /// <exception cref="System.Exception">The last attempt's failure.</exception>
+    void IArtifactDownload.Download(string artifactId, Stream destination)
+    {
+        for (int i = 0; ; i++)
+        {
+            try
+            {
+                if (_backend is IArtifactDownload direct)
+                {
+                    direct.Download(artifactId, destination);
+                    return;
+                }
+                using Stream reader = _backend.OpenReader(artifactId);
+                reader.CopyTo(destination);
+                return;
+            }
+            catch (ArtifactNotFound)
+            {
+                throw;
+            }
+            catch (Exception e)
+            {
+                if (i == _maxRetries - 1)
+                    throw;
+                _logger.Warning(string.Create(CultureInfo.InvariantCulture,
+                    $"Failed to open artifact={artifactId} n_retry={i}"), e);
+                destination.SetLength(0);
+                destination.Position = 0;
                 Thread.Sleep(TimeSpan.FromSeconds(GetSleepSecs(i)));
             }
         }

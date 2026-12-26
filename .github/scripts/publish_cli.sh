@@ -99,7 +99,8 @@ echo "::group::publish optunasharp $version for $rid"
 #                                              ReadyToRun, compressed    68 MB     1,585 ms  (gain lost)
 #                                              ReadyToRun, uncompressed 152 MB       780 ms  (this build)
 #                                            The archive compresses the download instead, where it
-#                                            costs nothing at run time.
+#                                            costs nothing at run time. (Sizes from before the drivers
+#                                            of PostgreSQL and MySQL were added; they are 189 MB now.)
 #   DebugType=embedded                       Symbols live inside the assemblies, so `--debug` tracebacks
 #                                            keep their line numbers and no .pdb lies beside the binary.
 #   GenerateDocumentationFile=false          The XML documentation file would be a second loose file.

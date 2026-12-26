@@ -25,7 +25,6 @@ using OptunaSharp;
 using OptunaSharp.Logging;
 using OptunaSharp.Samplers;
 using OptunaSharp.Visualization.Plotly;
-using Plotly.NET.CSharp;   // .SaveHtml
 
 OptunaLogging.SetVerbosity(LogLevel.Warning);   // silence the per-trial INFO lines
 
@@ -46,8 +45,8 @@ foreach (var t in front.Where((_, i) => i % Math.Max(1, front.Count / 6) == 0))
 string dir = Path.Combine(Path.GetTempPath(), "optunasharp-pressure-vessel");
 Directory.CreateDirectory(dir);
 string pareto = Path.Combine(dir, "pareto_front.html"), hv = Path.Combine(dir, "hypervolume_history.html");
-PlotlyVisualization.PlotParetoFront(study).SaveHtml(pareto);                        // infeasible trials greyed
-PlotlyVisualization.PlotHypervolumeHistory(study, referencePoint: new[] { 400_000.0, 0.0 }).SaveHtml(hv);
+PlotlyVisualization.PlotParetoFront(study).WriteHtml(pareto);                        // infeasible trials greyed
+PlotlyVisualization.PlotHypervolumeHistory(study, referencePoint: new[] { 400_000.0, 0.0 }).WriteHtml(hv);
 Console.WriteLine($"charts: {pareto} ({new FileInfo(pareto).Length / 1024} KiB), {hv} ({new FileInfo(hv).Length / 1024} KiB)");
 
 /// <summary>Prices one vessel and checks it against the thickness code.</summary>
