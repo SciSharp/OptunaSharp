@@ -62,7 +62,8 @@ public class RedisSimulationTests
     {
         int first = Setting("FIRST", 0), runs = Setting("RUNS", 100);
         var failures = new ConcurrentQueue<(int Seed, string What)>();
-        var totals = new ConcurrentBag<Fleet>();
+        // Only numbers: a fleet with its storages and its server takes megabytes, and thousands of them would be kept until the end.
+        var totals = new ConcurrentBag<(int Failovers, int Repairs, int Told, int Orphans, double Hours)>();
         int verbosity = OptunaLogging.GetVerbosity();
         // Every loss is a warning, and there are thousands. One run alone shows its log.
         if (runs > 1)
@@ -77,7 +78,7 @@ public class RedisSimulationTests
                 try
                 {
                     fleet.Run();
-                    totals.Add(fleet);
+                    totals.Add((fleet.Failovers, fleet.Repairs, fleet.Told, fleet.Orphans, fleet.Time.TotalHours));
                 }
                 catch (Exception e)
                 {
@@ -91,7 +92,7 @@ public class RedisSimulationTests
         }
         Console.WriteLine($"{totals.Count} runs: {totals.Sum(f => f.Failovers)} failovers, {totals.Sum(f => f.Repairs)} times a worker went over to another " +
             $"history, {totals.Sum(f => f.Told)} results told, {totals.Sum(f => f.Orphans)} trials left running, " +
-            $"{totals.Sum(f => f.Time.TotalHours):F0} simulated hours");
+            $"{totals.Sum(f => f.Hours):F0} simulated hours");
         foreach (var (seed, what) in failures.OrderBy(f => f.Seed))
             Console.WriteLine($"seed {seed}: {what}");
         failures.Should().BeEmpty("the output lists them");
