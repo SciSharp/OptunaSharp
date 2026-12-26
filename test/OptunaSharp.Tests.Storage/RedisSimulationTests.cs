@@ -331,6 +331,7 @@ public class RedisSimulationTests
                         $"{worker} has set its attribute to {count}, and it is {study.UserAttrs[worker]}");
                 if (_own.TryGetValue(worker, out List<double>? results))
                 {
+                    Check(study.Storage.GetAllStudies().Any(s => s.StudyName == worker), $"{worker}'s own study is gone");
                     List<double> kept = Optuna.LoadStudy(worker, study.Storage).Trials.Where(t => t.State == TrialState.Complete).Select(t => t.Value!.Value).ToList();
                     Check(kept.Order().SequenceEqual(results.Order()), $"{worker}'s own study has {kept.Count} results, and it was told {results.Count}");
                 }

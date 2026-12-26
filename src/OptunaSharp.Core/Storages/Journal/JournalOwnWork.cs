@@ -15,6 +15,9 @@ internal sealed class JournalOwnWork
     /// <summary>The studies it has created. One of them that is missing was lost and not deleted, however many of its name were deleted before.</summary>
     public HashSet<int> Studies { get; } = new();
 
+    /// <summary>The studies that the repair under way has put back, by their new ids.</summary>
+    public HashSet<int> PutBack { get; } = new();
+
     /// <summary>The study attributes it has set: the study's id, whether it is a system attribute, and the name.</summary>
     public HashSet<(int Study, bool System, string Key)> StudyAttrs { get; } = new();
 

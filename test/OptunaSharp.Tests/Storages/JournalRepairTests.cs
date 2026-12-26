@@ -80,7 +80,9 @@ public class JournalRepairTests
         var tail = new JournalTail();
         tail.Expect(1, Bytes("mine"));
         tail.Add(Bytes("another's"));
+        tail.LastWasExpected.Should().BeFalse();
         tail.Add(Bytes("mine"));
+        tail.LastWasExpected.Should().BeTrue();
         tail.TakeLoss().Should().BeFalse();
 
         tail.Expect(2, Bytes("mine again"));
@@ -291,6 +293,45 @@ public class JournalRepairTests
         Complete(Replay([Study("b"), Study("a"), Delete(1)]), Replay(Study("a"), Delete(0), Study("a"))).Rounds.Should().Equal("1 study");
         // Whoever has created the study himself knows how it stands, whatever the numbers say.
         Complete(Replay([.. again, Delete(1)]), Replay(again), Own([], [], studies: 1)).Rounds.Should().Equal("1 study");
+    }
+
+    /// <summary>
+    ///     The news of a deletion comes when the repair has just created the study once more. It is cleared away, but not when somebody has begun to use it,
+    ///     and not a study that somebody else has created.
+    /// </summary>
+    [TestMethod]
+    public void AStudyPutBackByMistake_IsClearedAway()
+    {
+        string[] old = [Study("s"), Trial(0, 1), Finish(0, 3, 4)];
+        JournalStorageReplayResult Found(params string[] more) => Replay([.. old, Delete(0), Study("s"), .. more]);
+        JournalOwnWork own = Own([], []);
+        Complete(Found(), Replay(old), own).Rounds.Should().BeEmpty();
+        own.PutBack.Add(1);
+        Complete(Found(Trial(1, 9)), Replay(old), own).Rounds.Should().BeEmpty();
+        Complete(Found(Delete(1), Study("s")), Replay(old), own).Rounds.Should().BeEmpty("somebody has begun the study anew once more");
+        JournalStorageReplayResult found = Found();
+        Complete(found, Replay(old), own).Rounds.Should().Equal("the deletion of a study");
+        found.GetAllStudies().Should().BeEmpty();
+    }
+
+    /// <summary>A record of this worker's that was lost comes back during another operation. It counts, but its refusal is not that operation's failure.</summary>
+    [TestMethod]
+    public void AnOldRecordOfOnesOwn_RaisesNoError()
+    {
+        var state = new JournalStorageReplayResult("me-");
+        bool expected = true;
+        state.IsExpected = () => expected;
+        void Apply(params string[] records) => state.ApplyLogs(records.Select(
+            record => (OrderedDict<string, object?>)PyJsonUtf8.Loads(Bytes(record.Replace("\"worker_id\": \"w\"", $"\"worker_id\": \"{state.WorkerId}\"")))!));
+
+        Apply(Study("s"), Trial(0, 1), Finish(0, 2, 3));
+        state.LastCreatedTrialIdByThisProcess.Should().Be(0);
+        expected = false;
+        Apply(Finish(0, 2, 3), Param(0, "x", 1), Study("s"), Trial(0, 5));
+        state.LastCreatedTrialIdByThisProcess.Should().Be(0);
+        state.GetAllTrials(0, null).Should().HaveCount(2);
+        expected = true;
+        ((Action)(() => Apply(Finish(0, 2, 3)))).Should().Throw<UpdateFinishedTrialError>();
     }
 
     /// <summary>What a storage has done itself moves along with everything else.</summary>

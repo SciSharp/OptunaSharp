@@ -133,6 +133,7 @@ public partial class JournalStorage : BaseStorage
         {
             if (_server is not null)
             {
+                Use(_replayResult);
                 OpenOnServer(_server);
                 return;
             }
@@ -213,8 +214,8 @@ public partial class JournalStorage : BaseStorage
             return;
         }
         r.ResetWorkerState(_workerIdPrefix);
-        _replayResult = r;
         _tail = new JournalTail(r.LogNumberRead);
+        Use(r);
     }
 
     // Reserve the header before constructing the payload so every field retains
@@ -946,6 +947,12 @@ internal sealed partial class JournalStorageReplayResult
     /// <summary>Last trial created by this process family, or -1 before a local creation.</summary>
     internal int LastCreatedTrialIdByThisProcess = -1;
 
+    /// <summary>
+    ///     Tells whether the record that is being applied belongs to the operation under way. Only then can it be this worker's: one that was lost and
+    ///     comes back later must not raise its error in another operation. Null where nothing gets lost: every record with the worker's id counts.
+    /// </summary>
+    internal Func<bool>? IsExpected { get; set; }
+
     /// <summary>Initializes empty replay state for a process identity.</summary>
     /// <param name="workerIdPrefix">Unique process prefix used to distinguish local and remote journal operations.</param>
     internal JournalStorageReplayResult(string workerIdPrefix)
@@ -1119,7 +1126,7 @@ internal sealed partial class JournalStorageReplayResult
     /// <summary>Checks whether this thread originated a journal record.</summary>
     /// <returns>True when the record worker identifier equals this process/thread identity.</returns>
     private bool IsIssuedByThisWorker(OrderedDict<string, object?> log)
-        => (string?)log["worker_id"] == WorkerId;
+        => (string?)log["worker_id"] == WorkerId && (IsExpected is null || IsExpected());
 
     /// <param name="studyId">Storage identifier of the study; distinct from its name.</param>
     /// <param name="log">Decoded journal operation, including its payload and originating worker identifier.</param>

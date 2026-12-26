@@ -53,6 +53,15 @@ public partial class JournalStorage : IOutageAware
     /// <inheritdoc />
     internal override object History => _history ?? this;
 
+    /// <summary>Makes a state this storage's own.</summary>
+    /// <param name="state">The state; its place in the journal is in <see cref="_tail" /> already.</param>
+    private void Use(JournalStorageReplayResult state)
+    {
+        _replayResult = state;
+        if (_server is not null)
+            state.IsExpected = () => _tail.LastWasExpected;
+    }
+
     /// <summary>Restores the server's snapshot and reads the rest of the journal, for the constructor.</summary>
     /// <param name="server">The backend.</param>
     /// <exception cref="Exception">The server does not answer or refuses the connection; the reason comes first in the message.</exception>
@@ -430,6 +439,7 @@ public partial class JournalStorage : IOutageAware
         // had read the first batch would take the second one for it, whatever stands before it.
         string NewWorkerId() => string.Create(CultureInfo.InvariantCulture, $"{_workerIdPrefix}repair{++_repairIds}");
         JournalRepair.Amount putBack = default;
+        _own.PutBack.Clear();
         JournalRepair repair = found.CompareWith(known, NewWorkerId(), _own);
         // The studies come in one round and their trials in the next. What is still missing after some more was refused, because it contradicts
         // what others have written since, and would be refused for ever.
@@ -447,12 +457,15 @@ public partial class JournalStorage : IOutageAware
                     // The turn keeps other repairs away, but not a worker that knows of no loss. When it claims a waiting trial at this very moment,
                     // the values that belong to the trial's first owner must not get into it. So the records are only written while the
                     // journal is what they were worked out from. A fleet that never pauses cannot hold them up for ever.
-                    if (!server.Append(repair.Records, tail, onlyNext: interruptions < MaxInterruptions))
+                    bool onlyNext = interruptions < MaxInterruptions;
+                    if (!server.Append(repair.Records, tail, onlyNext: onlyNext))
                     {
                         interruptions++;
                         continue;
                     }
                     putBack += repair.Missing;
+                    if (onlyNext) // so the next ids are those of the studies in it
+                        _own.PutBack.UnionWith(Enumerable.Range(found.NextStudyId, repair.Records.Count(log => OperationOf(log) == JournalOperation.CreateStudy)));
                     found.ApplyLogs(server.ReadOn(tail));
                     break;
                 }
@@ -495,7 +508,8 @@ public partial class JournalStorage : IOutageAware
 
         found.ResetWorkerState(_workerIdPrefix);
         found.RememberDeletionsOf(known);
-        (_replayResult, _tail, _history) = (found, tail, new object());
+        (_tail, _history) = (tail, new object());
+        Use(found);
         _repairs++;
 
         string done = putBack == default

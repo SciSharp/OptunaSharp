@@ -81,16 +81,24 @@ internal sealed class JournalTail
         return string.Create(CultureInfo.InvariantCulture, $"{count}:{Convert.ToHexString(SHA1.HashData(row)).ToLowerInvariant()}");
     }
 
+    /// <summary>
+    ///     Whether the last record read is one that the present operation has written. A lost record of an earlier operation can come back at any time,
+    ///     put back by a worker that had read it, and concerns nobody any more then.
+    /// </summary>
+    public bool LastWasExpected { get; private set; }
+
     /// <summary>Notes that a record has been read.</summary>
     /// <param name="record">Its bytes, which must not change afterwards; they are kept, not copied.</param>
     public void Add(byte[] record)
     {
         // The storage's own records come back in the order in which they were written. Another record in the place of one of them
         // means that the server had lost it before this storage read it.
+        LastWasExpected = false;
         while (_expected.TryPeek(out var own) && own.Number <= Next)
         {
             _expected.Dequeue();
-            _lost |= own.Number < Next || !own.Record.AsSpan().SequenceEqual(record);
+            LastWasExpected = own.Number == Next && own.Record.AsSpan().SequenceEqual(record);
+            _lost |= !LastWasExpected;
         }
 
         while (_count > 0 && (_count >= MaxRecords || _bytes + record.Length > MaxBytes))

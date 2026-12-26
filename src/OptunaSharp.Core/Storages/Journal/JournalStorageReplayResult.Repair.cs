@@ -124,7 +124,18 @@ internal sealed partial class JournalStorageReplayResult
         {
             FrozenStudy? here = Named(study.StudyName);
             if (WasDeleted(study, known, here, deletedHere, deletedThere, own.Studies.Contains(id), out bool unsure))
-                continue; // and a study that has the name now is another one
+            {
+                // A study that has the name now is another one, unless this very repair has just put it back: the news of its deletion has come
+                // in between. It is cleared away as long as nobody has used it.
+                if (here is not null && own.PutBack.Contains(here.StudyId) && _studyIdToTrialIds[here.StudyId].Count == 0)
+                {
+                    var log = JournalStorage.NewLog(JournalOperation.DeleteStudy, 1, workerId);
+                    log["study_id"] = here.StudyId;
+                    repair.Records.Add(log);
+                    deletions++;
+                }
+                continue;
+            }
             if (unsure)
             {
                 repair.Records.Clear();
@@ -278,6 +289,9 @@ internal sealed partial class JournalStorageReplayResult
         while (displaced.TryDequeue(out int rest))
             yield return rest;
     }
+
+    /// <summary>The id that the next study gets.</summary>
+    internal int NextStudyId => _nextStudyId;
 
     /// <summary>The study of a trial, also of one whose study has been deleted.</summary>
     /// <param name="trialId">The trial's id.</param>
