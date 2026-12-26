@@ -1,9 +1,15 @@
-# OptunaSharp 1.3.0 - Faster sampling and fewer allocations
+# OptunaSharp 1.3.0 - Faster sampling, and workers that outlast their servers
 
 OptunaSharp 1.3.0 ran **2.60× faster** by geometric mean across all 32 samplers and allocated **66.9% fewer managed bytes** than 1.2.0. All **464** comparisons with 1.2.0 defaults matched bit for bit on .NET 8 and .NET 10.
 
+Every storage, cloud and Python integration also went through a production review, on real servers that restart, fail over, lose data or fall silent. It had 70 findings. All of them are fixed. Two are security problems, described below.
+
 ### 🧭 Overview
 
+- 🛡️ **Workers look after themselves** — When a PostgreSQL, MySQL, Redis or gRPC server is away, a worker keeps its running trial, waits, and stores the result when the server is back. Redis workers put back what a failover has lost. A worker that is told to stop hands its trial to the next one. The new page [In production](https://scisharp.github.io/OptunaSharp/docs/production.html) follows a worker from its start to its end.
+- 🔒 **Two security fixes** — They concern you if your PostgreSQL URL names a root certificate, or if you publish Plotly charts. The section on security says what to do.
+- 🧰 **The command line opens PostgreSQL and MySQL** — `optunasharp` prints what Python's `optuna` prints, in 80 of 80 commands on the same databases.
+- ☁️ **Cloudflare R2 works, and large files stream** — Every upload to R2 failed before. Artifacts of any size no longer pass through memory.
 - ⚡ **TPE · 2.05× across 22 cases** — Candidates share kernel calculations. Scoring stops once a candidate can no longer win.
 - 🪶 **Grid search · 56.26 → 2.54 MiB** — The sampler checks for exhaustion without listing every unvisited point.
 - 🎯 **LM-CMA · 3.97× and SMS-EMOA · 2.79×** — LM-CMA reuses optimizer state. SMS-EMOA reuses sorted fronts for hypervolume calculations.
@@ -21,6 +27,22 @@ Ten [Methods guides](https://scisharp.github.io/OptunaSharp/docs/methods/index.h
 - [Feature Selection in C# with OptunaSharp](https://scisharp.github.io/OptunaSharp/docs/articles/feature-selection.html)
 - [LightGBM Tuner: New OptunaSharp Integration for Hyperparameter Optimization](https://scisharp.github.io/OptunaSharp/docs/articles/lightgbm-tuner.html)
 - [Bayesian Optimization Illustrated: A Visual Guide in C#](https://scisharp.github.io/OptunaSharp/docs/articles/bayesian-optimization.html)
+
+### 🔒 Security
+
+Both problems are in 1.0.0 to 1.2.0.
+
+**`OptunaSharp.Storage.EFCore`: a PostgreSQL server's certificate was not checked with `sslmode=require` and a root certificate.** PostgreSQL's own library, and so Python Optuna, treats these two together as `verify-ca`. OptunaSharp encrypted the connection but accepted any server, so somebody between the worker and the database could read along, and get the password by asking for it.
+
+- Affected: URLs with `sslmode=require` and a root certificate in `sslrootcert`, `PGSSLROOTCERT` or `~/.postgresql/root.crt`. `verify-ca` and `verify-full` were always checked.
+- After the update such a URL refuses a server that your authority has not signed. We recommend `verify-full`, which also checks the name.
+- If the connection crossed a network that you do not trust, change the database password.
+
+**`OptunaSharp.Visualization.Plotly`: a name in a study could run as a script in the page of a chart.** A study, parameter, category or attribute called `</script><script>…` ran in the browser of everybody who opened the page.
+
+- Affected: pages written from this package's charts with Plotly.NET's `SaveHtml`, `Show` or `toEmbeddedHTML`, if other people can name things in your studies.
+- After the update the charts are safe without a change to your code. The new `ToHtml` and `WriteHtml` also protect text that you add to a chart yourself.
+- Pages written before the update stay as they are. Write them again.
 
 ### Geometric means by sampler
 
@@ -190,7 +212,44 @@ Median times per workload. The first 48 rows have both comparisons. † marks th
 </details>
 
 <details>
-<summary>💥 Upgrading from 1.2.0 · FastMath removal</summary>
+<summary>💥 Upgrading from 1.2.0 · what behaves differently</summary>
+
+**Workers on a server** (PostgreSQL, MySQL, Redis, gRPC)
+
+- A worker waits up to five minutes for a server that is away. Until 1.2.0 the first error ended the run, as in Python. `StorageOutage.DefaultTolerance` sets the time, and `TimeSpan.Zero` brings the old behavior back.
+- Opening a storage still fails at once. The message begins with the reason.
+- With heartbeats on, a worker whose trial was given up by another one goes on with its next trial instead of ending. A trial that its worker breaks off because it is told to stop goes to the stale-trial callback, too.
+
+**PostgreSQL and MySQL**
+
+- `sslmode=require` with a root certificate checks the server (see Security).
+- A lost connection is a `StorageInternalError` on both; on PostgreSQL it was an `InvalidOperationException`.
+- The storage's own MySQL sessions use strict mode, so a value that does not fit is refused and not cut. `EnforceStrictMode = false` leaves the server's setting alone.
+- An `NpgsqlDataSource` of your own with several hosts throws once when it creates the tables in an empty database. Start the program again, or open the database once with a URL.
+
+**Redis**
+
+- The three backends have a common base class, `JournalRedisBackend`, and the script constants in `RedisJournalProtocol` take other arguments.
+- Connections made from a URL report a broken line at once and connect again every second, instead of keeping commands in a queue.
+- The journal has three more kinds of keys: `{prefix}:repair`, `{prefix}:snapshot:optunasharp:mark` and, for ten minutes, pieces of large snapshots. A restricted user needs [these rights](https://scisharp.github.io/OptunaSharp/integrations/storage/redis/index.html#rights-and-passwords).
+- In a cluster, a prefix with a hash tag such as `{study-42}` keeps the journal on one node. Without one everything works as before, with weaker protection against lost records.
+- Workers of older versions and of Python can share the journal. They do not notice a loss.
+- The check that finds a loss makes the server spend about twice as long on each operation, millionths of a second more. A server that many fleets share may notice.
+
+**gRPC**
+
+- The server carries out ten storage operations at once (`MaxWorkers`), on threads of its own, as Python's does.
+- The client accepts replies of any size, ignores `http_proxy` for connections without TLS, and `WaitServerReady` waits until the server answers.
+
+**Artifacts, integrations, command line**
+
+- `DownloadArtifact` deletes the part of a file that has arrived when it fails. S3 uploads are streamed, in parts from 16 MB on.
+- **LightGBM**: what you do not set has LightGBM's own default, as in Python, and no longer ML.NET's (learning rate 0.1 instead of 0.2, among others). Models and tuning results change once.
+- **pymoo**: with failed trials, several workers, a restart without a seed, or SPEA2, the sampler learned values of the wrong points. Run such studies again.
+- **Dependency injection**: each `Add…` call registers an object of its own. Two buckets or two databases registered with the same call used to be both the second one.
+- **`optunasharp`** ends with 2 when it is called wrongly (it was 1), and reads `--values 0.25` the same in every locale. The portable binary needs glibc 2.28, not 2.34.
+
+**Sampling**
 
 - Default settings need no changes. SIMD runs automatically on .NET 8 and .NET 10.
 - Remove references to `FastMath.Enabled` and `FastMath.EnvironmentVariable`, then rebuild. The library ignores `OPTUNASHARP_FASTMATH`.
@@ -251,6 +310,46 @@ Median times per workload. The first 48 rows have both comparisons. † marks th
 </details>
 
 <details>
+<summary>🛡️ Changelog · production</summary>
+
+Seeded results do not change through anything in this section, except where it says so.
+
+#### Outages and failovers
+
+- **One set of rules for all server storages** — An operation that meets an outage is repeated for up to five minutes, and the log has one line when it begins and one when it ends. Mistakes, such as a refused password, fail at once. A run that is told to stop does not wait.
+- **Nothing twice, nothing lost** — When an answer is lost on the way, the storage looks whether its write has happened before it repeats it, on PostgreSQL, MySQL, Redis and gRPC.
+- **Heartbeats** go on after an outage. Before, the thread ended at the first failed write, and live trials were run a second time. A stale trial is looked at twice before it is failed.
+- **Redis failovers** — A replica that takes over can lack the last records. Workers of older versions then stored results in other workers' trials, without an error. Workers of 1.3.0 notice the loss at their next operation, put the records back, and find their trials again.
+- **Redis servers of all kinds** — Clusters, Sentinel, servers that are full, busy or read-only, and caches that throw keys away are recognized and named in the log.
+- **gRPC** — Any server knows any trial, so several can stand behind one address and be replaced one by one. Before, a trial could not go on with another server than its first.
+
+#### Databases
+
+- Passwords can be asked for at each new connection (`PasswordProvider`), for rotated secrets and access tokens.
+- Roles without the right to create tables, read-only roles, several Optunas in schemas of one PostgreSQL database, and addresses with several hosts work.
+- An SQLite file is complete once its storage is disposed. Uploading it as the last step of a job used to upload an empty database when the write-ahead log was on.
+
+#### Artifacts
+
+- **R2** takes uploads again: it refuses the way in which the AWS client signs by default.
+- **S3, Google and Azure** — Transfers that fall silent end after one to two minutes and are repeated, and S3 downloads go on where they broke. Files above 2 GB work. IAM roles for service accounts work on EKS.
+
+#### Integrations
+
+- **LightGBM** — The default trainer applies all options that ML.NET offers, under any of LightGBM's names, and names the others in the log. It dropped most of them silently.
+- **OptunaSearchCV** says why folds failed.
+- **Python bridges** — A process ends when `Main` does, where it took 2 to 23 seconds. The constructors check the Python environment and say what is missing. A container recipe is in the [documentation](https://scisharp.github.io/OptunaSharp/integrations/python/pythonnet.html).
+- **Charts** — `ToHtml` and `WriteHtml`, UTF-8, customized pages that draw, and optionally plotly.js inside the page.
+- **Dependency injection** — `AddKeyedOptunaStudyFactory` for applications with several databases. The container closes the connections of Redis journals.
+
+#### Command line
+
+- `postgresql://`, `mysql://` and `mariadb://` URLs, spelled as for Python's `optuna`.
+- One line that says what to do when a native library cannot be loaded or the log file cannot be opened.
+
+</details>
+
+<details>
 <summary>SIMD and crossover measurements</summary>
 
 - The final two groups compare [163f2ef → 45d1a5e](https://github.com/SciSharp/OptunaSharp/compare/163f2ef94e2b3cdec149eb6c420a115246ad8f74...45d1a5ec4cc213fe808d0b1f923dd050be4028d4) before the latest TPE and storage changes.
@@ -267,6 +366,12 @@ Median times per workload. The first 48 rows have both comparisons. † marks th
 - **Core CI selection** — 10,854 passed, 6 skipped and 0 failed. Each mode passed 2,714 tests on .NET 8 and 2,713 on .NET 10. All 37 failures per unfiltered configuration carried the `OpenBugs` tag.
 - **[Documentation](https://github.com/SciSharp/OptunaSharp/actions/runs/51799387608/job/160138789222)** — 0 issues across 6,363 declarations. All 20 projects passed strict XML checks on both frameworks. The documentation pass left all 11,741 compiled Core method bodies unchanged.
 - **Earlier checks** — 344 focused SIMD tests, 372/372 extended comparisons including Python adapters and 600 selected live Python checks passed.
+- **Production fixes, the review's cases** — 47 reproductions ran against the 20 packages. 45 no longer happen, or end with an error that says what to do. The other two show limits that stay and are documented now: SQLite's write-ahead log on a network file system, and the old sample of the retry callback.
+- **Production fixes, all suites** — 9,386 tests passed on .NET 8 and .NET 10 on Linux, against real PostgreSQL, MySQL and Redis, emulators of S3, Azure and Google storage, and live Python. The one failure, a comparison with pymoo on each framework, happens the same way without these changes.
+- **Windows** — On a new Windows 11 the suites that need no server passed, and the portable `optunasharp` ran a CMA-ES study on SQLite. Three bit-exact tests of SciPy functions fail on processors without FMA3; that code has not changed since 1.2.0.
+- **Seeded results and speed** — 58 seeded studies gave the same trials as 1.2.0, and as 1.3.0 without these fixes, with the same managed bytes. The in-memory, SQLite and journal-file storages run as fast as before. Redis journals cost the server more, as the upgrade notes say.
+- **Upgrading a fleet** — Workers of 1.2.0, of 1.3.0 and of Python Optuna 5.0.0 shared one Redis journal and gRPC servers of both versions; every reader saw the same trials.
+- **Packages and documentation** — The isolated package gate passed, 89 of 89 examples compile, 170 C# samples of 47 pages compile and the site builds without errors.
 
 </details>
 
