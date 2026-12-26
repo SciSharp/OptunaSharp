@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Threading;
 using NumSharp;
 using OptunaSharp.Collections;
 using OptunaSharp.Distributions;
@@ -121,15 +122,25 @@ public class CachedStorage : BaseStorage, IBaseHeartbeat, IOutageAware
     private readonly Dictionary<int, StudyInfo> _studies = new();
     private readonly Dictionary<int, (int StudyId, int Number)> _trialIdToStudyIdAndNumber = new();
     private readonly Dictionary<(int StudyId, int Number), int> _studyIdAndNumberToTrialId = new();
-    // Held while the backend reads and writes, and so also while it waits for a server that is away. A thread that holds Python's
-    // GIL gives it up for such a wait and needs it back before it lets go of this lock, so nobody may wait for this lock with the
-    // GIL in hand: it is entered through MonitorGate everywhere (docs/THREADING.md, section 7.4).
+    // Protects the index and published records only. Never wait for a study or its backend under this gate.
+    // A per-study monitor serializes incremental reads and distribution checks that can wait for the server.
     private readonly object _lock = new();
+    private long _deletions;
+
+    /// <summary>Returns the current cache entry with the index lock held.</summary>
+    /// <param name="studyId">The backend's study id.</param>
+    /// <returns>The existing entry or a new empty one.</returns>
+    private StudyInfo StudyLocked(int studyId)
+    {
+        if (!_studies.TryGetValue(studyId, out var study))
+            _studies.Add(studyId, study = new StudyInfo());
+        return study;
+    }
 
     /// <summary>Wraps an RDB-compatible backend with a synchronized cache.</summary>
     /// <param name="backend">Shared backend implementing ICachedStorageBackend; the wrapper does not own its lifetime.</param>
     /// <exception cref="System.ArgumentException">The backend does not implement ICachedStorageBackend.</exception>
-    public CachedStorage(BaseStorage backend)
+    public CachedStorage(BaseStorage backend) : base(backend)
     {
         if (backend is not ICachedStorageBackend cachedBackend)
             throw new ArgumentException(
@@ -147,17 +158,18 @@ public class CachedStorage : BaseStorage, IBaseHeartbeat, IOutageAware
     /// <inheritdoc />
     public override int CreateNewStudy(IReadOnlyList<StudyDirection> directions, string? studyName = null)
     {
+        long version = Volatile.Read(ref _deletions);
         int studyId = _backendStorage.CreateNewStudy(directions, studyName);
         using (MonitorGate.Scope(_lock))
         {
-            var study = new StudyInfo
+            // The study may already have been loaded by name while the create reply was in flight.
+            if (version == _deletions)
             {
-                Name = studyName,
-                Directions = directions.ToList(),
-            };
-            _studies[studyId] = study;
+                var study = StudyLocked(studyId);
+                study.Name ??= studyName;
+                study.Directions ??= directions.ToList();
+            }
         }
-
         return studyId;
     }
 
@@ -165,21 +177,27 @@ public class CachedStorage : BaseStorage, IBaseHeartbeat, IOutageAware
     /// <inheritdoc />
     public override void DeleteStudy(int studyId)
     {
-        using (MonitorGate.Scope(_lock))
+        try
         {
-            if (_studies.TryGetValue(studyId, out var study))
+            _backendStorage.DeleteStudy(studyId);
+        }
+        finally
+        {
+            // Evict after the call, including when its reply was lost. Replies already in flight
+            // must not repopulate a deleted entry. Skipping an unrelated cache fill is harmless.
+            using (MonitorGate.Scope(_lock))
             {
-                foreach (int trialNumber in study.Trials.Keys)
+                Interlocked.Increment(ref _deletions);
+                if (_studies.Remove(studyId, out var study))
                 {
-                    if (_studyIdAndNumberToTrialId.TryGetValue((studyId, trialNumber), out int trialId))
-                        _trialIdToStudyIdAndNumber.Remove(trialId);
-                    _studyIdAndNumberToTrialId.Remove((studyId, trialNumber));
+                    foreach (var trial in study.Trials.Values)
+                    {
+                        _trialIdToStudyIdAndNumber.Remove(trial.TrialId);
+                        _studyIdAndNumberToTrialId.Remove((studyId, trial.Number));
+                    }
                 }
-                _studies.Remove(studyId);
             }
         }
-
-        _backendStorage.DeleteStudy(studyId);
     }
 
     /// <param name="studyId">Storage identifier of the study; distinct from its name.</param>
@@ -219,18 +237,19 @@ public class CachedStorage : BaseStorage, IBaseHeartbeat, IOutageAware
     /// <inheritdoc />
     public override string GetStudyNameFromId(int studyId)
     {
+        long version;
         using (MonitorGate.Scope(_lock))
         {
             if (_studies.TryGetValue(studyId, out var study) && study.Name is not null)
                 return study.Name;
+            version = _deletions;
         }
 
         string name = _backendStorage.GetStudyNameFromId(studyId);
         using (MonitorGate.Scope(_lock))
         {
-            if (!_studies.ContainsKey(studyId))
-                _studies[studyId] = new StudyInfo();
-            _studies[studyId].Name = name;
+            if (version == _deletions)
+                StudyLocked(studyId).Name ??= name;
         }
         return name;
     }
@@ -239,18 +258,19 @@ public class CachedStorage : BaseStorage, IBaseHeartbeat, IOutageAware
     /// <inheritdoc />
     public override List<StudyDirection> GetStudyDirections(int studyId)
     {
+        long version;
         using (MonitorGate.Scope(_lock))
         {
             if (_studies.TryGetValue(studyId, out var study) && study.Directions is not null)
                 return study.Directions;
+            version = _deletions;
         }
 
         var directions = _backendStorage.GetStudyDirections(studyId);
         using (MonitorGate.Scope(_lock))
         {
-            if (!_studies.ContainsKey(studyId))
-                _studies[studyId] = new StudyInfo();
-            _studies[studyId].Directions = directions;
+            if (version == _deletions)
+                StudyLocked(studyId).Directions ??= directions;
         }
         return directions;
     }
@@ -273,15 +293,28 @@ public class CachedStorage : BaseStorage, IBaseHeartbeat, IOutageAware
     /// <param name="templateTrial">Optional record to copy; null creates a new running trial with empty observations.</param>
     public override int CreateNewTrial(int studyId, FrozenTrial? templateTrial = null)
     {
-        var frozenTrial = _backend.CreateNewTrialFull(studyId, templateTrial);
-        int trialId = frozenTrial.TrialId;
+        long version = Volatile.Read(ref _deletions);
+        var trial = _backend.CreateNewTrialFull(studyId, templateTrial);
+        StudyInfo study;
         using (MonitorGate.Scope(_lock))
         {
-            if (!_studies.ContainsKey(studyId))
-                _studies[studyId] = new StudyInfo();
-            AddTrialsToCache(studyId, new List<FrozenTrial> { frozenTrial });
+            if (version != _deletions)
+                return trial.TrialId;
+            study = StudyLocked(studyId);
         }
-        return trialId;
+        using (MonitorGate.Scope(study))
+        using (MonitorGate.Scope(_lock))
+        {
+            // Another worker can finish and refresh this trial before the creator receives
+            // its reply. The create snapshot is always the oldest possible record.
+            if (_studies.TryGetValue(studyId, out var current) && current == study && !study.Trials.ContainsKey(trial.Number))
+            {
+                AddTrialToCache(studyId, study, trial);
+                if (!trial.State.IsFinished())
+                    study.UnfinishedTrialIds.Add(trial.TrialId);
+            }
+        }
+        return trial.TrialId;
     }
 
     /// <param name="trialId">Storage identifier of the trial; distinct from its per-study trial number.</param>
@@ -299,21 +332,24 @@ public class CachedStorage : BaseStorage, IBaseHeartbeat, IOutageAware
     public override void SetTrialParam(
         int trialId, string paramName, double paramValueInternal, BaseDistribution distribution)
     {
+        StudyInfo? study;
         using (MonitorGate.Scope(_lock))
-        {
-            if (!_trialIdToStudyIdAndNumber.TryGetValue(trialId, out var location))
-            {
-                _backend.SetTrialParamWithCachedDistribution(
-                    trialId, paramName, paramValueInternal, distribution, cachedDistribution: null);
-                return;
-            }
+            study = _trialIdToStudyIdAndNumber.TryGetValue(trialId, out var location) ? _studies[location.StudyId] : null;
 
-            int studyId = location.StudyId;
-            var cachedDist = _studies[studyId].ParamDistribution.GetValueOrDefault(paramName);
+        if (study is null)
+        {
+            _backend.SetTrialParamWithCachedDistribution(
+                trialId, paramName, paramValueInternal, distribution, cachedDistribution: null);
+            return;
+        }
+
+        using (MonitorGate.Scope(study))
+        {
+            var cachedDist = study.ParamDistribution.GetValueOrDefault(paramName);
             _backend.SetTrialParamWithCachedDistribution(
                 trialId, paramName, paramValueInternal, distribution, cachedDist);
             if (cachedDist is null)
-                _studies[studyId].ParamDistribution[paramName] = distribution;
+                study.ParamDistribution[paramName] = distribution;
         }
     }
 
@@ -427,33 +463,32 @@ public class CachedStorage : BaseStorage, IBaseHeartbeat, IOutageAware
     public override List<FrozenTrial> GetAllTrials(
         int studyId, bool deepcopy = true, IReadOnlyCollection<TrialState>? states = null)
     {
-        ReadTrialsFromRemoteStorage(studyId);
+        var study = ReadTrialsFromRemoteStorage(studyId);
+        var trials = CopyInNumberOrder(study);
+        // State filters can be supplied by the caller. Run them and deep copies outside
+        // the index lock. The backend publishes new records instead of mutating these.
+        if (states is not null)
+            trials.RemoveAll(t => !states.Contains(t.State));
+        if (deepcopy)
+            for (int i = 0; i < trials.Count; i++)
+                trials[i] = trials[i].DeepCopy();
+        return trials;
+    }
 
+    /// <summary>Copies a consistent set of records, sorting only a cache that still has holes.</summary>
+    /// <param name="study">The refreshed study.</param>
+    /// <returns>A list owned by the caller in ascending trial number order.</returns>
+    private List<FrozenTrial> CopyInNumberOrder(StudyInfo study)
+    {
+        List<FrozenTrial> trials;
         using (MonitorGate.Scope(_lock))
         {
-            var study = _studies[studyId];
-            // We need to sort trials by their number because some samplers assume this behavior.
-            List<FrozenTrial> sorted;
             if (study.MissingNumbers == 0)
-            {
-                // The number-ordered mirror is the whole cache in order (plan 13, item S10): the same records in the same
-                // order as the sort below, without sorting on every read.
-                sorted = new List<FrozenTrial>(study.ByNumber.Count);
-                foreach (var trial in study.ByNumber)
-                {
-                    if (states is null || states.Contains(trial.State))
-                        sorted.Add(trial);
-                }
-            }
-            else
-            {
-                IEnumerable<FrozenTrial> trials = states is not null
-                    ? study.Trials.Values.Where(t => states.Contains(t.State))
-                    : study.Trials.Values;
-                sorted = trials.OrderBy(t => t.Number).ToList();
-            }
-            return deepcopy ? sorted.Select(t => t.DeepCopy()).ToList() : sorted;
+                return new List<FrozenTrial>(study.ByNumber);
+            trials = new List<FrozenTrial>(study.Trials.Values);
         }
+        trials.Sort(static (a, b) => a.Number.CompareTo(b.Number));
+        return trials;
     }
 
     /// <param name="studyId">Storage identifier of the study; distinct from its name.</param>
@@ -474,80 +509,86 @@ public class CachedStorage : BaseStorage, IBaseHeartbeat, IOutageAware
     /// </remarks>
     public override IReadOnlyList<FrozenTrial> GetTrialsPrefixView(int studyId)
     {
-        ReadTrialsFromRemoteStorage(studyId);
+        var study = ReadTrialsFromRemoteStorage(studyId);
 
         using (MonitorGate.Scope(_lock))
         {
-            var study = _studies[studyId];
             if (study.MissingNumbers == 0)
                 return new TrialsPrefixView(study.ByNumber, study.ByNumber.Count);
         }
-        return GetAllTrials(studyId, deepcopy: false);
+        return CopyInNumberOrder(study);
     }
 
     /// <param name="studyId">Storage identifier of the study; distinct from its name.</param>
     /// <summary>Refreshes unfinished and newly created trials before advancing the completed-trial high-water mark.</summary>
-    private void ReadTrialsFromRemoteStorage(int studyId)
+    /// <returns>The entry refreshed by this call, even if a later deletion detaches it.</returns>
+    private StudyInfo ReadTrialsFromRemoteStorage(int studyId)
     {
+        StudyInfo study;
         using (MonitorGate.Scope(_lock))
+            study = StudyLocked(studyId);
+
+        using (MonitorGate.Scope(study))
         {
-            if (!_studies.ContainsKey(studyId))
-                _studies[studyId] = new StudyInfo();
-            var study = _studies[studyId];
             var trials = _backend.GetTrialsPartial(
                 studyId,
                 states: null,
                 includedTrialIds: study.UnfinishedTrialIds,
                 trialIdGreaterThan: study.LastFinishedTrialId);
             if (trials.Count == 0)
-                return;
+                return study;
 
-            AddTrialsToCache(studyId, trials);
-            foreach (var trial in trials)
+            using (MonitorGate.Scope(_lock))
             {
-                if (!trial.State.IsFinished())
+                if (!_studies.TryGetValue(studyId, out var current) || current != study)
+                    throw new KeyError("Record does not exist.");
+                int finished = study.LastFinishedTrialId;
+                foreach (var trial in trials)
                 {
-                    study.UnfinishedTrialIds.Add(trial.TrialId);
-                    continue;
-                }
+                    AddTrialToCache(studyId, study, trial);
+                    if (!trial.State.IsFinished())
+                    {
+                        study.UnfinishedTrialIds.Add(trial.TrialId);
+                        continue;
+                    }
 
-                // Updates to LastFinishedTrialId should only be performed here because they must
-                // be executed only when all trials have been considered.
-                study.LastFinishedTrialId = Math.Max(study.LastFinishedTrialId, trial.TrialId);
-                study.UnfinishedTrialIds.Remove(trial.TrialId);
+                    finished = Math.Max(finished, trial.TrialId);
+                    study.UnfinishedTrialIds.Remove(trial.TrialId);
+                }
+                // Do not move the incremental cursor past a trial still hidden from this read.
+                if (study.MissingNumbers == 0)
+                    study.LastFinishedTrialId = finished;
             }
+            return study;
         }
     }
 
     /// <param name="studyId">Storage identifier of the study; distinct from its name.</param>
-    /// <summary>Updates both identifier indexes and the trial-number cache from backend records.</summary>
-    /// <param name="trials">Trial records to process in enumeration order.</param>
-    private void AddTrialsToCache(int studyId, List<FrozenTrial> trials)
+    /// <summary>Updates the identifier indexes and the ordered cache while holding the index lock.</summary>
+    /// <param name="study">The current entry of this study.</param>
+    /// <param name="trial">A newly created or refreshed trial.</param>
+    private void AddTrialToCache(int studyId, StudyInfo study, FrozenTrial trial)
     {
-        var study = _studies[studyId];
-        foreach (var trial in trials)
-        {
-            _trialIdToStudyIdAndNumber[trial.TrialId] = (studyId, trial.Number);
-            _studyIdAndNumberToTrialId[(studyId, trial.Number)] = trial.TrialId;
-            study.Trials[trial.Number] = trial;
+        _trialIdToStudyIdAndNumber[trial.TrialId] = (studyId, trial.Number);
+        _studyIdAndNumberToTrialId[(studyId, trial.Number)] = trial.TrialId;
+        study.Trials[trial.Number] = trial;
 
-            // The number-ordered mirror (item S10): placeholders for numbers not cached yet, then this record.
-            var byNumber = study.ByNumber;
-            while (byNumber.Count < trial.Number)
-            {
-                byNumber.Add(null!);
-                study.MissingNumbers++;
-            }
-            if (byNumber.Count == trial.Number)
-            {
-                byNumber.Add(trial);
-            }
-            else
-            {
-                if (byNumber[trial.Number] is null)
-                    study.MissingNumbers--;
-                byNumber[trial.Number] = trial;
-            }
+        // The number-ordered mirror (item S10): placeholders for numbers not cached yet, then this record.
+        var byNumber = study.ByNumber;
+        while (byNumber.Count < trial.Number)
+        {
+            byNumber.Add(null!);
+            study.MissingNumbers++;
+        }
+        if (byNumber.Count == trial.Number)
+        {
+            byNumber.Add(trial);
+        }
+        else
+        {
+            if (byNumber[trial.Number] is null)
+                study.MissingNumbers--;
+            byNumber[trial.Number] = trial;
         }
     }
 

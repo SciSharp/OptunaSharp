@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
@@ -751,11 +752,10 @@ public sealed class GrpcStorageProxy : BaseStorage, IOutageAware, IDisposable, I
 /// </summary>
 internal sealed class GrpcClientCache
 {
-    private readonly Dictionary<int, GrpcClientCacheEntry> _studies = new();
+    // A stalled RPC should hold up only callers refreshing that study. Entries can be
+    // detached while the RPC runs. Its reply belongs only to that particular entry.
+    private readonly ConcurrentDictionary<int, GrpcClientCacheEntry> _studies = new();
     private readonly Func<ProtoApi.GetTrialsRequest, ProtoApi.GetTrialsReply> _getTrials;
-    // Held while the server answers, and so also while it is away. A thread that holds Python's GIL gives it up for that wait
-    // and needs it back before it lets go of this lock, so the lock is entered through MonitorGate (docs/THREADING.md, section 7.4).
-    private readonly object _lock = new();
 
     /// <summary>Creates an incremental trial cache.</summary>
     /// <param name="getTrials">Fetches the updates from the server, and waits for it when it is away.</param>
@@ -765,8 +765,7 @@ internal sealed class GrpcClientCache
     /// <param name="studyId">The storage-wide study identifier, not its display name.</param>
     internal void DeleteStudyCache(int studyId)
     {
-        using (MonitorGate.Scope(_lock))
-            _studies.Remove(studyId);
+        _studies.TryRemove(studyId, out _);
     }
 
     /// <summary>The greatest trial id of a study that the cache has seen, finished or not. Asks no server.</summary>
@@ -774,8 +773,10 @@ internal sealed class GrpcClientCache
     /// <returns>The id, or -1 when nothing of the study is cached.</returns>
     internal int GreatestTrialId(int studyId)
     {
-        using (MonitorGate.Scope(_lock))
-            return _studies.TryGetValue(studyId, out var study) ? study.GreatestTrialId : -1;
+        if (!_studies.TryGetValue(studyId, out var study))
+            return -1;
+        using (MonitorGate.Scope(study))
+            return study.GreatestTrialId;
     }
 
     /// <param name="studyId">The storage-wide study identifier, not its display name.</param>
@@ -784,24 +785,26 @@ internal sealed class GrpcClientCache
     /// <summary>Refreshes the remote trial cache and returns snapshots matching the requested states.</summary>
     internal List<FrozenTrial> GetAllTrials(int studyId, IReadOnlyCollection<TrialState>? states)
     {
-        using (MonitorGate.Scope(_lock))
+        var study = _studies.GetOrAdd(studyId, static _ => new GrpcClientCacheEntry());
+        List<FrozenTrial> trials;
+        using (MonitorGate.Scope(study))
         {
-            ReadTrialsFromRemoteStorage(studyId);
-            var study = _studies[studyId];
-            IEnumerable<FrozenTrial> trials = study.Trials.Values;
-            if (states is not null)
-                trials = trials.Where(t => states.Contains(t.State));
-            return trials.OrderBy(t => t.Number).ToList();
+            ReadTrialsFromRemoteStorage(studyId, study);
+            trials = new List<FrozenTrial>(study.Trials.Values);
         }
+
+        // Filters may execute caller code. The snapshots are immutable once published.
+        if (states is not null)
+            trials.RemoveAll(t => !states.Contains(t.State));
+        trials.Sort(static (a, b) => a.Number.CompareTo(b.Number));
+        return trials;
     }
 
     /// <summary>Fetches new and unfinished trials and merges them into the study cache.</summary>
     /// <param name="studyId">The storage-wide study identifier, not its display name.</param>
-    private void ReadTrialsFromRemoteStorage(int studyId)
+    /// <param name="study">The cache entry whose monitor the caller holds.</param>
+    private void ReadTrialsFromRemoteStorage(int studyId, GrpcClientCacheEntry study)
     {
-        if (!_studies.ContainsKey(studyId))
-            _studies[studyId] = new GrpcClientCacheEntry();
-        var study = _studies[studyId];
 
         var request = new ProtoApi.GetTrialsRequest
         {
@@ -817,40 +820,40 @@ internal sealed class GrpcClientCache
         }
         catch (RpcException e) when (e.StatusCode == StatusCode.NotFound)
         {
-            _studies.Remove(studyId);
+            _studies.TryRemove(new KeyValuePair<int, GrpcClientCacheEntry>(studyId, study));
             throw new KeyError(e.Status.Detail);
         }
         if (response.Trials.Count == 0)
             return;
 
+        int finished = study.LastFinishedTrialId;
         foreach (var trialProto in response.Trials)
-            AddTrialToCache(studyId, GrpcProto.FromProtoTrial(trialProto));
-    }
-
-    /// <summary>Updates a trial snapshot and the finished/unfinished incremental-cache cursors.</summary>
-    /// <param name="studyId">The storage-wide study identifier, not its display name.</param>
-    /// <param name="trial">The trial snapshot or database record being read or validated.</param>
-    private void AddTrialToCache(int studyId, FrozenTrial trial)
-    {
-        var study = _studies[studyId];
-        study.Trials[trial.Number] = trial;
-        study.GreatestTrialId = Math.Max(study.GreatestTrialId, trial.TrialId);
-
-        if (!trial.State.IsFinished())
         {
-            study.UnfinishedTrialIds.Add(trial.TrialId);
-            return;
+            var trial = GrpcProto.FromProtoTrial(trialProto);
+            study.Trials[trial.Number] = trial;
+            study.GreatestTrialNumber = Math.Max(study.GreatestTrialNumber, trial.Number);
+            study.GreatestTrialId = Math.Max(study.GreatestTrialId, trial.TrialId);
+            if (!trial.State.IsFinished())
+            {
+                study.UnfinishedTrialIds.Add(trial.TrialId);
+                continue;
+            }
+            finished = Math.Max(finished, trial.TrialId);
+            study.UnfinishedTrialIds.Remove(trial.TrialId);
         }
-
-        study.LastFinishedTrialId = Math.Max(study.LastFinishedTrialId, trial.TrialId);
-        study.UnfinishedTrialIds.Remove(trial.TrialId);
+        // The server may have returned a later completion before an earlier insert became
+        // visible. Advancing past the hole would permanently exclude the missing trial.
+        if (study.GreatestTrialNumber == study.Trials.Count - 1)
+            study.LastFinishedTrialId = finished;
     }
 }
 
 /// <summary>Per-study cache entry (Optuna's <c>GrpcClientCacheEntry</c>). Trials are keyed by number.</summary>
 internal sealed class GrpcClientCacheEntry
 {
-    /// <summary>Cached trial snapshots keyed by storage-wide trial identifier.</summary>
+    /// <summary>Highest per-study number received, used to detect gaps before advancing the cursor.</summary>
+    internal int GreatestTrialNumber { get; set; } = -1;
+    /// <summary>Cached trial snapshots keyed by their per-study number.</summary>
     internal Dictionary<int, FrozenTrial> Trials { get; } = new();
     /// <summary>Identifiers that must be fetched again because their trial state can still change.</summary>
     internal HashSet<int> UnfinishedTrialIds { get; } = new();

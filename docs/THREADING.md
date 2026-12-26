@@ -479,7 +479,8 @@ trial, and the others skip it.
 
 | Lock | Where | Protects | Held during I/O |
 |---|---|---|---|
-| Tell stripe | `BaseStorage.TellLockFor(trialId)`: 64 monitors per storage instance, picked by trial id | a tell's "still running" check, the sampler's `AfterTrial` and the final state write | yes, the storage writes |
+| Tell stripe | `BaseStorage.TellLockFor(trialId)` selects one of 64 monitors per backend instance | a tell's "still running" check, the sampler's `AfterTrial` and the final state write | yes, the storage writes |
+| Enqueue stripe | `BaseStorage.EnqueueLockFor(studyId)` selects one of 64 monitors allocated on demand | duplicate check and insertion for `skipIfExists` callers | yes, the history read and the insertion |
 | Trial monitor | `Trial._syncRoot`, one per `Trial` | the trial's caches; every check-then-write (report, suggest, user attribute, constraint) | yes, storage calls inside |
 | Sampler monitor | `BaseSampler.SyncRoot`, one per sampler instance | every call the study makes into the sampler, and its random generator | yes, samplers read the study |
 | Pruner monitor | `BasePruner.SyncRoot`, one per pruner instance | `Prune` and `FilterStudy` | yes |
@@ -495,12 +496,12 @@ trial, and the others skip it.
 | OpenBLAS thread count | `BlasThreadPolicy._gate` (static) | the counts held by running calls, and the native setting | no; one native call when the smallest count changes |
 | Python start-up | `PythonRuntime._gate` | starting the engine | once |
 
-Every monitor is a .NET monitor, so a thread can re-enter a monitor it already holds. The four that come
-before the GIL in the lock order (§5.2) are entered through `MonitorGate` instead of a C# `lock`: the tell
-stripes, the trial monitor, and the sampler and pruner monitors. So are the storage monitors that are held
-while a server answers: `CachedStorage`'s, `JournalStorage`'s and the gRPC client cache's, whose holder may
-have to take the GIL back after an outage (§7.4). Without a Python bridge that is a plain `Monitor.Enter`;
-with one, a thread that holds the GIL releases it while it waits (§8). The others stay plain `lock`s,
+Every monitor is a .NET monitor, so a thread can re-enter a monitor it already holds. The tell and
+enqueue stripes, the trial monitor, and the sampler and pruner monitors precede the GIL in the lock
+order (§5.2). They use `MonitorGate`. The storage monitors held while a server answers also use
+`MonitorGate` because a thread may need to take the GIL back after an outage (§7.4). This applies
+to `CachedStorage`, `JournalStorage` and the gRPC client cache. Without a Python bridge the gate uses
+`Monitor.Enter`. With a bridge, a thread that holds the GIL releases it while it waits (§8). The others stay plain `lock`s,
 because no holder of theirs ever waits for the GIL.
 
 **Shared state without a lock.** A few fields are shared across threads by design, each safe on its own
@@ -542,7 +543,7 @@ concurrent insertion-ordered map is needed.
 
 Outermost first. A thread that holds a lock takes only locks further down the list:
 
-1. the tell stripe;
+1. the tell stripe or the enqueue stripe, depending on the operation;
 2. the trial monitor;
 3. the sampler monitor or the pruner monitor, never one inside the other;
 4. inside a sampler: its private locks, and for the Python bridges the Python thread and the GIL it
@@ -550,8 +551,9 @@ Outermost first. A thread that holds a lock takes only locks further down the li
    `OptunaHubSampler` goes the furthest: the monitor, then the Python thread and the GIL, then its private
    `_gate` (taken only on the Python thread), then the storage, which it reads to mirror the study into
    its Python shadow study;
-5. the storage monitor: `CachedStorage`'s before its backend's, `JournalStorage`'s before its backend's
-   offset-cache lock and lock file;
+5. the storage monitors. `CachedStorage` takes a study's monitor before calling the backend or
+   updating the shared index. It releases the index lock before waiting for a study or its backend.
+   `JournalStorage` takes its monitor before its backend's offset-cache lock and lock file;
 6. the database and cross-process locks.
 
 The progress bar takes its lock before it reads the study. Log handlers are called outside the logging
@@ -600,8 +602,10 @@ and ends, around one native call to OpenBLAS).
 - Every enqueued trial is popped exactly once. `PopWaitingTrialId` claims a `WAITING` trial with
   `SetTrialStateValues(RUNNING)`, which the storage arbitrates. A worker that loses the race gets `false`
   or an `UpdateFinishedTrialError`, and tries the next trial.
-- `EnqueueTrial(skipIfExists: true)` checks the existing trials and then enqueues, in two steps, as in
-  Python. Two threads enqueueing the same parameters at the same moment can therefore both enqueue them.
+- Calls to `EnqueueTrial(skipIfExists: true)` on the same backend instance take turns checking and
+  inserting for a study, even through separate caches. The parameter comparison, including numeric
+  tolerance, is unchanged. Calls with `skipIfExists: false` can still enqueue duplicates. Independent
+  backend instances and processes do not share this lock.
 - A record read with `deepcopy: false` never changes under its reader. `InMemoryStorage` writes a running
   trial's record in place only while no reader holds it (plan 13, item S4): every read that returns the
   stored record (`GetTrial`, `GetAllTrials(deepcopy: false)`, the attribute reads, an unfinished record
@@ -832,16 +836,15 @@ sampler:
 
 ### 6.5 Tell
 
-- A tell runs under its trial's stripe: one of 64 monitors per storage instance, picked by trial id. The
+- A tell runs under one of 64 monitors per backend instance, selected by trial id. The
   "still running" check, the sampler's `AfterTrial` and the final state write happen together.
 - Of several tells of one trial, from any thread and from the optimize loop, exactly one stores its
   result and reaches `AfterTrial`. The others are refused with `ValueError: Cannot tell a COMPLETE trial.`,
   or return the stored trial when `skipIfFinished` is set. Before 2026-10-28, about one round in 150
   passed both tells.
-- The scope is one storage instance. Tells through two instances or two processes are arbitrated by the
-  storage, as in Python, and the loser gets `UpdateFinishedTrialError`.
-- RDB storages are wrapped in a new `CachedStorage` for each `Study` object (`StorageFunctions.GetStorage`,
-  like Python's `get_storage`). Two `Study` objects on one RDB storage are therefore two instances here.
+- RDB storages get a separate `CachedStorage` for each `Study` object. These wrappers share the
+  underlying backend's tell and enqueue monitors. Tells through independent backend instances or
+  processes rely on storage arbitration. The losing caller can get `UpdateFinishedTrialError`.
 
 ### 6.6 Callbacks, logging, warnings and the progress bar
 
@@ -931,8 +934,14 @@ sampler:
 | `JournalStorage` over a Redis backend | the same monitor | one Lua script per append: it makes sure that the server still has what this storage has read (§7.6), numbers the records and stores them, in one step. In a cluster that needs a prefix with a hash tag, such as `{study-42}`; without one the commands are separate, as in Python (see below the table). |
 | SQLite `RDBStorage` (inside `CachedStorage`) | one connection under one lock | SQLite's database lock. A writer waits up to the busy timeout, 30 s by default (`SqliteRdbOptions.BusyTimeoutMs`, or the URL's `?timeout=`). |
 | EF Core `RDBStorage` (PostgreSQL, MySQL) | a `DbContext` per operation and no instance lock. PostgreSQL storages built from a URL or a connection string share one `NpgsqlDataSource` (one connection pool) per connection string for the life of the process; it is never disposed. MySQL storages use MySqlConnector's pool, also one per connection string. | the database: `SELECT … FOR UPDATE` where Optuna locks rows (trial creation holds the study's row), and PostgreSQL schema creation under an advisory lock |
-| `GrpcStorageProxy` | the client's trial cache under one lock, held across its remote read | the server's storage. Each call runs synchronously and holds a Kestrel pool thread until the storage returns. |
-| `CachedStorage` | its own lock, then the backend's | — |
+| `GrpcStorageProxy` | one cache monitor per study, held across that study's remote read | the server's storage. Each call runs synchronously and holds a Kestrel pool thread until the storage returns. |
+| `CachedStorage` | a per-study monitor for refreshes and parameter checks, plus a short lock for publishing records and indexing trial ids | — |
+
+The RDB and gRPC caches keep fetching from the previous position while a trial number is missing.
+Otherwise a later completed trial could hide an earlier insert permanently. A slow read of one study
+does not hold the cache lock for another study. The backend may still serialize operations, for
+example when two studies share one SQLite connection. State filters run on a private list after the
+cache locks are released.
 
 Notes:
 

@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
+using System.Threading;
 using NumSharp;
 using OptunaSharp.Distributions;
 
@@ -35,7 +36,31 @@ public abstract class BaseStorage
     // the set is a fixed, small allocation per storage instance however many trials the storage ever holds.
     private const int TellLockStripes = 64;
 
-    private readonly object[] _tellLocks = Enumerable.Range(0, TellLockStripes).Select(_ => new object()).ToArray();
+    private sealed class Coordination
+    {
+        /// <summary>Monitors shared by all tell operations on this backend, indexed by trial id.</summary>
+        internal readonly object[] Tells = Enumerable.Range(0, TellLockStripes).Select(_ => new object()).ToArray();
+        /// <summary>Separate monitors for duplicate checks, allocated on demand and indexed by study id.</summary>
+        internal object?[]? Enqueues;
+    }
+
+    private readonly Coordination _coordination;
+
+    /// <summary>Creates an independent storage with its own coordination locks.</summary>
+    protected BaseStorage() : this(null) { }
+
+    /// <summary>Shares coordination across cache wrappers over the same backend.</summary>
+    /// <param name="backend">The wrapped storage, or null for an independent storage.</param>
+    private protected BaseStorage(BaseStorage? backend) => _coordination = backend?._coordination ?? new Coordination();
+
+    /// <summary>Gets the monitor for checking and inserting a queued trial in this study.</summary>
+    /// <param name="studyId">Storage identifier of the study.</param>
+    /// <returns>A bounded, lazily allocated lock stripe independent of the tell monitors.</returns>
+    internal object EnqueueLockFor(int studyId)
+    {
+        var gates = LazyInitializer.EnsureInitialized(ref _coordination.Enqueues, static () => new object?[TellLockStripes]);
+        return LazyInitializer.EnsureInitialized(ref gates[(uint)studyId % TellLockStripes]);
+    }
 
     /// <summary>
     ///     What a cache built from a study's trials belongs to: this storage itself as a rule, because a storage only ever adds to a
@@ -70,12 +95,12 @@ public abstract class BaseStorage
     ///         holding those takes it. A Python-bridged sampler takes the GIL inside its <c>AfterTrial</c>, so code
     ///         that holds the GIL while it calls <c>Tell</c> used to deadlock against a concurrent tell (P3-1). Every
     ///         caller therefore enters this monitor through <see cref="TellLocked{T}" />, i.e. through
-    ///         <c>MonitorGate</c>, which releases the GIL while it waits. Tells through two storage instances, or from
-    ///         two processes, are not covered: the storage arbitrates them, as Python's does, and the loser gets
-    ///         <see cref="UpdateFinishedTrialError" />.
+    ///         <c>MonitorGate</c>, which releases the GIL while it waits. Caches over the same backend instance
+    ///         share these monitors. Separate backend instances and processes rely on storage arbitration,
+    ///         where the loser gets <see cref="UpdateFinishedTrialError" />.
     ///     </para>
     /// </remarks>
-    internal object TellLockFor(int trialId) => _tellLocks[(int)((uint)trialId % TellLockStripes)];
+    internal object TellLockFor(int trialId) => _coordination.Tells[(uint)trialId % TellLockStripes];
 
     /// <summary>
     ///     Runs <paramref name="body" /> under the tell monitor of <paramref name="trialId" />

@@ -947,7 +947,10 @@ public class Study
     /// <param name="params">Parameter values to pass your objective function.</param>
     /// <param name="userAttrs">A dictionary of user-specific attributes other than <c>params</c>.</param>
     /// <param name="skipIfExists">When <c>true</c>, prevents duplicate trials from being enqueued again.</param>
-    /// <remarks>Duplicate checking and insertion are separate storage operations; concurrent callers can enqueue the same parameters.</remarks>
+    /// <remarks>
+    ///     Concurrent callers using <paramref name="skipIfExists" /> on the same backend instance share a
+    ///     check-and-insert lock. Separate backend instances or processes can still enqueue duplicates.
+    /// </remarks>
     public void EnqueueTrial(
         OrderedDict<string, object?> @params,
         OrderedDict<string, object?>? userAttrs = null,
@@ -959,13 +962,23 @@ public class Study
         // already-enqueued string. Returns the same dictionary untouched when it holds no enum values.
         @params = EnumCategorical.NormalizeParams(@params);
 
-        if (skipIfExists && ShouldSkipEnqueue(@params))
+        if (!skipIfExists)
         {
-            _logger.Info($"Trial with params {PythonRepr.DictRepr(@params)} already exists. Skipping enqueue.");
+            Enqueue();
             return;
         }
 
-        AddTrial(FrozenTrial.CreateTrial(
+        using (MonitorGate.Scope(Storage.EnqueueLockFor(StudyId)))
+        {
+            if (!ShouldSkipEnqueue(@params))
+            {
+                Enqueue();
+                return;
+            }
+        }
+        _logger.Info($"Trial with params {PythonRepr.DictRepr(@params)} already exists. Skipping enqueue.");
+
+        void Enqueue() => AddTrial(FrozenTrial.CreateTrial(
             state: TrialState.Waiting,
             systemAttrs: new OrderedDict<string, object?> { ["fixed_params"] = @params },
             userAttrs: userAttrs));
