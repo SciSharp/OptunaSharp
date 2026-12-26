@@ -1121,6 +1121,8 @@ what others write under the old numbers, and store their values in other workers
   compares the two states (`JournalStorageReplayResult.CompareWith`): a study is the same when name and a trial
   agree, a trial when start time and worker do. What is missing is appended, deletions included, and everything
   the caller holds an id of is found again (`JournalPlaces`): the caller's ids and trial numbers stay valid.
+- **Empty studies.** A study without a trial has nothing to be recognized by, so its lost deletion is not repeated. When
+  the storage that deleted it wants the name again, it clears the old study away: the state knows who created it.
 - **Switched off.** With a waiting time of zero (§7.4) nothing is put back: a worker that had read the lost records
   ends with a `StorageInternalError`, and one that starts reads the journal as the server has it.
 - **Races.** Repairs take turns (the key `{prefix}:repair`), which only saves work. What makes them safe is that a

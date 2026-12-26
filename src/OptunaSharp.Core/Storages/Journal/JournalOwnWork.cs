@@ -15,6 +15,12 @@ internal sealed class JournalOwnWork
     /// <summary>The studies it has created. One of them that is missing was lost and not deleted, however many of its name were deleted before.</summary>
     public HashSet<int> Studies { get; } = new();
 
+    /// <summary>
+    ///     The names of the studies it has deleted and not created again. When one of them turns up without a trial, it is the old study that has come back
+    ///     (<see cref="JournalStorageReplayResult.FindUnused" />).
+    /// </summary>
+    public HashSet<string> DeletedNames { get; } = new();
+
     /// <summary>The studies that the repair under way has put back, by their new ids.</summary>
     public HashSet<int> PutBack { get; } = new();
 

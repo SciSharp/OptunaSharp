@@ -145,9 +145,10 @@ internal sealed partial class JournalStorageReplayResult
             if (here is null)
             {
                 studies++;
-                var log = JournalStorage.NewLog(JournalOperation.CreateStudy, 2, workerId);
+                var log = JournalStorage.NewLog(JournalOperation.CreateStudy, 3, workerId);
                 log["study_name"] = study.StudyName;
                 log["directions"] = study.Directions.Select(d => (object?)(int)d).ToList();
+                log[CreatorField] = known._creators.GetValueOrDefault(id);
                 repair.Records.Add(log);
                 continue;
             }

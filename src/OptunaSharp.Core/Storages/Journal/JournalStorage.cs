@@ -353,10 +353,21 @@ public partial class JournalStorage : BaseStorage
 
         using (MonitorGate.Scope(_threadLock))
         {
-            var log = NewLog(JournalOperation.CreateStudy, 2);
-            log["study_name"] = studyName;
-            log["directions"] = directions.Select(d => (object?)(int)d).ToList();
-            AppendAndSync(log);
+            for (int attempts = 1; ; attempts++)
+            {
+                var log = NewLog(JournalOperation.CreateStudy, 2);
+                log["study_name"] = studyName;
+                log["directions"] = directions.Select(d => (object?)(int)d).ToList();
+                try
+                {
+                    AppendAndSync(log);
+                    break;
+                }
+                catch (DuplicatedStudyError) when (attempts <= 3 && Leftover(studyName) is { } leftover)
+                {
+                    DeleteStudy(StudyIdOf(leftover)); // and once more; a second loss, or another late worker, can bring it back again
+                }
+            }
 
             foreach (var frozenStudy in _replayResult.GetAllStudies())
             {
@@ -366,7 +377,10 @@ public partial class JournalStorage : BaseStorage
                 _logger.Info($"A new study created in Journal with name: {studyName}");
                 int studyId = frozenStudy.StudyId;
                 if (_server is not null)
+                {
                     _own.Studies.Add(studyId);
+                    _own.DeletedNames.Remove(studyName);
+                }
 
                 // Dump snapshot here.
                 SaveSnapshotAt(studyId);
@@ -383,9 +397,12 @@ public partial class JournalStorage : BaseStorage
     {
         using (MonitorGate.Scope(_threadLock))
         {
+            string? name = _server is null ? null : _replayResult.NameOf(StudyPlace(studyId)); // gone after this
             var log = NewLog(JournalOperation.DeleteStudy, 1);
             log["study_id"] = studyId;
             AppendAndSync(log);
+            if (name is not null)
+                _own.DeletedNames.Add(name);
         }
     }
 
@@ -1180,6 +1197,7 @@ internal sealed partial class JournalStorageReplayResult
             studyId: studyId,
             directions: directions);
         _studyIdToTrialIds[studyId] = new List<int>();
+        NoteCreator(studyId, log);
     }
 
     /// <param name="log">Decoded journal operation, including its payload and originating worker identifier.</param>

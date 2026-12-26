@@ -400,6 +400,76 @@ public class RedisFailoverTests
     }
 
     /// <summary>
+    ///     A study that never had a trial comes back when the server loses its deletion, because nothing tells the other workers that it was deleted. The storage
+    ///     that has deleted it can begin it anew all the same. A study of that name that somebody else has created stays, and so does one that is in use.
+    /// </summary>
+    /// <param name="snapshotInterval">How many studies or trials apart a snapshot is saved; the worker goes over to the new history from it.</param>
+    [TestMethod]
+    [DataRow(100_000)]
+    [DataRow(1)]
+    public void AnEmptyStudyThatIsBack_DoesNotKeepItsNameFromItsOwner(int snapshotInterval)
+    {
+        RedisSession.EnsureReachable();
+        string prefix = RedisSession.UniquePrefix();
+        using var mux = RedisSession.RawConnection();
+        IDatabase db = mux.GetDatabase();
+        JournalStorage mine = Open("StackExchange", prefix, snapshotInterval), theirs = Open("StackExchange", prefix, snapshotInterval);
+        Optuna.CreateStudy(studyName: "first", storage: theirs);
+        int written = 0;
+        void DeleteAndLoseIt()
+        {
+            Optuna.DeleteStudy("s", mine);
+            Lose(db, prefix, 1);
+            Optuna.CreateStudy(studyName: "written since " + written++, storage: theirs); // so that the lost record cannot simply be put back
+        }
+
+        Optuna.CreateStudy(studyName: "s", storage: mine);
+        theirs.GetAllStudies().Should().HaveCount(2);
+        DeleteAndLoseIt();
+        Optuna.CreateStudy(studyName: "s", storage: mine).Optimize(t => t.SuggestFloat("x", 0, 1), nTrials: 2);
+        Optuna.LoadStudy("s", theirs).Trials.Should().HaveCount(2);
+        theirs.GetAllStudies().Count(s => s.StudyName == "s").Should().Be(1);
+
+        // In use: another worker has enqueued a trial in the study that is back.
+        Optuna.DeleteStudy("s", mine);
+        Optuna.CreateStudy(studyName: "s", storage: mine);
+        theirs.GetAllStudies();
+        DeleteAndLoseIt();
+        Optuna.LoadStudy("s", theirs).EnqueueTrial(new OrderedDict<string, object?> { ["x"] = 1.0 });
+        mine.GetAllStudies().Count(s => s.StudyName == "s").Should().Be(1);
+        mine.Invoking(storage => Optuna.CreateStudy(studyName: "s", storage: storage)).Should().Throw<DuplicatedStudyError>();
+        Optuna.LoadStudy("s", mine).Trials.Should().ContainSingle("the enqueued trial is still there").Which.State.Should().Be(TrialState.Waiting);
+
+        // Somebody else's: created after this storage has deleted its own.
+        Optuna.DeleteStudy("s", mine);
+        Optuna.CreateStudy(studyName: "s", storage: theirs);
+        mine.Invoking(storage => Optuna.CreateStudy(studyName: "s", storage: storage)).Should().Throw<DuplicatedStudyError>();
+    }
+
+    /// <summary>
+    ///     Two workers create a study of the same name, and the server loses the first creation in between. The first worker is told that the name is taken, as
+    ///     it would have been without the loss; it does not take the other one's study for its own.
+    /// </summary>
+    [TestMethod]
+    public void AStudyCreatedByAnotherWorker_AfterALoss_IsNotTakenForOnesOwn()
+    {
+        RedisSession.EnsureReachable();
+        string prefix = RedisSession.UniquePrefix();
+        using var mux = RedisSession.RawConnection();
+        IDatabase db = mux.GetDatabase();
+        JournalStorage mine = Open("StackExchange", prefix), theirs = Open("StackExchange", prefix);
+        Optuna.CreateStudy(studyName: "first", storage: mine);
+        Optuna.CreateStudy(studyName: "second", storage: mine);
+        Lose(db, prefix, 1);
+        Optuna.CreateStudy(studyName: "s", storage: theirs);
+
+        // The loss is noticed at this very operation, so it is written a second time.
+        mine.Invoking(storage => Optuna.CreateStudy(studyName: "s", storage: storage)).Should().Throw<DuplicatedStudyError>();
+        Optuna.CreateStudy(studyName: "s", storage: mine, loadIfExists: true).Should().NotBeNull();
+        mine.GetAllStudies().Select(s => s.StudyName).Should().BeEquivalentTo("first", "s", "second");
+    }
+
+    /// <summary>
     ///     An enqueued trial was taken by two workers, because the server lost the first claim. Both go on, and both results are kept, each under
     ///     a trial of its own.
     /// </summary>

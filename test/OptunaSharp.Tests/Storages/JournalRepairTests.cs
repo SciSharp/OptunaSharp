@@ -129,7 +129,8 @@ public class JournalRepairTests
 
     // ------------------------------------------------------------------ what is missing
 
-    private static string Study(string name, int direction = 1) => $"{{\"op_code\": 0, \"worker_id\": \"w\", \"study_name\": \"{name}\", \"directions\": [{direction}]}}";
+    private static string Study(string name, int direction = 1, string worker = "w")
+        => $"{{\"op_code\": 0, \"worker_id\": \"{worker}\", \"study_name\": \"{name}\", \"directions\": [{direction}]}}";
 
     private static string Delete(int study) => $"{{\"op_code\": 1, \"worker_id\": \"w\", \"study_id\": {study}}}";
 
@@ -297,7 +298,7 @@ public class JournalRepairTests
         JournalStorageReplayResult restored = Restored(free, old: true);
         restored.RunnerOf(0).Should().BeNull();
         restored.CanBeRunBy(0, "b").Should().BeTrue("nothing speaks against it");
-        restored.RememberRunnersOf(known, Complete(restored, known).Repair);
+        restored.RememberWorkersOf(known, Complete(restored, known).Repair);
         restored.RunnerOf(0).Should().Be("a");
     }
 
@@ -338,6 +339,39 @@ public class JournalRepairTests
         Convert.ToInt32(trial.UserAttrs["k"], CultureInfo.InvariantCulture).Should().Be(mine ? 2 : 1);
         Convert.ToInt32(found.GetStudy(0).UserAttrs["a"], CultureInfo.InvariantCulture).Should().Be(mine ? 2 : 1);
         found.GetTrial(1).UserAttrs.Should().BeEmpty("the trial was finished with everything it had");
+    }
+
+    /// <summary>
+    ///     A storage finds a study of its own that nobody has used, to clear it away when it is back after its deletion was lost. It has to know its own
+    ///     again after another worker has put the study back and after a snapshot, and must not find any other.
+    /// </summary>
+    [TestMethod]
+    public void AnUnusedStudy_IsFoundByItsCreator()
+    {
+        JournalStorageReplayResult state = Replay(
+            Study("other"), Study("mine", worker: "a-1"), Study("used", worker: "a-1"), Enqueued(2, 5), Study("theirs", worker: "b-1"), Study("gone", worker: "a-2"), Delete(4));
+        foreach (JournalStorageReplayResult known in new[] { state, Restored(state), Restored(Restored(state)) })
+        {
+            known.FindUnused("mine", "a-").Should().Be(1);
+            known.FindUnused("mine", "b-").Should().BeNull("another storage has created it");
+            known.FindUnused("used", "a-").Should().BeNull("somebody has enqueued a trial");
+            known.FindUnused("gone", "a-").Should().BeNull();
+            (known.CanBeCreatedBy(1, "a-1"), known.CanBeCreatedBy(1, "a-2"), known.CanBeCreatedBy(3, "a-1")).Should().Be((true, false, false));
+
+            // Put back by a worker that knows it, into a journal that has lost everything.
+            JournalStorageReplayResult found = Replay(Study("since", worker: "a-1"));
+            JournalRepair repair = Complete(found, known).Repair;
+            found.FindUnused("mine", "a-").Should().Be(repair.StudyNow(1));
+            found.FindUnused("theirs", "repair").Should().BeNull("the one who has put it back is not its creator");
+        }
+
+        // A state from an older snapshot gets to know it when the storage goes over to it, and an unknown creator is nobody.
+        JournalStorageReplayResult old = Replay($"{{\"op_code\": 0, \"worker_id\": \"x\", \"creator\": null, \"study_name\": \"mine\", \"directions\": [1]}}");
+        old.FindUnused("mine", "").Should().BeNull();
+        old.CanBeCreatedBy(0, "anybody").Should().BeTrue("nothing speaks against it");
+        JournalStorageReplayResult knows = Replay(Study("mine", worker: "a-1"));
+        old.RememberWorkersOf(knows, Complete(old, knows).Repair);
+        old.FindUnused("mine", "a-").Should().Be(0);
     }
 
     /// <summary>An enqueued trial has no start time. It is recognized by what it was enqueued with, also when it has been taken since.</summary>

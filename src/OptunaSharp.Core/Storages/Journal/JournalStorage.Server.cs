@@ -137,6 +137,16 @@ public partial class JournalStorage : IOutageAware
     /// <returns>The same id, unless the study had to be put back in another place.</returns>
     private int StudyIdOf(int place) => _places is null ? place : _places.StudyId(place);
 
+    /// <summary>
+    ///     A study that stands in the way of a new one although this storage has deleted it. The server has lost the deletion, or a worker that had not read of it
+    ///     has put the study back. That happens to a study without trials only: nothing tells the other workers which one was deleted, while the others are
+    ///     recognized by their trials and deleted again in the repair.
+    /// </summary>
+    /// <param name="studyName">The new study's name.</param>
+    /// <returns>The journal's id of the old study; null when the study of that name is somebody else's or in use.</returns>
+    private int? Leftover(string studyName)
+        => _server is not null && _own.DeletedNames.Contains(studyName) ? _replayResult.FindUnused(studyName, _workerIdPrefix) : null;
+
     /// <summary>Whether a record claims an enqueued trial, whose id the caller has just read from the journal and holds for nothing else.</summary>
     /// <param name="log">The record.</param>
     /// <returns><c>true</c> when it does.</returns>
@@ -296,7 +306,9 @@ public partial class JournalStorage : IOutageAware
         switch (OperationOf(log))
         {
             case JournalOperation.CreateStudy:
-                return _replayResult.GetAllStudies().Any(study => study.StudyName == (string)log["study_name"]!);
+                // One that somebody else has created under the name in the meantime is not this one: the creation is refused then, as it would have been.
+                return _replayResult.GetAllStudies().Any(study => study.StudyName == (string)log["study_name"]!
+                    && _replayResult.CanBeCreatedBy(study.StudyId, (string)log["worker_id"]!));
             case JournalOperation.DeleteStudy:
                 return _replayResult.GetAllStudies().All(study => study.StudyId != (int)log["study_id"]!);
             case JournalOperation.CreateTrial:
@@ -545,7 +557,7 @@ public partial class JournalStorage : IOutageAware
 
         found.ResetWorkerState(_workerIdPrefix);
         found.RememberDeletionsOf(known);
-        found.RememberRunnersOf(known, repair);
+        found.RememberWorkersOf(known, repair);
         (_tail, _history) = (tail, new object());
         Use(found);
         _repairs++;

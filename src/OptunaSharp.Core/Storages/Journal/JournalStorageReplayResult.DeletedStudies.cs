@@ -132,8 +132,8 @@ internal sealed partial class JournalStorageReplayResult
     /// <returns>The text; null when there is nothing to tell.</returns>
     private string? NotesForSnapshot()
     {
-        OrderedDict<string, object?>? runners = RunnersForSnapshot();
-        if (_deletedStudies.Count == 0 && _toldDeletions.IsEmpty && runners is null)
+        OrderedDict<string, object?>? runners = RunnersForSnapshot(), creators = CreatorsForSnapshot();
+        if (_deletedStudies.Count == 0 && _toldDeletions.IsEmpty && runners is null && creators is null)
             return null;
         var names = new OrderedDict<string, object?>();
         foreach (var (id, name) in _deletedStudies)
@@ -143,6 +143,7 @@ internal sealed partial class JournalStorageReplayResult
             [DeletedStudyKey] = names,
             ["told"] = _toldDeletions.Select(study => (object?)Tell(study.Name, study.Starts)).ToList(),
             ["runners"] = runners,
+            ["creators"] = creators,
         });
     }
 
@@ -160,6 +161,8 @@ internal sealed partial class JournalStorageReplayResult
             Hear((OrderedDict<string, object?>)study!);
         if (told["runners"] is OrderedDict<string, object?> runners)
             ReadRunners(runners);
+        if (told["creators"] is OrderedDict<string, object?> creators)
+            ReadCreators(creators);
     }
 
     // ------------------------------------------------------------------ comparing
@@ -172,7 +175,8 @@ internal sealed partial class JournalStorageReplayResult
     /// <param name="known">The worker's state.</param>
     /// <param name="deletedThere">What the worker knows of deleted studies.</param>
     /// <returns>
-    ///     <c>true</c> when it has to be deleted again. Without proof it stays; one without any started trial gives none, and does no harm.
+    ///     <c>true</c> when it has to be deleted again. Without proof it stays; one without any started trial gives none. It is only in the way of the
+    ///     storage that has deleted it and wants to use the name again, which then clears it away itself (<see cref="FindUnused" />).
     /// </returns>
     private bool IsBack(FrozenStudy study, JournalStorageReplayResult known, DeletedStudies deletedThere)
     {
