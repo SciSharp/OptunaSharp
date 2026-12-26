@@ -462,9 +462,12 @@ public abstract partial class JournalRedisBackend : BaseJournalBackend, IBaseJou
             last = Number(reply[1]);
         }
         if (count > 0)
-            _logger.Warning(string.Create(CultureInfo.InvariantCulture,
-                $"{_server} has come back without the last {count} records of the journal, as after a failover to a replica that was behind, or a " +
-                $"restart from an older copy. They have been put back from this worker's memory."));
+        {
+            string lost = count == 1 ? "last record" : string.Create(CultureInfo.InvariantCulture, $"last {count} records");
+            _logger.Warning(
+                $"{_server} has come back without the {lost} of the journal, as after a failover to a replica that was behind, or a " +
+                $"restart from an older copy. {(count == 1 ? "It has" : "They have")} been put back from this worker's memory.");
+        }
         return true;
     }
 

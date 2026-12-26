@@ -173,7 +173,11 @@ internal sealed class OutageWatch
         if (tolerance == TimeSpan.Zero || FailsLikeTheLastOne())
             return false;
         if (attempts.Outages++ == 0)
-            attempts.Started = _clock.Now;
+            (attempts.Started, attempts.First) = (_clock.Now, cause);
+        // The second failure mostly says more than the first ("Connection refused" after "Broken pipe"), so it is the one for the log. But a
+        // client library that has closed its connection after the first one knows nothing better than that it is closed.
+        if (cause.GetBaseException() is ObjectDisposedException)
+            cause = attempts.First!;
         TimeSpan left = tolerance - _clock.Since(attempts.Started);
         if (left <= TimeSpan.Zero)
         {
@@ -408,6 +412,9 @@ internal sealed class OutageWatch
 
         /// <summary>The <see cref="Stopwatch" /> time of the first outage; meaningless while <see cref="Outages" /> is 0.</summary>
         public long Started;
+
+        /// <summary>The first outage's failure, for a later one that does not say why; null while <see cref="Outages" /> is 0.</summary>
+        public Exception? First;
 
         /// <summary>The <see cref="Stopwatch" /> time at which the present attempt began; 0 when the storage does not say.</summary>
         public long Began;

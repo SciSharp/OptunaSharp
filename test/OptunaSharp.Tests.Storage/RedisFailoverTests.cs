@@ -250,7 +250,7 @@ public class RedisFailoverTests
         Results(study).Should().Equal((1, 2, 3), (3, 4, 13), (5, 6, 31));
         storage.History.Should().BeSameAs(history, "it is the same history again, so that no cache has to go");
         log.Lines.Where(line => line.Contains("has come back without")).Should().ContainSingle()
-            .Which.Should().Contain("without the last 7 records").And.Contain("put back from this worker's memory");
+            .Which.Should().Contain("without the last 7 records of the journal").And.EndWith("They have been put back from this worker's memory.");
     }
 
     /// <summary>

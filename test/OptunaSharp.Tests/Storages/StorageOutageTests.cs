@@ -104,6 +104,31 @@ public class StorageOutageTests
     }
 
     /// <summary>
+    ///     The log names the failure that says most: the second one, except when that is only the client library's word that its connection
+    ///     is closed. ServiceStack.Redis closes it when the server answers "BUSY", and nobody could tell that from the log.
+    /// </summary>
+    [TestMethod]
+    public void TheLog_NamesTheFailureThatSaysMost()
+    {
+        using var log = new LogCapture();
+        var watch = new OutageWatch("db", null, clock: new HandClock());
+        watch.Run(attempt => attempt switch
+        {
+            0 => throw new IOException("Broken pipe"),
+            1 => throw new IOException("Connection refused"),
+            _ => attempt,
+        }, Classify);
+        watch.Run(attempt => attempt switch
+        {
+            0 => throw new IOException("BUSY Redis is busy running a script"),
+            1 => throw new IOException("Failed", new ObjectDisposedException("client")),
+            _ => attempt,
+        }, Classify);
+        log.Lines.Where((_, i) => i % 2 == 0).Select(l => l[..l.IndexOf(')')]).Should().Equal(
+            "db does not answer (Connection refused", "db does not answer (BUSY Redis is busy running a script");
+    }
+
+    /// <summary>
     ///     A heartbeat does not wait, but it may be the first to meet an outage: the log says so once, and the next answer of the
     ///     server, whichever operation gets it, ends the outage.
     /// </summary>
