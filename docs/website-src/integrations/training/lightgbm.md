@@ -149,15 +149,17 @@ Python, under any of LightGBM's names for them (`eta`, `random_state`, `n_jobs`,
 ## Containers
 
 The native library is built for x64 Linux with glibc, Windows and macOS. In a Linux image it needs the
-OpenMP runtime, which none of the .NET images has. Without it the first trial fails with
-`DllNotFoundException` and `libgomp.so.1: cannot open shared object file`.
+OpenMP runtime, which none of the .NET images has. Without it the first trial fails with a
+`DllNotFoundException` that says what to install.
 
-| Image | What to add |
+| Image or machine | What to add |
 |---|---|
 | `aspnet:10.0`, `runtime:10.0` (Ubuntu), and their Debian versions | `RUN apt-get update && apt-get install -y --no-install-recommends libgomp1 && rm -rf /var/lib/apt/lists/*` |
 | `aspnet:10.0-alpine`, `runtime:10.0-alpine` | `RUN apk add --no-cache libgomp gcompat libstdc++` |
 | `*-chiseled` | Nothing can be installed in them. Use the full image. |
 | Any image for `linux/arm64` | There is no LightGBM library for it. Build and run for `linux/amd64`. |
+| Windows, also in a container | The [Microsoft Visual C++ Redistributable](https://learn.microsoft.com/cpp/windows/latest-supported-vc-redist) for x64. Most PCs have it from other programs; a new server does not. |
+| macOS on an Intel processor | `brew install libomp` |
 
 A read-only file system, a user without rights and no network are fine.
 

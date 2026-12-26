@@ -68,6 +68,7 @@ internal static class LightGbmBackend
     /// <param name="nFeatures">The number of transformed feature columns in each training row.</param>
     /// <param name="options">The native trainer options; label and feature column names are managed by this adapter.</param>
     /// <returns>The fitted ensemble adapted to the shared importance-evaluation tree representation.</returns>
+    /// <exception cref="DllNotFoundException">LightGBM's native library cannot be loaded; the message says what to install.</exception>
     internal static SklearnLikeTree[] Fit(float[,] x, double[] y, int nFeatures, LightGbmRegressionTrainer.Options options)
     {
         RequireImportanceSchema(options.ExampleWeightColumnName, options.RowGroupColumnName);
@@ -78,7 +79,7 @@ internal static class LightGbmBackend
         options.LabelColumnName = LabelCol;
         options.FeatureColumnName = FeatureCol;
 
-        var model = ml.Regression.Trainers.LightGbm(options).Fit(dataView);
+        var model = LightGbmLibrary.Explained(() => ml.Regression.Trainers.LightGbm(options).Fit(dataView));
         return Adapt(model.Model.TrainedTreeEnsemble.Trees, nFeatures, x, y);
     }
 

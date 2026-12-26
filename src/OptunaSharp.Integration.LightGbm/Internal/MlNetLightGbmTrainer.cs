@@ -510,12 +510,13 @@ public sealed class MlNetLightGbmTrainer : ILightGbmTrainer, ILightGbmBoosterSto
     /// </summary>
     /// <param name="fit">The training callback; ArgumentNullException is treated as the known degenerate-tree failure.</param>
     /// <returns>The fitted transformer, or null when the adapter tolerates an ArgumentNullException from stump construction.</returns>
+    /// <exception cref="System.DllNotFoundException">LightGBM's native library cannot be loaded; the message says what to install.</exception>
     /// <exception cref="System.Exception">The fit callback throws an exception other than the tolerated ArgumentNullException.</exception>
     private static ITransformer? TryFit(Func<ITransformer> fit)
     {
         try
         {
-            return fit();
+            return LightGbmLibrary.Explained(fit);
         }
         catch (ArgumentNullException)
         {

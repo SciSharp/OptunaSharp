@@ -152,9 +152,10 @@ default. A parameter that ML.NET has no option for, such as `monotone_constraint
 has no effect and is named in a warning. The
 [documentation](https://scisharp.github.io/OptunaSharp/integrations/training/lightgbm.html#parameters) has the list.
 
-**Containers:** LightGBM's native library needs the OpenMP runtime, which no .NET image contains. Add
-`apt-get install -y libgomp1` to an Ubuntu or Debian image, `apk add libgomp gcompat libstdc++` to an Alpine
-one. A chiseled image cannot take it, and there is no library for `linux/arm64`.
+**Containers and clean machines:** LightGBM's native library needs the OpenMP runtime, which no .NET image
+contains. Add `apt-get install -y libgomp1` to an Ubuntu or Debian image, `apk add libgomp gcompat libstdc++` to an
+Alpine one. A chiseled image cannot take it, and there is no library for `linux/arm64`. Windows needs the Microsoft Visual
+C++ Redistributable, macOS `brew install libomp`. When something is missing, the error says what.
 
 > **Adapter notes:** ML.NET's ranking trainer cannot represent a *degenerate single-leaf* tree (which
 > LightGBM legitimately produces under strong regularization / weak signal); the trainer absorbs that,
