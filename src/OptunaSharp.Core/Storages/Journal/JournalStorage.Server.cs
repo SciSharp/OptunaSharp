@@ -19,6 +19,10 @@ namespace OptunaSharp.Storages.Journal;
 ///         first operation (<see cref="JournalRewoundException" />). This part then reads the journal again, puts back what the
 ///         worker still knows and the server has lost, and finds the worker's trials again.
 ///     </para>
+///     <para>
+///         With a waiting time of zero (<see cref="StorageOutage" />) nothing is put back. A worker that had read the lost records ends then,
+///         because it cannot go on without mixing up trials, and a new one reads the journal as the server has it.
+///     </para>
 ///     <para>Everything here runs under the storage's lock.</para>
 /// </remarks>
 public partial class JournalStorage : IOutageAware
@@ -90,7 +94,15 @@ public partial class JournalStorage : IOutageAware
                         }
                         catch (JournalRewoundException e)
                         {
-                            Repair(server, e);
+                            if (PutsBack(server))
+                            {
+                                Repair(server, e);
+                                break;
+                            }
+                            // Nobody holds an id of this storage yet, so it can do without the snapshot of a history that is gone.
+                            (JournalStorageReplayResult state, _tail) = ReadAgain(server, whole: true);
+                            state.ResetWorkerState(_workerIdPrefix);
+                            Use(state);
                             break;
                         }
                     }
@@ -104,6 +116,11 @@ public partial class JournalStorage : IOutageAware
             server.CheckServer();
         }
     }
+
+    /// <summary>Whether this worker puts lost records back: always, unless waiting for outages is switched off.</summary>
+    /// <param name="server">The backend, whose setting decides.</param>
+    /// <returns><c>false</c> with a waiting time of zero.</returns>
+    private static bool PutsBack(IServerJournal server) => server.Outages!.Tolerance > TimeSpan.Zero;
 
     /// <summary>The journal's id of a trial.</summary>
     /// <param name="trialId">The id as the caller holds it.</param>
@@ -190,6 +207,8 @@ public partial class JournalStorage : IOutageAware
                     // Acknowledged is not kept: the server may have died before its replica had the record.
                     if (!_tail.TakeLoss() && _repairs == repairs)
                         return;
+                    if (!PutsBack(server))
+                        throw Lost(server, null);
                 }
                 catch (JournalRewoundException e)
                 {
@@ -248,6 +267,9 @@ public partial class JournalStorage : IOutageAware
             JournalOperation.CreateStudy => $"\"study_name\": {PyJson.Dumps(log["study_name"])}",
             // Only in a deletion does a record end with the study's id.
             JournalOperation.DeleteStudy => string.Create(CultureInfo.InvariantCulture, $"\"study_id\": {log["study_id"]}}}"),
+            // Another trial may have started in the same microsecond. It is another worker's then.
+            _ when TimeOf(log) is { } time && log.ContainsKey("datetime_start")
+                => $"{PyJson.Dumps(time)}, \"{JournalStorageReplayResult.RunnerField}\": {PyJson.Dumps(log["worker_id"])}",
             _ => TimeOf(log) is { } time ? PyJson.Dumps(time) : "",
         };
     }
@@ -279,7 +301,8 @@ public partial class JournalStorage : IOutageAware
                 return _replayResult.GetAllStudies().All(study => study.StudyId != (int)log["study_id"]!);
             case JournalOperation.CreateTrial:
                 if (log["datetime_start"] is not string start
-                    || _replayResult.FindUntouched((int)log["study_id"]!, JournalDatetime.FromIsoToLocalNaive(start)) is not { } trialId)
+                    || _replayResult.FindUntouched(
+                        (int)log["study_id"]!, JournalDatetime.FromIsoToLocalNaive(start), (string)log["worker_id"]!) is not { } trialId)
                     return false;
                 _replayResult.LastCreatedTrialIdByThisProcess = trialId;
                 return true;
@@ -332,7 +355,8 @@ public partial class JournalStorage : IOutageAware
     /// <remarks>An undisturbed claim is not decided by this: two workers can claim a trial in the same microsecond.</remarks>
     private bool HasClaimed(OrderedDict<string, object?> log)
         => _replayResult.TryGetTrial((int)log["trial_id"]!) is { State: TrialState.Running } trial
-            && trial.DatetimeStart == JournalDatetime.FromIsoToLocalNaive((string)log["datetime_start"]!);
+            && trial.DatetimeStart == JournalDatetime.FromIsoToLocalNaive((string)log["datetime_start"]!)
+            && _replayResult.CanBeRunBy(trial.TrialId, (string)log["worker_id"]!);
 
     /// <summary>Applies all unread records, after repairing the journal when the server has lost some that were read.</summary>
     /// <param name="server">The backend.</param>
@@ -360,12 +384,16 @@ public partial class JournalStorage : IOutageAware
     /// </summary>
     /// <param name="server">The backend.</param>
     /// <param name="cause">How it was noticed.</param>
-    /// <exception cref="StorageInternalError">The server comes back with yet another history each time.</exception>
+    /// <exception cref="StorageInternalError">
+    ///     The server comes back with yet another history each time, or putting records back is switched off (<see cref="PutsBack" />).
+    /// </exception>
     /// <exception cref="Exception">
     ///     The server has not come back in time. The storage is unchanged then, and the next operation begins the repair anew.
     /// </exception>
     private void Repair(IServerJournal server, JournalRewoundException cause)
     {
+        if (!PutsBack(server))
+            throw Lost(server, cause);
         JournalStorageReplayResult known = _replayResult;
         bool whole = false;
         while (true)
@@ -390,6 +418,15 @@ public partial class JournalStorage : IOutageAware
             }
         }
     }
+
+    /// <summary>The error that ends a worker after a loss when nothing is put back.</summary>
+    /// <param name="server">The backend.</param>
+    /// <param name="cause">How it was noticed; null when a record of this worker's own is gone.</param>
+    /// <returns>The exception. Every later operation of this storage raises it again, because the storage still holds the old history.</returns>
+    private static StorageInternalError Lost(IServerJournal server, JournalRewoundException? cause)
+        => new($"{server.Server} has come back without the last records of the journal, as after a failover to a replica that was behind, or a "
+            + "restart from an older copy. This worker had read them, and its trials may belong to others by now, so it cannot go on. "
+            + "Start it again; or let the workers put lost records back, by not setting the waiting time for outages to zero.", cause);
 
     /// <summary>Replays the server's journal from its snapshot, or from its beginning.</summary>
     /// <param name="server">The backend.</param>
@@ -508,6 +545,7 @@ public partial class JournalStorage : IOutageAware
 
         found.ResetWorkerState(_workerIdPrefix);
         found.RememberDeletionsOf(known);
+        found.RememberRunnersOf(known, repair);
         (_tail, _history) = (tail, new object());
         Use(found);
         _repairs++;

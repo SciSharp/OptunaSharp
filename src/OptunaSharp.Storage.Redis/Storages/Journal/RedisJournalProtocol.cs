@@ -121,8 +121,9 @@ public static class RedisJournalProtocol
 
     // What every script does first: it makes sure that the server still has the history that the caller has read. ARGV[1] is the prefix,
     // ARGV[2] the number of the first record that the caller has not read, ARGV[3] the mark of the records before it: how many of them it covers and
-    // the SHA-1 of their bytes in a row, "8:da39a3...", or empty when the caller does not know them. A replica that took its master's place
-    // without the last records fails this test, whatever has been written to it since.
+    // the SHA-1 of their bytes in a row, "3:da39a3...", or empty when the caller does not know them. Of a long record the first 1,024 bytes and the last
+    // 64 count, and only those are loaded, because this happens at every operation of every worker. A replica that took its master's place without
+    // the last records fails this test, whatever has been written to it since.
     //
     // The second part is for a counter that is behind its records or gone. That is no failover, because a replica gets the counter
     // together with the record, but a cache that throws away keys to make room. As long as no record is missing the counter can be found
@@ -138,8 +139,9 @@ public static class RedisJournalProtocol
           local count, mark = string.match(ARGV[3], '^(%d+):(%x+)$')
           local row = {}
           for i = first - (count or 1), first - 1 do
-            local record = redis.call('get', key(i))
-            if not record then return {'rewound', text(last)} end
+            local record = redis.call('getrange', key(i), 0, 1024)
+            if record == '' then return {'rewound', text(last)} end
+            if #record > 1024 then record = string.sub(record, 1, 1024) .. redis.call('getrange', key(i), -64, -1) end
             row[#row + 1] = record
           end
           if mark and redis.sha1hex(table.concat(row)) ~= mark then return {'rewound', text(last)} end
@@ -165,7 +167,8 @@ public static class RedisJournalProtocol
     /// <remarks>
     ///     <para>
     ///         <c>ARGV</c>: the prefix; the first number the writer has not read, and the mark of the records before it, which is how many it
-    ///         covers and the SHA-1 of their bytes in a row (empty: not known); how, and an argument for that; then the records. The reply is
+    ///         covers and the SHA-1 of their bytes in a row, of a long record its beginning and its end (empty: not known); how, and an
+    ///         argument for that; then the records. The reply is
     ///         <c>ok</c> and the last record's number; <c>rewound</c> when the server's history is another one, and <c>torn</c> when records are
     ///         missing in it; nothing is written then.
     ///     </para>
@@ -289,12 +292,15 @@ public static class RedisJournalProtocol
     /// <summary>The same without the test, for a cluster that keeps the snapshot and the records on different nodes.</summary>
     internal const string SwapSnapshotScript = PutSnapshot;
 
-    /// <summary>Sends one part of a large snapshot to its temporary key; <c>ARGV[2]</c> is empty for the first part. An abandoned one goes after ten minutes.</summary>
-    internal const string SnapshotPartScript =
-        """
-        if ARGV[2] == '' then redis.call('set', ARGV[1], ARGV[3], 'EX', 600) else redis.call('append', ARGV[1], ARGV[3]) end
-        return {'ok'}
-        """;
+    /// <summary>
+    ///     Makes an empty key that lives for <c>ARGV[2]</c> milliseconds: the one to which the parts of a large snapshot are added, so that an abandoned one
+    ///     goes by itself. With one millisecond it takes a key away, for a user who may not delete.
+    /// </summary>
+    /// <remarks>
+    ///     The parts themselves are plain <c>APPEND</c>s. Redis copies the arguments of a script several times, which took 8 ms for each
+    ///     megabyte, and nobody else is served meanwhile.
+    /// </remarks>
+    internal const string EmptyKeyScript = "redis.call('set', ARGV[1], '', 'PX', ARGV[2]) return {'ok'}";
 
     /// <summary>Takes the turn to repair (<see cref="RepairKey" />) for a worker, unless another one has it. Asking again keeps it.</summary>
     internal const string TakeTurnScript =

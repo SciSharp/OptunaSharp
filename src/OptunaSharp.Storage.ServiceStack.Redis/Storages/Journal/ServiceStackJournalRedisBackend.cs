@@ -60,8 +60,8 @@ public class ServiceStackJournalRedisBackend : JournalRedisBackend, IDisposable,
     ///   read exactly as <c>redis-py</c>'s <c>Redis.from_url</c> reads it, query options included
     ///   (<c>socket_timeout</c>, <c>client_name</c>, …; see <see cref="RedisUrl" />); for
     ///   ServiceStack.Redis-specific options use one of the other constructors.</param>
-    /// <param name="useCluster">If <c>false</c> (default), standalone + atomic Lua <c>EVAL</c>; if
-    ///   <c>true</c>, cluster + non-atomic <c>INCR</c>+<c>SET</c>.</param>
+    /// <param name="useCluster">Whether the server is a Redis Cluster. It can have one node only: ServiceStack.Redis does not follow a
+    ///   key to the node that has it, and opening a storage on a larger one fails with a message that says so.</param>
     /// <param name="prefix">Prefix of the preserved keys.</param>
     /// <exception cref="ValueError">A URL redis-py rejects, with redis-py's message (see <see cref="RedisUrl.Parse" />), or a <c>unix://</c> URL.</exception>
     /// <exception cref="TypeError">A query argument redis-py's connection class does not take, with redis-py's message.</exception>
@@ -83,7 +83,7 @@ public class ServiceStackJournalRedisBackend : JournalRedisBackend, IDisposable,
     /// <param name="url">The <c>redis-py</c>-style base URL (see the URL-only constructor).</param>
     /// <param name="configure">Invoked on the <see cref="SsRedisEndpoint" /> parsed from
     ///   <paramref name="url" /> immediately before the client manager is built; mutate it in place.</param>
-    /// <param name="useCluster">Append strategy (see the URL-only constructor).</param>
+    /// <param name="useCluster">Whether the server is a Redis Cluster of one node (see the URL-only constructor).</param>
     /// <param name="prefix">Key prefix (see the URL-only constructor).</param>
     /// <remarks>The backend owns the client pool it builds here: <see cref="Dispose" /> closes it.</remarks>
     public ServiceStackJournalRedisBackend(string url, Action<SsRedisEndpoint> configure,
@@ -98,7 +98,7 @@ public class ServiceStackJournalRedisBackend : JournalRedisBackend, IDisposable,
     ///     manager type or pool config, use the <see cref="IRedisClientsManager" /> constructor.)
     /// </summary>
     /// <param name="endpoint">A ServiceStack.Redis endpoint.</param>
-    /// <param name="useCluster">Append strategy (see the URL-only constructor).</param>
+    /// <param name="useCluster">Whether the server is a Redis Cluster of one node (see the URL-only constructor).</param>
     /// <param name="prefix">Key prefix (see the URL-only constructor).</param>
     /// <exception cref="System.ArgumentNullException"><paramref name="endpoint" /> is null.</exception>
     /// <remarks>The backend owns the client pool it builds here: <see cref="Dispose" /> closes it.</remarks>
@@ -116,7 +116,7 @@ public class ServiceStackJournalRedisBackend : JournalRedisBackend, IDisposable,
     /// </summary>
     /// <param name="manager">A ServiceStack.Redis client manager (e.g. <see cref="RedisManagerPool" />,
     ///   <c>PooledRedisClientManager</c>, <c>BasicRedisClientManager</c>).</param>
-    /// <param name="useCluster">Append strategy (see the URL-only constructor).</param>
+    /// <param name="useCluster">Whether the server is a Redis Cluster of one node (see the URL-only constructor).</param>
     /// <param name="prefix">Key prefix (see the URL-only constructor).</param>
     /// <exception cref="System.ArgumentNullException"><paramref name="manager" /> is null.</exception>
     /// <remarks><see cref="Dispose" /> leaves an injected manager open: its lifetime stays yours.</remarks>

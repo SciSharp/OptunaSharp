@@ -35,7 +35,9 @@
   pinned (§6.3; [plan 12](plans/12-parallel-read-duplicates.md));
 - 2026-11-12: the genetic samplers redraw a child only when a running trial asked on *another thread* holds it, so a
   batch one caller asks on one thread before telling it (Optuna's batch-optimization pattern) draws Optuna's
-  children again (owner's decision, QA-57 of `docs/qa/PARITY_QA_2026-11-10.md`; §6.3).
+  children again (owner's decision, QA-57 of `docs/qa/PARITY_QA_2026-11-10.md`; §6.3);
+- 2026-12-26 (1.3.0): a storage waits for a server that is away (§7.4), the gRPC server carries out its calls on
+  a fixed number of workers (§7.5), and a journal in Redis survives a server that loses its last records (§7.6).
 
 No threading item is open. §12 lists the known limits.
 
@@ -901,7 +903,7 @@ sampler:
 |---|---|---|
 | `InMemoryStorage` | one monitor; every operation is short; records are replaced on update, never changed (§6.1) | — (one process only) |
 | `JournalStorage` over `JournalFileBackend` | one monitor, held across each operation's sync and append, as in Python | the lock file around each append, on the same path and protocol as Python's, so C# and Python workers exclude each other. Reads take no lock. More in the notes below the table. |
-| `JournalStorage` over a Redis backend | the same monitor | on a standalone server, Redis's atomic Lua append (the counter's `SETNX`, then `INCR` and `SET`, in one script). With `useCluster: true` the commands are separate, as in Python (see below the table). |
+| `JournalStorage` over a Redis backend | the same monitor | one Lua script per append: it makes sure that the server still has what this storage has read (§7.6), numbers the records and stores them, in one step. In a cluster that needs a prefix with a hash tag, such as `{study-42}`; without one the commands are separate, as in Python (see below the table). |
 | SQLite `RDBStorage` (inside `CachedStorage`) | one connection under one lock | SQLite's database lock. A writer waits up to the busy timeout, 30 s by default (`SqliteRdbOptions.BusyTimeoutMs`, or the URL's `?timeout=`). |
 | EF Core `RDBStorage` (PostgreSQL, MySQL) | a `DbContext` per operation and no instance lock. PostgreSQL storages built from a URL or a connection string share one `NpgsqlDataSource` (one connection pool) per connection string for the life of the process; it is never disposed. MySQL storages use MySqlConnector's pool, also one per connection string. | the database: `SELECT … FOR UPDATE` where Optuna locks rows (trial creation holds the study's row), and PostgreSQL schema creation under an advisory lock |
 | `GrpcStorageProxy` | the client's trial cache under one lock, held across its remote read | the server's storage. Each call runs synchronously and holds a Kestrel pool thread until the storage returns. |
@@ -915,8 +917,9 @@ Notes:
   same path. The two protocols exclude each other too.
 - **Waiting for the lock file.** A waiter backs off from 1 ms to 16 ms, and takes over a lock left
   unchanged for the grace period (30 s by default).
-- **Redis with `useCluster: true`.** A writer that dies between the `INCR` and the `SET` leaves a gap in
-  the journal. Every reader then waits on that gap forever, backing off to 10 s, as in Python.
+- **A Redis Cluster without a hash tag in the prefix.** A writer that dies between the `INCR` and the `SET`
+  leaves a gap in the journal. Python's readers wait on that gap for ever. OptunaSharp's wait 15 s and then
+  fill it with a record that changes nothing (since 1.3.0).
 - **The gRPC server's thread pool.** A call that waits on the storage's monitor holds its pool thread
   too. A server with many concurrent clients can therefore run out of pool threads, as §7.2 describes
   for clients (not measured).
@@ -1007,8 +1010,9 @@ table above repeats the measurement on 2026-11-07, after the flag became the bac
   (8 syncs, 4 appends), against 20 before (12 `GET`, 4 `SETNX`, 4 appends), counted with
   StackExchange.Redis's profiler. Against a local Redis (0.66 ms median `PING`), a journal ran 92–127
   trials/s at `nJobs` 1 and 8, against 62–69 before, and a new storage over 400 trials started in
-  24–49 ms instead of 312–391 ms. Cluster mode still reads key by key, as Python does, because the keys
-  sit in different hash slots. On 2026-10-29, at a 1.1 ms round trip, the old code ran 47–49 trials/s at
+  24–49 ms instead of 312–391 ms. In a cluster this needs a hash tag in the prefix. Without one the keys sit in
+  different hash slots and are read one by one, though a hundred at a time without waiting in between (since
+  1.3.0). On 2026-10-29, at a 1.1 ms round trip, the old code ran 47–49 trials/s at
   `nJobs` 1 and 8 and 23 at 16, and one `JournalStorage` per worker thread (separate monitors, one
   journal) reached 138–153 trials/s.
 - **Snapshots.** A Redis journal storage saves OptunaSharp's replay snapshot under its own key,
@@ -1018,17 +1022,17 @@ table above repeats the measurement on 2026-11-07, after the flag became the bac
   monitor, as Python saves its pickle under its lock, so it stalls that process's other operations and
   grows with the study. The backend states the interval (`IJournalSnapshotInterval`): Optuna's 100 in both
   read modes, the owner's choice on 2026-11-07 after the binary format below (a standalone server used 1000
-  from item 2.2 until then). `JournalStorage(…, snapshotInterval:)` overrides it. Measured at 20,000
-  two-parameter trials with one string attribute each (Release build, local Redis):
+  from item 2.2 until then). `JournalStorage(…, snapshotInterval:)` overrides it. Measured on 2026-12-26 at 20,000
+  trials with two parameters and one short attribute (Redis 7, no delay on the network, .NET 10):
 
-  | Interval | Writer, ms per trial | Cold start, standalone | Cold start, cluster mode |
-  |---|---|---|---|
-  | 100 (the default) | 9.76 | 109 ms | 0.43 s |
-  | 1000 | 14.81* | 170 ms | 3.3 s |
-  | none | 10.74 | 927 ms | 70.8 s |
+  | Interval | Writer, ms per trial: one server, or cluster with a hash tag | Writer, cluster without one | Cold start: one server, or cluster with a hash tag | Cold start, cluster without one |
+  |---|---|---|---|---|
+  | 100 (the default) | 3.7–4.1 | 5.9 | 0.14–0.15 s | 0.16 s |
+  | 1000 | 3.6–3.8 | 5.9 | 0.22 s | 0.28 s |
+  | none | 3.5–3.8 | 6.0 | 0.83–0.86 s | 0.86 s |
 
-  \* Builds ran on the machine during that phase; other work shared the machine throughout. Within noise,
-  a snapshot every 100 trials costs the writer nothing: one of this study saves in about 20 ms.
+  Within noise, a snapshot every 100 trials costs the writer nothing. In a cluster without a hash tag the cold start without
+  a snapshot took 70.8 s before 1.3.0, when each record was a round trip of its own.
 
   - **The snapshot format (plan 10, item 2.7).** Snapshots are OptunaSharp's own binary format, v2: each
     distribution's JSON once in a table, doubles as their eight bytes, integers as variable-length numbers,
@@ -1094,6 +1098,39 @@ before, each call ran on the pool thread it arrived on).
   is told. For Python's clients the operation waits on the server's thread. The token under which it waits is
   cancelled when the client has gone or the server is told to stop, so that no call is carried out for nobody,
   and a stopping server is not held up.
+
+### 7.6 A journal on a server that loses records
+
+Redis acknowledges a record before its replicas have it. A replica that takes over can lack the last records, and a
+server without persistence comes back empty. A journal's readers go by record numbers, so Python's workers skip
+what others write under the old numbers, and store their values in other workers' trials. Since 1.3.0 a
+`JournalStorage` over Redis notices the loss at its next operation and repairs the journal.
+
+- **Noticing it.** A storage keeps the last records it has read, byte for byte (`JournalTail`: 10,000 records or
+  16 MB), and every script call carries the number and the SHA-1 of the last eight. A server with another
+  history answers that, and writes nothing. A storage's own record counts as stored when it has been read back:
+  a server can acknowledge a record and die before its replica has it.
+- **Putting it back as it was.** For four seconds nobody writes anything new. The workers append what they
+  remember, but only right behind the records they remember it to follow, so any number of them can do it at once.
+- **Comparing.** Where somebody has written in between, the storage replays the server's journal anew and
+  compares the two states (`JournalStorageReplayResult.CompareWith`): a study is the same when name and a trial
+  agree, a trial when start time and worker do. What is missing is appended, deletions included, and everything
+  the caller holds an id of is found again (`JournalPlaces`): the caller's ids and trial numbers stay valid.
+- **Switched off.** With a waiting time of zero (§7.4) nothing is put back: a worker that had read the lost records
+  ends with a `StorageInternalError`, and one that starts reads the journal as the server has it.
+- **Races.** Repairs take turns (the key `{prefix}:repair`), which only saves work. What makes them safe is that a
+  repair is written only while the journal is still the one it was worked out from; the script tests that.
+- **Locks.** All of it runs under the storage's monitor, so that storage's other threads wait. The pauses give up
+  the GIL (§7.4).
+- **What is out of reach.** A record that nobody alive has read is gone. A Python worker on the same journal does not
+  notice the loss, so it has to be restarted.
+
+Most of this only matters when two rare things meet, which tests on a real server hardly ever see.
+`RedisSimulationTests` runs whole fleets on a server in memory, with one worker at a time and a clock of its own. A
+seeded random number decides after every command who goes on, when the server fails over and how much it forgets,
+which answers get lost and which workers die. So one seed always gives the same run, and thousands take a
+minute. After each run every result that a worker was told is stored must be there, once, under its own
+parameters, for every worker.
 
 ## 8. Python bridges and the GIL
 
@@ -1373,6 +1410,9 @@ before, each call ran on the pool thread it arrived on).
 | `RedisJournalCostAndThreadsTests` (Storage suite) | plan 10, items 2.2 and 2.3: a two-parameter trial costs 12 client commands, all script calls; snapshots at the configured interval under OptunaSharp's key only; with no snapshot of its own a backend reads only the first byte of Python's pickle; the owning constructors turn the `DedicatedThreads` flag on by default, `false` leaves it alone, an injected multiplexer is untouched (Inconclusive on 2.x, which has no flag); more thread-pool callers than twice the pool's minimum ask and tell without losing a trial, on 3.x and on 2.x |
 | `JournalBackendContractTests` (Storage suite, all three clients) | batched reads across batches, ending at the counter seen first and waiting for a record missing inside a batch; the counter seeded inside the append script after the journal's keys are deleted; snapshots written to OptunaSharp's key only, an older one found once in Python's key, a pickle there ignored; each backend's snapshot interval (Optuna's 100 in both read modes), taken by a storage built without one |
 | `JournalStorageTests` | the snapshot interval: saves at its multiples, a cold start that reads only the records after the snapshot, the backend's interval when the constructor is not given one (read once), Optuna's 100 otherwise, and invalid values refused from either source |
+| `JournalRepairTests` | the repair of a journal that has lost records (§7.6), rule by rule: what is remembered, what is missing, whose trial it is, deleted studies, and where the caller's ids lead |
+| `RedisSimulationTests` (Storage suite) | the same with whole fleets in simulated time (§7.6); `OPTUNASHARP_SIMULATION_RUNS` sets how many, and `OPTUNASHARP_SIMULATION_FIRST` with one run shows a seed command by command |
+| `RedisOutageTests`, `RedisFailoverTests`, `RedisServerKindsTests` (Storage suite, all three clients) | real servers: away, silent, full, read-only or busy; every kind of write whose answer is lost is stored once; the last records cut off under a working fleet; a cluster, an evicting cache, a user with few rights, large snapshots |
 | `PyJsonUtf8Tests` | plan 10, item 2.7: the UTF-8 record reader against `PyJson`, strictly (runtime types, key order, double bits, exception type and message): every literal and number form, lenient and refused ones included; every escape; raw UTF-8 text, valid and invalid; non-ASCII bytes outside strings; malformed structure; repeated keys; the depth limit; journal records of every operation in three separator styles; 18,000 random documents; 4,500 corrupted ones; decoded text; eight threads at once; the state after a failed or huge parse. Valid documents must take the fast path, and refused ones must not |
 | `JournalSnapshotV2Tests` | plan 10, item 2.7: for random journals of every record kind, restoring the binary v2 snapshot gives the original state and what restoring v1 gives (v1's bytes, then every field strictly), and the v2 bytes survive a round trip; empty states; deleted studies keeping their enumeration order; shared distribution objects, never the deprecated ones, and the lookup's capacity; v1 snapshots restoring; every truncation and 6,000 corruptions restoring nothing without throwing; values a record cannot carry taking v1's normalization; v1's exception kept; attributes at the depth limit; a storage restoring v2 seeing what a full replay sees |
 | `JournalCodecParityInteropTests` (Interop suite) | plan 10, item 2.7: journals live Optuna writes with every value kind, every trial state and every distribution type parse through the fast path to `PyJson`'s values (file and Redis forms), and replay, directly or through a v1 or v2 snapshot, into the studies Python sees |
@@ -1452,13 +1492,13 @@ of them failed at least one test it should:
 thread-pool executor option, was built on 2026-11-07 (§3.5). Phase 2 covers the items marked "plan 10, 2.x".
 
 - **Journal throughput:** one monitor across all of an operation's round trips, as in Python (§7.3).
-  On a standalone Redis server a two-parameter trial costs 12 round trips (plan 10, 2.2, done); cluster
-  mode still reads key by key.
+  On a Redis server a two-parameter trial costs 12 round trips (plan 10, 2.2, done); in a cluster without a hash
+  tag in the prefix it costs more.
 - **Snapshot cost:** a snapshot is still saved under the storage's monitor, as Python saves its pickle
   under its lock, but the binary format takes about 20 ms at 20,000 trials (§7.3; plan 10, 2.7, done).
   Older OptunaSharp versions on the same Redis prefix cannot read it and replay the whole journal.
-- **The Redis cluster append** (§7.1): a writer that dies between `INCR` and `SET` stalls every reader,
-  as in Python.
+- **The append in a Redis Cluster without a hash tag** (§7.1): a writer that dies between `INCR` and `SET` stalls
+  every reader for 15 s. Python's readers stall for ever.
 - **Ctrl+C without a handler** still ends the process and leaves the trials in flight `RUNNING` (§3.4),
   as .NET does by default. `StopSignals` or a host's `ApplicationStopping` token stops gracefully; both
   are opt-in (plan 10, 2.4, done).

@@ -92,7 +92,7 @@ internal sealed partial class JournalStorageReplayResult
     ///         it twice adds nothing: that is what makes it safe when all workers of a fleet repair the journal at the same time.
     ///     </para>
     ///     <para>
-    ///         A trial is recognized by its start time, to the microsecond, and an enqueued one that has not started by its
+    ///         A trial is recognized by its start time, to the microsecond, and by who runs it, and an enqueued one that has not started by its
     ///         attributes. Another worker's trial only gets what it lacks: its worker is alive as a rule and knows better.
     ///     </para>
     /// </remarks>
@@ -175,12 +175,12 @@ internal sealed partial class JournalStorageReplayResult
         for (int id = 0; id < repair.Trials.Length; id++)
         {
             if (repair.Trials[id] >= 0 && repair.Studies.ContainsKey(known._trialIdToStudyId[id]))
-                CompleteTrial(repair.Records, workerId, known._trials[id], _trials[repair.Trials[id]], mine: own.Trials.Contains(id));
+                CompleteTrial(repair.Records, workerId, known._trials[id], _trials[repair.Trials[id]], known.RunnerOf(id), mine: own.Trials.Contains(id));
         }
         repair.Missing = new JournalRepair.Amount(0, missing.Count, repair.Records.Count - deletions, deletions);
         foreach (int id in InOrder(missing))
             repair.Records.Add(JournalStorage.NewTrialLog(
-                repair.Studies[known._trialIdToStudyId[id]], known._trials[id], startedUtc: default, workerId));
+                repair.Studies[known._trialIdToStudyId[id]], known._trials[id], startedUtc: default, workerId, known.RunnerOf(id)));
         return repair;
     }
 
@@ -204,7 +204,7 @@ internal sealed partial class JournalStorageReplayResult
             // The trials of a deleted study are not listed any more, but their ids stay in use. They count when they are in place, and when the study
             // is deleted here as well: its number may belong to another study, one with copies of the same trials even.
             if (id < taken.Length && _trialIdToStudyId[id] == (listed ? here : study) && (listed || !_studies.ContainsKey(study))
-                && IsSameTrial(known._trials[id], _trials[id]))
+                && IsSameTrial(known, id, id))
             {
                 places[id] = id;
                 taken[id] = true;
@@ -245,13 +245,12 @@ internal sealed partial class JournalStorageReplayResult
             int place = -1;
             if (ours.DatetimeStart is { } start && started.TryGetValue((study, start), out Queue<int>? same))
             {
-                // Two workers can start a trial in the same microsecond. Their parameters tell the two apart, as soon as there are some.
                 for (int left = same.Count; place < 0 && left > 0; left--)
                 {
                     int candidate = same.Dequeue();
                     if (taken[candidate])
                         continue;
-                    if (HaveSameParams(ours, _trials[candidate]))
+                    if (IsSameTrial(known, id, candidate))
                         place = candidate;
                     else
                         same.Enqueue(candidate);
@@ -260,7 +259,7 @@ internal sealed partial class JournalStorageReplayResult
             if (place < 0 && (ours.DatetimeStart is null || someWait))
             {
                 int index = free.FindIndex(other => !taken[other] && _trialIdToStudyId[other] == study
-                    && (ours.DatetimeStart is null || _trials[other].DatetimeStart is null) && IsSameTrial(ours, _trials[other]));
+                    && (ours.DatetimeStart is null || _trials[other].DatetimeStart is null) && IsSameTrial(known, id, other));
                 if (index >= 0)
                     place = free[index];
             }
@@ -305,11 +304,12 @@ internal sealed partial class JournalStorageReplayResult
     /// </summary>
     /// <param name="studyId">The study's id.</param>
     /// <param name="start">The start time, as this process reads it from a record.</param>
+    /// <param name="worker">The worker that has started it.</param>
     /// <returns>
     ///     The trial's id, or null when there is none. A trial that has a parameter or an attribute belongs to another worker, which has started it in the
     ///     same microsecond.
     /// </returns>
-    internal int? FindUntouched(int studyId, DateTime start)
+    internal int? FindUntouched(int studyId, DateTime start, string worker)
     {
         if (!_studyIdToTrialIds.TryGetValue(studyId, out List<int>? ids))
             return null;
@@ -317,20 +317,24 @@ internal sealed partial class JournalStorageReplayResult
         {
             FrozenTrial trial = _trials[ids[i]];
             if (trial.DatetimeStart == start && trial.State == TrialState.Running && trial.ParamsDict.Count == 0 && trial.UserAttrsDict.Count == 0
-                && trial.SystemAttrsDict.Count == 0 && trial.IntermediateValuesForRead.Count == 0)
+                && trial.SystemAttrsDict.Count == 0 && trial.IntermediateValuesForRead.Count == 0 && CanBeRunBy(ids[i], worker))
                 return ids[i];
         }
         return null;
     }
 
-    /// <summary>Whether two records of a trial, one from each history, are the same trial.</summary>
-    /// <param name="a">One record.</param>
-    /// <param name="b">The other.</param>
+    /// <summary>Whether a trial that the worker knows and one in this history are the same trial.</summary>
+    /// <param name="known">The worker's state.</param>
+    /// <param name="id">The trial's id there.</param>
+    /// <param name="here">The id in this history.</param>
     /// <returns><c>true</c> when nothing tells them apart.</returns>
-    private static bool IsSameTrial(FrozenTrial a, FrozenTrial b)
+    private bool IsSameTrial(JournalStorageReplayResult known, int id, int here)
     {
+        FrozenTrial a = known._trials[id], b = _trials[here];
+        // Two workers can start a trial in the same microsecond. One worker cannot, but for Python's on Windows, whose clock goes in steps of 15.6 ms before
+        // Python 3.13; the parameters tell its trials apart, and also those that came with the snapshot of an older version, which does not name the workers.
         if (a.DatetimeStart is { } start && b.DatetimeStart is { } otherStart)
-            return start == otherStart;
+            return start == otherStart && CanBeRunBy(here, known.RunnerOf(id)) && HaveSameParams(a, b);
         // At least one of them was enqueued and has not started in its history. What a trial is enqueued with stays with it.
         (FrozenTrial waiting, FrozenTrial other) = a.DatetimeStart is null ? (a, b) : (b, a);
         if (waiting.SystemAttrsDict.Count == 0 && waiting.UserAttrsDict.Count == 0 && waiting.ParamsDict.Count == 0)
@@ -390,9 +394,10 @@ internal sealed partial class JournalStorageReplayResult
     /// <param name="workerId">The id to write into the records.</param>
     /// <param name="ours">The trial as the worker knows it.</param>
     /// <param name="theirs">The trial in the journal.</param>
+    /// <param name="runner">Who runs it; null when it is not known.</param>
     /// <param name="mine">Whether the worker has written to the trial, so that its attribute values are the newer ones.</param>
     private static void CompleteTrial(
-        List<OrderedDict<string, object?>> records, string workerId, FrozenTrial ours, FrozenTrial theirs, bool mine)
+        List<OrderedDict<string, object?>> records, string workerId, FrozenTrial ours, FrozenTrial theirs, string? runner, bool mine)
     {
         // Nothing can be added to a finished trial, and nothing is missing from it: its worker finished it with everything it knew.
         if (theirs.State.IsFinished())
@@ -421,7 +426,11 @@ internal sealed partial class JournalStorageReplayResult
 
         // The state comes last, because nothing can be added after the end.
         if (ours.DatetimeStart is { } start && theirs.State == TrialState.Waiting)
-            JournalStorage.FillStateLog(Add(JournalOperation.SetTrialStateValues, 4), TrialState.Running, null, start.ToUniversalTime());
+        {
+            OrderedDict<string, object?> claim = Add(JournalOperation.SetTrialStateValues, 5);
+            JournalStorage.FillStateLog(claim, TrialState.Running, null, start.ToUniversalTime());
+            claim[RunnerField] = runner; // right behind the time, as in the record of a whole trial
+        }
         if (ours.State.IsFinished())
             JournalStorage.FillStateLog(Add(JournalOperation.SetTrialStateValues, 4), ours.State, ours.Values,
                 (ours.DatetimeComplete ?? DateTime.Now).ToUniversalTime());

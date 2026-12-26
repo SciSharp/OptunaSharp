@@ -122,6 +122,11 @@ so a new worker of either language restores its own latest snapshot and reads on
 The [Redis guide](../integrations/storage/redis/index.md) explains those boundaries and how often each
 backend snapshots.
 
+A worker waits for a Redis that is away, and keeps its running trial meanwhile. When Redis comes back without its
+last records, as after a failover, the workers put them back. The guide's
+[In production](../integrations/storage/redis/index.md#in-production) says how, and what clusters, caches, Sentinel and
+restricted users need.
+
 ## SQLite RDB storage (a persistent database file)
 
 For a persistent, single-host database, install **`OptunaSharp.Storage.Sqlite`** and use `RDBStorage`
@@ -242,7 +247,7 @@ trial finishes, and Python replays the journal exactly as C# does.
 | Setup | How it is synchronized |
 |---|---|
 | One `JournalStorage`, many threads (`Optimize(nJobs: …)`, your own threads, Ask/Tell) | The storage's monitor serializes its operations |
-| Several `JournalStorage` instances in one process, on one journal | The journal lock (file) or Redis's atomic append, exactly as between processes |
+| Several `JournalStorage` instances in one process, on one journal | The journal lock (file) or Redis's atomic append script, exactly as between processes |
 | Several `JournalStorage` instances over one backend instance | As above; the file backend's offset cache is thread-safe |
 | Several processes, C# and Python mixed | The same lock path and protocol as Python Optuna's `JournalFileBackend` (file), or Redis |
 | Several studies at once, on shared or separate storages | Study and trial ids are assigned in journal order; numbering is per study |
@@ -307,8 +312,8 @@ Limits and costs:
 
 - **Throughput.** The file journal syncs every append to disk (`fsync`), so many workers on a fast
   objective are bound by the disk. 16 contending workers sustained about 80–150 appends per second on
-  an SSD in testing. Redis is about 5–8× faster at the same contention. On a standalone Redis server
-  OptunaSharp reads the journal a thousand records per round trip and seeds the counter inside its append
+  an SSD in testing. Redis is about 5–8× faster at the same contention. There OptunaSharp
+  reads the journal a thousand records per round trip and seeds the counter inside its append
   script, so a two-parameter trial costs 12 client round trips instead of Python's 20: 92–127 trials per
   second against 62–69 before (local Redis, 2026-11-07). A [gRPC proxy](#grpc-storage-proxy-distributed-cross-language)
   in front of the file gives one writer process.

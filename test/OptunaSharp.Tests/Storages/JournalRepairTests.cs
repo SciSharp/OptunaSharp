@@ -41,13 +41,42 @@ public class JournalRepairTests
             tail.Add(Bytes($"record {i};"));
         tail.Mark.Should().Be("8:" + Sha(Bytes(string.Concat(Enumerable.Range(12, 8).Select(i => $"record {i};")))));
         tail.MarkAt(5).Should().Be("6:" + Sha(Bytes(string.Concat(Enumerable.Range(0, 6).Select(i => $"record {i};")))));
+    }
 
-        // The server reads the covered records at every call, so large ones are not read in numbers.
-        var large = new byte[5000];
+    /// <summary>
+    ///     A worker may have to repeat what it has written in one call, and the same bytes may get the same numbers again. So the mark goes back to a record
+    ///     that is not of that call. It covers no more than it has to, because the server computes it at every operation.
+    /// </summary>
+    [TestMethod]
+    public void TheMark_GoesBackBeyondTheLastCall()
+    {
+        string[] records = [Study("s"), Trial(0, 1), Param(0, "x", 1), Param(0, "y", 2), Attr(0, "a", 1), Attr(0, "b", 2), Attr(0, "c", 3), Attr(0, "d", 4), Finish(0, 1, 9)];
+        var tail = new JournalTail();
+        foreach (string record in records)
+            tail.Add(Bytes(record));
+        int Covered(long last) => tail.MarkAt(last)[0] - '0';
+        Enumerable.Range(0, records.Length).Select(number => Covered(number)).Should().Equal(1, 2, 3, 3, 3, 3, 4, 5, 3);
+        tail.MarkAt(7).Should().Be("5:" + Sha(Bytes(string.Concat(records[3..8]))));
+
+        // Other workers' records in between end a call as well, whatever the operation. Rustuna writes no blanks.
+        tail.Add(Bytes(Attr(0, "e", 5)));
+        tail.Add(Bytes(Attr(0, "f", 6).Replace("\"worker_id\": \"w\"", "\"worker_id\": \"v\"")));
+        tail.Add(Bytes(Attr(0, "g", 7)));
+        Covered(11).Should().Be(3);
+        for (int i = 0; i < 5; i++)
+            tail.Add(Bytes($"{{\"op_code\":8,\"worker_id\":\"r\",\"trial_id\":0,\"user_attr\":{{\"{i}\":0}}}}"));
+        Covered(16).Should().Be(6);
+    }
+
+    /// <summary>Of a long record the server hashes the beginning and the end, and so must the storage.</summary>
+    [TestMethod]
+    public void TheMark_TakesLongRecordsByTheirEnds()
+    {
+        byte[] full = Bytes(new string('a', 1024)), large = Bytes(new string('b', 5000) + new string('c', 60));
+        var tail = new JournalTail();
+        tail.Add(full);
         tail.Add(large);
-        tail.Mark.Should().Be("1:" + Sha(large), "one is always covered, whatever its size");
-        tail.Add(Bytes("small"));
-        tail.Mark.Should().Be("1:" + Sha(Bytes("small")));
+        tail.Mark.Should().Be("2:" + Sha([.. full, .. large[..1024], .. large[^64..]]));
     }
 
     /// <summary>The memory is bounded by number and by size, and always holds the last records without a gap.</summary>
@@ -108,7 +137,8 @@ public class JournalRepairTests
 
     private static string Time(int microsecond) => string.Create(CultureInfo.InvariantCulture, $"2026-12-25T10:00:00.{microsecond:D6}+00:00");
 
-    private static string Trial(int study, int start) => $"{{\"op_code\": 4, \"worker_id\": \"w\", \"study_id\": {study}, \"datetime_start\": \"{Time(start)}\"}}";
+    private static string Trial(int study, int start, string worker = "w")
+        => $"{{\"op_code\": 4, \"worker_id\": \"{worker}\", \"study_id\": {study}, \"datetime_start\": \"{Time(start)}\"}}";
 
     private static string Enqueued(int study, int x)
         => $"{{\"op_code\": 4, \"worker_id\": \"w\", \"study_id\": {study}, \"datetime_start\": null, \"state\": 4, \"value\": null, \"values\": null, " +
@@ -117,8 +147,8 @@ public class JournalRepairTests
     private static string Param(int trial, string name, int value)
         => $"{{\"op_code\": 5, \"worker_id\": \"w\", \"trial_id\": {trial}, \"param_name\": \"{name}\", \"param_value_internal\": {value}.0, \"distribution\": \"{Float}\"}}";
 
-    private static string Claim(int trial, int start)
-        => $"{{\"op_code\": 6, \"worker_id\": \"w\", \"trial_id\": {trial}, \"state\": 0, \"values\": null, \"datetime_start\": \"{Time(start)}\"}}";
+    private static string Claim(int trial, int start, string worker = "w")
+        => $"{{\"op_code\": 6, \"worker_id\": \"{worker}\", \"trial_id\": {trial}, \"state\": 0, \"values\": null, \"datetime_start\": \"{Time(start)}\"}}";
 
     private static string Finish(int trial, int value, int end)
         => $"{{\"op_code\": 6, \"worker_id\": \"w\", \"trial_id\": {trial}, \"state\": 1, \"values\": [{value}.0], \"datetime_complete\": \"{Time(end)}\"}}";
@@ -218,6 +248,71 @@ public class JournalRepairTests
         repair.Trials.Should().Equal(2, 1);
         found.GetTrial(1).UserAttrs.Should().ContainKey("k");
         found.GetTrial(2).UserAttrs.Should().BeEmpty();
+    }
+
+    /// <summary>
+    ///     Before they have parameters, two trials of the same microsecond are told apart by the workers that run them. Otherwise one worker would go on in
+    ///     the other one's trial. A repair writes the records of others, so its records name the worker, for the next repair.
+    /// </summary>
+    [TestMethod]
+    public void TrialsOfTheSameMicrosecond_AreToldApartByTheirWorkers()
+    {
+        JournalStorageReplayResult known = Replay(Study("s"), Trial(0, 1, "a"), Trial(0, 1, "b"), Param(1, "x", 4), Finish(1, 5, 20));
+        JournalStorageReplayResult found = Replay(Study("s"), Trial(0, 1, "b"));
+
+        var (repair, rounds) = Complete(found, known);
+
+        rounds.Should().Equal("1 trial, 2 single values");
+        repair.Trials.Should().Equal(1, 0);
+        Values(found, 0).Should().Equal(5, null);
+        (found.RunnerOf(0), found.RunnerOf(1)).Should().Be(("b", "a"));
+        found.FindUntouched(0, found.GetTrial(1).DatetimeStart!.Value, "a").Should().Be(1);
+        found.FindUntouched(0, found.GetTrial(1).DatetimeStart!.Value, "b").Should().BeNull("the trial that is there belongs to another worker");
+
+        // A trial that has ended does not turn up in the one that another worker is still running, and the other way round.
+        Complete(Replay(Study("s"), Trial(0, 1, "a")), Replay(Study("s"), Trial(0, 1, "b"), Param(0, "x", 4), Finish(0, 5, 20))).Repair.Trials.Should().Equal(1);
+        Complete(Replay(Study("s"), Trial(0, 1, "a"), Finish(0, 5, 20)), Replay(Study("s"), Trial(0, 1, "b"))).Repair.Trials.Should().Equal(1);
+        // One worker's trials can have the same time where its clock goes in steps.
+        Complete(Replay(Study("s"), Trial(0, 1), Param(0, "x", 3), Finish(0, 5, 20)), Replay(Study("s"), Trial(0, 1), Param(0, "x", 4), Finish(0, 6, 21)))
+            .Repair.Trials.Should().Equal(1);
+    }
+
+    /// <summary>The same for a waiting trial that two workers have claimed at the same moment, one of them in the history that is lost.</summary>
+    [TestMethod]
+    public void AClaimedTrial_BelongsToTheWorkerThatHasIt()
+    {
+        string[] waiting = [Study("s"), Enqueued(0, 7)];
+        JournalStorageReplayResult known = Replay([.. waiting, Claim(0, 1, "a")]);
+
+        JournalStorageReplayResult claimed = Replay([.. waiting, Claim(0, 1, "b")]);
+        Complete(claimed, known).Repair.Trials.Should().Equal(1);
+        (claimed.RunnerOf(0), claimed.RunnerOf(1)).Should().Be(("b", "a"));
+
+        JournalStorageReplayResult free = Replay(waiting);
+        Complete(free, known).Repair.Trials.Should().Equal(0);
+        free.RunnerOf(0).Should().Be("a");
+        (free.CanBeRunBy(0, "a"), free.CanBeRunBy(0, "b"), free.CanBeRunBy(0, null)).Should().Be((true, false, true));
+
+        // The snapshot of an older version does not tell who runs a trial. Whoever goes over from another history knows it from there.
+        JournalStorageReplayResult restored = Restored(free, old: true);
+        restored.RunnerOf(0).Should().BeNull();
+        restored.CanBeRunBy(0, "b").Should().BeTrue("nothing speaks against it");
+        restored.RememberRunnersOf(known, Complete(restored, known).Repair);
+        restored.RunnerOf(0).Should().Be("a");
+    }
+
+    /// <summary>A snapshot tells who runs the last thousand trials, because a repair may have to start from it.</summary>
+    [TestMethod]
+    public void ASnapshot_TellsWhoRunsTheLastTrials()
+    {
+        JournalStorageReplayResult state = Replay([Study("s"), .. Enumerable.Range(0, 1200).Select(i => i == 1100 ? Enqueued(0, 1) : Trial(0, i, "w" + i % 7))]);
+        JournalStorageReplayResult restored = Restored(Restored(state));
+        restored.GetAllTrials(0, null).Should().Equal(state.GetAllTrials(0, null));
+        Enumerable.Range(0, 1201).Select(restored.RunnerOf).Should().Equal(Enumerable.Range(0, 1201).Select(i => i is < 200 or 1100 or 1200 ? null : "w" + i % 7));
+
+        // So a worker that has lost its trial does not take the one that another worker has started at the same moment for it.
+        JournalStorageReplayResult found = Restored(Replay(Study("s"), Trial(0, 1, "b"), Param(0, "x", 3)));
+        Complete(found, Replay(Study("s"), Trial(0, 1, "a"))).Repair.Trials.Should().Equal(1);
     }
 
     /// <summary>
@@ -457,8 +552,8 @@ public class JournalRepairTests
         restored.GetAllStudies().Select(s => s.StudyName).Should().Equal("t", "s");
         // A worker that knows the first study of the name is told by the snapshot that it is gone.
         Complete(restored, Replay([.. journal[..3], Trial(0, 9)])).Rounds.Should().BeEmpty();
-        // Without a deletion the snapshot is what it always was.
-        Encoding.Latin1.GetString(Replay(journal[..5]).Serialize()).Should().NotContain("deleted_study");
+        // A snapshot that has nothing to tell is what it always was.
+        Encoding.Latin1.GetString(Replay(Study("s"), Enqueued(0, 1)).Serialize()).Should().NotContain("deleted_study");
         Encoding.Latin1.GetString(state.Serialize()).Should().Contain("deleted_study");
     }
 

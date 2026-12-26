@@ -11,8 +11,11 @@ namespace OptunaSharp.Storages.Journal;
 /// </summary>
 public abstract partial class JournalRedisBackend
 {
-    // Up to this size a snapshot is stored with one command.
-    private const int SmallSnapshot = 1024 * 1024;
+    // Up to this size a snapshot is stored with one command. It is a script, whose arguments Redis copies several times.
+    private const int SmallSnapshot = 64 * 1024;
+
+    // How long the parts of a snapshot are kept that is never completed.
+    private static readonly TimeSpan _partsLifetime = TimeSpan.FromMinutes(10);
 
     // By its beginning one snapshot is told from another: it contains the number of the records it was taken from.
     private const int HeadBytes = 128;
@@ -139,13 +142,19 @@ public abstract partial class JournalRedisBackend
         string parts = _useCluster && !_scripted ? "{" + key + "}:" + Guid.NewGuid().ToString("N") : key + ":" + Guid.NewGuid().ToString("N");
         try
         {
+            MakeEmpty(parts, _partsLifetime);
             for (int sent = 0; sent < snapshot.Length;)
             {
                 sent += _pace.Transfer(
                     bytes =>
                     {
                         byte[] part = snapshot[sent..Math.Min(snapshot.Length, sent + bytes)];
-                        _redis.Evaluate(RedisJournalProtocol.SnapshotPartScript, Route(parts), Bytes(parts), Bytes(sent == 0 ? "" : "more"), part);
+                        if (_redis.Append(parts, part) != sent + part.Length)
+                        {
+                            // The key was gone, and this command has made a new one that would stay for ever. Or the client library has sent a part twice.
+                            MakeEmpty(parts, TimeSpan.FromMilliseconds(1));
+                            throw Incomplete();
+                        }
                         return part.Length;
                     },
                     size: length => length);
@@ -164,7 +173,12 @@ public abstract partial class JournalRedisBackend
                 test ? RedisJournalProtocol.SaveSnapshotScript : RedisJournalProtocol.SwapSnapshotScript, Route(key),
                 Bytes(_prefix), Bytes(tail?.Next ?? 0), Bytes(tail?.Mark ?? ""), Bytes(key), from, what);
             if (Says(reply, "incomplete"))
-                throw new StorageInternalError($"{_server} did not keep the parts of the snapshot, as a server does that is short of memory");
+                throw Incomplete();
         }
+
+        void MakeEmpty(string temporary, TimeSpan lifetime)
+            => _redis.Evaluate(RedisJournalProtocol.EmptyKeyScript, Route(temporary), Bytes(temporary), Bytes((long)lifetime.TotalMilliseconds));
+
+        StorageInternalError Incomplete() => new($"{_server} did not keep the parts of the snapshot, as a server does that is short of memory");
     }
 }

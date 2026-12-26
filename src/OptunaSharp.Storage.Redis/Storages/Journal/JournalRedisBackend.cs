@@ -35,9 +35,9 @@ namespace OptunaSharp.Storages.Journal;
 ///         Python does it, records cost a round trip each to write, and a worker notices lost records only after its own connection was disturbed.
 ///     </para>
 ///     <para>
-///         <b>Memory.</b> The server must not throw keys away on its own: <c>maxmemory-policy noeviction</c>, or one of the <c>volatile</c>
-///         policies. With an <c>allkeys</c> policy, which many caches have, it can throw away parts of a study at any time; opening a
-///         storage logs a warning then.
+///         <b>Memory.</b> The server must not throw the journal's keys away on its own: <c>maxmemory-policy noeviction</c>, or one of the
+///         <c>volatile</c> policies, which only take keys that have an expiry. With an <c>allkeys</c> policy it can throw away parts of a study at
+///         any time; opening a storage logs a warning then.
 ///     </para>
 /// </remarks>
 public abstract partial class JournalRedisBackend : BaseJournalBackend, IBaseJournalSnapshot, IJournalSnapshotInterval, IServerJournal
@@ -86,9 +86,15 @@ public abstract partial class JournalRedisBackend : BaseJournalBackend, IBaseJou
     ///     once, like Python Optuna.
     /// </summary>
     /// <remarks>
-    ///     Set it where the backend is created:
-    ///     <c>new StackExchangeJournalRedisBackend(url) { OutageTolerance = TimeSpan.FromMinutes(30) }</c>. Opening a storage never
-    ///     waits, so that a wrong address or password shows at once.
+    ///     <para>
+    ///         Set it where the backend is created:
+    ///         <c>new StackExchangeJournalRedisBackend(url) { OutageTolerance = TimeSpan.FromMinutes(30) }</c>. Opening a storage never
+    ///         waits, so that a wrong address or password shows at once.
+    ///     </para>
+    ///     <para>
+    ///         Zero also keeps this worker from putting records back that the server has lost in a failover. It ends with a
+    ///         <see cref="StorageInternalError" /> instead; Python's workers go on, and store results in other workers' trials.
+    ///     </para>
     /// </remarks>
     /// <exception cref="ArgumentOutOfRangeException">The value is negative.</exception>
     public TimeSpan? OutageTolerance
@@ -399,11 +405,13 @@ public abstract partial class JournalRedisBackend : BaseJournalBackend, IBaseJou
     /// <param name="last">The last record that the server has.</param>
     /// <returns>
     ///     <c>true</c> when it is worth asking the server again: the records are back, or other workers have had their time to put them back.
-    ///     <c>false</c> when the journal has gone another way.
+    ///     <c>false</c> when the journal has gone another way, or when nothing is put back because waiting for outages is switched off.
     /// </returns>
     /// <exception cref="Exception">The server has not come back in time.</exception>
     private bool PutBack(JournalTail tail, long last)
     {
+        if (_watch.Tolerance == TimeSpan.Zero)
+            return false; // the storage decides: a worker at work ends, and one that starts reads what the server has
         BeginQuietTime();
         if (TryPutBack(tail, last))
             return true;

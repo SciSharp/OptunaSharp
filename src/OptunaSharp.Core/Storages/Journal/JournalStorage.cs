@@ -236,14 +236,18 @@ public partial class JournalStorage : BaseStorage
     /// <param name="templateTrial">The trial to copy with everything it has; null for a new running trial.</param>
     /// <param name="startedUtc">When a new trial starts; a copy keeps the time of its template.</param>
     /// <param name="workerId">The writer's identifier for a record of a repair; null for all others.</param>
+    /// <param name="runner">For a record of a repair, the worker that runs or has run the trial; null when it is not known.</param>
     /// <returns>The record, its fields in the order in which Python writes them.</returns>
     /// <exception cref="NumSharp.ValueError">A parameter value of the template does not fit its distribution.</exception>
     internal static OrderedDict<string, object?> NewTrialLog(
-        int studyId, FrozenTrial? templateTrial, DateTime startedUtc, string? workerId = null)
+        int studyId, FrozenTrial? templateTrial, DateTime startedUtc, string? workerId = null, string? runner = null)
     {
         var log = NewLog(JournalOperation.CreateTrial, templateTrial is null ? 2 : 11, workerId);
         log["study_id"] = studyId;
         log["datetime_start"] = JournalDatetime.ToIsoUtc(startedUtc);
+        // Right behind the time, because the worker itself may look for the two together (SignOf).
+        if (workerId is not null && templateTrial?.DatetimeStart is not null)
+            log[JournalStorageReplayResult.RunnerField] = runner;
 
         if (templateTrial is not null)
         {
@@ -1308,6 +1312,8 @@ internal sealed partial class JournalStorageReplayResult
 
         _studyIdToTrialIds[studyId].Add(trialId);
         _trialIdToStudyId[trialId] = studyId;
+        if (datetimeStart is not null)
+            NoteRunner(trialId, log);
 
         if (IsIssuedByThisWorker(log))
         {
@@ -1391,6 +1397,7 @@ internal sealed partial class JournalStorageReplayResult
         if (state == TrialState.Running)
         {
             trial.SetDatetimeStart(JournalDatetime.FromIsoToLocalNaive((string)log["datetime_start"]!));
+            NoteRunner(trialId, log);
             if (IsIssuedByThisWorker(log))
                 _workerIdToOwnedTrialId[WorkerId] = trialId;
         }

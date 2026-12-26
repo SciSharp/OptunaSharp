@@ -125,13 +125,15 @@ internal sealed partial class JournalStorageReplayResult
     }
 
     /// <summary>
-    ///     The names of the deleted studies for a snapshot. It goes into the table of distributions as an entry that no trial refers to: a version that
-    ///     does not know it never looks at it, so it can still read the snapshot.
+    ///     What a snapshot tells for the repair of a journal that has lost records: the names of the deleted studies, and who has run the last trials. It
+    ///     goes into the table of distributions as an entry that no trial refers to: a version that does not know it never looks at it, so it can still
+    ///     read the snapshot.
     /// </summary>
-    /// <returns>The text; null when nothing was ever deleted.</returns>
-    private string? DeletionsForSnapshot()
+    /// <returns>The text; null when there is nothing to tell.</returns>
+    private string? NotesForSnapshot()
     {
-        if (_deletedStudies.Count == 0 && _toldDeletions.IsEmpty)
+        OrderedDict<string, object?>? runners = RunnersForSnapshot();
+        if (_deletedStudies.Count == 0 && _toldDeletions.IsEmpty && runners is null)
             return null;
         var names = new OrderedDict<string, object?>();
         foreach (var (id, name) in _deletedStudies)
@@ -140,13 +142,14 @@ internal sealed partial class JournalStorageReplayResult
         {
             [DeletedStudyKey] = names,
             ["told"] = _toldDeletions.Select(study => (object?)Tell(study.Name, study.Starts)).ToList(),
+            ["runners"] = runners,
         });
     }
 
-    /// <summary>Reads the names of the deleted studies from a snapshot's table of distributions, when they are there.</summary>
+    /// <summary>Reads what a snapshot tells for a repair from its table of distributions, when it is there.</summary>
     /// <param name="table">The table's texts.</param>
-    /// <exception cref="Exception">The text is not what <see cref="DeletionsForSnapshot" /> writes; the snapshot counts as corrupt then.</exception>
-    private void ReadDeletions(string[] table)
+    /// <exception cref="Exception">The text is not what <see cref="NotesForSnapshot" /> writes; the snapshot counts as corrupt then.</exception>
+    private void ReadNotes(string[] table)
     {
         if (table.Length == 0 || !table[^1].StartsWith("{\"" + DeletedStudyKey, StringComparison.Ordinal))
             return;
@@ -155,6 +158,8 @@ internal sealed partial class JournalStorageReplayResult
             _deletedStudies[int.Parse(id, NumberStyles.None, CultureInfo.InvariantCulture)] = (string)name!;
         foreach (object? study in (IEnumerable<object?>)told["told"]!)
             Hear((OrderedDict<string, object?>)study!);
+        if (told["runners"] is OrderedDict<string, object?> runners)
+            ReadRunners(runners);
     }
 
     // ------------------------------------------------------------------ comparing

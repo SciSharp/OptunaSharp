@@ -64,6 +64,12 @@ internal interface IRedisCommands
     /// <returns><c>false</c> when the key existed and was left alone.</returns>
     bool SetIfAbsent(string key, byte[] value);
 
+    /// <summary><c>APPEND</c>.</summary>
+    /// <param name="key">The key. One that does not exist is made, without a lifetime.</param>
+    /// <param name="value">What to add at the end.</param>
+    /// <returns>How long the whole value is now.</returns>
+    long Append(string key, byte[] value);
+
     /// <summary><c>INCR</c>.</summary>
     /// <param name="key">The key.</param>
     /// <returns>The new value.</returns>

@@ -351,6 +351,36 @@ public class RedisServerKindsTests
         read.Distinct().Should().ContainSingle();
     }
 
+    /// <summary>
+    ///     The parts of a snapshot are gone while it is being saved, as after a failover, or in a cache that needs the room. The old snapshot stays, and the
+    ///     key that the next part has made does not: it would have no lifetime.
+    /// </summary>
+    [TestMethod]
+    public void ASnapshotWhosePartsAreLost_LeavesNothingBehind()
+    {
+        RedisSession.EnsureReachable();
+        string prefix = RedisSession.UniquePrefix();
+        using var mux = RedisSession.RawConnection();
+        IDatabase db = mux.GetDatabase();
+        var commands = new HookedCommands(db);
+        var backend = new HookedBackend(commands, prefix);
+        backend.SaveSnapshot([1, 2, 3]);
+
+        var parts = new List<string>();
+        commands.AfterPart = key =>
+        {
+            parts.Add(key);
+            if (parts.Count > 1)
+                return;
+            db.KeyTimeToLive(key).Should().BeCloseTo(TimeSpan.FromMinutes(10), TimeSpan.FromSeconds(30));
+            db.KeyDelete(key);
+        };
+        ((Action)(() => backend.SaveSnapshot(new byte[3_000_000]))).Should().Throw<StorageInternalError>().WithMessage("*did not keep the parts of the snapshot*");
+        parts.Should().HaveCount(2, "the second part has made the key anew, and that was noticed").And.OnlyContain(key => key.StartsWith(RedisJournalProtocol.OwnSnapshotKey(prefix) + ":"));
+        SpinWait.SpinUntil(() => !db.KeyExists(parts[0]), TimeSpan.FromSeconds(5)).Should().BeTrue("it would stay for ever otherwise");
+        backend.LoadSnapshot().Should().Equal(1, 2, 3);
+    }
+
     /// <summary>The server refuses a value of that size. The study goes on without a snapshot, and the log says so.</summary>
     /// <param name="client">The client package.</param>
     [TestMethod]

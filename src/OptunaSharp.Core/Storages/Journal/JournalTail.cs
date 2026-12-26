@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Globalization;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 
 namespace OptunaSharp.Storages.Journal;
@@ -25,10 +26,14 @@ internal sealed class JournalTail
     private const int MaxRecords = 10_000;
     private const long MaxBytes = 16 * 1024 * 1024;
 
-    // By how many records the server recognizes a history, and how long they may be together. One would not do: a worker that repeats a lost record,
-    // or writes the same attribute twice, can put the very same bytes under the same number of another history.
+    /// <summary>By how many records at most the server recognizes a history (<see cref="MarkAt" />).</summary>
     internal const int MarkRecords = 8;
-    private const int MarkBytes = 4096;
+
+    // And by how many at least, where there are that many.
+    private const int LeastMarkRecords = 3;
+
+    // How much of a record counts. Of a longer one it is the beginning and the end, because the server reads and hashes this at every operation.
+    private const int MarkHead = 1024, MarkEnd = 64;
 
     private readonly Queue<(long Number, byte[] Record)> _expected = new();
     private bool _lost;
@@ -59,26 +64,52 @@ internal sealed class JournalTail
 
     /// <summary>
     ///     What identifies the history up to a record: the number of the last records it covers, and the SHA-1 of their bytes in a row, as
-    ///     <c>redis.sha1hex</c> writes it. The hash tells histories apart and protects nothing.
+    ///     <c>redis.sha1hex</c> writes it; of a record of more than 1,024 bytes the first 1,024 and the last 64. The hash tells histories apart and
+    ///     protects nothing.
     /// </summary>
     /// <param name="last">The record's number; it must be a remembered one.</param>
-    /// <returns>For example <c>8:</c> and forty hexadecimal digits.</returns>
+    /// <returns>For example <c>3:</c> and forty hexadecimal digits.</returns>
+    /// <remarks>
+    ///     The last record alone would not do. A worker whose answer got lost in a failover repeats its records, and the very same bytes can land on the
+    ///     same numbers behind others that are new. So the mark goes back beyond everything that may have been written in one call with the last
+    ///     record, which is what the same worker has written with the same operation, and covers three records at least. Each one costs the server a few
+    ///     microseconds at every operation of every worker, so eight are the most.
+    /// </remarks>
     public string MarkAt(long last)
     {
-        int count = 0, bytes = 0;
-        while (count < MarkRecords && TryGet(last - count, out byte[] record) && (count == 0 || bytes + record.Length <= MarkBytes))
+        TryGet(last, out byte[] record);
+        ReadOnlySpan<byte> origin = OriginOf(record);
+        bool beyond = false;
+        int count = 1;
+        while (count < MarkRecords && !(beyond && count >= LeastMarkRecords) && TryGet(last - count, out record))
         {
-            bytes += record.Length;
+            beyond |= !origin.IsEmpty && !record.AsSpan().StartsWith(origin);
             count++;
         }
-        var row = new byte[bytes];
-        for (int i = 0, at = 0; i < count; i++)
+
+        var row = new List<byte>(count * 256);
+        for (int i = count - 1; i >= 0; i--)
         {
-            TryGet(last - count + 1 + i, out byte[] record);
-            record.CopyTo(row, at);
-            at += record.Length;
+            TryGet(last - i, out record);
+            row.AddRange(record.AsSpan(0, Math.Min(record.Length, MarkHead)));
+            if (record.Length > MarkHead)
+                row.AddRange(record.AsSpan(record.Length - MarkEnd)); // a log that grows has the same beginning every time
         }
-        return string.Create(CultureInfo.InvariantCulture, $"{count}:{Convert.ToHexString(SHA1.HashData(row)).ToLowerInvariant()}");
+        string hash = Convert.ToHexString(SHA1.HashData(CollectionsMarshal.AsSpan(row))).ToLowerInvariant();
+        return string.Create(CultureInfo.InvariantCulture, $"{count}:{hash}");
+    }
+
+    /// <summary>The beginning of a record up to the worker's id: the same for all records that one call of a worker has written.</summary>
+    /// <param name="record">The record; Python and OptunaSharp write the operation first and the worker second.</param>
+    /// <returns>The beginning; empty when the record names no worker there.</returns>
+    private static ReadOnlySpan<byte> OriginOf(ReadOnlySpan<byte> record)
+    {
+        ReadOnlySpan<byte> name = "\"worker_id\":"u8, head = record[..Math.Min(record.Length, 256)];
+        int at = head.IndexOf(name), open = at < 0 ? -1 : head[(at + name.Length)..].IndexOf((byte)'"');
+        if (open < 0)
+            return default;
+        int begin = at + name.Length + open + 1, length = head[begin..].IndexOf((byte)'"');
+        return length < 0 ? default : head[..(begin + length + 1)];
     }
 
     /// <summary>

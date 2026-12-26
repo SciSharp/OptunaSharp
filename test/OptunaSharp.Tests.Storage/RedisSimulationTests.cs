@@ -40,7 +40,25 @@ public class RedisSimulationTests
     [DataRow(false, false)]
     [DataRow(false, true)]
     [DataRow(true, false)]
-    public void AFleet_KeepsEveryResult_InWhateverOrderThingsHappen(bool cluster, bool repeats)
+    public void AFleet_KeepsEveryResult_InWhateverOrderThingsHappen(bool cluster, bool repeats) => Simulate(cluster, repeats, waits: true);
+
+    /// <summary>
+    ///     Workers with a waiting time of zero end at every failure, put nothing back, and are started again. Results may be lost then. But what is
+    ///     stored is right: no trial has another one's values, and no worker goes on in a history that is gone.
+    /// </summary>
+    /// <param name="cluster">Whether the server is a cluster, with a prefix that keeps the journal on one node.</param>
+    /// <param name="repeats">Whether the client library sends a command again by itself when the answer is lost.</param>
+    [TestMethod]
+    [DataRow(false, false)]
+    [DataRow(false, true)]
+    [DataRow(true, false)]
+    public void WithoutWaiting_NoTrialGetsAnothersValues(bool cluster, bool repeats) => Simulate(cluster, repeats, waits: false);
+
+    /// <summary>Runs many fleets, each with a seed of its own, and fails with a list of the seeds in which something was wrong.</summary>
+    /// <param name="cluster">Whether the server is a cluster.</param>
+    /// <param name="repeats">Whether the client library repeats commands.</param>
+    /// <param name="waits">Whether the workers wait for the server and put back what it loses.</param>
+    private static void Simulate(bool cluster, bool repeats, bool waits)
     {
         int first = Setting("FIRST", 0), runs = Setting("RUNS", 100);
         var failures = new ConcurrentQueue<(int Seed, string What)>();
@@ -55,7 +73,7 @@ public class RedisSimulationTests
             {
                 if (failures.Count > 20)
                     return;
-                var fleet = new Fleet(seed, cluster, repeats, runs == 1 ? Console.WriteLine : null);
+                var fleet = new Fleet(seed, cluster, repeats, waits, runs == 1 ? Console.WriteLine : null);
                 try
                 {
                     fleet.Run();
@@ -63,7 +81,7 @@ public class RedisSimulationTests
                 }
                 catch (Exception e)
                 {
-                    failures.Enqueue((seed, e.Message));
+                    failures.Enqueue((seed, $"[{fleet.Conditions}] {e.Message}"));
                 }
             });
         }
@@ -83,8 +101,9 @@ public class RedisSimulationTests
     /// <param name="seed">The run.</param>
     /// <param name="cluster">Whether the server is a cluster.</param>
     /// <param name="repeats">Whether the client library repeats commands.</param>
+    /// <param name="waits">Whether the workers wait for the server and put back what it loses; otherwise they end, and new ones start.</param>
     /// <param name="trace">Gets a line for every command, to watch one run; null for none.</param>
-    private sealed class Fleet(int seed, bool cluster, bool repeats, Action<string>? trace)
+    private sealed class Fleet(int seed, bool cluster, bool repeats, bool waits, Action<string>? trace)
     {
         private readonly string _prefix = cluster ? "{p}" : "p";
         private readonly Simulation _simulation = new(seed) { Trace = trace };
@@ -103,6 +122,16 @@ public class RedisSimulationTests
         private double _quiet; // how long nothing new is written after a loss, in seconds
         private double _pause; // the longest pause within an objective
         private int _latecomers; // every how many failovers a new worker starts, which knows nothing of what was lost
+
+        // What this run does far more often than the others, if anything. Some rules only matter when two rare things meet, a lost answer in the middle
+        // of a repair for instance, and thousands of ordinary runs do not see that once.
+        private int _crowd = 1; // how many workers start together
+        private int _enqueues = 8, _startsOver = 12; // one in how many of a worker's rounds it enqueues a trial, or begins its own study again
+        private bool _losesAnswers;
+
+        /// <summary>What is special about this run, for the message of a failure.</summary>
+        public string Conditions => string.Create(CultureInfo.InvariantCulture, $"{_quiet} s quiet") + (_crowd > 1 ? ", a crowd" : "") + (_enqueues < 8 ? ", many enqueued" : "")
+            + (_startsOver < 12 ? ", many deletions" : "") + (_losesAnswers ? ", lost answers" : "") + (_simulation.ClockStep > TimeSpan.Zero ? ", coarse clock" : "");
 
         /// <summary>How often the server was replaced.</summary>
         public int Failovers => _server.Failovers.Sum();
@@ -128,6 +157,23 @@ public class RedisSimulationTests
             _quiet = random.Next(4) switch { 0 => 4, 1 => 1, 2 => 0.25, _ => 0.05 };
             _pause = _quiet * (random.Next(3) switch { 0 => 2, 1 => 8, _ => 50 });
             _latecomers = random.Next(3) switch { 0 => 1, 1 => 2, _ => 6 };
+            switch (random.Next(8))
+            {
+                case 0:
+                    _crowd = 4;
+                    break;
+                case 1:
+                    _enqueues = 2;
+                    break;
+                case 2:
+                    _startsOver = 2;
+                    break;
+                case 3:
+                    _losesAnswers = true;
+                    break;
+            }
+            if (random.Next(4) == 0)
+                _simulation.ClockStep = TimeSpan.FromMilliseconds(15.625);
             _server.SnapshotStored = CheckSnapshot;
             Optuna.CreateStudy(studyName: "s", storage: Open(out _, Interval()));
             int workers = _simulation.Random.Next(2, 6);
@@ -163,7 +209,10 @@ public class RedisSimulationTests
 
         private JournalStorage Open(out SimulatedCommands commands, int interval)
             => new(new SimulatedBackend(
-                commands = new SimulatedCommands(_simulation, _server, repeats), _simulation, _prefix, cluster, TimeSpan.FromSeconds(_quiet)), interval)
+                commands = new SimulatedCommands(_simulation, _server, repeats), _simulation, _prefix, cluster, TimeSpan.FromSeconds(_quiet))
+            {
+                OutageTolerance = waits ? null : TimeSpan.Zero,
+            }, interval)
             {
                 UtcNow = _simulation.UtcNow,
             };
@@ -187,13 +236,32 @@ public class RedisSimulationTests
                 int lost = _simulation.Random.Next(25) == 0 ? _server.Written(node) : (int)Some(1, 120);
                 _simulation.Trace?.Invoke($"--- node {node} fails over and loses {lost} commands");
                 _server.FailOver(node, lost, _simulation.Random.Next(2) == 0 ? TimeSpan.Zero : SomeSeconds(0.05, 30));
-                if (_simulation.Random.Next(_latecomers) == 0)
-                    StartWorker("latecomer " + left);
+                for (int i = 0; i < _crowd; i++)
+                    if (_simulation.Random.Next(_latecomers) == 0)
+                        StartWorker(i == 0 ? "latecomer " + left : $"latecomer {left} {(char)('a' + i)}");
             }
             _calm = true;
         }
 
         private void StartWorker(string name) => _simulation.Start(name, () =>
+        {
+            while (true)
+            {
+                try
+                {
+                    Work(name);
+                    return;
+                }
+                catch (Exception e) when (!waits && (e is ConnectionLost || (e is StorageInternalError && e.Message.Contains("has come back without the last records"))))
+                {
+                    _simulation.Pass(SomeSeconds(0.1, 5)); // until it is started again
+                }
+            }
+        });
+
+        /// <summary>What a worker's program does: opens the study and runs trials in it, until some time after the last failover.</summary>
+        /// <param name="name">The worker.</param>
+        private void Work(string name)
         {
             Random random = _simulation.Random;
             Study? study = null;
@@ -212,13 +280,13 @@ public class RedisSimulationTests
                         ? Optuna.CreateStudy(storage: storage, studyName: "s", loadIfExists: true, sampler: sampler)
                         : Optuna.LoadStudy("s", storage, sampler);
                 }
-                catch (Exception e) when (e is ConnectionLost or KeyError)
+                catch (Exception e) when (e is ConnectionLost or KeyError || (e is StorageInternalError && !waits))
                 {
                     _simulation.Pass(TimeSpan.FromSeconds(1)); // opening does not wait, so whoever starts workers tries again
                 }
             }
-            if (random.Next(3) == 0)
-                connection!.LostAnswers = random.Next(20, 200);
+            if (_losesAnswers || random.Next(3) == 0)
+                connection!.LostAnswers = _losesAnswers ? random.Next(3, 12) : random.Next(20, 200);
             if (random.Next(8) == 0)
             {
                 connection!.DiesAfter = random.Next(1, 400);
@@ -233,7 +301,7 @@ public class RedisSimulationTests
             for (bool last = false; !last;)
             {
                 last = _calm;
-                if (random.Next(8) == 0)
+                if (random.Next(_enqueues) == 0)
                 {
                     double x = Math.Round(random.NextDouble(), 9);
                     study.EnqueueTrial(new OrderedDict<string, object?> { ["x"] = x }, userAttrs: new OrderedDict<string, object?> { ["by"] = name });
@@ -245,7 +313,7 @@ public class RedisSimulationTests
                     study.SetUserAttr(name, count);
                     _attrs[name] = count;
                 }
-                if (random.Next(12) == 0)
+                if (waits && random.Next(_startsOver) == 0) // otherwise its study may be gone, and it would have to look first
                     StartOver(name, study.Storage);
                 var trial = study.Ask();
                 double a = trial.SuggestFloat("x", -10, 10);
@@ -258,7 +326,7 @@ public class RedisSimulationTests
                 study.Tell(trial, a * a + b);
                 Check(_told.TryAdd((a, b), name), "two trials have the same parameters");
             }
-        });
+        }
 
         /// <summary>Deletes the worker's own study and begins it again under the same name, as scripts do that always start from nothing.</summary>
         /// <param name="name">The worker, and the name of its study.</param>
@@ -283,7 +351,10 @@ public class RedisSimulationTests
             _simulation.Pass(TimeSpan.FromMinutes(1)); // the last failover may still be going on, and opening a storage does not wait
             if (_workers.Count == 0)
                 return; // all have been killed, and nobody was left to remember what the server forgot
-            List<FrozenTrial> trials = Optuna.LoadStudy("s", Open(out _, 100_000)).Trials;
+            JournalStorage last = Open(out _, 100_000);
+            if (!waits && last.GetAllStudies().All(study => study.StudyName != "s"))
+                return; // the server had lost everything, and no worker was there that begins the study
+            List<FrozenTrial> trials = Optuna.LoadStudy("s", last).Trials;
             for (int i = 0; i < trials.Count; i++)
                 Check(trials[i].Number == i, $"the trial at {i} has the number {trials[i].Number}");
 
@@ -302,9 +373,12 @@ public class RedisSimulationTests
                     $"trial {trial.Number} has another trial's values");
                 Check(stored.TryAdd((x, y), trial), $"trial {trial.Number} is there twice, also as {stored.GetValueOrDefault((x, y))?.Number}");
                 string worker = (string)trial.UserAttrs["worker"]!;
-                Check(_told.GetValueOrDefault((x, y)) is { } told ? told == worker : _dead.Contains(worker),
+                // A worker that does not wait ends when the answer to its last result is lost, and never hears that the result is stored.
+                Check(_told.GetValueOrDefault((x, y)) is { } told ? told == worker : _dead.Contains(worker) || !waits,
                     $"trial {trial.Number} of {worker} is complete, and nobody knows of it");
             }
+            if (!waits)
+                return; // everything below is about what the workers put back
             // What a worker was told last and the server lost right after is gone when the worker dies before anybody has read it.
             foreach (var (result, worker) in _told)
                 Check(stored.ContainsKey(result) || _dead.Contains(worker), $"a result of {worker} is lost: {result}");

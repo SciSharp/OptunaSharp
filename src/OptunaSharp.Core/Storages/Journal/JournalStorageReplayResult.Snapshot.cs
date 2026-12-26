@@ -147,8 +147,8 @@ internal sealed partial class JournalStorageReplayResult
                     tableByObject[distribution] = index;
                 }
             }
-            if (DeletionsForSnapshot() is { } deletions)
-                table.Add(deletions);
+            if (NotesForSnapshot() is { } notes)
+                table.Add(notes);
             writer.WriteUInt((ulong)table.Count);
             foreach (string json in table)
                 writer.WriteString(json);
@@ -267,7 +267,7 @@ internal sealed partial class JournalStorageReplayResult
             var tableJson = new string[tableCount];
             for (int i = 0; i < tableCount; i++)
                 tableJson[i] = reader.ReadString();
-            result.ReadDeletions(tableJson);
+            result.ReadNotes(tableJson);
             // Each table entry is parsed through the result's cache: a shareable distribution is then handed to every
             // trial that refers to it, as replaying the records would; any other is parsed per use, as v1 did.
             var shared = new BaseDistribution?[tableCount];

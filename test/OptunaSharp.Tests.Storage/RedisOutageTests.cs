@@ -473,6 +473,9 @@ internal sealed class HookedCommands(IDatabase db) : IRedisCommands
     /// <summary>Runs after each part of a value has been read; gets the key.</summary>
     public Action<string>? AfterGetRange { get; set; }
 
+    /// <summary>Runs after a part of a value has been stored; gets the key.</summary>
+    public Action<string>? AfterPart { get; set; }
+
     /// <summary>What to report as the number of disturbances.</summary>
     public int Disruptions { get; set; }
 
@@ -502,6 +505,13 @@ internal sealed class HookedCommands(IDatabase db) : IRedisCommands
     public void Set(string key, byte[] value) => db.StringSet(key, value);
 
     public bool SetIfAbsent(string key, byte[] value) => db.StringSet(key, value, when: When.NotExists);
+
+    public long Append(string key, byte[] value)
+    {
+        long length = db.StringAppend(key, value);
+        AfterPart?.Invoke(key);
+        return length;
+    }
 
     public long Increment(string key) => db.StringIncrement(key);
 

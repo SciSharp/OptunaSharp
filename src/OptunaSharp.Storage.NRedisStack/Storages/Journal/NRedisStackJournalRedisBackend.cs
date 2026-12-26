@@ -75,8 +75,9 @@ public class NRedisStackJournalRedisBackend : JournalRedisBackend, IDisposable, 
     ///   as <c>redis-py</c>'s <c>Redis.from_url</c> reads it, query options included (<c>socket_timeout</c>,
     ///   <c>client_name</c>, <c>protocol</c>, <c>ssl_cert_reqs</c>, <c>ssl_ca_certs</c>, …; see
     ///   <see cref="RedisUrl" />); for client-specific options use one of the other constructors.</param>
-    /// <param name="useCluster">If <c>false</c> (default), standalone + atomic Lua <c>EVAL</c>; if
-    ///   <c>true</c>, cluster + non-atomic <c>INCR</c>+<c>SET</c>.</param>
+    /// <param name="useCluster">Whether the server is a Redis Cluster. Give <paramref name="prefix" /> a hash tag then, for
+    ///   example <c>{study-42}</c>: the whole journal is on one node, and an append stays one step. Without one a number and its
+    ///   record are written in two steps, as Python does it.</param>
     /// <param name="prefix">Prefix of the preserved keys.</param>
     /// <param name="dedicatedThreads">Whether to turn on StackExchange.Redis's <c>DedicatedThreads</c> feature flag
     ///   before connecting (default <c>true</c>), so the connection's socket reader and writer run on threads of their
@@ -104,7 +105,7 @@ public class NRedisStackJournalRedisBackend : JournalRedisBackend, IDisposable, 
     /// <param name="url">The <c>redis-py</c>-style base URL (see the URL-only constructor).</param>
     /// <param name="configure">Invoked on the <see cref="ConfigurationOptions" /> parsed from
     ///   <paramref name="url" /> immediately before connecting; mutate it in place.</param>
-    /// <param name="useCluster">Append strategy (see the URL-only constructor).</param>
+    /// <param name="useCluster">Whether the server is a Redis Cluster (see the URL-only constructor).</param>
     /// <param name="prefix">Key prefix (see the URL-only constructor).</param>
     /// <param name="dedicatedThreads">Whether to turn on StackExchange.Redis's <c>DedicatedThreads</c> feature flag
     ///   before connecting (default <c>true</c>), so the connection's socket reader and writer run on threads of their
@@ -124,7 +125,7 @@ public class NRedisStackJournalRedisBackend : JournalRedisBackend, IDisposable, 
     ///     so on) instead of through a URL.
     /// </summary>
     /// <param name="options">The connection options; passed straight to <see cref="ConnectionMultiplexer" />.</param>
-    /// <param name="useCluster">Append strategy (see the URL-only constructor).</param>
+    /// <param name="useCluster">Whether the server is a Redis Cluster (see the URL-only constructor).</param>
     /// <param name="prefix">Key prefix (see the URL-only constructor).</param>
     /// <param name="dedicatedThreads">Whether to turn on StackExchange.Redis's <c>DedicatedThreads</c> feature flag
     ///   before connecting (default <c>true</c>), so the connection's socket reader and writer run on threads of their
@@ -146,7 +147,7 @@ public class NRedisStackJournalRedisBackend : JournalRedisBackend, IDisposable, 
     ///     the multiplexer's lifetime</b> — the backend never disposes a connection it did not create.
     /// </summary>
     /// <param name="connection">A connected <see cref="IConnectionMultiplexer" />.</param>
-    /// <param name="useCluster">Append strategy (see the URL-only constructor).</param>
+    /// <param name="useCluster">Whether the server is a Redis Cluster (see the URL-only constructor).</param>
     /// <param name="prefix">Key prefix (see the URL-only constructor).</param>
     /// <exception cref="System.ArgumentNullException"><paramref name="connection" /> is null.</exception>
     /// <remarks><see cref="Dispose" /> leaves an injected multiplexer open: its lifetime stays yours.</remarks>

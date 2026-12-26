@@ -34,6 +34,47 @@ public class RedisFailoverTests
     private static JournalStorage Open(string client, string prefix, int snapshotInterval = 100_000)
         => new(Backend(client, prefix), snapshotInterval);
 
+    /// <summary>
+    ///     With a waiting time of zero nobody puts anything back. A worker that had read the lost records ends, and says why; it does not go on
+    ///     under numbers that others use, as Python's does. The next one reads the journal as the server has it, also when a snapshot of
+    ///     the lost history is still there.
+    /// </summary>
+    /// <param name="snapshot">Whether a snapshot survives that knows more than the journal.</param>
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public void WithoutWaiting_AWorkerEnds_AndTheNextOneReadsWhatIsThere(bool snapshot)
+    {
+        RedisSession.EnsureReachable();
+        string prefix = RedisSession.UniquePrefix();
+        using var mux = RedisSession.RawConnection();
+        IDatabase db = mux.GetDatabase();
+        JournalStorage OpenWithoutWaiting() => new(
+            new StackExchangeJournalRedisBackend(RedisSession.Url, prefix: prefix) { QuietTime = _quiet, OutageTolerance = TimeSpan.Zero },
+            snapshotInterval: snapshot ? 2 : 100_000);
+        Study study = Optuna.CreateStudy(studyName: "s", storage: OpenWithoutWaiting(), sampler: new RandomSampler(1));
+        study.Optimize(t => t.SuggestFloat("x", 0, 1), nTrials: 5);
+        (RedisKey Key, RedisValue Value)[] kept = new[] { RedisJournalProtocol.OwnSnapshotKey(prefix), RedisJournalProtocol.SnapshotMarkKey(prefix) }
+            .Select(key => ((RedisKey)key, db.StringGet(key))).ToArray();
+        kept.Should().OnlyContain(pair => pair.Value.HasValue == snapshot);
+
+        Lose(db, prefix, 7); // two trials, of three records each, and the end of the one before
+        if (snapshot)
+            foreach ((RedisKey key, RedisValue value) in kept)
+                db.StringSet(key, value);
+        List<string> left = Records(db, prefix);
+
+        study.Invoking(s => s.Ask()).Should().Throw<StorageInternalError>()
+            .WithMessage("Redis at * has come back without the last records of the journal*Start it again*");
+        Records(db, prefix).Should().Equal(left, "nothing is put back");
+
+        Study next = Optuna.LoadStudy("s", OpenWithoutWaiting(), sampler: new RandomSampler(2));
+        next.Trials.Select(t => t.State).Should().Equal(TrialState.Complete, TrialState.Complete, TrialState.Running);
+        next.Optimize(t => t.SuggestFloat("x", 0, 1), nTrials: 2);
+        next.Trials.Should().HaveCount(5);
+        study.Invoking(s => s.Ask()).Should().Throw<StorageInternalError>("the old worker still holds the lost history");
+    }
+
     private static JournalRedisBackend Backend(string client, string prefix) => client switch
     {
         "StackExchange" => new StackExchangeJournalRedisBackend(RedisSession.Url, prefix: prefix) { QuietTime = _quiet },

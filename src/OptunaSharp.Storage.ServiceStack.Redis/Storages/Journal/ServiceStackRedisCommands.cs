@@ -82,6 +82,9 @@ internal sealed class ServiceStackRedisCommands : IRedisCommands
     public bool SetIfAbsent(string key, byte[] value) => With(client => client.SetNX(key, value)) == 1;
 
     /// <inheritdoc />
+    public long Append(string key, byte[] value) => With(client => client.Append(key, value));
+
+    /// <inheritdoc />
     public long Increment(string key) => With(client => client.Incr(key));
 
     /// <inheritdoc />

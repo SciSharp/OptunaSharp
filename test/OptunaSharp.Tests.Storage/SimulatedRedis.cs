@@ -37,6 +37,7 @@ internal sealed class Simulation(int seed) : WaitClock
     private readonly List<string> _errors = new();
     private readonly ManualResetEventSlim _over = new();
     private long _now = Stopwatch.Frequency; // above 0, which the code under test takes for "never"
+    private long _turns;
 
     /// <summary>The run's random numbers. Only the worker whose turn it is may use them.</summary>
     public Random Random { get; } = new(seed);
@@ -48,11 +49,18 @@ internal sealed class Simulation(int seed) : WaitClock
     public TimeSpan Time => Stopwatch.GetElapsedTime(Stopwatch.Frequency, _now);
 
     /// <summary>
+    ///     The steps in which the time of day goes on; zero for microseconds. On Windows, Python before 3.13 has a clock with steps of 15.6 ms, by which
+    ///     the trials of two workers often start at the same time.
+    /// </summary>
+    public TimeSpan ClockStep { get; set; }
+
+    /// <summary>
     ///     The time of day for the trials. Commands happen at whole milliseconds here, so several workers do something at the same time all the time;
     ///     only one in a thousand of those pairs gets the same microsecond, which is still far more than in life.
     /// </summary>
     /// <returns>The time.</returns>
-    public DateTime UtcNow() => new DateTime(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc) + Time + TimeSpan.FromMicroseconds(Random.Next(1000));
+    public DateTime UtcNow() => new DateTime(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc)
+        + (ClockStep > TimeSpan.Zero ? ClockStep * Math.Floor(Time / ClockStep) : Time + TimeSpan.FromMicroseconds(Random.Next(1000)));
 
     /// <summary>What went wrong in the workers, with their names.</summary>
     public IReadOnlyList<string> Errors => _errors;
@@ -104,12 +112,14 @@ internal sealed class Simulation(int seed) : WaitClock
     }
 
     /// <summary>Lets the workers run until all have ended.</summary>
-    /// <exception cref="TimeoutException">They have not, in half a minute of real time: one of them waits outside the simulation.</exception>
+    /// <exception cref="TimeoutException">Nobody has had a turn for half a minute of real time: a worker waits for something outside the simulation.</exception>
     public void Run()
     {
         Next()!.Turn.Set();
-        if (!_over.Wait(TimeSpan.FromSeconds(30)))
-            throw new TimeoutException($"The simulation stands still at {Time}.");
+        // A large fleet takes long on a busy machine, so the time of the whole run says nothing.
+        for (long turns = -1; !_over.Wait(TimeSpan.FromSeconds(30)); turns = Volatile.Read(ref _turns))
+            if (turns == Volatile.Read(ref _turns))
+                throw new TimeoutException($"The simulation stands still at {Time}.");
     }
 
     /// <summary>Lets some time pass, in which others go on.</summary>
@@ -137,6 +147,7 @@ internal sealed class Simulation(int seed) : WaitClock
     /// <returns>The worker; null when all have ended.</returns>
     private Worker? Next()
     {
+        _turns++;
         List<Worker> alive = _workers.Where(worker => !worker.Ended).ToList();
         if (alive.Count == 0)
             return null;
@@ -271,6 +282,18 @@ internal sealed class SimulatedRedis(Simulation simulation, int nodes = 1)
         _keys[key] = (value, lifetime is { } time ? simulation.Now + (long)(time.TotalSeconds * Stopwatch.Frequency) : long.MaxValue);
     }
 
+    /// <summary><c>APPEND</c>, for a command that <see cref="Do{T}" /> carries out.</summary>
+    /// <param name="key">The key.</param>
+    /// <param name="value">What to add.</param>
+    /// <returns>The length of the whole value.</returns>
+    public long Append(string key, byte[] value)
+    {
+        Note(key);
+        byte[] whole = [.. Get(key) ?? [], .. value];
+        _keys[key] = (whole, Get(key) is null ? long.MaxValue : _keys[key].Expires);
+        return whole.Length;
+    }
+
     private void Note(string key) => _open[NodeOf(key)]!.Add((key, _keys.TryGetValue(key, out var before) ? before : null));
 
     /// <summary>The journal's scripts, in C#. That the real ones do the same is what the tests on real servers are for.</summary>
@@ -339,8 +362,8 @@ internal sealed class SimulatedRedis(Simulation simulation, int nodes = 1)
             }
             case RedisJournalProtocol.SwapSnapshotScript:
                 return PutSnapshot(args);
-            case RedisJournalProtocol.SnapshotPartScript:
-                Set(Text(args[0]), args[1].Length == 0 ? args[2] : [.. Get(Text(args[0])) ?? [], .. args[2]], TimeSpan.FromMinutes(10));
+            case RedisJournalProtocol.EmptyKeyScript:
+                Set(Text(args[0]), [], TimeSpan.FromMilliseconds(Number(args[1])));
                 return Reply("ok");
             case RedisJournalProtocol.TakeTurnScript:
             {
@@ -394,6 +417,8 @@ internal sealed class SimulatedRedis(Simulation simulation, int nodes = 1)
             {
                 if (Get(Log(args, i)) is not { } record)
                     return Reply("rewound", last);
+                if (record.Length > 1024)
+                    record = [.. record.AsSpan(0, 1024), .. record.AsSpan(record.Length - 64)];
                 row.Write(record);
             }
             if (mark.Length > 0 && Convert.ToHexString(SHA1.HashData(row.ToArray())).ToLowerInvariant() != mark[1])
@@ -502,6 +527,8 @@ internal sealed class SimulatedCommands(Simulation simulation, SimulatedRedis se
             server.Set(key, value);
             return true;
         });
+
+    public long Append(string key, byte[] value) => Send(server.NodeOf(key), () => server.Append(key, value));
 
     public long Increment(string key)
         => Send(server.NodeOf(key), () =>

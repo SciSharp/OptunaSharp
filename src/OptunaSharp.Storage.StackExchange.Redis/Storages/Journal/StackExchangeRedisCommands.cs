@@ -111,6 +111,9 @@ internal sealed class StackExchangeRedisCommands : IRedisCommands, IDisposable, 
     public bool SetIfAbsent(string key, byte[] value) => Db.StringSet(key, value, when: When.NotExists);
 
     /// <inheritdoc />
+    public long Append(string key, byte[] value) => Db.StringAppend(key, value);
+
+    /// <inheritdoc />
     public long Increment(string key) => Db.StringIncrement(key);
 
     /// <inheritdoc />
@@ -240,8 +243,14 @@ internal sealed class StackExchangeRedisCommands : IRedisCommands, IDisposable, 
         }
     }
 
+    /// <summary>Counts a connection that broke or came back: what the server holds has to be compared with what was read.</summary>
+    /// <param name="sender">The connection; there is only one.</param>
+    /// <param name="e">Which server and why; it does not matter here.</param>
     private void OnConnectionEvent(object? sender, ConnectionFailedEventArgs e) => Interlocked.Increment(ref _disruptions);
 
+    /// <summary>Counts a change of roles, as after a failover that broke no connection: the new master may lack the last records.</summary>
+    /// <param name="sender">The connection; there is only one.</param>
+    /// <param name="e">The server that reported it; it does not matter here.</param>
     private void OnConfigurationChanged(object? sender, EndPointEventArgs e) => Interlocked.Increment(ref _disruptions);
 
     /// <summary>The servers of a connection as the log names them.</summary>

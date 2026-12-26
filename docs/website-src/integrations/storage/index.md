@@ -11,7 +11,7 @@ Storage integrations connect OptunaSharp studies to SQLite, PostgreSQL, MySQL, R
 | [StackExchange.Redis](redis/stackexchange-redis.md) | `OptunaSharp.Storage.StackExchange.Redis` | Redis journal keys | StackExchange.Redis multiplexer |
 | [NRedisStack](redis/nredisstack.md) | `OptunaSharp.Storage.NRedisStack` | The same Redis journal format | NRedisStack's underlying multiplexer |
 | [ServiceStack.Redis](redis/servicestack-redis.md) | `OptunaSharp.Storage.ServiceStack.Redis` | The same Redis journal format | ServiceStack client manager / pool |
-| [Redis shared primitives](redis/index.md#shared-package) | `OptunaSharp.Storage.Redis` | No standalone storage | URL parser, key layout, and Lua script shared by the three adapters |
+| [Redis shared package](redis/index.md#shared-package) | `OptunaSharp.Storage.Redis` | No standalone storage | Everything but the client: URL parser, keys, scripts, and the behavior in outages |
 | [gRPC](grpc/index.md) | `OptunaSharp.Storage.Grpc` | A server's backing storage | Managed gRPC client and ASP.NET Core server |
 
 These packages target .NET 8 and .NET 10. Install the integration package you use; its project references bring in the core `OptunaSharp` package. In-memory storage and the file journal are already part of core; see the [storage guide](../../docs/storage.md).
