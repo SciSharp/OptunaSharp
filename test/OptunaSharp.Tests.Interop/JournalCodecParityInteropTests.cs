@@ -196,12 +196,26 @@ public class JournalCodecParityInteropTests : OptunaInteropTestBase
         byte[] snapshot = v1 ? replay.SerializeV1() : replay.Serialize();
         JournalStorageReplayResult.IsSnapshotV2(snapshot).Should().Be(!v1);
 
-        // The storage restores the snapshot, which already covers every record, so it replays none of them.
-        var backend = new SnapshotOnlyBackend(redisLines, snapshot);
+        // A directly serialized replay has no journal anchor. Automatic loads
+        // must ignore such a cache and rebuild from the actual journal.
+        var cached = new SnapshotOnlyBackend(redisLines, snapshot);
+        var rebuilt = new JournalStorage(cached);
+        cached.ReadsFrom.Should().Equal(0);
+        StudySnapshot.AssertParity(mo, StudySnapshot.Capture(Optuna.LoadStudy("kinds-mo", rebuilt)), DatetimeComparison.Instant);
+        StudySnapshot.AssertParity(so, StudySnapshot.Capture(Optuna.LoadStudy("kinds-so", rebuilt)), DatetimeComparison.Instant);
+
+        // Both formats still support explicit restore. Open on an empty log so
+        // a failed restore cannot pass by reusing the constructor's replay.
+        var records = new List<byte[]>();
+        var backend = new SnapshotOnlyBackend(records, null);
         var storage = new JournalStorage(backend);
-        backend.ReadsFrom.Should().OnlyContain(from => from == redisLines.Count, "the snapshot covered every record");
+        backend.ReadsFrom.Clear();
+        storage.RestoreReplayResult(snapshot);
+        records.AddRange(redisLines);
         StudySnapshot.AssertParity(mo, StudySnapshot.Capture(Optuna.LoadStudy("kinds-mo", storage)), DatetimeComparison.Instant);
         StudySnapshot.AssertParity(so, StudySnapshot.Capture(Optuna.LoadStudy("kinds-so", storage)), DatetimeComparison.Instant);
+        backend.ReadsFrom.Should().NotBeEmpty().And.OnlyContain(from => from == redisLines.Count,
+            "the explicitly restored snapshot covered every record");
     }
 
     /// <summary>
@@ -248,7 +262,7 @@ public class JournalCodecParityInteropTests : OptunaInteropTestBase
         /// <summary>Holds the records and the snapshot to hand out.</summary>
         /// <param name="records">The records' UTF-8 JSON.</param>
         /// <param name="snapshot">The snapshot.</param>
-        internal SnapshotOnlyBackend(List<byte[]> records, byte[] snapshot)
+        internal SnapshotOnlyBackend(List<byte[]> records, byte[]? snapshot)
         {
             _records = records;
             _snapshot = snapshot;

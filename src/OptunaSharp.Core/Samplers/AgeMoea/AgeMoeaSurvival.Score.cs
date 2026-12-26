@@ -1,7 +1,9 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Runtime.Intrinsics.X86;
 using NumSharp;
+using NumSharp.Interop.OpenBLAS;
 
 namespace OptunaSharp.Samplers.AgeMoea;
 
@@ -85,7 +87,11 @@ internal partial class AgeMoeaSurvival
 
         // fill the splitting front by descending crowding distance
         int[] last = Where(frontNo, maxFNo);
-        int[] order = ArgsortDescending(last.Select(i => crowdDist[i]).ToArray());
+        // pymoo stops scoring *before* the last nonzero rank. Its scores are all
+        // zero, so the tie permutation alone decides who mates next.
+        int[] order = maxFNo == 0
+            ? ArgsortDescending(last.Select(i => crowdDist[i]).ToArray())
+            : TiedFrontOrder(last.Length, UsesScalarArgSort());
         int nAlready = selected.Count(b => b);
         int take = nSurvive - nAlready;
         for (int k = 0; k < take && k < order.Length; k++)
@@ -354,12 +360,46 @@ internal partial class AgeMoeaSurvival
         return idx;
     }
 
-    /// <summary><c>argsort(x)[::-1]</c> — indices ordered by descending value (ascending stable, reversed).</summary>
+    // NumPy's x86-v3 wheels use a SIMD argsort. DOTNET_EnableHWIntrinsic=0
+    // hides the CPU from managed code only. In that case use the pre-AVX2
+    // kernels detected by the native OpenBLAS bundled with both libraries.
+    private static bool UsesScalarArgSort() => X86Base.IsSupported
+        ? !Avx2.IsSupported
+        : OpenBlasEngine.CoreName is "Sandybridge" or "Nehalem" or "Bulldozer" or "Piledriver" or "Steamroller";
+
+    /// <summary>Order of <c>np.argsort(np.zeros(count))[::-1]</c> on the splitting front.</summary>
+    internal static int[] TiedFrontOrder(int count, bool scalar)
+    {
+        int[] order = Enumerable.Range(0, count).ToArray();
+        if (scalar)
+            PartitionTies(order);
+        Array.Reverse(order);
+        return order;
+    }
+
+    // NumPy's scalar aquicksort with every comparison equal. Median-of-three
+    // and insertion sort leave ties alone. Only the pivot and inward swaps
+    // of partitions longer than 16 elements move any indices.
+    private static void PartitionTies(Span<int> indices)
+    {
+        if (indices.Length <= 16)
+            return;
+
+        int middle = (indices.Length - 1) / 2;
+        (indices[middle], indices[^2]) = (indices[^2], indices[middle]);
+        int left = 0, right = indices.Length - 2;
+        while (++left < --right)
+            (indices[left], indices[right]) = (indices[right], indices[left]);
+        (indices[left], indices[^2]) = (indices[^2], indices[left]);
+        PartitionTies(indices[..left]);
+        PartitionTies(indices[(left + 1)..]);
+    }
+
+    /// <summary>Order a scored first front by descending crowding distance.</summary>
     /// <param name="x">Input numerical coordinates or observation rows.</param>
     /// <returns>Indices ordered from largest to smallest value.</returns>
     private static int[] ArgsortDescending(double[] x)
     {
-        // np.argsort ascending (stable on ties by index), then reversed.
         var asc = Enumerable.Range(0, x.Length)
             .OrderBy(i => x[i])
             .ThenBy(i => i)

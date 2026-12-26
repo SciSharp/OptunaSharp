@@ -7,12 +7,11 @@ on:
   pull_request:
     branches: [ "master", "main" ]
   # A manual run reproduces a v* tag's test matrix (all 3 OSes, both TFMs) without the release jobs,
-  # which only a tag triggers. `run_slow` controls the Slow category. It defaults to on, as on a tag;
-  # off gives a ~2 h shorter rehearsal, e.g. to re-check one OS leg. A tag always runs Slow.
+  # which only a tag triggers. Tags always include Slow. A dispatch can opt out.
   workflow_dispatch:
     inputs:
       run_slow:
-        description: Also run the Slow test category (unit claim runs ~6 min; BoTorch interop parity ~80+ min)
+        description: Include slow unit and Python parity tests on Linux
         type: boolean
         default: true
 
@@ -53,13 +52,9 @@ jobs:
   # ---------------------------------------------------------------------------------------------
   # Decide how wide to fan the matrix, per trigger — the single biggest lever on Actions minutes.
   # Emitted as job outputs the `test` / `satellite-tests` / `interop-test` matrices consume:
-  #   oses        JSON array of runner OSes
-  #   tfms_space  space-separated TFM list, for the `for TFM in ...` test loop
-  #   interop     JSON array of {os, part} legs for `interop-test`: a "main" leg per OS, plus an ubuntu
-  #               "slow" leg (the Slow BoTorch parity) whenever Slow runs. The slow leg used to be a step
-  #               at the end of ubuntu's main leg, which made that leg the run's critical path: 24 min
-  #               (7.3 min of interop tests, then 13.1 min of Slow) against 15-17 for every other leg
-  #               (dispatch 42399672195). As its own leg it runs beside them, for one more ~3.5 min setup.
+  #   tests       unit jobs by OS and hardware mode. On macOS both modes share one runner.
+  #   tfms_space  space-separated list of target frameworks to build and test
+  #   interop     the same OSes and modes plus a separate Linux Slow job per mode when enabled
   #   cli         JSON array of legs for `cli-binaries`, one per portable `optunasharp` binary:
   #               {rid, os, host, container, container_prepare}. Every RID on a v* tag and on a manual
   #               dispatch, because that is what a release ships; linux-x64 and win-x64 otherwise, so the
@@ -82,11 +77,39 @@ jobs:
     name: Decide CI scope
     runs-on: ubuntu-24.04
     outputs:
-      oses: ${{ steps.scope.outputs.oses }}
+      tests: ${{ steps.scope.outputs.tests }}
+      version: ${{ steps.version.outputs.VERSION }}
+      slow: ${{ steps.scope.outputs.slow }}
+      frameworks: ${{ steps.scope.outputs.frameworks }}
       tfms_space: ${{ steps.scope.outputs.tfms_space }}
       interop: ${{ steps.scope.outputs.interop }}
       cli: ${{ steps.scope.outputs.cli }}
     steps:
+      # Resolve the version once, so CLI publishing and package verification start together.
+      - uses: actions/checkout@v7
+        with:
+          sparse-checkout: Directory.Build.props
+          sparse-checkout-cone-mode: false
+
+      - name: Resolve the package version
+        id: version
+        shell: bash
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            VERSION="${GITHUB_REF#refs/tags/v}"
+            # Full SemVer only (1.2.3 or 1.2.3-rc.1). NuGet would normalize a "v1.2" tag to 1.2.0, and the
+            # packages would then not carry the version the tag names.
+            if ! [[ "$VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z.-]+)?$ ]]; then
+              echo "::error::tag v$VERSION is not a SemVer version (expected v<major>.<minor>.<patch>[-<prerelease>])"; exit 1
+            fi
+          else
+            PREFIX=$(sed -nE 's#.*<VersionPrefix[^>]*>([^<]+)</VersionPrefix>.*#\1#p' Directory.Build.props | head -1)
+            [ -n "$PREFIX" ] || { echo "::error::no <VersionPrefix> in Directory.Build.props"; exit 1; }
+            VERSION="${PREFIX}-ci.${GITHUB_RUN_NUMBER}"
+          fi
+          echo "VERSION=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "Resolved version $VERSION (assembly ${VERSION%%-*}) from $(git rev-parse HEAD)"
+
       - id: scope
         shell: bash
         env:
@@ -104,15 +127,22 @@ jobs:
             OSES='["ubuntu-24.04","windows-2025"]'
             TFMS='net10.0'
           fi
-          echo "oses=$OSES"       >> "$GITHUB_OUTPUT"
           echo "tfms_space=$TFMS" >> "$GITHUB_OUTPUT"
-          # One "main" interop leg per OS, then the ubuntu "slow" leg when Slow runs (botorch is Linux-only).
-          INTEROP=$(jq -c --argjson slow "$RUN_SLOW" \
-            '[.[] | {os: ., part: "main"}] + (if $slow then [{os: "ubuntu-24.04", part: "slow"}] else [] end)' <<< "$OSES")
+          echo "frameworks=$(jq -cn --arg tfms "$TFMS" '$tfms | split(" ")')" >> "$GITHUB_OUTPUT"
+          echo "slow=$RUN_SLOW" >> "$GITHUB_OUTPUT"
+          # On v1.2.0 two attempts waited 15 minutes for macOS ARM capacity without
+          # starting a single step. Request one runner per suite there, and run both
+          # modes in isolated test hosts. Keep the existing x64 required check names.
+          TESTS=$(jq -c '[.[] | {os: ., simd: (if . == "macos-26" then "both" else "1","0" end)}]' <<< "$OSES")
+          echo "tests=$TESTS" >> "$GITHUB_OUTPUT"
+          INTEROP=$(jq -c --argjson slow "$RUN_SLOW" '
+            map(. + {part: "main"}) +
+            (if $slow then [.[] | select(.os == "ubuntu-24.04") | . + {part: "slow"}] else [] end)
+          ' <<< "$TESTS")
           echo "interop=$INTEROP" >> "$GITHUB_OUTPUT"
           # The portable CLI binaries, one leg per RID NumSharp.Interop.OpenBLAS ships a native library for.
-          #   os                 a runner of the binary's own OS and architecture, so it can be RUN there.
-          #   host               run the smoke test on the runner itself. False for musl: the runner is glibc.
+          #   os                 build runner. Intel Mac builds on Linux and runs on macos-26-intel below.
+          #   host               run on the build host, except for musl and the cross-published Intel Mac.
           #   container          also run it in this bare image (no .NET, no build tools), "" for none.
           #                      almalinux:8 has glibc 2.28, the lowest version the bundled SQLite library
           #                      loads on (it binds symbols versioned GLIBC_2.28), so this run guards that
@@ -138,7 +168,7 @@ jobs:
              "container": "alpine:3.22", "container_prepare": "apk add --no-cache libstdc++ libgcc icu-libs"},
             {"rid": "osx-arm64",        "os": "macos-26",         "host": true,  "every_run": false,
              "container": "", "container_prepare": ""},
-            {"rid": "osx-x64",          "os": "macos-26-intel",   "host": true,  "every_run": false,
+            {"rid": "osx-x64",          "os": "ubuntu-24.04",     "host": false, "every_run": false,
              "container": "", "container_prepare": ""},
             {"rid": "win-x64",          "os": "windows-2025",     "host": true,  "every_run": true,
              "container": "", "container_prepare": ""},
@@ -157,14 +187,11 @@ jobs:
   # ---------------------------------------------------------------------------------------------
   test:
     needs: setup
-    # Keep the existing required check names for the accelerated legs. Each
-    # scalar leg has its own runner, test host and result artifact.
     name: test (${{ matrix.os }})${{ matrix.simd == '0' && ' (scalar)' || '' }}
     strategy:
       fail-fast: false
       matrix:
-        os: ${{ fromJSON(needs.setup.outputs.oses) }}
-        simd: ['1', '0']
+        include: ${{ fromJSON(needs.setup.outputs.tests) }}
 
     runs-on: ${{ matrix.os }}
 
@@ -188,98 +215,45 @@ jobs:
           8.0.x
           10.0.x
 
-    # Build the project as declared (both TFMs). The Test step then runs only the TFM(s) this trigger
-    # selected (net10.0 on PRs, both on push/tag). A per-run TargetFrameworks override was tried, but a
-    # multi-value global property breaks the SDK's multi-targeting dispatch (NETSDK1046), so we build both
-    # and simply skip the extra TFM at test time — the wasted PR build is small next to the macOS/cache wins.
-    - name: Build
-      run: dotnet build test/OptunaSharp.Tests/OptunaSharp.Tests.csproj --configuration Release -p:NoWarn=${{ env.DOTNET_NOWARN }}
+    - name: Setup Python for the test runner
+      uses: actions/setup-python@v7
+      with:
+        python-version: '3.12'
 
-    # Filtering:
-    #   - OpenBugs / HighMemory: excluded (known-failing / resource-heavy)
-    #   - WindowsOnly: excluded on non-Windows runners
-    #   - RequiresPython: excluded here — the live-Optuna suite is its own job below
-    #   - Slow: excluded here — the ~10 s+ paper-claim runs (REMBO/SAASBO) are 12 tests but ~80% of the
-    #     suite's wall time; they run in the "Test (slow)" step below on ubuntu for tags/dispatch.
-    # Both TFMs (push/tag) or just net10.0 (PR) run from the single build above, --no-build.
+    - name: Build
+      run: python .github/scripts/ci_tests.py build unit ${{ needs.setup.outputs.tfms_space }}
+
+    # Slow unit tests run only on Linux for tags and opted-in dispatches. Live Python
+    # tests belong to interop-test. ci_tests.py preserves Windows crash diagnostics.
     - name: Test
       shell: bash
-      timeout-minutes: 15
+      timeout-minutes: ${{ runner.os == 'Linux' && needs.setup.outputs.slow == 'true' && 60 || 15 }}
       run: |
-        # Pin OpenBLAS to its Haswell kernels on x64: DYNAMIC_ARCH otherwise picks the kernel per runner CPU
-        # (SkylakeX/Zen on AVX-512 hosts), whose last bits differ from the committed linalg oracles (generated
-        # on Haswell kernels — AgeMoea2OperatorParityTests' Normalize/Do failed by 1-2 ULP on such a runner)
-        # and could differ between NumPy's and NumSharp's OpenBLAS copies. Every x64 runner has AVX2/FMA.
-        # Except Windows on AMD CPUs with AVX-512 (Zen 4/5), where OpenBLAS 0.3.34's forced Haswell kernels fault: the script
-        # decides per runner and says which it chose, and why.
         source "$GITHUB_WORKSPACE/.github/scripts/openblas_coretype.sh"
-        FILTER="TestCategory!=OpenBugs&TestCategory!=HighMemory&TestCategory!=RequiresPython&TestCategory!=Slow"
-        if [[ "$RUNNER_OS" != "Windows" ]]; then
-          FILTER="$FILTER&TestCategory!=WindowsOnly"
-        fi
-        # Windows only: a test-host crash leaves the blame sequence (the tests that ran, the last one unfinished)
-        # and, when the runtime sees the crash, a mini dump under TestResults, which the upload below keeps. It
-        # earned its place on 2026-11-14: PR #6's test hosts died with nothing logged, and the sequence named
-        # JanusDeSamplerTests.Sampler_ScalarMode_Runs, which led to OpenBLAS 0.3.34's forced Haswell kernels
-        # faulting on AMD Zen 4/5 (see .github/scripts/openblas_coretype.sh; that access violation left no dump).
-        # Linux and macOS keep the plain run: the flag was only tried on Windows.
-        BLAME=()
-        if [[ "$RUNNER_OS" == "Windows" ]]; then
-          BLAME=(--blame-crash --blame-crash-dump-type mini)
-        fi
-        for TFM in ${{ needs.setup.outputs.tfms_space }}; do
-          echo "::group::Unit tests ($TFM)"
-          dotnet test test/OptunaSharp.Tests/OptunaSharp.Tests.csproj \
-            --configuration Release --no-build --framework "$TFM" \
-            --environment DOTNET_EnableHWIntrinsic=${{ matrix.simd }} \
-            --filter "$FILTER" --logger "trx" "${BLAME[@]}"
-          echo "::endgroup::"
-        done
+        python .github/scripts/ci_tests.py test unit ${{ needs.setup.outputs.tfms_space }} \
+          --simd ${{ matrix.simd }} ${{ needs.setup.outputs.slow == 'true' && '--slow-unit' || '' }}
 
-    # The Slow category (see TestCategory.Slow): deterministic, but ~7 min per TFM locally — release-confidence
-    # coverage, so ubuntu only (1x minutes) and only for v* tags and manual dispatch, both TFMs. Every full
-    # local `dotnet test` run includes them.
-    - name: Test (slow)
-      if: runner.os == 'Linux' && (startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.run_slow))
-      shell: bash
-      timeout-minutes: 60
-      run: |
-        # Pin OpenBLAS to its Haswell kernels on x64: DYNAMIC_ARCH otherwise picks the kernel per runner CPU
-        # (SkylakeX/Zen on AVX-512 hosts), whose last bits differ from the committed linalg oracles (generated
-        # on Haswell kernels — AgeMoea2OperatorParityTests' Normalize/Do failed by 1-2 ULP on such a runner)
-        # and could differ between NumPy's and NumSharp's OpenBLAS copies. Every x64 runner has AVX2/FMA.
-        # Except Windows on AMD CPUs with AVX-512 (Zen 4/5), where OpenBLAS 0.3.34's forced Haswell kernels fault: the script
-        # decides per runner and says which it chose, and why.
-        source "$GITHUB_WORKSPACE/.github/scripts/openblas_coretype.sh"
-        for TFM in ${{ needs.setup.outputs.tfms_space }}; do
-          echo "::group::Slow unit tests ($TFM)"
-          dotnet test test/OptunaSharp.Tests/OptunaSharp.Tests.csproj \
-            --configuration Release --no-build --framework "$TFM" \
-            --environment DOTNET_EnableHWIntrinsic=${{ matrix.simd }} \
-            --filter "TestCategory=Slow&TestCategory!=OpenBugs&TestCategory!=HighMemory" --logger "trx"
-          echo "::endgroup::"
-        done
-
-    # The TRX files, plus what --blame-crash leaves after a Windows test-host crash (the dump and the sequence of
-    # tests): a pattern with no match is skipped, so a clean run uploads the TRX files only.
     - name: Upload Test Results
       uses: actions/upload-artifact@v7
       if: always()
       with:
-        name: test-results-${{ matrix.os }}-simd-${{ matrix.simd }}
-        path: |
-          ${{ github.workspace }}/**/TestResults/**/*.trx
-          ${{ github.workspace }}/**/TestResults/**/*.dmp
-          ${{ github.workspace }}/**/TestResults/**/Sequence_*.xml
+        name: test-results-${{ matrix.os }}-simd-${{ matrix.simd == 'both' && '1' || matrix.simd }}
+        path: TestResults/simd-${{ matrix.simd == 'both' && '1' || matrix.simd }}
+        retention-days: 5
+
+    - name: Upload scalar Test Results (macOS)
+      uses: actions/upload-artifact@v7
+      if: always() && matrix.simd == 'both'
+      with:
+        name: test-results-${{ matrix.os }}-simd-0
+        path: TestResults/simd-0
         retention-days: 5
 
   # ---------------------------------------------------------------------------------------------
   # The satellite test suites: every test/OptunaSharp.Tests.*/ project except the two that have jobs of
   # their own (Interop below; PackageParity in package-parity.yml). That covers Storage, Artifacts, Cli,
   # Hosting, Importance.Booster, Importance.Forests, Integration.LightGbm, Integration.ML.NET and
-  # Benchmark.VolleyEval: about 600 tests over the satellite packages the release ships, which no
-  # workflow ran before. Interop.ChildProcess is skipped too: it holds no tests, it is the console app the
-  # interop suite runs in a process of its own (catalog Open item 28), and that suite's build builds it.
+  # Benchmark.VolleyEval. Interop.ChildProcess is a helper program built by the interop suite.
   #
   # Services (Linux only: Windows and macOS runners cannot run Linux containers):
   #   - Redis (Storage journal backends), from test/OptunaSharp.Tests.Storage/docker-compose.yml;
@@ -298,12 +272,14 @@ jobs:
   # ---------------------------------------------------------------------------------------------
   satellite-tests:
     needs: setup
-    name: satellite-tests (${{ matrix.os }})${{ matrix.simd == '0' && ' (scalar)' || '' }}
+    name: satellite-tests (${{ matrix.os }}${{ matrix.framework == 'net8.0' && ', net8.0' || '' }})${{ matrix.simd == '0' && ' (scalar)' || '' }}
     strategy:
       fail-fast: false
       matrix:
         os: [ ubuntu-24.04, windows-2025 ]
         simd: ['1', '0']
+        # Isolate each framework's databases, simulated fleets and emulators.
+        framework: ${{ fromJSON(needs.setup.outputs.frameworks) }}
 
     runs-on: ${{ matrix.os }}
 
@@ -344,75 +320,45 @@ jobs:
       with:
         python-version: '3.12'
 
-    # The same vendored Optuna (v5.0.0) the interop job pins, so the CLI parity cases compare against
-    # the exact release the port tracks. numpy 2.5.4 matches the interop job (NumSharp 0.81.0's reference NumPy).
-    - name: Install vendored Optuna (CLI parity + upgrade-test assets)
+    # Start pulling service images while MSBuild and pip work. A failed
+    # build, install or readiness probe must still fail the job.
+    - name: Build satellite suites and prepare dependencies
       shell: bash
       run: |
-        git submodule update --init refs/optuna
-        python -m pip install --upgrade pip
-        python -m pip install "numpy==2.5.4"
-        python -m pip install -e refs/optuna
-        optuna --version
-
-    - name: Start the backing services (Linux)
-      if: runner.os == 'Linux'
-      shell: bash
-      run: |
-        docker compose -p optunasharp-redis -f test/OptunaSharp.Tests.Storage/docker-compose.yml up -d --wait
-        docker compose -p optunasharp-artifacts -f test/OptunaSharp.Tests.Artifacts/docker-compose.yml up -d
-        # The emulators declare no healthcheck, so `up` returns as soon as the containers start. Wait
-        # for each port to accept connections: with *_REQUIRED set, a slow start would otherwise fail
-        # the first test instead of skipping it.
-        for port in 9000 10000 4443; do
-          for _ in $(seq 1 60); do
-            if (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null; then echo "port $port is up"; continue 2; fi
-            sleep 1
+        python .github/scripts/ci_tests.py build satellite ${{ matrix.framework }} &
+        build_pid=$!
+        start_services() {
+          docker compose -p optunasharp-redis -f test/OptunaSharp.Tests.Storage/docker-compose.yml up -d --wait
+          docker compose -p optunasharp-artifacts -f test/OptunaSharp.Tests.Artifacts/docker-compose.yml up -d
+          # The emulators declare no healthcheck, so `up` returns as soon as the containers start. Wait
+          # for each port to accept connections: with *_REQUIRED set, a slow start would otherwise fail
+          # the first test instead of skipping it.
+          for port in 9000 10000 4443; do
+            for _ in $(seq 1 60); do
+              if (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null; then echo "port $port is up"; continue 2; fi
+              sleep 1
+            done
+            echo "::error::artifact emulator on port $port did not come up"; docker compose -p optunasharp-artifacts -f test/OptunaSharp.Tests.Artifacts/docker-compose.yml logs; exit 1
           done
-          echo "::error::artifact emulator on port $port did not come up"; docker compose -p optunasharp-artifacts -f test/OptunaSharp.Tests.Artifacts/docker-compose.yml logs; exit 1
-        done
+        }
+        if [[ "$RUNNER_OS" == Linux ]]; then
+          start_services &
+          services_pid=$!
+        fi
+        git submodule update --init refs/optuna
+        python -m pip install "numpy==2.5.4" -e refs/optuna
+        optuna --version
+        wait "$build_pid"
+        if [[ "$RUNNER_OS" == Linux ]]; then wait "$services_pid"; fi
 
-    # One `dotnet build` per suite: the src projects they share are compiled by the first and found up to
-    # date by the rest.
-    - name: Build the satellite suites
-      shell: bash
-      run: |
-        set -euo pipefail
-        for proj in test/OptunaSharp.Tests.*/*.csproj; do
-          case "$proj" in */OptunaSharp.Tests.Interop/*|*/OptunaSharp.Tests.Interop.ChildProcess/*|*/OptunaSharp.Tests.PackageParity/*) continue ;; esac
-          echo "::group::build $proj"
-          dotnet build "$proj" --configuration Release -p:NoWarn=${{ env.DOTNET_NOWARN }}
-          echo "::endgroup::"
-        done
-
-    # Same category policy as the unit-test job. Every suite runs even after one fails, so a single red
-    # suite cannot hide the state of the others; the step fails at the end and names each red suite.
+    # Separate test hosts keep each suite's global state and Testcontainers private.
+    # A failure is reported after all the suites have finished.
     - name: Test the satellite suites
       shell: bash
       timeout-minutes: 45
       run: |
-        set -uo pipefail
-        # OpenBLAS's Haswell pin on x64, except Windows on AMD CPUs with AVX-512 (the script explains both halves).
         source "$GITHUB_WORKSPACE/.github/scripts/openblas_coretype.sh"
-        FILTER="TestCategory!=OpenBugs&TestCategory!=HighMemory&TestCategory!=Slow"
-        if [[ "$RUNNER_OS" != "Windows" ]]; then FILTER="$FILTER&TestCategory!=WindowsOnly"; fi
-        failed=()
-        for proj in test/OptunaSharp.Tests.*/*.csproj; do
-          case "$proj" in */OptunaSharp.Tests.Interop/*|*/OptunaSharp.Tests.Interop.ChildProcess/*|*/OptunaSharp.Tests.PackageParity/*) continue ;; esac
-          for TFM in ${{ needs.setup.outputs.tfms_space }}; do
-            echo "::group::$proj ($TFM)"
-            if ! dotnet test "$proj" --configuration Release --no-build --framework "$TFM" \
-                   --environment DOTNET_EnableHWIntrinsic=${{ matrix.simd }} \
-                   --filter "$FILTER" --logger "trx"; then
-              failed+=("$proj ($TFM)")
-            fi
-            echo "::endgroup::"
-          done
-        done
-        if (( ${#failed[@]} > 0 )); then
-          printf '::error::satellite suite failed: %s\n' "${failed[@]}"
-          exit 1
-        fi
+        python .github/scripts/ci_tests.py test satellite ${{ matrix.framework }} --simd ${{ matrix.simd }}
 
     - name: Stop the backing services (Linux)
       if: always() && runner.os == 'Linux'
@@ -425,8 +371,8 @@ jobs:
       uses: actions/upload-artifact@v7
       if: always()
       with:
-        name: satellite-test-results-${{ matrix.os }}-simd-${{ matrix.simd }}
-        path: ${{ github.workspace }}/**/TestResults/**/*.trx
+        name: satellite-test-results-${{ matrix.os }}-simd-${{ matrix.simd }}${{ matrix.framework == 'net8.0' && '-net8.0' || '' }}
+        path: TestResults/simd-${{ matrix.simd }}
         retention-days: 5
 
   # ---------------------------------------------------------------------------------------------
@@ -438,22 +384,19 @@ jobs:
     needs: setup
     # The main legs keep the `interop-test (<os>)` name they have always had, so required checks and history stay
     # keyed the same; the Slow BoTorch leg is `interop-test (ubuntu-24.04, slow)`.
-    name: interop-test (${{ matrix.suite.os }}${{ matrix.suite.part == 'slow' && ', slow' || '' }})${{ matrix.simd == '0' && ' (scalar)' || '' }}
+    name: interop-test (${{ matrix.os }}${{ matrix.part == 'slow' && ', slow' || '' }})${{ matrix.simd == '0' && ' (scalar)' || '' }}
     strategy:
       fail-fast: false
       matrix:
-        # {os, part} legs from `setup`: "main" runs the live suite on each OS, "slow" the Slow category on ubuntu.
-        suite: ${{ fromJSON(needs.setup.outputs.interop) }}
-        simd: ['1', '0']
+        include: ${{ fromJSON(needs.setup.outputs.interop) }}
 
-    runs-on: ${{ matrix.suite.os }}
+    runs-on: ${{ matrix.os }}
 
     # This job installs Python + Optuna below, so the engine MUST start here. Requiring it turns a
     # discovery break red instead of green-by-skipping.
     env:
       OPTUNASHARP_PYTHONNET_REQUIRE_ENGINE: '1'
-      # Fixed, OS-agnostic pip download cache so the heavy wheels (torch, numpy, scipy, sklearn, …)
-      # are fetched once and reused across runs. Cached by the step below.
+      # Cache pip downloads where pip installs the numerical stack.
       PIP_CACHE_DIR: ${{ github.workspace }}/.pip-cache
       # 16 MB default stacks (hex, as every DOTNET_ setting) for threads .NET creates without a size, which includes the
       # test platform's worker thread. On macOS arm64 numba JIT-compiling pymoo's AGE-MOEA kernels overflowed the default
@@ -465,8 +408,10 @@ jobs:
     steps:
     - uses: actions/checkout@v7
 
-    - name: Cache NuGet packages
-      uses: actions/cache@v6
+    # The unit jobs already save this same key. Saving the same packages
+    # again at the end of Windows interop cost 27 seconds on journey2.
+    - name: Restore NuGet packages
+      uses: actions/cache/restore@v6
       with:
         path: ~/.nuget/packages
         key: nuget-${{ runner.os }}-${{ hashFiles('**/*.csproj', '**/Directory.Build.props', '**/Directory.Packages.props') }}
@@ -475,6 +420,7 @@ jobs:
     # Cache pip's wheel downloads (torch alone is ~127 MB; the full stack was re-downloaded every run).
     # Keyed on this workflow file because the pip install list lives here, not in a requirements file.
     - name: Cache pip downloads
+      if: runner.os != 'Windows'
       uses: actions/cache@v6
       with:
         path: ${{ github.workspace }}/.pip-cache
@@ -494,114 +440,66 @@ jobs:
       with:
         python-version: '3.12'
 
-    - name: Install vendored Optuna (v5.0.0) + live-oracle deps
+    # Python dependencies are needed only at test time. Overlap the independent
+    # build with the wheel installs, and require both commands to succeed.
+    - name: Build and install live Python dependencies
       shell: bash
       run: |
-        # The C# port is validated against the VENDORED optuna (refs/optuna submodule, v5.0.0), NOT
-        # PyPI optuna — a version mismatch makes the differential oracle assert against the wrong impl.
-        git submodule update --init refs/optuna
-        python -m pip install --upgrade pip
-        # Pin numpy to 2.5.4: its wheel bundles the exact scipy-openblas (0.3.34.106.0) that NumSharp 0.81.0's
-        # OpenBLAS natives mirror, so BLAS-backed oracles (np.linalg / CMA-ES eigh / UNDX dot products) stay
-        # byte-identical to C#. Move this pin with $(NumSharpVersion): each NumSharp release bundles the OpenBLAS
-        # of its reference NumPy (0.80.0 carried numpy 2.4.2's; the step to 0.81.0 moved the seeded CMA-ES, xNES,
-        # UNDX and JANUS studies in their last bits, so a stale pin fails those byte-exact oracles).
-        python -m pip install "numpy==2.5.4"
-        python -m pip install -e refs/optuna
-        # Pin SQLAlchemy to 2.0.45, the release the storage-URL port reproduces (StorageUrlStandardParityTests):
-        # its driver registry maps a bare postgresql:// to psycopg2. SQLAlchemy 2.1 maps it to psycopg 3, which
-        # is not installed here, so with the unpinned 2.1 every bare PostgreSQL URL failed on the Python side
-        # with "No module named 'psycopg'" (dispatch 42258298264, ubuntu interop).
-        python -m pip install "sqlalchemy==2.0.45"
-        # Backends the parity tests drive LIVE: torch (GPSampler), cmaes (CmaEsSampler), scikit-learn
-        # (fANOVA / importance), matplotlib (visualization). Use the CPU-only PyTorch wheels on Linux AND
-        # Windows: the runners have no GPU, GPSampler parity is CPU-deterministic, and the default Windows
-        # wheel is a multi-GB CUDA build — the CPU wheel is a fraction of the size and installs far faster.
-        # macOS wheels are CPU/MPS-only already and are not published on the cpu index, so macOS uses the
-        # default index. scikit-learn is PINNED to 1.8.0: the native fANOVA/MDI forests are a byte-for-byte
-        # port of that release's RandomForestRegressor, so a newer sklearn (1.9.0) builds slightly different
-        # trees and breaks the 1e-12 value parity. redis-py and a Redis server exist on Linux only (see
-        # the Linux block below and the "Start Redis" step), so the JournalRedis round-trips self-skip on
-        # Windows/macOS.
-        if [ "$RUNNER_OS" = "Linux" ] || [ "$RUNNER_OS" = "Windows" ]; then
-          python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
+        python .github/scripts/ci_tests.py build ${{ matrix.part == 'slow' && 'slow' || 'interop' }} ${{ needs.setup.outputs.tfms_space }} &
+        build_pid=$!
+        # ML.NET's LightGBM backend uses OpenMP where the native exists.
+        # Install the optional runtime while Python and .NET are setting up.
+        if [[ "$RUNNER_OS" == macOS ]]; then
+          (brew install libomp || true) &
+          omp_pid=$!
+        fi
+
+        # Resolve only once per index. On Windows saving pip's wheel cache
+        # took another 37s. Use uv's parallel downloads into setup-python's
+        # interpreter there. Linux and macOS reuse their cached wheels.
+        if [[ "$RUNNER_OS" == Windows ]]; then
+          python -m pip install --no-cache-dir "uv==0.14.0"
+          install=(python -m uv pip install --no-cache --python "$(python -c 'import sys; sys.stdout.write(sys.executable)')")
         else
-          python -m pip install torch
+          install=(python -m pip install --disable-pip-version-check)
         fi
-        python -m pip install cmaes "scikit-learn==1.8.0" matplotlib
-        # plotly: the Plotly render/customization parity tests (PlotlyRenderParityTests,
-        # PlotlyCustomizationRenderParityTests) build the SAME figure with live optuna.visualization and
-        # compare the JSON. Without it optuna raises "Tried to import 'plotly' but failed" — 78 failures per
-        # TFM. Pinned to the version the figure JSON was validated against.
-        python -m pip install "plotly==6.6.0"
-        # BoTorch parity gate (OptunaSharp.Interop.BoTorch → BoTorchApiParityTests / BoTorchSamplerParityTests):
-        # install botorch (pulls gpytorch/linear_operator, reuses the CPU torch above) + the VENDORED
-        # optuna_integration (refs/optuna-integration, matching the ported botorch.py) so the bridge is
-        # compared against the exact optuna_integration source it ports. Linux-only: byte-parity is the SAME
-        # botorch driven on both sides and is CPU-deterministic / OS-independent, so one OS gates it — macOS
-        # (10x runner minutes) and Windows self-skip (RequireBoTorchOrInconclusive → Inconclusive). --no-deps
-        # keeps the vendored optuna (refs/optuna, v5.0.0) from being replaced by a PyPI optuna.
-        if [ "$RUNNER_OS" = "Linux" ]; then
-          git submodule update --init refs/optuna-integration
-          python -m pip install botorch
-          python -m pip install -e refs/optuna-integration --no-deps
-        fi
-        # The other OS-independent parity backends, Linux-only for the same reason as BoTorch. Each test
-        # drives the SAME Python library on both sides, or compares a wire format, so one OS gates it.
-        # The Windows/macOS legs keep covering what IS OS-dependent (libm, OpenBLAS kernels). Without
-        # these, ~60 cases per TFM reported Inconclusive in CI: green, but never exercised (dispatch run
-        # 40360579432).
-        #   cma 4.4.4                  PyCmaSampler bridge + VkD-CMA parity. pymoo pins cma==3.2.2, which
-        #                              breaks under NumPy 2; pymoo is installed --no-deps below, so this is
-        #                              the only cma.
-        #   shap 0.52.0                SHAP importance parity (the release the oracle was generated with).
-        #   lightgbm                   optuna_integration.lightgbm tuner parity (synthetic trainer).
-        #   grpcio + protobuf          gRPC storage-proxy interop, Python server <-> C# client both ways.
-        #   psycopg2-binary, PyMySQL   EF Core PostgreSQL/MySQL cross-language suites (Testcontainers starts
-        #                              the servers; Docker exists only on the Linux runner). [rsa] pulls in
-        #                              cryptography for MySQL 8's caching_sha2_password handshake.
-        #   redis                      Python <-> C# JournalRedis round-trips (server: "Start Redis" below).
-        #   optunahub (vendored)       OptunaHub bridge + constraint parity: refs/optunahub @ v0.5.0, plus
-        #                              refs/optunahub-registry for load_local_module.
-        #   JANUS reference            janus_optuna for the JANUS metric/draw parity: the public
-        #                              hongyuanyu/JANUS repo at the commit the port was verified against,
-        #                              found through JANUS_REF_PATH. Torch-free paths only.
-        if [ "$RUNNER_OS" = "Linux" ]; then
-          git submodule update --init refs/optunahub refs/optunahub-registry
-          python -m pip install "cma==4.4.4" "shap==0.52.0" "lightgbm==4.7.0" "grpcio==1.78.0" "protobuf==6.33.5" \
-            "psycopg2-binary==2.9.12" "PyMySQL[rsa]==1.2.0" "redis==8.1.0"
-          python -m pip install -e refs/optunahub
+        # NumPy's scipy-openblas must match NumSharp 0.81.0 for byte parity.
+        # SQLAlchemy 2.0 maps bare PostgreSQL URLs to psycopg2. The forest
+        # and Plotly oracles also depend on the indicated versions.
+        deps=(-e refs/optuna "numpy==2.5.4" "sqlalchemy==2.0.45" cmaes
+              "scikit-learn==1.8.0" matplotlib "plotly==6.6.0"
+              find_libpython autograd alive_progress numba)
+        # pymoo pins an obsolete cma and would replace the numerical stack.
+        # The vendored integration must also leave vendored Optuna intact.
+        nodeps=("pymoo==0.6.1.3")
+        if [[ "$RUNNER_OS" == Linux ]]; then
+          git submodule update --init --jobs 4 refs/optuna refs/optuna-integration refs/optunahub refs/optunahub-registry
+          deps+=(botorch "cma==4.4.4" "shap==0.52.0" "lightgbm==4.7.0"
+                 "grpcio==1.78.0" "protobuf==6.33.5" "psycopg2-binary==2.9.12"
+                 "PyMySQL[rsa]==1.2.0" "redis==8.1.0" -e refs/optunahub)
+          nodeps+=(-e refs/optuna-integration)
           git clone --quiet https://github.com/hongyuanyu/JANUS.git "$RUNNER_TEMP/JANUS"
           git -C "$RUNNER_TEMP/JANUS" checkout --quiet 53e372f776cf92043bd55ab1707b6c812d405a44
           echo "JANUS_REF_PATH=$RUNNER_TEMP/JANUS" >> "$GITHUB_ENV"
+        else
+          git submodule update --init refs/optuna
         fi
-        # find_libpython locates the loadable libpython across framework/venv/manylinux builds — the
-        # macOS framework build's INSTSONAME is a framework path that a naive LIBDIR join misses.
-        python -m pip install find_libpython
-        # pymoo 0.6.1.3 — Mimicry's pin and the exact oracle the native AgeMoea2Optimizer reproduces
-        # generation-by-generation (OptunaSharp.Interop.Pymoo → AgeMoea2ParityTests + PymooSamplerParityTests /
-        # PymooApiUnitTests). --no-deps keeps pymoo from dragging its own numpy/scipy; its AGE-MOEA-2 survival
-        # kernels JIT through numba (llvmlite comes with it), and autograd/alive_progress are import-time deps
-        # (scipy/matplotlib are already installed above). The "Re-pin numpy last" below keeps numpy on 2.5.4 so
-        # the byte-exact BLAS oracles stay identical; numba 0.68 supports numpy < 2.6. AGE-MOEA-2 parity is
-        # host-pinned to x64 (AgeMoea2ParityTests self-skips on the macOS arm64 runner, like CMA-ES/linalg).
-        python -m pip install pymoo==0.6.1.3 --no-deps
-        python -m pip install autograd alive_progress numba
-        # Re-pin numpy last: torch/optuna/numba resolution can drag in a different numpy.
-        python -m pip install "numpy==2.5.4"
+        # Keep the CPU-only wheel on Linux/Windows. macOS uses PyPI.
+        if [[ "$RUNNER_OS" == macOS ]]; then
+          deps+=(torch)
+        else
+          "${install[@]}" torch --index-url https://download.pytorch.org/whl/cpu
+        fi
+        "${install[@]}" "${deps[@]}"
+        "${install[@]}" --no-deps "${nodeps[@]}"
         python -c "import numpy, optuna; print('optuna', optuna.__version__, '| numpy', numpy.__version__)"
         python -c "import numpy; assert numpy.__version__ == '2.5.4', 'numpy must be 2.5.4 (NumSharp 0.81.0 bundles its OpenBLAS) for byte-exact BLAS parity'"
         python -c "from pymoo.algorithms.moo.age2 import AGEMOEA2; import pymoo, numba; print('pymoo', pymoo.__version__, '| numba', numba.__version__)"
 
-    # Compute the libpython path and export it so pythonnet binds deterministically (PythonSession
-    # honors PYTHONNET_PYDLL before its own probe). Works on all three OSes via the runner's python.
-    # ML.NET's LightGBM native (lib_lightgbm) needs the OpenMP runtime, which macOS lacks by default;
-    # brew provides it so the LightGbm ranking parity tests can load their backend. Where ML.NET ships
-    # no osx-arm64 native at all, those tests self-skip (Inconclusive) rather than fail.
-    - name: Install libomp for ML.NET LightGBM (macOS)
-      if: runner.os == 'macOS'
-      run: brew install libomp || true
+        wait "$build_pid"
+        if [[ "$RUNNER_OS" == macOS ]]; then wait "$omp_pid"; fi
 
+    # PythonSession honors PYTHONNET_PYDLL before its own probe.
     - name: Resolve libpython (PYTHONNET_PYDLL)
       shell: bash
       run: |
@@ -638,75 +536,40 @@ jobs:
         echo "PYTHONNET_PYDLL=$PYDLL" >> "$GITHUB_ENV"
         echo "PYTHONNET_PYDLL resolved to: $PYDLL"
 
-    # Build the project as declared (both TFMs); the Test step runs only the selected TFM(s). See the
-    # note on the `test` job's Build step for why TargetFrameworks is not overridden per run.
-    - name: Build
-      run: dotnet build test/OptunaSharp.Tests.Interop/OptunaSharp.Tests.Interop.csproj --configuration Release -p:NoWarn=${{ env.DOTNET_NOWARN }}
-
     # A real Redis for the Python <-> C# JournalRedis round-trips: the same compose service the Storage
-    # suite uses. Linux only; Windows and macOS runners cannot run Linux containers. The slow leg runs only the
-    # BoTorch cases, none of which touch Redis.
+    # suite uses. Linux only. No Slow cases need Redis.
     - name: Start Redis (Linux)
-      if: runner.os == 'Linux' && matrix.suite.part == 'main'
+      if: runner.os == 'Linux' && matrix.part == 'main'
       run: docker compose -p optunasharp-redis -f test/OptunaSharp.Tests.Storage/docker-compose.yml up -d --wait
 
-    # The live suite grew ~3x since 2026-09-12 (≈600 cases): ~9-15 min per TFM on a desktop, so both TFMs
-    # need more than the old 20 min. Slow (the ≥10 s BoTorch qEHVI-family byte-exact cases, ~80 min per TFM
-    # because botorch's fused qLogEHVI kernel falls back to pure Python without a C++ toolchain) is excluded
-    # here and runs in "Test (slow)" below.
+    # Each host runs its own CPython interpreter. The Linux Slow job keeps
+    # the full Slow category on net10.0, including the BoTorch comparisons.
     - name: Test
-      if: matrix.suite.part == 'main'
-      timeout-minutes: 60
+      timeout-minutes: ${{ matrix.part == 'slow' && 240 || 60 }}
       shell: bash
       run: |
-        # Pin OpenBLAS to its Haswell kernels on x64: DYNAMIC_ARCH otherwise picks the kernel per runner CPU
-        # (SkylakeX/Zen on AVX-512 hosts), whose last bits differ from the committed linalg oracles (generated
-        # on Haswell kernels — AgeMoea2OperatorParityTests' Normalize/Do failed by 1-2 ULP on such a runner)
-        # and could differ between NumPy's and NumSharp's OpenBLAS copies. Every x64 runner has AVX2/FMA.
-        # Except Windows on AMD CPUs with AVX-512 (Zen 4/5), where OpenBLAS 0.3.34's forced Haswell kernels fault: the script
-        # decides per runner and says which it chose, and why.
         source "$GITHUB_WORKSPACE/.github/scripts/openblas_coretype.sh"
-        for TFM in ${{ needs.setup.outputs.tfms_space }}; do
-          echo "::group::Interop tests ($TFM)"
-          dotnet test test/OptunaSharp.Tests.Interop/OptunaSharp.Tests.Interop.csproj \
-            --configuration Release --no-build --framework "$TFM" \
-            --environment DOTNET_EnableHWIntrinsic=${{ matrix.simd }} \
-            --filter "TestCategory!=Slow" --logger "trx"
-          echo "::endgroup::"
-        done
-
-    # Slow BoTorch parity: botorch is installed on Linux only (see the install step), so this runs on ubuntu,
-    # for v* tags and manual dispatch, and on net10.0 only — both sides of each case drive the same Python
-    # botorch, so a second TFM adds ~80 runner-minutes and no unique coverage. It runs on its own "slow" leg,
-    # which `setup` adds only when Slow runs, so it no longer lengthens ubuntu's main leg.
-    - name: Test (slow)
-      if: matrix.suite.part == 'slow'
-      timeout-minutes: 240
-      shell: bash
-      run: |
-        # Pin OpenBLAS to its Haswell kernels on x64: DYNAMIC_ARCH otherwise picks the kernel per runner CPU
-        # (SkylakeX/Zen on AVX-512 hosts), whose last bits differ from the committed linalg oracles (generated
-        # on Haswell kernels — AgeMoea2OperatorParityTests' Normalize/Do failed by 1-2 ULP on such a runner)
-        # and could differ between NumPy's and NumSharp's OpenBLAS copies. Every x64 runner has AVX2/FMA.
-        # Except Windows on AMD CPUs with AVX-512 (Zen 4/5), where OpenBLAS 0.3.34's forced Haswell kernels fault: the script
-        # decides per runner and says which it chose, and why.
-        source "$GITHUB_WORKSPACE/.github/scripts/openblas_coretype.sh"
-        dotnet test test/OptunaSharp.Tests.Interop/OptunaSharp.Tests.Interop.csproj \
-          --configuration Release --no-build --framework net10.0 \
-          --environment DOTNET_EnableHWIntrinsic=${{ matrix.simd }} \
-          --filter "TestCategory=Slow" --logger "trx"
+        python .github/scripts/ci_tests.py test ${{ matrix.part == 'slow' && 'slow' || 'interop' }} ${{ needs.setup.outputs.tfms_space }} \
+          --simd ${{ matrix.simd }}
 
     - name: Stop Redis (Linux)
-      if: always() && runner.os == 'Linux' && matrix.suite.part == 'main'
+      if: always() && runner.os == 'Linux' && matrix.part == 'main'
       run: docker compose -p optunasharp-redis -f test/OptunaSharp.Tests.Storage/docker-compose.yml down -v || true
 
     - name: Upload Test Results
       uses: actions/upload-artifact@v7
       if: always()
       with:
-        # Artifact names must be unique within a run, and ubuntu has two legs when Slow runs.
-        name: interop-test-results-${{ matrix.suite.os }}-${{ matrix.suite.part }}-simd-${{ matrix.simd }}
-        path: ${{ github.workspace }}/**/TestResults/**/*.trx
+        name: interop-test-results-${{ matrix.os }}-${{ matrix.part }}-simd-${{ matrix.simd == 'both' && '1' || matrix.simd }}
+        path: TestResults/simd-${{ matrix.simd == 'both' && '1' || matrix.simd }}
+        retention-days: 5
+
+    - name: Upload scalar Test Results (macOS)
+      uses: actions/upload-artifact@v7
+      if: always() && matrix.simd == 'both'
+      with:
+        name: interop-test-results-${{ matrix.os }}-${{ matrix.part }}-simd-0
+        path: TestResults/simd-0
         retention-days: 5
 
   # ---------------------------------------------------------------------------------------------
@@ -726,10 +589,11 @@ jobs:
   #      feed is PUBLISHABLE (SourceLink and <repository> name the same repository; false on a mirror).
   # ---------------------------------------------------------------------------------------------
   package:
+    needs: setup
     name: Pack and verify packages
     runs-on: ubuntu-24.04
     outputs:
-      version: ${{ steps.version.outputs.VERSION }}
+      version: ${{ needs.setup.outputs.version }}
       publishable: ${{ steps.gate.outputs.publishable }}
       canonical_repository: ${{ steps.gate.outputs.canonical_repository }}
 
@@ -762,29 +626,9 @@ jobs:
         [ "$SIZE" = "596" ] || { echo "::error::Open.snk is $SIZE bytes, expected 596 — likely line-ending corruption; check the '*.snk binary' rule in .gitattributes."; exit 1; }
         [ "$SHA" = "b897629e0b20090c9219ac80392c037fa4cfcc2bdc21d3c45d9bf74b8df0f671" ] || { echo "::error::Open.snk content changed."; exit 1; }
 
-    - name: Resolve the package version
-      id: version
-      shell: bash
-      run: |
-        if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
-          VERSION="${GITHUB_REF#refs/tags/v}"
-          # Full SemVer only (1.2.3 or 1.2.3-rc.1). NuGet would normalize a "v1.2" tag to 1.2.0, and the
-          # packages would then not carry the version the tag names.
-          if ! [[ "$VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z.-]+)?$ ]]; then
-            echo "::error::tag v$VERSION is not a SemVer version (expected v<major>.<minor>.<patch>[-<prerelease>])"; exit 1
-          fi
-        else
-          PREFIX=$(sed -nE 's#.*<VersionPrefix[^>]*>([^<]+)</VersionPrefix>.*#\1#p' Directory.Build.props | head -1)
-          [ -n "$PREFIX" ] || { echo "::error::no <VersionPrefix> in Directory.Build.props"; exit 1; }
-          VERSION="${PREFIX}-ci.${GITHUB_RUN_NUMBER}"
-        fi
-        echo "VERSION=$VERSION" >> "$GITHUB_OUTPUT"
-        echo "ASSEMBLY_VERSION=${VERSION%%-*}" >> "$GITHUB_OUTPUT"
-        echo "Packing version $VERSION (assembly ${VERSION%%-*}) from $(git rev-parse HEAD)"
-
     - name: Pack every package
       shell: bash
-      run: bash .github/scripts/pack_all.sh artifacts/nuget "${{ steps.version.outputs.VERSION }}" "${{ steps.version.outputs.ASSEMBLY_VERSION }}"
+      run: bash .github/scripts/pack_all.sh artifacts/nuget "${{ needs.setup.outputs.version }}"
 
     # Every managed assembly in every package must carry OptunaSharp's public key AND a real signature
     # (not delay-signed).
@@ -796,7 +640,7 @@ jobs:
       shell: bash
       run: |
         dotnet run .github/scripts/verify_packages.cs -- artifacts/nuget \
-          --version "${{ steps.version.outputs.VERSION }}" \
+          --version "${{ needs.setup.outputs.version }}" \
           --commit "$(git rev-parse HEAD)" \
           --source-repository "${{ github.server_url }}/${{ github.repository }}"
 
@@ -815,23 +659,23 @@ jobs:
   # the .NET SDK to install.
   #
   # Like `package`, this runs on every trigger, so the publish path cannot rot between releases; `setup`
-  # decides the legs (all eight RIDs on a tag or a dispatch, linux-x64 and win-x64 otherwise). It waits
-  # for `package` only to take the version from it: packages and binaries of one run carry one version.
+  # decides the legs (all eight RIDs on a tag or a dispatch, linux-x64 and win-x64 otherwise) and
+  # supplies the same version to both jobs. validate-release requires both to pass.
   #
-  # Each leg, on a runner of the binary's own OS and architecture:
+  # Each leg builds and tests a portable archive:
   #   1. publish_cli.sh publishes the binary, requires the output to be ONE file whose header names the
   #      requested RID, and packs it as optunasharp-<rid>.zip (Windows) or .tar.gz;
   #   2. smoke_cli.sh extracts that archive and runs the binary with no .NET in reach: the version it
   #      reports, then a study in SQLite driven by CMA-ES (which needs the bundled OpenBLAS), each
   #      command a new process. On the runner itself, and for Linux also inside a bare container.
-  # A binary is uploaded only after it ran.
+  # Intel macOS receives the Linux-built archive as an artifact for its native smoke test.
   #
   # No NuGet cache here: six of the eight legs run on tags and dispatches only, and a tag's run cannot
   # read a cache that another tag's run saved, so a release would start cold anyway, while each entry
   # would hold a full runtime pack against the repository's cache quota.
   # ---------------------------------------------------------------------------------------------
   cli-binaries:
-    needs: [setup, package]
+    needs: setup
     name: cli-binary (${{ matrix.rid }})
     strategy:
       fail-fast: false
@@ -842,7 +686,7 @@ jobs:
     timeout-minutes: 30
 
     env:
-      VERSION: ${{ needs.package.outputs.version }}
+      VERSION: ${{ needs.setup.outputs.version }}
 
     steps:
     - uses: actions/checkout@v7
@@ -891,13 +735,29 @@ jobs:
         # As the packages: a release's binaries stay downloadable from its run for a quarter.
         retention-days: ${{ startsWith(github.ref, 'refs/tags/v') && 90 || 5 }}
 
+  # Intel macOS took 123s to install the SDK and 276s to publish on v1.2.0.
+  # Run the exact uploaded archive there, with no SDK installation. Keep this
+  # check mandatory for a release and exercise it on manual rehearsals too.
+  smoke-intel-mac:
+    needs: [setup, cli-binaries]
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    runs-on: macos-26-intel
+    steps:
+    - uses: actions/checkout@v7
+    - uses: actions/download-artifact@v8
+      with:
+        name: cli-binary-osx-x64
+        path: artifacts/cli
+    - name: Smoke test on Intel macOS
+      run: bash .github/scripts/smoke_cli.sh artifacts/cli/optunasharp-osx-x64.tar.gz "${{ needs.setup.outputs.version }}"
+
   # ---------------------------------------------------------------------------------------------
   # Release pipeline — only on a v* tag on the repository's default branch (`main` on
   # SciSharp/OptunaSharp), and only after every test suite and the package gate passed for the tagged
   # commit and every portable CLI binary was built and ran on its own platform.
   # ---------------------------------------------------------------------------------------------
   validate-release:
-    needs: [test, satellite-tests, interop-test, package, cli-binaries]
+    needs: [test, satellite-tests, interop-test, package, cli-binaries, smoke-intel-mac]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
     outputs:

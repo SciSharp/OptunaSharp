@@ -38,6 +38,18 @@ public class BoTorchApiParityTests : OptunaInteropTestBase
         { 1.0, 0.5, 0.3, 0.9 }, { 2.0, 0.2, 1.1, 0.4 }, { 0.5, 1.1, 0.7, 0.2 },
         { 1.5, 0.9, 0.4, 1.2 }, { 0.8, 1.3, 0.6, 0.5 }, { 0.3, 0.7, 1.0, 0.8 },
     };
+    // Optuna requests nonnegative initial scores even for log EHVI. With all scores negative
+    // BoTorch repeatedly draws larger initial batches before falling back to random starts.
+    // Express both sides' objectives in tenths to keep the same front and give positive scores.
+    private static readonly double[,] QehviObj2 = InTenths(Obj2);
+    private static readonly double[,] QehviObj4 = InTenths(Obj4);
+
+    // At four objectives Optuna still uses the exact partition. Five exercise alpha = 0.001.
+    private static readonly double[,] QehviObj5 =
+    {
+        { 100, 700, 1.00, 1.00, 1.00 }, { 200, 600, 1.05, 1.05, 1.05 }, { 300, 500, 1.00, 1.10, 1.10 },
+        { 400, 400, 1.05, 1.00, 1.15 }, { 500, 300, 1.00, 1.05, 1.00 }, { 600, 200, 1.05, 1.10, 1.05 },
+    };
     private static readonly double[,] BoundsT = { { 0.0, 0.0 }, { 1.0, 1.0 } };   // (2, d)
     private static readonly double[,] Pending = { { 0.3, 0.6 }, { 0.8, 0.1 } };   // (n_pending, d)
     private static readonly double[,] Con1 = { { 0.1 }, { -0.2 }, { 0.3 }, { -0.4 }, { 0.5 } };  // mixed feas/infeas
@@ -102,25 +114,31 @@ public class BoTorchApiParityTests : OptunaInteropTestBase
     [TestCategory("RequiresPython")]
     [TestCategory("Slow")]
     public void Qehvi_TwoObjectives_ByteExact()
-        => AssertByteExact(BoTorchCandidates.Qehvi, "qehvi_candidates_func", Obj2, con: null, pending: null, seed: 20);
+        => AssertByteExact(BoTorchCandidates.Qehvi, "qehvi_candidates_func", QehviObj2, con: null, pending: null, seed: 20);
 
     [TestMethod]
     [TestCategory("RequiresPython")]
     [TestCategory("Slow")]
     public void Qehvi_WithPending_ByteExact()
-        => AssertByteExact(BoTorchCandidates.Qehvi, "qehvi_candidates_func", Obj2, con: null, pending: Pending, seed: 21);
+        => AssertByteExact(BoTorchCandidates.Qehvi, "qehvi_candidates_func", QehviObj2, con: null, pending: Pending, seed: 21);
 
     [TestMethod]
     [TestCategory("RequiresPython")]
     [TestCategory("Slow")]
     public void Qehvi_Constrained_ByteExact()
-        => AssertByteExact(BoTorchCandidates.Qehvi, "qehvi_candidates_func", Obj2, con: Con1, pending: null, seed: 22);
+        => AssertByteExact(BoTorchCandidates.Qehvi, "qehvi_candidates_func", QehviObj2, con: Con1, pending: null, seed: 22);
+
+    [TestMethod]
+    [TestCategory("RequiresPython")]
+    [TestCategory("Slow")]
+    public void Qehvi_FourObjectives_ExactPartition_ByteExact()
+        => AssertByteExact(BoTorchCandidates.Qehvi, "qehvi_candidates_func", QehviObj4, con: null, pending: null, seed: 23, trainX: TrainX6);
 
     [TestMethod]
     [TestCategory("RequiresPython")]
     [TestCategory("Slow")]
     public void Qehvi_ManyObjectives_AlphaBranch_ByteExact()
-        => AssertByteExact(BoTorchCandidates.Qehvi, "qehvi_candidates_func", Obj4, con: null, pending: null, seed: 23, trainX: TrainX6);
+        => AssertByteExact(BoTorchCandidates.Qehvi, "qehvi_candidates_func", QehviObj5, con: null, pending: null, seed: 23, trainX: TrainX6);
 
     [TestMethod]
     [TestCategory("RequiresPython")]
@@ -137,13 +155,13 @@ public class BoTorchApiParityTests : OptunaInteropTestBase
     [TestCategory("RequiresPython")]
     [TestCategory("Slow")]
     public void Qnehvi_TwoObjectives_ByteExact()
-        => AssertByteExact(BoTorchCandidates.Qnehvi, "qnehvi_candidates_func", Obj2, con: null, pending: null, seed: 26);
+        => AssertByteExact(BoTorchCandidates.Qnehvi, "qnehvi_candidates_func", QehviObj2, con: null, pending: null, seed: 26);
 
     [TestMethod]
     [TestCategory("RequiresPython")]
     [TestCategory("Slow")]
     public void Qnehvi_Constrained_ByteExact()
-        => AssertByteExact(BoTorchCandidates.Qnehvi, "qnehvi_candidates_func", Obj2, con: Con1, pending: null, seed: 27);
+        => AssertByteExact(BoTorchCandidates.Qnehvi, "qnehvi_candidates_func", QehviObj2, con: Con1, pending: null, seed: 27);
 
     [TestMethod]
     [TestCategory("RequiresPython")]
@@ -347,6 +365,15 @@ public class BoTorchApiParityTests : OptunaInteropTestBase
     }
 
     // ---- harness --------------------------------------------------------------------------------
+
+    private static double[,] InTenths(double[,] values)
+    {
+        var result = (double[,])values.Clone();
+        for (int row = 0; row < result.GetLength(0); row++)
+            for (int col = 0; col < result.GetLength(1); col++)
+                result[row, col] *= 10;
+        return result;
+    }
 
     private void AssertByteExact(
         NativeCandidatesFunc csFunc, string pyFuncName, double[,] trainObj, double[,]? con, double[,]? pending,
