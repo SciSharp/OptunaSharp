@@ -43,6 +43,9 @@ internal sealed class OutageWatch
 {
     private static readonly Logger _logger = OptunaLogging.GetLogger("optuna.storages");
 
+    // How long after a failure another one still belongs to the same run, once the waiting has been given up.
+    private static readonly TimeSpan SameRun = TimeSpan.FromMinutes(1);
+
     // Set once per worker loop, not per trial: it flows into the storage calls below it, which take no token of their own.
     private static readonly AsyncLocal<CancellationToken> _stop = new();
 
@@ -59,7 +62,7 @@ internal sealed class OutageWatch
     private readonly object _gate = new();
     private long _awaySince; // Stopwatch ticks at which the present outage was first met; 0 while the server answers
     private long _suspectSince; // the same for a single failure that was handed to a caller and is not worth a line yet
-    private bool _gaveUp;
+    private long _gaveUpAt; // when an operation last failed since the waiting was given up; 0 while it was not
     private volatile bool _opening;
     private int _outages;
 
@@ -167,9 +170,7 @@ internal sealed class OutageWatch
         }
 
         TimeSpan tolerance = Tolerance;
-        // After giving up once, further operations fail at once until the server answers: the error path of a run asks the
-        // storage again, and must not wait another full time for it.
-        if (tolerance == TimeSpan.Zero || Volatile.Read(ref _gaveUp))
+        if (tolerance == TimeSpan.Zero || FailsLikeTheLastOne())
             return false;
         if (attempts.Outages++ == 0)
             attempts.Started = _clock.Now;
@@ -221,9 +222,33 @@ internal sealed class OutageWatch
                 return;
             away = _clock.Since(_awaySince);
             Volatile.Write(ref _awaySince, 0);
-            _gaveUp = false;
+            Volatile.Write(ref _gaveUpAt, 0);
         }
         _logger.Info(string.Create(CultureInfo.InvariantCulture, $"{_server} answers again after {Text(away)}."));
+    }
+
+    /// <summary>
+    ///     Whether an operation fails at once because the waiting was given up a moment ago. The error path of a run asks the storage
+    ///     again, several times, and must not wait another full time for each. An operation that comes after a pause belongs to
+    ///     something else, such as the next run of a service that lives on. It gets its full time, or one dead connection would fail it
+    ///     hours after the server has come back.
+    /// </summary>
+    /// <returns><c>true</c> when it fails like the one before it.</returns>
+    private bool FailsLikeTheLastOne()
+    {
+        if (Volatile.Read(ref _gaveUpAt) == 0)
+            return false;
+        lock (_gate)
+        {
+            if (_gaveUpAt == 0) // the server has answered another thread meanwhile
+                return false;
+            bool same = _clock.Since(_gaveUpAt) < SameRun;
+            Volatile.Write(ref _gaveUpAt, same ? _clock.Now : 0);
+            // Nobody knows how long the server was away while nobody asked, so an outage that is met now is a new one, with a line of its own.
+            if (!same)
+                Volatile.Write(ref _awaySince, 0);
+            return same;
+        }
     }
 
     /// <summary>
@@ -291,9 +316,9 @@ internal sealed class OutageWatch
     {
         lock (_gate)
         {
-            if (_gaveUp)
+            if (_gaveUpAt != 0)
                 return;
-            _gaveUp = true;
+            Volatile.Write(ref _gaveUpAt, _clock.Now);
             // One attempt can outlast the whole tolerance (a connection that times out after 15 s), so that the time is up
             // before the log had a reason to announce the outage. It counts as one all the same, or no answer would end it.
             if (_awaySince == 0)

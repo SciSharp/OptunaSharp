@@ -1069,8 +1069,9 @@ Optuna raises at once, and the result just computed is lost with the run).
   share it. What counts as an outage is the storage's business; a mistake is thrown at once, and so is
   everything that fails while a storage is being opened.
 - **How long.** `StorageOutage.DefaultTolerance`, five minutes, or the storage's own setting. The time
-  counts from an operation's first failure. Once a storage has given up, its operations fail at once until
-  the server answers. Zero switches the waiting off, and with it §6.7's additions.
+  counts from an operation's first failure. Once a storage has given up, its operations fail at once, so
+  that a run ends quickly, until the server answers or nobody has asked for a minute: the next run of a
+  service gets the full time again. Zero switches the waiting off, and with it §6.7's additions.
 - **The pause** starts at a tenth of a second and grows to about three seconds. It holds the locks its
   caller holds, so other threads of the same storage wait behind it, as they would have to anyway. It runs
   through `MonitorGate.Wait`, so a thread that holds the GIL gives it up meanwhile (§8). It needs the GIL

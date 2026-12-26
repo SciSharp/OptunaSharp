@@ -216,6 +216,75 @@ public class StorageOutageTests
         clock.Elapsed.Should().BeGreaterThan(TimeSpan.FromSeconds(0.9), "after an answer the full time counts again");
     }
 
+    /// <summary>
+    ///     A service that lives on after a run has failed asks the same storage again later. While it asks in quick succession each operation
+    ///     fails at once. After a pause it gets the full waiting time again, so that a connection that died in the outage is
+    ///     replaced in silence, as at any other time; and a server that is still away is announced and waited for once more.
+    /// </summary>
+    [TestMethod]
+    public void AfterGivingUp_ANewRunGetsTheFullTimeAgain()
+    {
+        using var log = new LogCapture();
+        var clock = new HandClock();
+        var watch = new OutageWatch("db", TimeSpan.FromMinutes(5), clock: clock);
+        int calls = 0;
+        Action ask = () => watch.Run<int>(_ =>
+        {
+            calls++;
+            throw new IOException("Connection refused");
+        }, Classify);
+
+        ask.Should().Throw<IOException>();
+        calls.Should().BeGreaterThan(50, "it asked every three seconds or so for five minutes");
+        for (int i = 0; i < 6; i++)
+        {
+            clock.Advance(TimeSpan.FromSeconds(40));
+            calls = 0;
+            ask.Should().Throw<IOException>();
+            calls.Should().Be(1, "the error path of the run, and whoever asks in a loop, hears of it at once");
+        }
+        log.Lines.Should().HaveCount(2);
+
+        clock.Advance(TimeSpan.FromHours(1));
+        watch.Run(attempt => attempt == 0 ? throw new IOException("Broken pipe") : attempt, Classify).Should().Be(1);
+        log.Lines.Should().HaveCount(2, "one dead connection is not worth a line, and nobody can say when the server was back");
+
+        ask.Should().Throw<IOException>();
+        clock.Advance(TimeSpan.FromHours(1));
+        long before = clock.Now;
+        ask.Should().Throw<IOException>();
+        clock.Since(before).Should().BeGreaterThanOrEqualTo(TimeSpan.FromMinutes(5));
+        log.Lines.Should().HaveCount(6);
+        log.Lines.Where((_, i) => i % 2 == 0).Should().AllSatisfy(l => l.Should().StartWith("db does not answer (Connection refused)."));
+        log.Lines.Where((_, i) => i % 2 == 1).Should().AllBe("db did not come back within 5 min (Connection refused).");
+    }
+
+    /// <summary>A clock that moves only when somebody waits by it, or when the test says so.</summary>
+    private sealed class HandClock : WaitClock
+    {
+        private long _now = Stopwatch.Frequency; // not 0, which means "never" to the watch
+
+        /// <summary>The time that the test has reached.</summary>
+        public override long Now => _now;
+
+        /// <summary>Moves on.</summary>
+        /// <param name="time">How far.</param>
+        public void Advance(TimeSpan time) => _now += (long)(time.TotalSeconds * Stopwatch.Frequency);
+
+        /// <summary>Moves on by the pause, without making it.</summary>
+        /// <param name="length">The pause.</param>
+        /// <returns><c>true</c>: nobody stops the run.</returns>
+        public override bool Sleep(TimeSpan length)
+        {
+            Advance(length);
+            return true;
+        }
+
+        /// <summary>Always the middle, so that every pause has its nominal length.</summary>
+        /// <returns>One half.</returns>
+        public override double Chance() => 0.5;
+    }
+
     /// <summary>Two workers in each other's way are a short pause, not an outage: five attempts, no word in the log.</summary>
     [TestMethod]
     public void AConflict_IsRepeatedAFewTimes_InSilence()
