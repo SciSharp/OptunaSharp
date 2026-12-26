@@ -286,7 +286,7 @@ public class RedisOutageTests
         })).ToList();
         workers.ForEach(t => t.Start());
         running.SignalAndWait();
-        proxy.StopFor(TimeSpan.FromSeconds(1.5));
+        proxy.StopFor(TimeSpan.FromSeconds(client == "ServiceStack" ? 4 : 1.5)); // that library tries by itself for a second each time
         workers.ForEach(t => t.Join());
 
         errors.Should().BeEmpty();
@@ -315,7 +315,7 @@ public class RedisOutageTests
         {
             int lines = log.Lines.Length;
             begin();
-            Task later = Task.Delay(700).ContinueWith(_ => end());
+            Task later = Task.Delay(client == "ServiceStack" ? 3000 : 700).ContinueWith(_ => end()); // see above
             var trial = study.Ask();
             study.Tell(trial, trial.SuggestFloat("x", 0, 1));
             later.Wait();
@@ -415,7 +415,7 @@ public class RedisOutageTests
         {
             var clock = Stopwatch.StartNew();
             Exception failure = Record.Exception(() => new JournalStorage(Backend(client, url, "p")))!;
-            clock.Elapsed.Should().BeLessThan(TimeSpan.FromSeconds(3));
+            clock.Elapsed.Should().BeLessThan(TimeSpan.FromSeconds(4)); // ServiceStack.Redis tries by itself for one second
             failure.Should().BeAssignableTo(client == "ServiceStack" ? typeof(ServiceStack.Redis.RedisException) : typeof(RedisException));
             return failure.Message;
         }
@@ -484,7 +484,7 @@ internal sealed class HookedCommands(IDatabase db) : IRedisCommands
     {
         var reply = (byte[][])db.ScriptEvaluate(script, route is null ? [] : [route], Array.ConvertAll(args, arg => (RedisValue)arg))!;
         if (script == RedisJournalProtocol.AppendLogScript)
-            AfterAppend?.Invoke(args.Length - 4);
+            AfterAppend?.Invoke(args.Length - 5);
         return reply;
     }
 

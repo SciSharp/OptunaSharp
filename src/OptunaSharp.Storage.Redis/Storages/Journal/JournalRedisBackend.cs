@@ -55,7 +55,8 @@ public abstract partial class JournalRedisBackend : BaseJournalBackend, IBaseJou
     private readonly string _server;
     private readonly OutageWatch _watch;
     private readonly TimeSpan? _outageTolerance;
-    private readonly Pace _pace = new();
+    private readonly WaitClock _clock = WaitClock.Real;
+    private readonly Pace _pace;
     private volatile bool _suspect; // the connection leads to a server that is a replica now, or does not lead anywhere
     private long _quietUntil; // Stopwatch ticks
     private int _serverChecked;
@@ -76,6 +77,7 @@ public abstract partial class JournalRedisBackend : BaseJournalBackend, IBaseJou
         _route = useCluster && _scripted ? RedisJournalProtocol.LogNumberKey(prefix) : null;
         _server = redis.Address.Length == 0 ? "Redis" : "Redis at " + redis.Address;
         _watch = new OutageWatch(_server, tolerance: null, RedisFailures.Reason);
+        _pace = new Pace(this);
     }
 
     /// <summary>
@@ -95,7 +97,7 @@ public abstract partial class JournalRedisBackend : BaseJournalBackend, IBaseJou
         init
         {
             _outageTolerance = value;
-            _watch = new OutageWatch(_server, value, RedisFailures.Reason);
+            _watch = new OutageWatch(_server, value, RedisFailures.Reason, _clock);
         }
     }
 
@@ -124,6 +126,17 @@ public abstract partial class JournalRedisBackend : BaseJournalBackend, IBaseJou
 
     /// <summary>How long a reader waits for such a record in all before it fills the place. Tests shorten it.</summary>
     internal TimeSpan FillAfter { get; init; } = TimeSpan.FromSeconds(15);
+
+    /// <summary>The clock by which everything here waits. A test puts in its own, in which the times above pass in no time.</summary>
+    internal WaitClock Clock
+    {
+        get => _clock;
+        init
+        {
+            _clock = value;
+            _watch = new OutageWatch(_server, _outageTolerance, RedisFailures.Reason, value);
+        }
+    }
 
     /// <inheritdoc />
     /// <exception cref="NumSharp.ValueError">A nonfinal journal record contains malformed JSON.</exception>
@@ -156,7 +169,7 @@ public abstract partial class JournalRedisBackend : BaseJournalBackend, IBaseJou
         }
         List<byte[]> records = Encode(logs);
         if (_scripted)
-            AppendByScript(records, tail: null);
+            AppendByScript(records, tail: null, sign: "", repeated: false, onlyNext: false);
         else
             AppendByKey(records, tail: null);
     }
@@ -170,7 +183,7 @@ public abstract partial class JournalRedisBackend : BaseJournalBackend, IBaseJou
     string IServerJournal.Server => _server;
 
     /// <inheritdoc />
-    JournalTail IServerJournal.Remember(int next)
+    JournalTail IServerJournal.Remember(int next, string? mark)
     {
         int count = Math.Min(next, JournalTail.MarkRecords);
         List<string> keys = Enumerable.Range(next - count, count).Select(number => RedisJournalProtocol.LogKey(_prefix, number)).ToList();
@@ -182,9 +195,9 @@ public abstract partial class JournalRedisBackend : BaseJournalBackend, IBaseJou
         var tail = new JournalTail(next - count + gap + 1);
         foreach (byte[]? record in records[(gap + 1)..])
             tail.Add(record!);
-        // A snapshot of an older version has no mark, and one that has just been replaced has one for another number. They are believed.
-        if (_scripted && count > 0 && Run(_ => _redis.Get(RedisJournalProtocol.SnapshotMarkKey(_prefix))) is { } mark
-            && Encoding.ASCII.GetString(mark).Split(' ') is [var number, var hash]
+        // A mark for another number was left behind by a snapshot that a worker of an older version has replaced since. That one has no mark of its
+        // own, and is believed.
+        if (count > 0 && mark?.Split(' ') is [var number, var hash]
             && number == next.ToString(CultureInfo.InvariantCulture) && hash != tail.Mark)
             throw new JournalRewoundException();
         return tail;
@@ -195,13 +208,16 @@ public abstract partial class JournalRedisBackend : BaseJournalBackend, IBaseJou
         => _scripted ? ReadByScript(tail, sameHistory: true) : ReadByKey(tail);
 
     /// <inheritdoc />
-    void IServerJournal.Append(IReadOnlyList<OrderedDict<string, object?>> logs, JournalTail tail)
+    bool IServerJournal.Append(IReadOnlyList<OrderedDict<string, object?>> logs, JournalTail tail, string sign, bool repeated, bool onlyNext)
     {
         List<byte[]> records = Encode(logs);
         if (_scripted)
-            AppendByScript(records, tail);
-        else
-            AppendByKey(records, tail);
+            return AppendByScript(records, tail, sign, repeated, onlyNext);
+        // Nothing can be compared and written in one step here, but a look right before keeps nearly every other writer out.
+        if (onlyNext && Run(_ => Counter()) != tail.Next - 1)
+            return false;
+        AppendByKey(records, tail);
+        return true;
     }
 
     /// <inheritdoc />
@@ -216,13 +232,13 @@ public abstract partial class JournalRedisBackend : BaseJournalBackend, IBaseJou
     {
         string key = RedisJournalProtocol.RepairKey(_prefix);
         byte[] token = Bytes(Guid.NewGuid().ToString("N"));
-        long since = Stopwatch.GetTimestamp();
+        long since = _clock.Now;
         while (!Says(Run(_ => _redis.Evaluate(RedisJournalProtocol.TakeTurnScript, Route(key), Bytes(key), token, Bytes(60_000))), "ok"))
         {
             // A turn ends after a minute even when its worker has died, so this is only for a server that forgets lifetimes.
-            if (Stopwatch.GetElapsedTime(since) > TimeSpan.FromSeconds(90))
+            if (_clock.Since(since) > TimeSpan.FromSeconds(90))
                 break;
-            Sleep(TimeSpan.FromSeconds(0.1 + 0.3 * Random.Shared.NextDouble()));
+            Sleep(TimeSpan.FromSeconds(0.1 + 0.3 * _clock.Chance()));
         }
         return new Turn(this, key, token);
     }
@@ -316,10 +332,15 @@ public abstract partial class JournalRedisBackend : BaseJournalBackend, IBaseJou
     /// <summary>Appends records through <see cref="RedisJournalProtocol.AppendLogScript" />, in one step as far as they fit into a request.</summary>
     /// <param name="records">The records as they are stored.</param>
     /// <param name="tail">What the caller has read; null for a caller who has read nothing and wants no test.</param>
+    /// <param name="sign">By what a single record is recognized that another worker has put back in its own words; empty for nothing.</param>
+    /// <param name="repeated">Whether the records may be in the journal already before the first attempt made here.</param>
+    /// <param name="onlyNext">Whether to write nothing once somebody else has written since <paramref name="tail" /> was read on.</param>
+    /// <returns><c>false</c> when somebody has, so that the records, or the last requests of many, were not written.</returns>
     /// <exception cref="JournalRewoundException">The server has another history, and it could not be repaired here.</exception>
     /// <exception cref="StorageInternalError">The server has thrown away a part of the journal.</exception>
-    private void AppendByScript(List<byte[]> records, JournalTail? tail)
+    private bool AppendByScript(List<byte[]> records, JournalTail? tail, string sign, bool repeated, bool onlyNext)
     {
+        int written = 0;
         foreach (List<byte[]> batch in InBatches(records))
         {
             while (true)
@@ -328,16 +349,25 @@ public abstract partial class JournalRedisBackend : BaseJournalBackend, IBaseJou
                     WaitQuietly();
                 byte[][] reply = Run(attempt =>
                 {
-                    // An answer may have been lost, so the records may be there already. A caller who has read nothing cannot say
-                    // from where on; ten thousand records are more than a fleet writes in the time that an attempt takes.
-                    bool look = attempt > 0 || (tail is not null && _redis.RepeatsCommands);
+                    // Of these the second attempt after a lost answer is refused as well. The caller reads on then, and finds them.
+                    if (onlyNext)
+                        return _redis.Evaluate(
+                            RedisJournalProtocol.AppendLogScript, _route,
+                            [Bytes(_prefix), Bytes(tail!.Next), Bytes(tail.Mark), Bytes("exact"), Bytes(tail.Next - 1 + written), .. batch]);
+                    // An answer may have been lost, so the records may be there already. That stays true when the journal is put back in between:
+                    // somebody may have read them before they were lost. A caller who has read nothing cannot say from where on to look; ten
+                    // thousand records are more than a fleet writes in the time that an attempt takes.
+                    repeated |= attempt > 0;
+                    bool look = repeated || (tail is not null && _redis.RepeatsCommands);
                     long from = tail?.Next ?? (look ? Math.Max(0, Counter() - 10_000) : 0);
                     return _redis.Evaluate(
                         RedisJournalProtocol.AppendLogScript, _route,
-                        [Bytes(_prefix), Bytes(from), Bytes(tail?.Mark ?? ""), Bytes(look ? "again" : ""), .. batch]);
+                        [Bytes(_prefix), Bytes(from), Bytes(tail?.Mark ?? ""), Bytes(look ? "again" : ""), Bytes(sign), .. batch]);
                 });
                 if (Says(reply, "torn"))
                     throw Torn(Number(reply[1]), EvictionPolicy());
+                if (Says(reply, "moved"))
+                    return false;
                 if (Says(reply, "rewound"))
                 {
                     if (tail is null)
@@ -349,9 +379,11 @@ public abstract partial class JournalRedisBackend : BaseJournalBackend, IBaseJou
                 long number = Number(reply[1]) - batch.Count;
                 foreach (byte[] record in batch)
                     tail?.Expect(++number, record);
+                written += batch.Count;
                 break;
             }
         }
+        return true;
     }
 
     /// <summary>The counter's present value, without waiting or repairing anything.</summary>
@@ -382,7 +414,7 @@ public abstract partial class JournalRedisBackend : BaseJournalBackend, IBaseJou
     /// <summary>Notes that the server has lost records, so that nothing new is written for a while (<see cref="QuietTime" />).</summary>
     private void BeginQuietTime()
     {
-        long now = Stopwatch.GetTimestamp(), until = Volatile.Read(ref _quietUntil);
+        long now = _clock.Now, until = Volatile.Read(ref _quietUntil);
         // One loss is met by several operations; only a later one is another loss, which gets a quiet time of its own.
         if (until == 0 || Stopwatch.GetElapsedTime(until, now) > QuietTime * 5)
             Interlocked.CompareExchange(ref _quietUntil, now + (long)(QuietTime.TotalSeconds * Stopwatch.Frequency), until);
@@ -414,7 +446,7 @@ public abstract partial class JournalRedisBackend : BaseJournalBackend, IBaseJou
             long first = last + 1;
             string mark = last < 0 ? "" : tail.MarkAt(last);
             byte[][] reply = Run(_ => _redis.Evaluate(
-                RedisJournalProtocol.AppendLogScript, _route, [Bytes(_prefix), Bytes(first), Bytes(mark), Bytes("exact"), .. batch]));
+                RedisJournalProtocol.AppendLogScript, _route, [Bytes(_prefix), Bytes(first), Bytes(mark), Bytes("exact"), Bytes(last), .. batch]));
             if (Says(reply, "ok"))
                 count += batch.Count;
             else if (!Says(reply, "moved")) // moved: another worker puts the same records back
@@ -436,7 +468,7 @@ public abstract partial class JournalRedisBackend : BaseJournalBackend, IBaseJou
         long until = Volatile.Read(ref _quietUntil);
         if (until == 0)
             return false;
-        TimeSpan left = Stopwatch.GetElapsedTime(Stopwatch.GetTimestamp(), until);
+        TimeSpan left = Stopwatch.GetElapsedTime(_clock.Now, until);
         if (left <= TimeSpan.Zero)
             return false;
         Sleep(left);
@@ -462,13 +494,13 @@ public abstract partial class JournalRedisBackend : BaseJournalBackend, IBaseJou
     private byte[] WaitForRecord(long number, long last)
     {
         string key = RedisJournalProtocol.LogKey(_prefix, number);
-        long since = Stopwatch.GetTimestamp();
+        long since = _clock.Now;
         bool looked = false;
         for (double pause = 0.1; ; pause = Math.Min(pause * 2, 2))
         {
             if (Run(_ => _redis.Get(key)) is { } record)
                 return record;
-            TimeSpan waited = Stopwatch.GetElapsedTime(since);
+            TimeSpan waited = _clock.Since(since);
             if (!looked && waited > LookAfter)
             {
                 looked = true;
@@ -593,7 +625,7 @@ public abstract partial class JournalRedisBackend : BaseJournalBackend, IBaseJou
     /// <exception cref="OperationCanceledException">The run was told to stop.</exception>
     private void Sleep(TimeSpan length)
     {
-        if (!OutageWatch.Sleep(length))
+        if (!_clock.Sleep(length))
             throw new OperationCanceledException($"The run was stopped while it waited for {_server}.");
     }
 
@@ -695,7 +727,8 @@ public abstract partial class JournalRedisBackend : BaseJournalBackend, IBaseJou
     ///     How many bytes to ask for at a time. A client gives up on a command after five seconds, however much of the reply has arrived by then,
     ///     so what is large is fetched in pieces that take about half a second on the line there is.
     /// </summary>
-    private sealed class Pace
+    /// <param name="journal">The backend, for its clock.</param>
+    private sealed class Pace(JournalRedisBackend journal)
     {
         private const int Least = 64 * 1024;
         private const int Most = 4 * 1024 * 1024;
@@ -710,7 +743,7 @@ public abstract partial class JournalRedisBackend : BaseJournalBackend, IBaseJou
         public T Transfer<T>(Func<int, T> transfer, Func<T, int> size)
         {
             int bytes = _bytes;
-            long started = Stopwatch.GetTimestamp();
+            long started = journal._clock.Now;
             T result;
             try
             {
@@ -721,7 +754,7 @@ public abstract partial class JournalRedisBackend : BaseJournalBackend, IBaseJou
                 _bytes = Math.Max(Least, bytes / 2);
                 throw;
             }
-            double seconds = Stopwatch.GetElapsedTime(started).TotalSeconds;
+            double seconds = journal._clock.Since(started).TotalSeconds;
             if (seconds > 1)
                 _bytes = Math.Max(Least, bytes / 2);
             else if (seconds < 0.25 && size(result) >= bytes)

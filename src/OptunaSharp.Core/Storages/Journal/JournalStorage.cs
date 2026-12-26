@@ -155,6 +155,12 @@ public partial class JournalStorage : BaseStorage
     public int SnapshotInterval => _snapshotInterval;
 
     /// <summary>
+    ///     The clock for the times at which trials start and end. A simulation puts in its own, in which two workers do the same thing in the same
+    ///     microsecond more often than in life: trials are recognized by these times after a server has lost records.
+    /// </summary>
+    internal Func<DateTime> UtcNow { get; init; } = static () => DateTime.UtcNow;
+
+    /// <summary>
     ///     Picks the snapshot interval in the constructor's order: the caller's value, the backend's, then Optuna's.
     /// </summary>
     /// <param name="logStorage">The backend, asked through <see cref="IJournalSnapshotInterval" /> when the caller gives no value.</param>
@@ -354,6 +360,8 @@ public partial class JournalStorage : BaseStorage
 
                 _logger.Info($"A new study created in Journal with name: {studyName}");
                 int studyId = frozenStudy.StudyId;
+                if (_server is not null)
+                    _own.Studies.Add(studyId);
 
                 // Dump snapshot here.
                 SaveSnapshotAt(studyId);
@@ -502,7 +510,7 @@ public partial class JournalStorage : BaseStorage
     /// <param name="templateTrial">Optional record to copy; null creates a new running trial with empty observations.</param>
     public override int CreateNewTrial(int studyId, FrozenTrial? templateTrial = null)
     {
-        var log = NewTrialLog(studyId, templateTrial, DateTime.UtcNow);
+        var log = NewTrialLog(studyId, templateTrial, UtcNow());
 
         using (MonitorGate.Scope(_threadLock))
         {
@@ -514,7 +522,7 @@ public partial class JournalStorage : BaseStorage
             // Dump snapshot here.
             SaveSnapshotAt(trialId);
             if (_server is not null)
-                _writtenTrials.Add(trialId);
+                _own.Trials.Add(trialId);
             return _places is null ? trialId : _places.TrialId(trialId);
         }
     }
@@ -590,9 +598,9 @@ public partial class JournalStorage : BaseStorage
         log["values"] = boxedValues;
 
         if (state == TrialState.Running)
-            log["datetime_start"] = JournalDatetime.ToIsoUtc(DateTime.UtcNow);
+            log["datetime_start"] = JournalDatetime.ToIsoUtc(UtcNow());
         else if (state.IsFinished())
-            log["datetime_complete"] = JournalDatetime.ToIsoUtc(DateTime.UtcNow);
+            log["datetime_complete"] = JournalDatetime.ToIsoUtc(UtcNow());
 
         using (MonitorGate.Scope(_threadLock))
         {
@@ -619,7 +627,7 @@ public partial class JournalStorage : BaseStorage
             int repairs = _repairs;
             AppendAndSync(log, reuseRecord: !OperatingSystem.IsWindows() && CanReuseValues(values, boxedValues));
             return state != TrialState.Running
-                || (repairs == _repairs ? trialId == _replayResult.OwnedTrialId : HasClaimed(log));
+                || (repairs == _repairs && !_repeated ? trialId == _replayResult.OwnedTrialId : HasClaimed(log));
         }
     }
 
@@ -875,6 +883,8 @@ public partial class JournalStorage : BaseStorage
         using (MonitorGate.Scope(_threadLock))
         {
             SyncWithBackend();
+            if (states is TrialState[] { Length: 1 } filter && filter[0] == TrialState.Waiting)
+                NoteWaitingRead();
             var frozenTrials = _replayResult.GetAllTrials(StudyPlace(studyId), states);
             if (deepcopy)
                 return frozenTrials.Select(t => t.DeepCopy()).ToList();
@@ -1174,6 +1184,7 @@ internal sealed partial class JournalStorageReplayResult
         {
             var fs = _studies[studyId];
             _studies.Remove(studyId);
+            _deletedStudies[studyId] = fs.StudyName;
             _nextWaitingByStudy.Remove(studyId);
             System.Diagnostics.Debug.Assert(fs.StudyId == studyId);
         }
@@ -1187,6 +1198,9 @@ internal sealed partial class JournalStorageReplayResult
     private void ApplySetStudyUserAttr(OrderedDict<string, object?> log)
     {
         int studyId = ToInt(log["study_id"]);
+        // No study has a negative id. Python and older versions skip such a record for that reason.
+        if (studyId < 0 && TryReadDeletion(log))
+            return;
 
         if (StudyExists(studyId, log))
         {

@@ -263,8 +263,9 @@ public class ServiceStackJournalRedisBackend : JournalRedisBackend, IDisposable,
             SendTimeout = RedisEndpoint.ToMilliseconds(ep.SocketTimeout),
             ReceiveTimeout = RedisEndpoint.ToMilliseconds(ep.SocketTimeout),
             // The waiting for a server that is away is the storage's (OutageTolerance). The library would try by itself for ten seconds first, for a
-            // wrong password as well, and without a word in the log. A tenth of a second replaces a connection that was closed while idle.
-            RetryTimeout = 100,
+            // wrong password as well, and without a word in the log. One second is enough to replace a connection that was closed while idle, and for
+            // another attempt when connecting fails on a busy machine, where the library can trip over its own time limit.
+            RetryTimeout = 1000,
         };
     }
 

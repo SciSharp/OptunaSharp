@@ -20,15 +20,27 @@ package only if your application already standardizes on ServiceStack.Redis.
 ## Usage
 
 ```csharp
-using OptunaSharp.Storages;
+using OptunaSharp;
 using OptunaSharp.Storages.Journal;
 
-var backend = new ServiceStackJournalRedisBackend("redis://localhost:6379");
+using var backend = new ServiceStackJournalRedisBackend("redis://localhost:6379");
 var study = Optuna.CreateStudy(storage: new JournalStorage(backend));
 ```
 
 `redis://` and `rediss://` (TLS) URLs are accepted (unix sockets are not supported by
 ServiceStack.Redis).
+
+## In production
+
+- **Restarts and failovers:** a worker waits up to 5 minutes for a server that is away, keeps its running
+  trial and stores the result afterwards. `new ServiceStackJournalRedisBackend(url) { OutageTolerance =
+  TimeSpan.FromMinutes(30) }` changes that, and `TimeSpan.Zero` fails at once like Python Optuna. When a
+  failover loses the last records, the workers put them back, and every trial keeps its own values.
+- **Clusters:** ServiceStack.Redis does not follow a Redis Cluster's redirections, so opening a journal on a
+  cluster fails. Use `OptunaSharp.Storage.StackExchange.Redis` or `OptunaSharp.Storage.NRedisStack` there.
+- **Memory:** set `maxmemory-policy noeviction`. A server that evicts keys throws away parts of studies.
+
+The [Redis guide](https://scisharp.github.io/OptunaSharp/integrations/storage/redis/index.html) has the details.
 
 ## Native ServiceStack.Redis configuration
 
@@ -36,7 +48,10 @@ The URL constructor mirrors Python Optuna, but you are not limited to it — dri
 its own terms. Four constructors, all taking the same `useCluster` / `prefix`:
 
 ```csharp
+using OptunaSharp.Storages.Journal;
 using ServiceStack.Redis;
+// OptunaSharp has a RedisEndpoint of its own (what RedisUrl.Parse returns), so ServiceStack's needs a name here.
+using ServiceStackEndpoint = ServiceStack.Redis.RedisEndpoint;
 
 // 1. redis-py-style URL (Optuna-identical)
 new ServiceStackJournalRedisBackend("redis://localhost:6379");
@@ -45,19 +60,23 @@ new ServiceStackJournalRedisBackend("redis://localhost:6379");
 new ServiceStackJournalRedisBackend("redis://localhost:6379", ep => { ep.Ssl = true; ep.Db = 1; });
 
 // 3. a ServiceStack RedisEndpoint you built yourself
-new ServiceStackJournalRedisBackend(new RedisEndpoint("localhost", 6379) { Ssl = true, Db = 1 });
+new ServiceStackJournalRedisBackend(new ServiceStackEndpoint("localhost", 6379) { Ssl = true, Db = 1 });
 
 // 4. an IRedisClientsManager you already own — any manager type + pool config, shared / DI-managed
 //    (you keep its lifetime). This is the full-control path with no configuration caveats.
 new ServiceStackJournalRedisBackend(new RedisManagerPool("localhost:6379"));
 ```
 
-The endpoint/callback constructors build a `RedisManagerPool` from the endpoint's connection string,
-which reliably carries routing and auth (host, port, `Ssl`, `Db`, `Password`, `Username`). Two
-ServiceStack.Redis specifics: timeouts/retry are set on the process-wide `RedisConfig` (its pooled
-managers do not apply a per-endpoint `ConnectTimeout`), and do **not** set the endpoint's
-`NamespacePrefix` — use OptunaSharp's `prefix` parameter instead. For anything beyond routing/auth,
-inject a fully-built `IRedisClientsManager`.
+Constructors 1 to 3 build a `RedisManagerPool` that serves the endpoint itself, so every pooled client has
+its host, port, `Ssl`, `Db`, `Password`, `Username`, client name and its connect, send and receive timeouts
+(5 seconds each for a URL, as in redis-py). Two ServiceStack.Redis specifics:
+
+- `RetryTimeout` says how long the client itself repeats a command after a broken connection, without a
+  word in the log. A URL sets it to 1 second, because the backend does the waiting; the library's own
+  default is 10 seconds.
+- Do **not** set the endpoint's `NamespacePrefix`. Use OptunaSharp's `prefix` parameter instead.
+
+For a pool size, another manager type or certificate callbacks, inject a fully-built `IRedisClientsManager`.
 
 The on-wire journal format is fixed regardless of how you connect, so the study stays byte-compatible
 with Python Optuna and the sibling backends whichever constructor you use.

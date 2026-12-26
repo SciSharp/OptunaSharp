@@ -20,15 +20,24 @@ internal interface IServerJournal : IOutageAware
     /// <summary>What the log calls the server, for example <c>Redis at cache.example.com:6379</c>; never with a password in it.</summary>
     string Server { get; }
 
+    /// <summary>Loads the stored snapshot together with the mark that was stored with it.</summary>
+    /// <returns>
+    ///     The snapshot, and what tells from which history it was taken, for <see cref="Remember" />: null for one that an older version has
+    ///     saved. Null when there is no snapshot, or when others replace it faster than it can be read.
+    /// </returns>
+    /// <exception cref="Exception">The server has not come back in time, or refuses the call.</exception>
+    (byte[] Snapshot, string? Mark)? LoadSnapshot();
+
     /// <summary>
     ///     Begins a storage's memory after a snapshot, with the last records that the snapshot contains. Without them the storage could not
     ///     tell the server's history from another one until it has read some more.
     /// </summary>
     /// <param name="next">The number of the first record that the snapshot does not contain.</param>
+    /// <param name="mark">The mark that <see cref="LoadSnapshot" /> returned with it.</param>
     /// <returns>The memory.</returns>
     /// <exception cref="JournalRewoundException">The server does not have the history that the snapshot was taken from.</exception>
     /// <exception cref="Exception">The server has not come back in time, or refuses the call.</exception>
-    JournalTail Remember(int next);
+    JournalTail Remember(int next, string? mark);
 
     /// <summary>Reads what was written since the storage last read, and adds it to the storage's memory.</summary>
     /// <param name="tail">The storage's memory of the journal's end; it grows by each record before that record is handed out.</param>
@@ -44,11 +53,25 @@ internal interface IServerJournal : IOutageAware
     /// </summary>
     /// <param name="logs">The records; those that fit into one request become visible to the other workers at once.</param>
     /// <param name="tail">The storage's memory; the records are not added to it, because reading brings them back.</param>
+    /// <param name="sign">
+    ///     A piece of the single record's text by which it is recognized when an earlier attempt had reached the journal, was lost there, and
+    ///     another worker who had read it has put it back in its own words; empty for a record that has none, or that may be there twice. Only
+    ///     records of repairs are looked at for it, which are those whose writer's id contains <c>-repair</c>.
+    /// </param>
+    /// <param name="repeated">
+    ///     Whether the storage has appended these records before. They are looked for among the unread ones then, as they are after an attempt
+    ///     whose answer was lost.
+    /// </param>
+    /// <param name="onlyNext">
+    ///     Whether the records are only right for the journal as it was read to its end, like those of a repair: they are not written when
+    ///     anybody has written something since.
+    /// </param>
+    /// <returns><c>false</c> when <paramref name="onlyNext" /> has kept some of the records, or all, from being written.</returns>
     /// <exception cref="JournalRewoundException">
     ///     The server's history is no longer the one that was read. Of several records some may have been written by then.
     /// </exception>
     /// <exception cref="Exception">The server has not come back in time, or refuses the call.</exception>
-    void Append(IReadOnlyList<OrderedDict<string, object?>> logs, JournalTail tail);
+    bool Append(IReadOnlyList<OrderedDict<string, object?>> logs, JournalTail tail, string sign = "", bool repeated = false, bool onlyNext = false);
 
     /// <summary>
     ///     Called when the server has lost one of this storage's own records: waits until the other workers have noticed as well and put back what

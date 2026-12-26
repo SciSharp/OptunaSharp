@@ -27,22 +27,28 @@ public partial class JournalStorage : IOutageAware
     // possible; a server that changes its history all the time is two servers behind one address.
     private const int MaxRepairs = 5;
 
+    // How often a repair is worked out anew because somebody has written in the meantime. After a loss nearly nobody does for some seconds.
+    private const int MaxInterruptions = 30;
+
     private readonly IServerJournal? _server;
     private JournalTail _tail = new();
 
-    // What this storage has written to, in the journal's own ids: there its values are newer than the server's after a loss.
-    private readonly HashSet<int> _writtenTrials = new();
-    private readonly HashSet<(int Study, bool System, string Key)> _writtenStudyAttrs = new();
+    private readonly JournalOwnWork _own = new();
 
     private JournalPlaces? _places; // null until something has been lost, which spares every other storage the look-ups
     private IReadOnlyList<OrderedDict<string, object?>> _inFlight = Array.Empty<OrderedDict<string, object?>>(); // the present operation's records
     private object? _history;
+    private bool _repeated; // whether the present operation's record was lost once, so that others may have put it back
+    private readonly Dictionary<int, int> _waitingRead = new(); // by thread, the value of _repairs when it last read which trials are waiting
     private int _repairs;
     private int _failedRepairs; // in a row, without a single successful read in between
     private int _repairIds;
 
     /// <summary>The watch over the server behind the journal, for Core's worker loop; null for a journal on the disk.</summary>
     OutageWatch? IOutageAware.Outages => _server?.Outages;
+
+    /// <summary>How often this storage has gone over to another history after a loss. Tests look at it, to know that they have tested that.</summary>
+    internal int Repairs => _repairs;
 
     /// <inheritdoc />
     internal override object History => _history ?? this;
@@ -57,16 +63,27 @@ public partial class JournalStorage : IOutageAware
         {
             try
             {
-                if (_backend is IBaseJournalSnapshot snapshots && snapshots.LoadSnapshot() is { } snapshot)
+                if (server.LoadSnapshot() is var (snapshot, mark))
                 {
                     RestoreReplayResult(snapshot);
-                    try
+                    for (bool waited = false; ; waited = true)
                     {
-                        _tail = server.Remember(_tail.Next);
-                    }
-                    catch (JournalRewoundException e)
-                    {
-                        Repair(server, e); // the snapshot knows more than the journal, or something else
+                        try
+                        {
+                            _tail = server.Remember(_tail.Next, mark);
+                            break;
+                        }
+                        catch (JournalRewoundException) when (!waited)
+                        {
+                            // The snapshot knows more than the journal, so the server has just lost something. The workers that are at it
+                            // can put it back exactly as it was, unless this one writes before them.
+                            server.WaitForOthers();
+                        }
+                        catch (JournalRewoundException e)
+                        {
+                            Repair(server, e);
+                            break;
+                        }
                     }
                 }
                 SyncWithServer(server);
@@ -117,7 +134,7 @@ public partial class JournalStorage : IOutageAware
             {
                 int place = IsClaim(log) ? (int)trial! : TrialPlace((int)trial!);
                 log["trial_id"] = place;
-                _writtenTrials.Add(place);
+                _own.Trials.Add(place);
             }
             else if (log.TryGetValue("study_id", out object? study))
             {
@@ -132,7 +149,7 @@ public partial class JournalStorage : IOutageAware
         {
             if (attrs is OrderedDict<string, object?> written)
                 foreach (string key in written.Keys)
-                    _writtenStudyAttrs.Add((study, system, key));
+                    _own.StudyAttrs.Add((study, system, key));
         }
     }
 
@@ -148,6 +165,7 @@ public partial class JournalStorage : IOutageAware
     {
         Address(logs);
         _inFlight = logs; // a repair moves their ids along
+        _repeated = false;
         IReadOnlyList<OrderedDict<string, object?>> pending = logs;
         try
         {
@@ -156,7 +174,9 @@ public partial class JournalStorage : IOutageAware
                 int repairs = _repairs;
                 try
                 {
-                    server.Append(pending, _tail);
+                    // The third attempt goes without the sign: whoever has put the record back did it without effect, so this one has to
+                    // meet the same refusal, for the caller to hear of it.
+                    server.Append(pending, _tail, attempts <= 2 ? SignOf(logs) : "", _repeated);
                     sync();
                     // Acknowledged is not kept: the server may have died before its replica had the record.
                     if (!_tail.TakeLoss() && _repairs == repairs)
@@ -169,13 +189,15 @@ public partial class JournalStorage : IOutageAware
                 catch (Exception)
                 {
                     // Another worker had read the record before it was lost, and has put it back while it was written here for the second time.
-                    // The second one is refused then ("Trial has already finished"), which is no failure of the operation.
-                    if (attempts == 1 || !logs.All(IsSettled))
+                    // The second one is refused then ("Trial has already finished"), which is no failure of the operation. After a single
+                    // attempt this can only be told by the time in the record: a study of the same name may be somebody else's.
+                    if (!logs.All(log => IsSettled(log) && (_repeated || TimeOf(log) is not null)))
                         throw;
                     return;
                 }
                 if (attempts > MaxRepairs)
                     throw new StorageInternalError($"{server.Server} acknowledges records and does not keep them.");
+                _repeated = true;
                 // Write again what is not there, but only after the other workers had their time to put back what they had read, or the journal gets
                 // some of it twice. Repeating an attribute, a parameter or an intermediate value changes nothing, so a batch of them is
                 // simply written again.
@@ -202,6 +224,37 @@ public partial class JournalStorage : IOutageAware
     }
 
     /// <summary>
+    ///     A piece of a record's text that is still in it when another worker puts it back in its own words, and by which the record is found then
+    ///     (<see cref="IServerJournal.Append" />).
+    /// </summary>
+    /// <param name="logs">The records of one operation, as they are about to be written.</param>
+    /// <returns>The text; empty for operations that can be written twice without harm.</returns>
+    private static string SignOf(IReadOnlyList<OrderedDict<string, object?>> logs)
+    {
+        if (logs.Count != 1)
+            return "";
+        OrderedDict<string, object?> log = logs[0];
+        return OperationOf(log) switch
+        {
+            JournalOperation.CreateStudy => $"\"study_name\": {PyJson.Dumps(log["study_name"])}",
+            // Only in a deletion does a record end with the study's id.
+            JournalOperation.DeleteStudy => string.Create(CultureInfo.InvariantCulture, $"\"study_id\": {log["study_id"]}}}"),
+            _ => TimeOf(log) is { } time ? PyJson.Dumps(time) : "",
+        };
+    }
+
+    /// <summary>The time, to the microsecond, at which this process created, claimed or finished a trial.</summary>
+    /// <param name="log">The operation's record.</param>
+    /// <returns>The time as it stands in the record; null for any other operation.</returns>
+    private static string? TimeOf(OrderedDict<string, object?> log) => OperationOf(log) switch
+    {
+        // A copy of another trial has that one's time, so it could be taken for the original.
+        JournalOperation.CreateTrial when !log.ContainsKey("state") => log["datetime_start"] as string,
+        JournalOperation.SetTrialStateValues => (log.GetValueOrDefault("datetime_start") ?? log.GetValueOrDefault("datetime_complete")) as string,
+        _ => null,
+    };
+
+    /// <summary>
     ///     Whether an operation needs no second attempt after the server has lost records, because the journal has its effect: the record survived,
     ///     or another worker that had read it put it back as part of a trial.
     /// </summary>
@@ -217,7 +270,7 @@ public partial class JournalStorage : IOutageAware
                 return _replayResult.GetAllStudies().All(study => study.StudyId != (int)log["study_id"]!);
             case JournalOperation.CreateTrial:
                 if (log["datetime_start"] is not string start
-                    || _replayResult.FindStarted((int)log["study_id"]!, JournalDatetime.FromIsoToLocalNaive(start)) is not { } trialId)
+                    || _replayResult.FindUntouched((int)log["study_id"]!, JournalDatetime.FromIsoToLocalNaive(start)) is not { } trialId)
                     return false;
                 _replayResult.LastCreatedTrialIdByThisProcess = trialId;
                 return true;
@@ -226,23 +279,36 @@ public partial class JournalStorage : IOutageAware
                     return false;
                 if (IsClaim(log))
                     return trial.State != TrialState.Waiting; // ours, or somebody else was quicker; HasClaimed tells which
-                var values = log["values"] as List<object?>;
-                return trial.State.IsFinished() && (int)trial.State == (int)log["state"]!
-                    && (trial.Values?.Count ?? 0) == (values?.Count ?? 0)
-                    && (values is null || trial.Values!.Zip(values, (a, b) => a.Equals((double)b!)).All(same => same));
+                // By the time, not by the values: a trial that somebody else has finished with the same result was still not finished here.
+                return trial.State.IsFinished() && log.GetValueOrDefault("datetime_complete") is string end
+                    && trial.DatetimeComplete == JournalDatetime.FromIsoToLocalNaive(end);
             default:
                 return false;
         }
     }
 
+    /// <summary>Notes that the calling thread is reading which trials wait, because their ids are only good for the history they were read from.</summary>
+    private void NoteWaitingRead()
+    {
+        if (_server is not null)
+            _waitingRead[Environment.CurrentManagedThreadId] = _repairs;
+    }
+
     /// <summary>
-    ///     Whether an enqueued trial may be claimed under its id. While a trial of this process that has moved is still running under the same
-    ///     number, everything the claimed trial stores would go to that one, so the claim is left to another worker, or for later.
+    ///     Whether an enqueued trial may be claimed under its id. When the server has lost records since the caller read the id, it may belong to any
+    ///     trial by now, of another study even. And while a trial of this process that has moved is still running under the same number, everything
+    ///     the claimed trial stores would go to that one. In both cases the claim is left to another worker, or for later.
     /// </summary>
     /// <param name="trialId">The enqueued trial's id in the journal.</param>
-    /// <returns><c>false</c> when the id is still in use.</returns>
+    /// <returns><c>false</c> when the id is not to be used.</returns>
     private bool CanClaim(int trialId)
     {
+        if (_repairs == 0)
+            return true;
+        // A caller on another thread than the reader's, such as a client of a gRPC server, is not known here. So the trial is looked at as well.
+        if (_waitingRead.GetValueOrDefault(Environment.CurrentManagedThreadId, _repairs) != _repairs
+            || _replayResult.TryGetTrial(trialId) is not { State: TrialState.Waiting })
+            return false;
         if (_places is null || !_places.HasMoved(trialId))
             return true;
         if (_replayResult.TryGetTrial(_places.Trial(trialId)) is { } moved && !moved.State.IsFinished())
@@ -251,9 +317,10 @@ public partial class JournalStorage : IOutageAware
         return true;
     }
 
-    /// <summary>Whether a claim has succeeded, when the server has lost records while it was made.</summary>
+    /// <summary>Whether a claim has succeeded that was written more than once, or while the server lost records.</summary>
     /// <param name="log">The claim's record, with the trial's present id.</param>
-    /// <returns><c>true</c> when the trial runs since the moment of this claim.</returns>
+    /// <returns><c>true</c> when the trial runs since the moment of this claim, whoever has put that into the journal.</returns>
+    /// <remarks>An undisturbed claim is not decided by this: two workers can claim a trial in the same microsecond.</remarks>
     private bool HasClaimed(OrderedDict<string, object?> log)
         => _replayResult.TryGetTrial((int)log["trial_id"]!) is { State: TrialState.Running } trial
             && trial.DatetimeStart == JournalDatetime.FromIsoToLocalNaive((string)log["datetime_start"]!);
@@ -291,6 +358,7 @@ public partial class JournalStorage : IOutageAware
     private void Repair(IServerJournal server, JournalRewoundException cause)
     {
         JournalStorageReplayResult known = _replayResult;
+        bool whole = false;
         while (true)
         {
             if (++_failedRepairs > MaxRepairs)
@@ -298,10 +366,14 @@ public partial class JournalStorage : IOutageAware
                     $"{server.Server} comes back with another history of the journal each time. Do several servers answer at this address?", cause);
             try
             {
-                (JournalStorageReplayResult found, JournalTail tail) = ReadAgain(server);
-                (JournalRepair repair, JournalRepair.Amount putBack) = PutBack(server, known, found, tail);
-                GoOver(server, known, found, tail, repair, putBack);
-                return;
+                (JournalStorageReplayResult found, JournalTail tail) = ReadAgain(server, whole);
+                if (PutBack(server, known, found, tail) is var (repair, putBack))
+                {
+                    GoOver(server, known, found, tail, repair, putBack);
+                    return;
+                }
+                whole = true; // which takes longer, and answers the question that the snapshot has left open
+                _failedRepairs--;
             }
             catch (JournalRewoundException e)
             {
@@ -312,20 +384,20 @@ public partial class JournalStorage : IOutageAware
 
     /// <summary>Replays the server's journal from its snapshot, or from its beginning.</summary>
     /// <param name="server">The backend.</param>
+    /// <param name="whole">Whether to read it from its beginning in any case.</param>
     /// <returns>The state, and the memory of the journal's end that belongs to it.</returns>
     /// <exception cref="JournalRewoundException">The server has lost records again.</exception>
     /// <exception cref="Exception">The server has not come back in time.</exception>
-    private (JournalStorageReplayResult State, JournalTail Tail) ReadAgain(IServerJournal server)
+    private (JournalStorageReplayResult State, JournalTail Tail) ReadAgain(IServerJournal server, bool whole)
     {
         // Replayed as nobody: a record of this worker's that was refused at its time would raise its error once more.
         const string nobody = "";
-        if (_backend is IBaseJournalSnapshot snapshots && snapshots.LoadSnapshot() is { } snapshot
-            && JournalStorageReplayResult.TryDeserialize(snapshot) is { } saved)
+        if (!whole && server.LoadSnapshot() is var (snapshot, mark) && JournalStorageReplayResult.TryDeserialize(snapshot) is { } saved)
         {
             saved.ResetWorkerState(nobody);
             try
             {
-                JournalTail rest = server.Remember(saved.LogNumberRead);
+                JournalTail rest = server.Remember(saved.LogNumberRead, mark);
                 saved.ApplyLogs(server.ReadOn(rest));
                 return (saved, rest);
             }
@@ -345,37 +417,51 @@ public partial class JournalStorage : IOutageAware
     /// <param name="known">The state before the loss.</param>
     /// <param name="found">The state replayed from the server's journal; brought up to date here.</param>
     /// <param name="tail">The memory that belongs to it.</param>
-    /// <returns>Where everything is now, and what was put back.</returns>
+    /// <returns>
+    ///     Where everything is now, and what was put back; null when the state came from a snapshot that leaves a question open
+    ///     (<see cref="JournalRepair.Unsure" />).
+    /// </returns>
     /// <exception cref="JournalRewoundException">The server has lost records again.</exception>
     /// <exception cref="Exception">The server has not come back in time.</exception>
-    private (JournalRepair Repair, JournalRepair.Amount PutBack) PutBack(
+    private (JournalRepair Repair, JournalRepair.Amount PutBack)? PutBack(
         IServerJournal server, JournalStorageReplayResult known, JournalStorageReplayResult found, JournalTail tail)
     {
         // New for every batch. A second loss makes a second repair write the same things once more, perhaps under the same numbers, and a worker that
         // had read the first batch would take the second one for it, whatever stands before it.
         string NewWorkerId() => string.Create(CultureInfo.InvariantCulture, $"{_workerIdPrefix}repair{++_repairIds}");
         JournalRepair.Amount putBack = default;
-        JournalRepair repair = found.CompareWith(known, NewWorkerId(), _writtenTrials, _writtenStudyAttrs);
+        JournalRepair repair = found.CompareWith(known, NewWorkerId(), _own);
         // The studies come in one round and their trials in the next. What is still missing after some more was refused, because it contradicts
         // what others have written since, and would be refused for ever.
-        for (int round = 0; repair.Records.Count > 0 && round < 4; round++)
+        for (int round = 0, interruptions = 0; repair.Records.Count > 0 && round < 4; round++)
         {
             using (server.TakeTurnToRepair())
             {
-                // Another worker may have put the same things back while this one waited for its turn.
-                found.ApplyLogs(server.ReadOn(tail));
-                repair = found.CompareWith(known, NewWorkerId(), _writtenTrials, _writtenStudyAttrs);
-                if (repair.Records.Count == 0)
+                while (true)
+                {
+                    // Another worker may have put the same things back while this one waited for its turn.
+                    found.ApplyLogs(server.ReadOn(tail));
+                    repair = found.CompareWith(known, NewWorkerId(), _own);
+                    if (repair.Records.Count == 0) // or there is a question
+                        break;
+                    // The turn keeps other repairs away, but not a worker that knows of no loss. When it claims a waiting trial at this very moment,
+                    // the values that belong to the trial's first owner must not get into it. So the records are only written while the
+                    // journal is what they were worked out from. A fleet that never pauses cannot hold them up for ever.
+                    if (!server.Append(repair.Records, tail, onlyNext: interruptions < MaxInterruptions))
+                    {
+                        interruptions++;
+                        continue;
+                    }
+                    putBack += repair.Missing;
+                    found.ApplyLogs(server.ReadOn(tail));
                     break;
-                putBack += repair.Missing;
-                server.Append(repair.Records, tail);
-                found.ApplyLogs(server.ReadOn(tail));
+                }
                 if (tail.TakeLoss())
                     throw new JournalRewoundException();
             }
-            repair = found.CompareWith(known, NewWorkerId(), _writtenTrials, _writtenStudyAttrs);
+            repair = found.CompareWith(known, NewWorkerId(), _own);
         }
-        return (repair, putBack);
+        return repair.Unsure ? null : (repair, putBack);
     }
 
     /// <summary>Makes the new history this storage's own, and tells the log.</summary>
@@ -389,38 +475,26 @@ public partial class JournalStorage : IOutageAware
         IServerJournal server, JournalStorageReplayResult known, JournalStorageReplayResult found, JournalTail tail,
         JournalRepair repair, JournalRepair.Amount putBack)
     {
-        int TrialNow(int place) => place >= 0 && place < repair.Trials.Length ? repair.Trials[place] : -1;
-        int StudyNow(int place) => repair.Studies.GetValueOrDefault(place, -1);
-
         (_places ??= new JournalPlaces()).Follow(known, repair);
         foreach (var log in _inFlight)
         {
             if (log.TryGetValue("trial_id", out object? trial))
-                log["trial_id"] = TrialNow((int)trial!);
+                log["trial_id"] = repair.TrialNow((int)trial!);
             else if (log.TryGetValue("study_id", out object? study))
-                log["study_id"] = StudyNow((int)study!);
+                log["study_id"] = repair.StudyNow((int)study!);
         }
 
         var moved = new List<string>();
-        var trials = _writtenTrials.ToList();
-        _writtenTrials.Clear();
-        foreach (int place in trials)
+        foreach (int place in _own.Trials.Where(place => repair.TrialNow(place) >= 0))
         {
-            int now = TrialNow(place);
-            if (now < 0)
-                continue;
-            _writtenTrials.Add(now);
-            FrozenTrial before = known.GetTrial(place), after = found.GetTrial(now);
+            FrozenTrial before = known.GetTrial(place), after = found.GetTrial(repair.TrialNow(place));
             if (before.Number != after.Number && !before.State.IsFinished())
                 moved.Add(string.Create(CultureInfo.InvariantCulture, $"trial {before.Number} goes on as trial {after.Number}"));
         }
-        var attrs = _writtenStudyAttrs.ToList();
-        _writtenStudyAttrs.Clear();
-        foreach (var (study, system, key) in attrs)
-            if (StudyNow(study) >= 0)
-                _writtenStudyAttrs.Add((StudyNow(study), system, key));
+        _own.Follow(repair);
 
         found.ResetWorkerState(_workerIdPrefix);
+        found.RememberDeletionsOf(known);
         (_replayResult, _tail, _history) = (found, tail, new object());
         _repairs++;
 

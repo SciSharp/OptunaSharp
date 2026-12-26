@@ -15,10 +15,17 @@ namespace OptunaSharp.Storages.Journal;
 internal sealed class JournalRepair
 {
     /// <summary>
-    ///     The records to append, in order; empty when the journal has everything the worker knows. When a whole study is missing
-    ///     they only create the studies: a trial's record needs the id that its study gets, so the trials come at the next comparison.
+    ///     The records to append, in order; empty when the journal has everything the worker knows. When the deletion of a study is missing they only
+    ///     repeat that, because a new study may have taken the name, and when a whole study is missing they only create the studies: a
+    ///     trial's record needs the id that its study gets. The rest comes at the next comparison.
     /// </summary>
     public List<OrderedDict<string, object?>> Records { get; } = new();
+
+    /// <summary>
+    ///     Whether the comparison depends on the name of a deleted study that is not known, because the state came from a snapshot of an older version.
+    ///     Nothing else is set then; the journal has to be read from its beginning.
+    /// </summary>
+    public bool Unsure { get; set; }
 
     /// <summary>What <see cref="Records" /> bring back, for the log.</summary>
     public Amount Missing { get; set; }
@@ -29,23 +36,37 @@ internal sealed class JournalRepair
     /// <summary>The ids that the known trials have in the journal, by the id the worker knows; -1 for a trial that is not there.</summary>
     public int[] Trials { get; set; } = Array.Empty<int>();
 
+    /// <summary>Where a trial is in the journal.</summary>
+    /// <param name="id">The id by which the worker knows it.</param>
+    /// <returns>Its id there; -1 when it is not there, or when the id was none.</returns>
+    public int TrialNow(int id) => id >= 0 && id < Trials.Length ? Trials[id] : -1;
+
+    /// <summary>Where a study is in the journal.</summary>
+    /// <param name="id">The id by which the worker knows it.</param>
+    /// <returns>Its id there; -1 when it is not there.</returns>
+    public int StudyNow(int id) => Studies.GetValueOrDefault(id, -1);
+
     /// <summary>What a repair puts back.</summary>
     /// <param name="Studies">Whole studies, without their trials.</param>
     /// <param name="Trials">Whole trials.</param>
     /// <param name="Values">Parameters, attributes, intermediate values and results of studies and trials that are there.</param>
-    internal readonly record struct Amount(int Studies, int Trials, int Values)
+    /// <param name="Deletions">Deletions of studies that are back.</param>
+    internal readonly record struct Amount(int Studies, int Trials, int Values, int Deletions = 0)
     {
         /// <summary>The sum of two repairs.</summary>
         /// <param name="a">One.</param>
         /// <param name="b">The other.</param>
         /// <returns>The sum.</returns>
-        public static Amount operator +(Amount a, Amount b) => new(a.Studies + b.Studies, a.Trials + b.Trials, a.Values + b.Values);
+        public static Amount operator +(Amount a, Amount b)
+            => new(a.Studies + b.Studies, a.Trials + b.Trials, a.Values + b.Values, a.Deletions + b.Deletions);
 
         /// <summary>The amount in words.</summary>
         /// <returns>For example <c>2 trials, 1 value of another</c>; empty when there is nothing.</returns>
         public override string ToString()
         {
             var parts = new List<string>();
+            if (Deletions > 0)
+                parts.Add(Deletions == 1 ? "the deletion of a study" : string.Create(CultureInfo.InvariantCulture, $"the deletion of {Deletions} studies"));
             if (Studies > 0)
                 parts.Add(Studies == 1 ? "1 study" : string.Create(CultureInfo.InvariantCulture, $"{Studies} studies"));
             if (Trials > 0)
@@ -63,8 +84,7 @@ internal sealed partial class JournalStorageReplayResult
     /// <summary>Compares this state, replayed from the journal as the server has it now, with the state a worker had before.</summary>
     /// <param name="known">The worker's state.</param>
     /// <param name="workerId">The id to write into the records; nobody's own, or a worker would take them for its operations.</param>
-    /// <param name="written">The trials that the worker has written to: where the two histories differ, its values are the newer ones.</param>
-    /// <param name="writtenAttrs">The same for study attributes: the study's known id, whether it is a system attribute, and the name.</param>
+    /// <param name="own">What the worker has done itself: where the two histories differ, its values are the newer ones there.</param>
     /// <returns>What is missing, and where everything is.</returns>
     /// <remarks>
     ///     <para>
@@ -77,18 +97,43 @@ internal sealed partial class JournalStorageReplayResult
     ///     </para>
     /// </remarks>
     /// <exception cref="StorageInternalError">A study of the same name but with other directions has taken a study's place.</exception>
-    internal JournalRepair CompareWith(
-        JournalStorageReplayResult known, string workerId, IReadOnlySet<int> written,
-        IReadOnlySet<(int Study, bool System, string Key)> writtenAttrs)
+    internal JournalRepair CompareWith(JournalStorageReplayResult known, string workerId, JournalOwnWork own)
     {
         var repair = new JournalRepair();
+        DeletedStudies deletedHere = AllDeletions(), deletedThere = known.AllDeletions();
+        // First of all the studies that are back although the worker knows them to be deleted. The trials of a new study with the same name would get
+        // in among the old ones otherwise.
+        foreach (FrozenStudy study in _studies.Values)
+        {
+            if (!IsBack(study, known, deletedThere))
+                continue;
+            var log = JournalStorage.NewLog(JournalOperation.DeleteStudy, 1, workerId);
+            log["study_id"] = study.StudyId;
+            repair.Records.Add(log);
+        }
+        if (repair.Records.Count > 0)
+        {
+            repair.Missing = new JournalRepair.Amount(0, 0, 0, Deletions: repair.Records.Count);
+            return repair;
+        }
+
+        // Lost deletions come in one step with the studies that have taken the names since, or a worker that does not know of them could come in between.
+        repair.Records.AddRange(MissingDeletions(deletedHere, deletedThere, workerId));
+        int deletions = repair.Records.Count, studies = 0;
         foreach (var (id, study) in known._studies)
         {
-            FrozenStudy? here = _studies.Values.FirstOrDefault(s => s.StudyName == study.StudyName);
+            FrozenStudy? here = Named(study.StudyName);
+            if (WasDeleted(study, known, here, deletedHere, deletedThere, own.Studies.Contains(id), out bool unsure))
+                continue; // and a study that has the name now is another one
+            if (unsure)
+            {
+                repair.Records.Clear();
+                repair.Unsure = true;
+                return repair;
+            }
             if (here is null)
             {
-                if (HasBeenDeleted(id, known))
-                    continue;
+                studies++;
                 var log = JournalStorage.NewLog(JournalOperation.CreateStudy, 2, workerId);
                 log["study_name"] = study.StudyName;
                 log["directions"] = study.Directions.Select(d => (object?)(int)d).ToList();
@@ -101,27 +146,27 @@ internal sealed partial class JournalStorageReplayResult
                     "directions since. Its trials cannot be put back.");
             repair.Studies[id] = here.StudyId;
         }
-        if (repair.Records.Count > 0)
+        if (studies > 0)
         {
-            repair.Missing = new JournalRepair.Amount(repair.Records.Count, 0, 0);
+            repair.Missing = new JournalRepair.Amount(studies, 0, 0, deletions);
             return repair;
         }
 
         foreach (var (id, here) in repair.Studies)
         {
             CompleteStudy(repair.Records, workerId, here, known._studies[id].UserAttrs, _studies[here].UserAttrs, system: false,
-                key => writtenAttrs.Contains((id, false, key)));
+                key => own.StudyAttrs.Contains((id, false, key)));
             CompleteStudy(repair.Records, workerId, here, known._studies[id].SystemAttrs, _studies[here].SystemAttrs, system: true,
-                key => writtenAttrs.Contains((id, true, key)));
+                key => own.StudyAttrs.Contains((id, true, key)));
         }
 
         repair.Trials = FindTrials(repair, known, out List<int> missing);
         for (int id = 0; id < repair.Trials.Length; id++)
         {
             if (repair.Trials[id] >= 0 && repair.Studies.ContainsKey(known._trialIdToStudyId[id]))
-                CompleteTrial(repair.Records, workerId, known._trials[id], _trials[repair.Trials[id]], mine: written.Contains(id));
+                CompleteTrial(repair.Records, workerId, known._trials[id], _trials[repair.Trials[id]], mine: own.Trials.Contains(id));
         }
-        repair.Missing = new JournalRepair.Amount(0, missing.Count, repair.Records.Count);
+        repair.Missing = new JournalRepair.Amount(0, missing.Count, repair.Records.Count - deletions, deletions);
         foreach (int id in InOrder(missing))
             repair.Records.Add(JournalStorage.NewTrialLog(
                 repair.Studies[known._trialIdToStudyId[id]], known._trials[id], startedUtc: default, workerId));
@@ -145,8 +190,10 @@ internal sealed partial class JournalStorageReplayResult
         {
             int study = known._trialIdToStudyId[id];
             bool listed = repair.Studies.TryGetValue(study, out int here);
-            // The trials of a deleted study are not listed any more, but their ids stay in use. They count when they are in place.
-            if (id < taken.Length && _trialIdToStudyId[id] == (listed ? here : study) && IsSameTrial(known._trials[id], _trials[id]))
+            // The trials of a deleted study are not listed any more, but their ids stay in use. They count when they are in place, and when the study
+            // is deleted here as well: its number may belong to another study, one with copies of the same trials even.
+            if (id < taken.Length && _trialIdToStudyId[id] == (listed ? here : study) && (listed || !_studies.ContainsKey(study))
+                && IsSameTrial(known._trials[id], _trials[id]))
             {
                 places[id] = id;
                 taken[id] = true;
@@ -238,47 +285,27 @@ internal sealed partial class JournalStorageReplayResult
     /// <exception cref="KeyNotFoundException">There is no such trial.</exception>
     internal int StudyIdOfTrial(int trialId) => _trialIdToStudyId[trialId];
 
-    /// <summary>Whether a study that is not listed here was deleted after the server came back, and not lost.</summary>
-    /// <param name="id">The study's id in the worker's state.</param>
-    /// <param name="known">The worker's state.</param>
-    /// <returns><c>true</c> when this history has given the id to that study and no longer lists it.</returns>
-    private bool HasBeenDeleted(int id, JournalStorageReplayResult known)
-    {
-        if (id >= _nextStudyId || _studies.ContainsKey(id))
-            return false;
-        // A deleted study's name is gone, but not its trials. By them it can be told from another study that had the id for a while.
-        FrozenTrial? here = FirstTrialOf(id), there = known.FirstTrialOf(id);
-        return there is null || (here is not null && IsSameTrial(there, here));
-    }
-
-    /// <summary>The first trial of a study, whether the study is still listed or not.</summary>
-    /// <param name="studyId">The study's id.</param>
-    /// <returns>The trial, or null when the study has none.</returns>
-    private FrozenTrial? FirstTrialOf(int studyId)
-    {
-        if (_studyIdToTrialIds.TryGetValue(studyId, out List<int>? ids))
-            return ids.Count == 0 ? null : _trials[ids[0]];
-        // A state restored from a snapshot has the trials of a deleted study, because they count for the ids, but no list of them.
-        for (int id = 0; id < _trials.Count; id++)
-            if (_trialIdToStudyId[id] == studyId)
-                return _trials[id];
-        return null;
-    }
-
     /// <summary>
-    ///     Finds a trial of a study by its start time, to see whether a creation whose answer was lost has reached the journal by way of
-    ///     another worker.
+    ///     Finds a trial that nobody has used yet by its start time, to see whether a creation whose answer was lost has reached the journal by
+    ///     way of another worker.
     /// </summary>
     /// <param name="studyId">The study's id.</param>
     /// <param name="start">The start time, as this process reads it from a record.</param>
-    /// <returns>The trial's id, or null when there is none.</returns>
-    internal int? FindStarted(int studyId, DateTime start)
+    /// <returns>
+    ///     The trial's id, or null when there is none. A trial that has a parameter or an attribute belongs to another worker, which has started it in the
+    ///     same microsecond.
+    /// </returns>
+    internal int? FindUntouched(int studyId, DateTime start)
     {
         if (!_studyIdToTrialIds.TryGetValue(studyId, out List<int>? ids))
             return null;
         for (int i = ids.Count - 1; i >= 0; i--) // a repair puts it near the end
-            if (_trials[ids[i]].DatetimeStart == start)
+        {
+            FrozenTrial trial = _trials[ids[i]];
+            if (trial.DatetimeStart == start && trial.State == TrialState.Running && trial.ParamsDict.Count == 0 && trial.UserAttrsDict.Count == 0
+                && trial.SystemAttrsDict.Count == 0 && trial.IntermediateValuesForRead.Count == 0)
                 return ids[i];
+        }
         return null;
     }
 

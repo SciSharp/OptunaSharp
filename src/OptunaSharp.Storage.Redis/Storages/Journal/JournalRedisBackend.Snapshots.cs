@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Text;
 
 namespace OptunaSharp.Storages.Journal;
 
@@ -51,6 +52,27 @@ public abstract partial class JournalRedisBackend
             return null;
         // Checked again: a Python worker may have replaced the old snapshot between the two reads.
         return Fetch(legacyKey) is { } legacy && RedisJournalProtocol.IsOptunaSharpSnapshot(legacy) ? legacy : null;
+    }
+
+    /// <inheritdoc />
+    /// <remarks>
+    ///     The two are written in one step but read in several, and a mark that belongs to a newer snapshot would vouch for an older one from a
+    ///     history that is lost. So the mark is read before the snapshot and after it.
+    /// </remarks>
+    (byte[] Snapshot, string? Mark)? IServerJournal.LoadSnapshot()
+    {
+        for (int attempt = 0; attempt < 3; attempt++)
+        {
+            string? mark = ReadMark();
+            if (LoadSnapshot() is not { } snapshot)
+                return null;
+            if (ReadMark() == mark)
+                return (snapshot, mark);
+        }
+        return null; // the journal is read from its beginning then
+
+        string? ReadMark()
+            => _scripted && Run(_ => _redis.Get(RedisJournalProtocol.SnapshotMarkKey(_prefix))) is { } mark ? Encoding.ASCII.GetString(mark) : null;
     }
 
     /// <summary>Reads a value piece by piece. A small one takes a single command.</summary>

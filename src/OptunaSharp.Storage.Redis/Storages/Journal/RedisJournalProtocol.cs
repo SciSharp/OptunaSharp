@@ -165,14 +165,21 @@ public static class RedisJournalProtocol
     /// <remarks>
     ///     <para>
     ///         <c>ARGV</c>: the prefix; the first number the writer has not read, and the mark of the records before it, which is how many it
-    ///         covers and the SHA-1 of their bytes in a row (empty: not known); how; then the records. The reply is <c>ok</c> and the last
-    ///         record's number; <c>rewound</c> when the server's history is another one, and <c>torn</c> when records are missing in it;
-    ///         nothing is written then.
+    ///         covers and the SHA-1 of their bytes in a row (empty: not known); how, and an argument for that; then the records. The reply is
+    ///         <c>ok</c> and the last record's number; <c>rewound</c> when the server's history is another one, and <c>torn</c> when records are
+    ///         missing in it; nothing is written then.
     ///     </para>
     ///     <para>
-    ///         How: <c>again</c> looks for the records among those the writer has not read, before it adds them, because the
-    ///         answer to an earlier attempt was lost; <c>exact</c> adds them only as the very next ones (reply <c>moved</c>
-    ///         otherwise), to put lost records back under their old numbers; empty for neither.
+    ///         How: <c>exact</c> adds the records only when the last one in the journal has the number in the next argument (reply <c>moved</c>
+    ///         otherwise): lost records go back under their old numbers, and a repair into the very journal it was worked out from.
+    ///         <c>again</c> looks for them among those the writer has not read, before it adds them, because an earlier attempt may have
+    ///         reached the journal without the writer hearing of it. Empty for neither.
+    ///     </para>
+    ///     <para>
+    ///         The argument for <c>again</c> is the record's sign. When the server has lost the earlier attempt's record, another worker that had
+    ///         read it may have put it back, and then it is not the same bytes any more. A trial's time to the microsecond is still in it,
+    ///         so a record that contains the sign counts as the one that is looked for, provided that a repair has written it (its writer's id
+    ///         contains <c>-repair</c>): two workers can very well start a trial in the same microsecond. Empty: only the same bytes count.
     ///     </para>
     ///     <para>
     ///         The script derives its keys from the prefix. In a cluster it therefore needs a prefix with a hash tag
@@ -182,14 +189,18 @@ public static class RedisJournalProtocol
     /// </remarks>
     public const string AppendLogScript = CheckHistory +
         """
-        if ARGV[4] == 'exact' and last ~= first - 1 then return {'moved', text(last)} end
+        if ARGV[4] == 'exact' and last ~= tonumber(ARGV[5]) then return {'moved', text(last)} end
         if ARGV[4] == 'again' then
           for i = first, last do
-            if redis.call('get', key(i)) == ARGV[5] then return {'ok', text(i + #ARGV - 5)} end
+            local record = redis.call('get', key(i))
+            if record == ARGV[6] or (record and ARGV[5] ~= '' and string.find(record, ARGV[5], 1, true)
+              and string.find(record, '-repair', 1, true)) then
+              return {'ok', text(i + #ARGV - 6)}
+            end
           end
         end
         redis.call('setnx', counter, '-1')
-        for i = 5, #ARGV do
+        for i = 6, #ARGV do
           last = redis.call('incr', counter)
           redis.call('set', key(last), ARGV[i])
         end

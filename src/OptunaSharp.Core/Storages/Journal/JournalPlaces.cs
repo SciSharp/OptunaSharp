@@ -87,9 +87,8 @@ internal sealed class JournalPlaces
     /// <param name="repair">Where everything is found in the new one.</param>
     public void Follow(JournalStorageReplayResult known, JournalRepair repair)
     {
-        int Now(int place) => place >= 0 && place < repair.Trials.Length ? repair.Trials[place] : -1;
         foreach (var (id, place) in new List<KeyValuePair<int, int>>(_trials))
-            _trials[id] = Now(place);
+            _trials[id] = repair.TrialNow(place);
         var substitutes = new List<int>(_substitutes.Values);
         _substitutes.Clear();
         foreach (int id in substitutes)
@@ -104,7 +103,7 @@ internal sealed class JournalPlaces
 
         var studies = new List<(int Id, int Place)>();
         foreach (FrozenStudy study in known.GetAllStudies())
-            studies.Add((StudyId(study.StudyId), repair.Studies.GetValueOrDefault(study.StudyId, -1)));
+            studies.Add((StudyId(study.StudyId), repair.StudyNow(study.StudyId)));
         _studies.Clear();
         _studyIds.Clear();
         foreach (var (id, place) in studies)

@@ -55,6 +55,7 @@ internal sealed class OutageWatch
     private readonly string _server;
     private readonly TimeSpan? _tolerance;
     private readonly Func<Exception, string>? _reason;
+    private readonly WaitClock _clock;
     private readonly object _gate = new();
     private long _awaySince; // Stopwatch ticks at which the present outage was first met; 0 while the server answers
     private long _suspectSince; // the same for a single failure that was handed to a caller and is not worth a line yet
@@ -69,14 +70,16 @@ internal sealed class OutageWatch
     ///     How the log describes a failure, for a driver whose exceptions say it elsewhere than in the innermost message;
     ///     <c>null</c> for <see cref="Reason" />.
     /// </param>
+    /// <param name="clock">The clock to wait by; <c>null</c> for the computer's.</param>
     /// <exception cref="ArgumentOutOfRangeException"><paramref name="tolerance" /> is negative.</exception>
-    public OutageWatch(string server, TimeSpan? tolerance, Func<Exception, string>? reason = null)
+    public OutageWatch(string server, TimeSpan? tolerance, Func<Exception, string>? reason = null, WaitClock? clock = null)
     {
         if (tolerance is { } given)
             ArgumentOutOfRangeException.ThrowIfLessThan(given, TimeSpan.Zero, nameof(tolerance));
         _server = server;
         _tolerance = tolerance;
         _reason = reason;
+        _clock = clock ?? WaitClock.Real;
     }
 
     /// <summary>What the log calls the server.</summary>
@@ -151,14 +154,14 @@ internal sealed class OutageWatch
         {
             // Optuna's numbers for a deadlock while it creates a trial: five attempts in all, with a random pause of up to two
             // seconds between them. They stay valid when waiting for outages is switched off.
-            return ++attempts.Conflicts < 5 && Sleep(TimeSpan.FromSeconds(Random.Shared.NextDouble() * 2.0));
+            return ++attempts.Conflicts < 5 && _clock.Sleep(TimeSpan.FromSeconds(_clock.Chance() * 2.0));
         }
 
         if (_caller.Value is { } caller)
         {
             caller.Away = _server;
             // As below, one failure alone is not worth a line in the log.
-            if (Interlocked.CompareExchange(ref _suspectSince, Stopwatch.GetTimestamp(), 0) is var since and not 0)
+            if (Interlocked.CompareExchange(ref _suspectSince, _clock.Now, 0) is var since and not 0)
                 Begin(cause, since, "The workers are told, keep their trials and wait.");
             return false;
         }
@@ -169,8 +172,8 @@ internal sealed class OutageWatch
         if (tolerance == TimeSpan.Zero || Volatile.Read(ref _gaveUp))
             return false;
         if (attempts.Outages++ == 0)
-            attempts.Started = Stopwatch.GetTimestamp();
-        TimeSpan left = tolerance - Stopwatch.GetElapsedTime(attempts.Started);
+            attempts.Started = _clock.Now;
+        TimeSpan left = tolerance - _clock.Since(attempts.Started);
         if (left <= TimeSpan.Zero)
         {
             GiveUp(cause, attempts.Started, tolerance);
@@ -178,15 +181,15 @@ internal sealed class OutageWatch
         }
         // The first failure stays out of the log. Most often it is one pooled connection that a server or a gateway closed while
         // nobody used it, and the next attempt, a moment later, gets a new one. An attempt that was stuck for a while is no such thing.
-        bool stuck = attempts.Began != 0 && Stopwatch.GetElapsedTime(attempts.Began) > TimeSpan.FromSeconds(2);
+        bool stuck = attempts.Began != 0 && _clock.Since(attempts.Began) > TimeSpan.FromSeconds(2);
         if (attempts.Outages > 1 || stuck)
             Begin(cause, stuck ? attempts.Began : attempts.Started, Promise(tolerance));
 
         // Quick at first, because most restarts are short, then every three seconds or so. The random part keeps a fleet of
         // workers from knocking all at once the moment the server is back.
         double seconds = attempts.Outages switch { 1 => 0.1, 2 => 0.25, 3 => 0.5, 4 => 1, 5 => 2, _ => 3 };
-        seconds *= 0.8 + 0.4 * Random.Shared.NextDouble();
-        return Sleep(TimeSpan.FromSeconds(Math.Min(seconds, left.TotalSeconds)));
+        seconds *= 0.8 + 0.4 * _clock.Chance();
+        return _clock.Sleep(TimeSpan.FromSeconds(Math.Min(seconds, left.TotalSeconds)));
     }
 
     /// <summary>
@@ -198,7 +201,7 @@ internal sealed class OutageWatch
     {
         TimeSpan tolerance = Tolerance;
         if (!Opening && tolerance > TimeSpan.Zero)
-            Begin(cause, Stopwatch.GetTimestamp(), Promise(tolerance));
+            Begin(cause, _clock.Now, Promise(tolerance));
     }
 
     /// <summary>
@@ -216,7 +219,7 @@ internal sealed class OutageWatch
         {
             if (_awaySince == 0)
                 return;
-            away = Stopwatch.GetElapsedTime(_awaySince);
+            away = _clock.Since(_awaySince);
             Volatile.Write(ref _awaySince, 0);
             _gaveUp = false;
         }
@@ -239,7 +242,7 @@ internal sealed class OutageWatch
         {
             try
             {
-                attempts.Began = Stopwatch.GetTimestamp();
+                attempts.Began = _clock.Now;
                 T result = operation(attempts.Count);
                 Answered();
                 return result;
