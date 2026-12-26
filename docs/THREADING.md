@@ -221,6 +221,10 @@ How a raised exception travels under `nJobs`:
   - An `OperationCanceledException` that escapes an objective while the token is cancelled stores that
     trial `FAIL`, whatever `catch` holds, and the callbacks skip it. This is Python's
     `KeyboardInterrupt`, which is no `Exception` subclass, so `catch` can never hold it.
+  - Such a trial then goes to the storage's stale-trial callback, if it has one (§6.7), as if its worker had been
+    killed: with `RetryHeartbeatStaleTrialCallback` it is queued again (since 1.3.0). Each worker loop does this for
+    its own trial, before the exception leaves it. A callback that fails is logged. In Python the trial of a killed
+    worker is run again and the one of an interrupted worker is not.
   - An objective may cancel through a token linked to the trial's. `Optimize` then reports the caller's
     token and keeps the objective's exception as the cause.
   - A cancellation exception while the token is not cancelled (an HTTP timeout, say) is an ordinary
@@ -888,10 +892,11 @@ sampler:
 - A trial whose heartbeat was missing for too long while its objective was still running (a network that
   was away for longer than the grace period) can be failed under it. Its result is then refused. The
   worker logs a warning and goes on with its next trial (§3.3).
+- A trial that its own worker breaks off because the run is told to stop goes to the stale-trial callback, too (§3.4).
 - All of this holds while waiting for outages is on, the default. With a tolerance of zero (§7.4) the
   heartbeat thread ends at its first failed write and reports it in the layout of Python's
-  `threading.excepthook`, one look decides about stale trials, and a refused result ends the run with
-  `ValueError: Cannot tell a FAIL trial.`
+  `threading.excepthook`, one look decides about stale trials, a broken-off trial is only stored as failed, and a
+  refused result ends the run with `ValueError: Cannot tell a FAIL trial.`
 - `Ask` and `Tell` outside `Optimize` start no heartbeat thread. When heartbeats are on, `Ask` there warns
   `Heartbeat of storage is supposed to be used with Study.optimize.`
 

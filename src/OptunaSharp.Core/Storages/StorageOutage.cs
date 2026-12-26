@@ -37,7 +37,8 @@ public static class StorageOutage
     /// <remarks>
     ///     Read each time an operation meets an outage, so a change also reaches storages that are open already. Safe to set
     ///     from any thread. A long value has a price: a server that never comes back is reported as an error only after that time,
-    ///     although the warning appears at once.
+    ///     although the warning appears at once. Zero also switches off what else keeps a worker going: heartbeats that are repeated,
+    ///     broken-off trials that are queued again, and lost records of a Redis journal that are put back.
     /// </remarks>
     /// <exception cref="ArgumentOutOfRangeException">The value is negative.</exception>
     public static TimeSpan DefaultTolerance

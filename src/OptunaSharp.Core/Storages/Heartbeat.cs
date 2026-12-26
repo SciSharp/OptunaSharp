@@ -232,6 +232,9 @@ public sealed class HeartbeatThread : BaseHeartbeatThread
 /// <summary>Module-level functions of <c>optuna/storages/_heartbeat.py</c>.</summary>
 public static class HeartbeatHelpers
 {
+    /// <summary>The logger of Python's module, so its level and handlers cover these messages, too.</summary>
+    private static readonly Logger _logger = OptunaLogging.GetLogger("optuna.storages._heartbeat");
+
     /// <summary>Python <c>get_heartbeat_thread(trial_id, storage)</c>.</summary>
     /// <param name="trialId">Storage identifier of the trial; distinct from its per-study trial number.</param>
     /// <param name="storage">Storage backend holding study and trial records.</param>
@@ -310,9 +313,41 @@ public static class HeartbeatHelpers
     }
 
     /// <summary>
+    ///     Gives a trial that its own worker has broken off, because the run was told to stop, to the storage's callback for stale
+    ///     trials, as if the worker had been killed. With <see cref="RetryHeartbeatStaleTrialCallback" /> the trial is queued
+    ///     again, and another worker runs its parameters.
+    /// </summary>
+    /// <remarks>
+    ///     [Misaligned] In Python Optuna the trial of a killed worker is run again, because its heartbeats stop, and the trial of a
+    ///     worker that ends in an orderly way is not: <c>KeyboardInterrupt</c> stores it as failed, and a finished trial is never
+    ///     stale. So a service that breaks its work off when it is updated or scaled down would lose exactly the trials that the
+    ///     storage was asked to save. Without a callback nothing happens, and neither while waiting for outages is switched off
+    ///     (<see cref="StorageOutage" />). A callback that fails is logged and not thrown, because the caller expects the run's
+    ///     <see cref="OperationCanceledException" />.
+    /// </remarks>
+    /// <param name="study">The study of the trial.</param>
+    /// <param name="trialId">Storage identifier of the trial. It has to be stored as failed already: the callback gets a copy.</param>
+    internal static void HandBack(Study study, int trialId)
+    {
+        BaseStorage storage = study.Storage;
+        if (!IsHeartbeatEnabled(storage) || !WaitsForOutages(storage)
+            || ((IBaseHeartbeat)storage).GetHeartbeatStaleTrialCallback() is not { } callback)
+            return;
+        try
+        {
+            callback(study, storage.GetTrial(trialId).DeepCopy());
+        }
+        catch (Exception e)
+        {
+            _logger.Warning(string.Create(CultureInfo.InvariantCulture,
+                $"The trial with trial_id={trialId} was broken off because the run was told to stop, and the storage's callback for stale trials failed, so nobody may run it again: {e.Message}"), e);
+        }
+    }
+
+    /// <summary>
     ///     Whether a storage waits for its server to come back. The same setting decides whether failed heartbeats are repeated,
-    ///     whether stale trials are looked at twice, and whether a worker goes on after another one has given up its trial: with
-    ///     waiting switched off, all of these are as in Python Optuna.
+    ///     whether stale trials are looked at twice, whether a worker goes on after another one has given up its trial, and whether
+    ///     a trial that is broken off is handed back: with waiting switched off, all of these are as in Python Optuna.
     /// </summary>
     /// <param name="storage">The storage; one without a setting of its own follows <see cref="StorageOutage.DefaultTolerance" />.</param>
     /// <returns><c>true</c> unless the waiting time is zero.</returns>

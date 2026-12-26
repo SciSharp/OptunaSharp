@@ -436,8 +436,8 @@ internal static class OptimizeLoop
     /// <param name="ct">The caller's cancellation, exposed to the objective as <see cref="Trial.CancellationToken" />.</param>
     /// <returns>The storage identifier of the executed trial, suitable for a subsequent storage GetTrial call.</returns>
     /// <exception cref="OperationCanceledException">
-    ///     The objective threw it while <paramref name="ct" /> was cancelled: the trial is stored FAIL first, and
-    ///     <paramref name="catchTypes" /> cannot swallow it.
+    ///     The objective threw it while <paramref name="ct" /> was cancelled: the trial is stored FAIL first and handed to the
+    ///     storage's stale-trial callback, if it has one, and <paramref name="catchTypes" /> cannot swallow it.
     /// </exception>
     /// <exception cref="System.Exception">The supplied objective or evaluation callback throws an exception that is not handled by this operation.</exception>
     internal static int RunTrial(Study study, Func<Trial, IReadOnlyList<double>> func, Type[] catchTypes, CancellationToken ct = default)
@@ -509,14 +509,19 @@ internal static class OptimizeLoop
         {
             var frozenTrial = study.Storage.GetTrial(trial.TrialId);
             if (e is NumSharp.ValueError && heartbeatThread is not null && frozenTrial.State == TrialState.Fail
-                && (funcErr is null or TrialPruned or UpdateFinishedTrialError || (IsCaught(funcErr, catchTypes) && !IsRunCancellation(funcErr, ct)))
+                && (funcErr is null or TrialPruned or UpdateFinishedTrialError || IsRunCancellation(funcErr, ct) || IsCaught(funcErr, catchTypes))
                 && HeartbeatHelpers.WaitsForOutages(study.Storage))
             {
                 // Another worker missed this trial's heartbeats for longer than the grace period and gave the trial up (an objective
                 // that still asks for a parameter then gets an UpdateFinishedTrialError, which is no failure of its own); by now
                 // it may have run it again. The result comes too late, but that is no reason to end this worker as well.
+                bool stopping = funcErr is not null && IsRunCancellation(funcErr, ct);
                 _logger.Warning(string.Create(CultureInfo.InvariantCulture,
-                    $"Trial {trial.Number} was given up by another worker while it was running, because its heartbeats were missing for too long. Its result is not stored; this worker goes on with the next trial."));
+                    $"Trial {trial.Number} was given up by another worker while it was running, because its heartbeats were missing for too long. {(stopping ? "This worker was told to stop and has broken it off." : "Its result is not stored; this worker goes on with the next trial.")}"));
+                // A run that is told to stop ends with its cancellation, not with the refused tell. The trial is not handed back:
+                // the worker that gave it up has already asked the storage's callback.
+                if (stopping)
+                    System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(funcErr!).Throw();
                 return trial.TrialId;
             }
             LogTrialOutcome(study, trial, frozenTrial.State, frozenTrial.Values, funcErr, null, valueOrValues);
@@ -529,7 +534,12 @@ internal static class OptimizeLoop
         // Exception subclass there, so the catch tuple can never hold it, and the trial it lands in is stored FAIL.
         if (updatedState == TrialState.Fail && funcErr is not null
             && (IsRunCancellation(funcErr, ct) || !IsCaught(funcErr, catchTypes)))
+        {
+            // Before the exception leaves: afterwards nobody knows which trials the run was working on.
+            if (IsRunCancellation(funcErr, ct))
+                HeartbeatHelpers.HandBack(study, trial.TrialId);
             System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(funcErr).Throw();
+        }
         return trial.TrialId;
     }
 
