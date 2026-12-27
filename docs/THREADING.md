@@ -962,6 +962,43 @@ The write transaction checks the original session's lock on the server receiving
 the write. After a lost commit reply, a retry compares the state, timestamp and
 stored objective bits before reporting a result as already committed.
 
+**Managed SQL elections.** A read-only replica can grant advisory locks. The SQL
+backends check writability after the grant, during renewal and when checking a
+publication. When a previously successful writer receives a read-only error,
+it retires the affected pool so retries can use the manager's new route. This
+also covers the separate trial heartbeat path. On .NET 8, Npgsql has no public
+method to clear an application-built data source. For PostgreSQL connections
+built by OptunaSharp, a fresh connection probes the route before replacing the
+shared data source. Applications injecting their own .NET 8 data source should
+replace it when the manager changes the writer.
+
+**Two writable SQL nodes.** Read-only checks alone cannot tell which node won.
+When your manager can supply an independent, authoritative election term, set
+`EFCoreRdbOptions.PrimaryEpochProvider` on every writer, including the backend
+of a gRPC service. This is opt-in. Without it, the application relies on the
+database manager to prevent two writable primaries.
+
+- The callback receives an open `DbConnection` and its current `DbTransaction`
+  when present. Identify the actual node over that connection, setting
+  `command.Transaction` to the supplied transaction. A shared DNS name cannot
+  distinguish the nodes on opposite sides of a partition.
+- Compare the node with the elected leader using an independent, current quorum
+  read. Return a stable, unique term for that leader's tenure, such as the
+  leader identity and the creation revision of its lease. A node that wins
+  again must get a different term. Return null when authority is uncertain.
+- Bound lookup time, allow concurrent calls and avoid reentering the storage.
+  Use the supplied connection for local identification. Borrowing another
+  connection from the same pool can deadlock a single-slot pool.
+- The storage binds to its first confirmed term. Checks run on EF connection
+  checkout, advisory sessions and before transaction commit. After a term change,
+  stop using the old storage, reopen against the elected writer and reload
+  the study. Reconcile any operation whose commit acknowledgment was lost.
+
+The manager still needs to fence the former primary. A client check cannot
+prevent a change after its last check, protect a client that bypasses the
+protocol, or make MySQL's implicit DDL commits transactional. A cached result
+is not a fresh election check.
+
 **Silent partitions.** A healthy worker sends a heartbeat every two seconds while
 it holds a SQL session lock or a renewable gRPC grant. It waits up to four seconds
 for a heartbeat response. MySQL and PostgreSQL 14 or newer expire an idle lock
@@ -970,7 +1007,9 @@ and is reset on release. Older PostgreSQL servers rely on normal session loss
 detection. A gRPC server expires a renewable grant after eight seconds of silence
 and drains an admitted write before granting the next turn. A Redis worker stops
 renewing after a missing reply so a one-way partition cannot keep the token alive
-indefinitely. These intervals describe the idle timers. Detection, scheduling,
+indefinitely. During journal repair, reading back an individual repair record
+keeps the token until the pending operation finishes. These intervals describe
+the idle timers. Detection, scheduling,
 reconnection and any outstanding write can add time to takeover.
 
 **gRPC routing.** Keep the coordination stream and its final write on the same

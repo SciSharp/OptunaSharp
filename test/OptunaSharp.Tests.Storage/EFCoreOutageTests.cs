@@ -8,6 +8,7 @@ using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using AwesomeAssertions;
+using Microsoft.EntityFrameworkCore.Diagnostics;
 using MySqlConnector;
 using Npgsql;
 using OptunaSharp.Collections;
@@ -130,6 +131,270 @@ public abstract class EFCoreOutageTestsBase
             : new MySqlConnection(new MySqlConnectionStringBuilder(cs) { UserID = "root", Pooling = false }.ConnectionString);
         conn.Open();
         return conn;
+    }
+
+    [TestMethod]
+    [TestCategory("Integration")]
+    public void DemotedPrimary_DoesNotRunTheSamplerOnAReadOnlySession()
+    {
+        using var storage = new RDBStorage(Provider, EFCoreDbSession.ConnectionString(Provider),
+            new EFCoreRdbOptions { OutageTolerance = TimeSpan.Zero });
+        var sampler = new ElectionSampler();
+        var study = Optuna.CreateStudy(storage: storage, studyName: "demotion", sampler: sampler);
+        study.Ask();
+        try
+        {
+            ReadOnlyServer(true);
+            Assert.IsNotNull(Record.Exception(() => study.Tell(0, 0.5)));
+            Assert.AreEqual(0, sampler.Calls, "A follower granted a tell before refusing the write.");
+        }
+        finally { ReadOnlyServer(false); }
+        Assert.AreEqual(TrialState.Running, study.Trials.Single().State);
+        study.Tell(0, Math.BitIncrement(0.5));
+        Assert.AreEqual(1, sampler.Calls);
+    }
+
+    [TestMethod]
+    [TestCategory("Integration")]
+    public void ElectionRetry_LeavesAReadOnlyPooledSessionForTheNewPrimary()
+    {
+        using var proxy = NewProxy();
+        var route = new FirstSessionReadOnly();
+        using var storage = Open(proxy, new EFCoreRdbOptions
+        {
+            OutageTolerance = TimeSpan.FromSeconds(4),
+            ConfigureDbContext = options => options.AddInterceptors(route)
+        });
+        int study = storage.CreateNewStudy(new[] { StudyDirection.Minimize }, "election");
+        route.Armed = true;
+        storage.SetStudyUserAttr(study, "winner", 7);
+        Assert.IsTrue(route.Demoted);
+        Assert.IsTrue(route.Reconnected, "Only fresh connections follow the manager's new route.");
+        Assert.AreEqual(7L, storage.GetStudyUserAttrs(study)["winner"]);
+    }
+
+    [TestMethod]
+    [TestCategory("Integration")]
+    public void ElectionRetry_HeartbeatReachesTheNewWriter()
+    {
+        using var proxy = NewProxy();
+        var route = new FirstSessionReadOnly();
+        using var storage = Open(proxy, new EFCoreRdbOptions
+        {
+            HeartbeatInterval = 1,
+            ConfigureDbContext = options => options.AddInterceptors(route)
+        });
+        int study = storage.CreateNewStudy(new[] { StudyDirection.Minimize }, "pulse");
+        int trial = storage.CreateNewTrial(study);
+        route.Armed = true;
+        storage.RecordHeartbeat(trial);
+        Assert.IsTrue(route.Demoted);
+        Assert.IsTrue(route.Reconnected);
+        using var connection = AdminConnection();
+        using var count = connection.CreateCommand();
+        count.CommandText = "SELECT COUNT(*) FROM trial_heartbeats";
+        Assert.AreEqual(1L, Convert.ToInt64(count.ExecuteScalar(), CultureInfo.InvariantCulture));
+    }
+
+    [TestMethod]
+    [TestCategory("Integration")]
+    public void ElectionQuorum_RestoredTermCanReuseASingleSlotAfterRejectedWork()
+    {
+        string? term = "primary/1";
+        using var storage = new RDBStorage(Provider, EFCoreDbSession.ConnectionString(Provider), new EFCoreRdbOptions
+        {
+            OutageTolerance = TimeSpan.Zero,
+            PrimaryEpochProvider = (_, _) => Volatile.Read(ref term),
+            ConfigureConnectionString = settings =>
+            {
+                if (settings is NpgsqlConnectionStringBuilder pg)
+                {
+                    pg.MaxPoolSize = 1;
+                    pg.Timeout = 2;
+                }
+                else
+                {
+                    var mysql = (MySqlConnectionStringBuilder)settings;
+                    mysql.MaximumPoolSize = 1;
+                    mysql.ConnectionTimeout = 2;
+                }
+            }
+        });
+        int id = storage.CreateNewStudy(new[] { StudyDirection.Minimize }, "quorum");
+        Volatile.Write(ref term, null);
+        var writers = Enumerable.Range(0, 4).Select(i => Task.Factory.StartNew(
+            () => Record.Exception(() => storage.SetStudyUserAttr(id, "late", i)),
+            CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default)).ToArray();
+        Assert.IsTrue(Task.WaitAll(writers, TimeSpan.FromSeconds(6)));
+        foreach (var writer in writers)
+            Assert.IsInstanceOfType<InvalidOperationException>(writer.Result);
+        Volatile.Write(ref term, "primary/1");
+        storage.SetStudyUserAttr(id, "restored", true);
+        var attrs = storage.GetStudyUserAttrs(id);
+        Assert.AreEqual(1, attrs.Count);
+        Assert.AreEqual(true, attrs["restored"]);
+    }
+
+    [TestMethod]
+    [TestCategory("Integration")]
+    public void ElectionQuorum_StaleWaiterReleasesItsGrantBeforeRunningTheSampler()
+    {
+        string? term = "writer/7";
+        using var reached = new ManualResetEventSlim();
+        using var direct = OpenDirectly();
+        using var proxy = NewProxy();
+        using var worker = Open(proxy, new EFCoreRdbOptions
+        {
+            PrimaryEpochProvider = (connection, _) =>
+            {
+                string? seen = Volatile.Read(ref term);
+                if (connection.ConnectionString.Contains("OptunaSharp-operations", StringComparison.Ordinal))
+                    reached.Set();
+                return seen;
+            }
+        });
+        var sampler = new ElectionSampler();
+        var study = Optuna.CreateStudy(storage: worker, studyName: "waiter", sampler: sampler);
+        int trial = study.Ask().TrialId;
+        Task<Exception?> attempt;
+        using (direct.AcquireOperation("tell", trial, default))
+        {
+            attempt = Task.Factory.StartNew(() => Record.Exception(() => study.Tell(0, 5.75)),
+                CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+            Assert.IsTrue(reached.Wait(TimeSpan.FromSeconds(8)));
+            Assert.IsFalse(attempt.Wait(TimeSpan.FromMilliseconds(250)));
+            Volatile.Write(ref term, "writer/8");
+        }
+        Assert.IsInstanceOfType<InvalidOperationException>(attempt.WaitAsync(TimeSpan.FromSeconds(6)).GetAwaiter().GetResult());
+        Assert.AreEqual(0, sampler.Calls);
+        using var fresh = Open(proxy, new EFCoreRdbOptions { PrimaryEpochProvider = (_, _) => term });
+        var winner = Optuna.LoadStudy("waiter", fresh, sampler: new RandomSampler(3));
+        Assert.AreEqual(6.25, winner.Tell(0, 6.25).Value);
+    }
+
+    private sealed class FirstSessionReadOnly : DbConnectionInterceptor
+    {
+        private int? _old;
+        public bool Armed;
+        public bool Demoted;
+        public bool Reconnected;
+
+        public override void ConnectionOpened(DbConnection connection, ConnectionEndEventData eventData)
+        {
+            if (!Armed)
+                return;
+            int session = connection is NpgsqlConnection pg ? pg.ProcessID : ((MySqlConnection)connection).ServerThread;
+            _old ??= session;
+            if (_old != session)
+            {
+                Reconnected = true;
+                return;
+            }
+            using var command = connection.CreateCommand();
+            command.CommandText = connection is NpgsqlConnection
+                ? "SET default_transaction_read_only = on" : "SET SESSION TRANSACTION READ ONLY";
+            command.ExecuteNonQuery();
+            Demoted = true;
+        }
+    }
+
+    private sealed class ElectionSampler(Action? during = null) : RandomSampler(9)
+    {
+        public int Calls;
+        public override void AfterTrial(Study study, FrozenTrial trial, TrialState state, IReadOnlyList<double>? values)
+        {
+            Interlocked.Increment(ref Calls);
+            during?.Invoke();
+        }
+    }
+
+    [TestMethod]
+    [TestCategory("Integration")]
+    [DataRow(true)]
+    [DataRow(false)]
+    public void SplitBrain_AWritableFormerLeaderCannotPublishAfterItsTermEnds(bool lostQuorum)
+    {
+        string? elected = "primary-A/12";
+        using var old = new RDBStorage(Provider, EFCoreDbSession.ConnectionString(Provider),
+            new EFCoreRdbOptions { PrimaryEpochProvider = (_, _) => elected });
+        var sampler = new ElectionSampler(() => elected = lostQuorum ? null : "primary-A/14");
+        var study = Optuna.CreateStudy(storage: old, studyName: "term", sampler: sampler);
+        study.Ask();
+        var failure = Record.Exception(() => study.Tell(0, Math.BitIncrement(0.5)));
+        using var fresh = OpenDirectly();
+        var current = Optuna.LoadStudy("term", fresh, sampler: new RandomSampler(7));
+        Assert.AreEqual(1, sampler.Calls);
+        Assert.AreEqual(TrialState.Running, current.Trials.Single().State, "The old primary was still writable.");
+        Assert.IsInstanceOfType<InvalidOperationException>(failure);
+        current.Tell(0, Math.BitIncrement(5.0));
+        Assert.AreEqual(Math.BitIncrement(5.0), current.Trials.Single().Value);
+    }
+
+    [TestMethod]
+    [TestCategory("Integration")]
+    public void SplitBrain_RejectsAnOldTermInsideTheWritingTransaction()
+    {
+        string elected = "writer/12";
+        var change = new TermChange();
+        using var old = new RDBStorage(Provider, EFCoreDbSession.ConnectionString(Provider), new EFCoreRdbOptions
+        {
+            PrimaryEpochProvider = (_, _) => elected,
+            ConfigureDbContext = options => options.AddInterceptors(change)
+        });
+        int id = old.CreateNewStudy(new[] { StudyDirection.Minimize }, "shared");
+        change.AfterWrite = () => elected = "writer/13";
+        var failure = Record.Exception(() => old.SetStudyUserAttr(id, "late", true));
+        Assert.AreEqual("writer/13", elected);
+        using var reader = OpenDirectly();
+        Assert.IsFalse(reader.GetStudyUserAttrs(id).ContainsKey("late"), "The retired writer committed an attribute.");
+        Assert.IsInstanceOfType<InvalidOperationException>(failure);
+    }
+
+    private sealed class TermChange : SaveChangesInterceptor
+    {
+        public Action? AfterWrite;
+        public override int SavedChanges(SaveChangesCompletedEventData eventData, int result)
+        {
+            AfterWrite?.Invoke();
+            return result;
+        }
+    }
+
+    [TestMethod]
+    [TestCategory("Integration")]
+    [DataRow("enqueue")]
+    [DataRow("claim")]
+    [DataRow("heartbeat")]
+    [DataRow("delete")]
+    public void SplitBrain_RejectsStaleWorkBeforeChangingTheDatabase(string action)
+    {
+        string? elected = "writer/22";
+        using var old = new RDBStorage(Provider, EFCoreDbSession.ConnectionString(Provider), new EFCoreRdbOptions
+        {
+            PrimaryEpochProvider = (_, _) => elected,
+            HeartbeatInterval = 1
+        });
+        var study = Optuna.CreateStudy(storage: old, studyName: "one", sampler: new RandomSampler(7));
+        int id = old.GetStudyIdFromName("one");
+        int trial = old.CreateNewTrial(id, FrozenTrial.CreateTrial(state: TrialState.Waiting));
+        elected = null;
+        var error = Record.Exception(() =>
+        {
+            switch (action)
+            {
+                case "enqueue": study.EnqueueTrial(new OrderedDict<string, object?> { ["x"] = 7.0 }, skipIfExists: true); break;
+                case "claim": old.SetTrialStateValues(trial, TrialState.Running); break;
+                case "heartbeat": old.RecordHeartbeat(trial); break;
+                case "delete": old.DeleteStudy(id); break;
+            }
+        });
+        Assert.IsInstanceOfType<InvalidOperationException>(error);
+        using var reader = OpenDirectly();
+        Assert.AreEqual(TrialState.Waiting, reader.GetAllTrials(id).Single().State);
+        using var connection = AdminConnection();
+        using var count = connection.CreateCommand();
+        count.CommandText = "SELECT COUNT(*) FROM trial_heartbeats";
+        Assert.AreEqual(0L, Convert.ToInt64(count.ExecuteScalar(), CultureInfo.InvariantCulture));
     }
 
     /// <summary>

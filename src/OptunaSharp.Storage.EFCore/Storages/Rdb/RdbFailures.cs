@@ -39,6 +39,9 @@ internal static class RdbFailures
         {
             switch (e)
             {
+                case ReadOnlyPrimaryException:
+                    return hasWritten ? StorageFailure.Outage : StorageFailure.Permanent;
+
                 case PostgresException postgres:
                     return Classify(postgres, hasWritten, changingPassword);
 
@@ -67,6 +70,17 @@ internal static class RdbFailures
             }
         }
         return StorageFailure.Permanent;
+    }
+
+    /// <summary>Identifies a demoted server even when EF Core wrapped the driver's refusal.</summary>
+    /// <param name="failure">One failed operation.</param>
+    /// <returns>Whether the server specifically refused writes because it is read-only.</returns>
+    internal static bool IsReadOnly(Exception failure)
+    {
+        for (Exception? error = failure; error is not null; error = error.InnerException)
+            if (error is PostgresException { SqlState: "25006" } or MySqlException { Number: 1290 or 1792 or 1836 })
+                return true;
+        return false;
     }
 
     /// <summary>The meaning of an error that a PostgreSQL server, or a pooler in front of it, reported.</summary>
@@ -208,3 +222,6 @@ internal static class RdbFailures
         return false;
     }
 }
+
+/// <summary>A replica answered an advisory lock request but cannot serve as a study writer.</summary>
+internal sealed class ReadOnlyPrimaryException() : InvalidOperationException("The server is read-only and cannot own a study operation.");

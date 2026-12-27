@@ -118,6 +118,35 @@ internal sealed class TestServer : IDisposable
 [TestClass]
 public class GrpcOutageTests
 {
+    [TestMethod]
+    [DataRow(StatusCode.Unimplemented)]
+    [DataRow(StatusCode.Unavailable)]
+    [DataRow(StatusCode.Cancelled)]
+    public void EarlyCoordinationReply_PreservesTheServersFinalStatus(StatusCode status)
+    {
+        // A server can reject the method from the headers before HTTP/2 sends
+        // the request body. The writer is cancelled even for an older server.
+        var final = new Status(status, "server response");
+        using var call = new AsyncDuplexStreamingCall<byte[], byte[]>(
+            new CancelledWriter(), new EarlyReply(final), Task.FromResult(new Metadata()),
+            () => final, () => new Metadata(), () => { });
+        var error = Assert.ThrowsExactly<RpcException>(() => GrpcStudyOperation.RequestGrant(call, new byte[5], default));
+        Assert.AreEqual(status, error.StatusCode);
+    }
+
+    private sealed class CancelledWriter : IClientStreamWriter<byte[]>
+    {
+        public WriteOptions? WriteOptions { get; set; }
+        public Task CompleteAsync() => Task.CompletedTask;
+        public Task WriteAsync(byte[] message) => Task.FromException(new RpcException(new Status(StatusCode.Cancelled, "")));
+    }
+
+    private sealed class EarlyReply(Status status) : IAsyncStreamReader<byte[]>
+    {
+        public byte[] Current => throw new InvalidOperationException();
+        public Task<bool> MoveNext(CancellationToken cancellationToken) => Task.FromException<bool>(new RpcException(status));
+    }
+
     private const string Host = "127.0.0.1";
 
     /// <summary>

@@ -71,9 +71,7 @@ internal sealed class GrpcStudyOperation : IStorageOperation
             Method, null, new CallOptions(headers, cancellationToken: stop));
         try
         {
-            call.RequestStream.WriteAsync(request).GetAwaiter().GetResult();
-            if (!call.ResponseStream.MoveNext(stop).GetAwaiter().GetResult())
-                throw new InvalidOperationException("The storage server closed the stream before granting ownership.");
+            RequestGrant(call, request, stop);
             return new GrpcStudyOperation(owner, operation, id, call, call.ResponseStream.Current);
         }
         catch (RpcException error) when (error.StatusCode == StatusCode.Unimplemented)
@@ -86,6 +84,32 @@ internal sealed class GrpcStudyOperation : IStorageOperation
             call.Dispose();
             throw;
         }
+    }
+
+    /// <summary>Reads the grant or the authoritative status of the coordination RPC.</summary>
+    /// <param name="call">The newly opened stream.</param>
+    /// <param name="request">The operation and identifier.</param>
+    /// <param name="stop">Cancellation of the original caller.</param>
+    /// <exception cref="InvalidOperationException">The response ended without an operation grant.</exception>
+    internal static void RequestGrant(AsyncDuplexStreamingCall<byte[], byte[]> call, byte[] request, CancellationToken stop)
+    {
+        try
+        {
+            call.RequestStream.WriteAsync(request).GetAwaiter().GetResult();
+        }
+        catch (Exception error) when (!stop.IsCancellationRequested &&
+            error is RpcException { StatusCode: StatusCode.Cancelled } or OperationCanceledException)
+        {
+            // A server may already have rejected the method from the request headers.
+            // Its final status distinguishes a legacy server from an outage. Never
+            // downgrade on a cancelled send alone or wait indefinitely for a reply.
+            using var reply = CancellationTokenSource.CreateLinkedTokenSource(stop);
+            reply.CancelAfter(TimeSpan.FromSeconds(OperationHeartbeat.ReplySeconds));
+            call.ResponseStream.MoveNext(reply.Token).GetAwaiter().GetResult();
+            throw;
+        }
+        if (!call.ResponseStream.MoveNext(stop).GetAwaiter().GetResult())
+            throw new InvalidOperationException("The storage server closed the stream before granting ownership.");
     }
 
     /// <summary>Attaches a grant only to the matching operation. Retries carry the original grant.</summary>

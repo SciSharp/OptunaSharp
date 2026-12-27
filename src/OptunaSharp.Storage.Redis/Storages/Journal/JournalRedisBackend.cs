@@ -252,6 +252,14 @@ public abstract partial class JournalRedisBackend : BaseJournalBackend, IBaseJou
     /// <inheritdoc />
     IDisposable IServerJournal.TakeTurnToRepair()
     {
+        // A single repair record can look exactly like the final append to the
+        // read-back optimization. Hold the operation through the entire replay
+        // and its retries. Dispose will release it after the caller's own write.
+        if (StudyOperationScope.Current is Operation operation && operation.Owner == this)
+        {
+            operation.Publishing = false;
+            operation.ReadBack = null;
+        }
         string key = RedisJournalProtocol.RepairKey(_prefix);
         byte[] token = Bytes(Guid.NewGuid().ToString("N"));
         long since = _clock.Now;

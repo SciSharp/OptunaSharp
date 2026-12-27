@@ -15,6 +15,7 @@ namespace OptunaSharp.Storages.EFCore;
 /// <summary>Coordinates study operations with other sessions on the database server.</summary>
 public sealed partial class RDBStorage
 {
+    private const string PostgresWritable = "NOT pg_is_in_recovery() AND current_setting('transaction_read_only') = 'off'";
     private bool _changingPassword;
 
     // A lock owner may synchronously depend on another trial. Use the separate lock pool
@@ -39,6 +40,7 @@ public sealed partial class RDBStorage
                         session.OpenAsync(stop).GetAwaiter().GetResult();
                     else
                         session.Open();
+                    _primaryEpoch?.Check(session, null);
                     return new DatabaseOperation(this, session, key, operation, id, stop);
                 }
                 catch
@@ -166,8 +168,34 @@ public sealed partial class RDBStorage
                 if (Convert.ToInt32(Execute($"{setup}SELECT GET_LOCK({MySqlName}, 30)", stop), CultureInfo.InvariantCulture) != 1)
                     throw new TimeoutException("MySQL did not grant the study operation lock.");
             }
-            _heartbeat = new OperationHeartbeat(Renew);
+            try
+            {
+                // Advisory locks can be granted on a read-only replica. Check after
+                // the wait and before the caller is allowed to run its sampler.
+                using var command = session.CreateCommand();
+                command.CommandText = "SELECT " + Writable;
+                if (!Convert.ToBoolean(command.ExecuteScalar(), CultureInfo.InvariantCulture))
+                {
+                    if (session is MySqlConnection mysql)
+                        MySqlConnection.ClearPool(mysql);
+                    else
+                        NpgsqlConnection.ClearPool((NpgsqlConnection)session);
+                    throw new ReadOnlyPrimaryException();
+                }
+                _owner._primaryEpoch?.Check(session, null);
+                _heartbeat = new OperationHeartbeat(Renew);
+            }
+            catch
+            {
+                ReleaseLock();
+                throw;
+            }
         }
+
+        /// <summary>Checks the server role without changing any study data.</summary>
+        private string Writable => _session is NpgsqlConnection
+            ? PostgresWritable
+            : "@@GLOBAL.read_only = 0";
 
         /// <summary>Refreshes only the connection holding the advisory lock, without opening a transaction.</summary>
         /// <param name="stop">Deadline for hearing back from the server.</param>
@@ -175,9 +203,11 @@ public sealed partial class RDBStorage
         private async Task Renew(CancellationToken stop)
         {
             using var command = _session.CreateCommand();
-            command.CommandText = "SELECT 1";
+            command.CommandText = "SELECT " + Writable;
             command.CommandTimeout = OperationHeartbeat.ReplySeconds;
-            await command.ExecuteScalarAsync(stop).ConfigureAwait(false);
+            if (!Convert.ToBoolean(await command.ExecuteScalarAsync(stop).ConfigureAwait(false), CultureInfo.InvariantCulture))
+                throw new ReadOnlyPrimaryException();
+            _owner._primaryEpoch?.Check(_session, null);
         }
 
         /// <summary>The database name and operation form a bounded name in MySQL's server-wide namespace.</summary>
@@ -218,20 +248,30 @@ public sealed partial class RDBStorage
         /// <exception cref="InvalidOperationException">The lock is no longer held.</exception>
         internal void CheckLock(DbConnection connection, DbTransaction? transaction)
         {
+            _owner._primaryEpoch?.Check(connection, transaction);
             using var command = connection.CreateCommand();
             command.Transaction = transaction;
             if (command.CommandTimeout == 0 || command.CommandTimeout > OperationHeartbeat.ReplySeconds)
                 command.CommandTimeout = OperationHeartbeat.ReplySeconds;
             command.CommandText = connection is NpgsqlConnection
-                ? $"SELECT EXISTS (SELECT 1 FROM pg_locks WHERE locktype = 'advisory' AND pid = @owner " +
+                ? $"SELECT {Writable} AND EXISTS (SELECT 1 FROM pg_locks WHERE locktype = 'advisory' AND pid = @owner " +
                     $"AND database = (SELECT oid FROM pg_database WHERE datname = current_database()) " +
                     $"AND classid = ({_key})::oid AND objid = @id::oid AND objsubid = 2 AND granted)"
-                : $"SELECT IS_USED_LOCK({MySqlName}) = @owner";
+                : $"SELECT {Writable} AND IS_USED_LOCK({MySqlName}) = @owner";
             AddParam(command, "@id", _id);
             AddParam(command, "@owner", _sessionId);
             object? result = command.ExecuteScalar();
             if (result is null or DBNull || !Convert.ToBoolean(result, CultureInfo.InvariantCulture))
                 throw new InvalidOperationException("The database session lost its study operation lock.");
+        }
+
+        /// <summary>Releases a granted lock even when the role check failed after acquisition.</summary>
+        private void ReleaseLock()
+        {
+            if (_session.State == ConnectionState.Open)
+                Execute(_session is NpgsqlConnection
+                    ? $"SELECT pg_advisory_unlock({_key}, @id){_resetTimeout}"
+                    : $"SELECT RELEASE_LOCK({MySqlName}){_resetTimeout}");
         }
 
         /// <inheritdoc />
@@ -241,12 +281,7 @@ public sealed partial class RDBStorage
             {
                 _heartbeat.Dispose();
                 using (_session)
-                {
-                    if (_session.State == ConnectionState.Open)
-                        Execute(_session is NpgsqlConnection
-                            ? $"SELECT pg_advisory_unlock({_key}, @id){_resetTimeout}"
-                            : $"SELECT RELEASE_LOCK({MySqlName}){_resetTimeout}");
-                }
+                    ReleaseLock();
             }
             finally { Detach(_database); }
         }

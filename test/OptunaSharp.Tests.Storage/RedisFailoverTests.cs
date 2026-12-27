@@ -201,6 +201,41 @@ public class RedisFailoverTests
         losses.Should().BeGreaterThan(5);
     }
 
+    private sealed class RollbackSampler(Action rollback) : RandomSampler(3)
+    {
+        public override void AfterTrial(Study study, FrozenTrial trial, TrialState state, IReadOnlyList<double>? values)
+            => rollback();
+    }
+
+    [TestMethod]
+    [DataRow("StackExchange")]
+    [DataRow("NRedisStack")]
+    [DataRow("ServiceStack")]
+    public void RepairDuringTell_ARepairRecordCannotReleaseTheOwnersToken(string client)
+    {
+        RedisSession.EnsureReachable();
+        string prefix = RedisSession.UniquePrefix();
+        using var mux = RedisSession.RawConnection();
+        var db = mux.GetDatabase();
+        var storage = Open(client, prefix);
+        var sampler = new RollbackSampler(() =>
+        {
+            // The replica lost our last attribute and a different worker filled its
+            // slot. Recovery must append one repair record before the real result.
+            Lose(db, prefix, 1);
+            Open(client, prefix).SetTrialSystemAttr(0, "concurrent", true);
+        });
+        var study = Optuna.CreateStudy(storage: storage, studyName: "shared", sampler: sampler);
+        var trial = study.Ask();
+        trial.SetUserAttr("original", true);
+        study.Tell(trial, Math.BitIncrement(0.5));
+
+        var stored = Optuna.LoadStudy("shared", Open(client, prefix)).Trials.Single();
+        Assert.AreEqual(Math.BitIncrement(0.5), stored.Value);
+        Assert.AreEqual(true, stored.UserAttrs["original"]);
+        Assert.AreEqual(true, stored.SystemAttrs["concurrent"]);
+    }
+
     private static int Objective(Study study, double x, double y)
     {
         var trial = study.Ask();

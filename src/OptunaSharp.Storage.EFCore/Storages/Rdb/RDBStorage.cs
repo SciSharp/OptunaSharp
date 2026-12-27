@@ -58,6 +58,7 @@ public sealed partial class RDBStorage : BaseStorage, ICachedStorageBackend, IOu
     private static readonly Logger _logger = OptunaLogging.GetLogger("optuna.storages._rdb.storage");
 
     private RdbProvider _provider;
+    private RdbPrimaryEpoch? _primaryEpoch;
     private string? _coordinationKey;
 
     /// <inheritdoc />
@@ -82,6 +83,9 @@ public sealed partial class RDBStorage : BaseStorage, ICachedStorageBackend, IOu
     // PostgreSQL with several hosts, when the data source is ours: replaces a data source whose type catalog is out of date,
     // see RenewEnumTypes. Null when there is nothing to replace or it is not ours to replace.
     private Action? _renewDataSource;
+#if NET8_0
+    private Action<NpgsqlDataSource>? _refreshWriter;
+#endif
     private readonly object _renewLock = new();
     private DbDataSource? _ownedDataSource;      // the one that Dispose closes, on either server; null when none is ours
 
@@ -327,6 +331,8 @@ public sealed partial class RDBStorage : BaseStorage, ICachedStorageBackend, IOu
     /// <exception cref="Exception">The failure of the first attempt, or of the second when there was one.</exception>
     private void Open(EFCoreRdbOptions options, string server, bool passwordMayChange, Action connect)
     {
+        if (options.PrimaryEpochProvider is { } resolve)
+            _primaryEpoch = new RdbPrimaryEpoch(resolve);
         _watch = new OutageWatch(server, options.OutageTolerance);
         _classify = e => RdbFailures.Classify(e, _hasWritten, passwordMayChange);
         long started = Stopwatch.GetTimestamp();
@@ -405,13 +411,36 @@ public sealed partial class RDBStorage : BaseStorage, ICachedStorageBackend, IOu
                 // RdbDataSources). Shared, so never ours to dispose.
                 (_dataSource, EnumSchemas schemas) = RdbDataSources.SharedPostgres(final, options.PasswordProvider);
                 _ctxOptions = BuildPostgresOptions(_dataSource, schemas, options);
-                _renewDataSource = !RdbDataSources.HasSeveralHosts(_dataSource) ? null : () =>
+                void ReplaceSource()
                 {
                     NpgsqlDataSource renewed =
                         RdbDataSources.RenewPostgres(final, options.PasswordProvider, schemas, _dataSource!);
                     _ctxOptions = BuildPostgresOptions(renewed, schemas, options);
                     _dataSource = renewed;
+                }
+                _renewDataSource = RdbDataSources.HasSeveralHosts(_dataSource) ? ReplaceSource : null;
+#if NET8_0
+                // Npgsql 8's ClearPool targets connection-string pools. It has no public
+                // Clear on a data source. Probe without a pool first so a long read-only
+                // interval does not create a new EF service provider on every retry.
+                _refreshWriter = stale =>
+                {
+                    var probe = new NpgsqlConnectionStringBuilder(final)
+                    {
+                        Pooling = false, Multiplexing = false, Enlist = false, MinPoolSize = 0
+                    };
+                    using var temporary = RdbDataSources.BuildPostgres(probe.ConnectionString, options.PasswordProvider, schemas);
+                    using var connection = temporary.OpenConnection();
+                    using var command = connection.CreateCommand();
+                    command.CommandText = "SELECT " + PostgresWritable;
+                    if (command.ExecuteScalar() is true)
+                    {
+                        lock (_renewLock)
+                            if (ReferenceEquals(stale, _dataSource))
+                                ReplaceSource();
+                    }
                 };
+#endif
             });
         }
         else
@@ -438,7 +467,7 @@ public sealed partial class RDBStorage : BaseStorage, ICachedStorageBackend, IOu
     /// <param name="schemas">The schemas the enum types live in; used on net10.0 only (see the comment inside).</param>
     /// <param name="options">The storage and provider configuration applied before schema initialization.</param>
     /// <returns>Configured PostgreSQL EF Core options shared by operation-scoped contexts.</returns>
-    private static DbContextOptions<OptunaRdbContext> BuildPostgresOptions(
+    private DbContextOptions<OptunaRdbContext> BuildPostgresOptions(
         NpgsqlDataSource dataSource, EnumSchemas schemas, EFCoreRdbOptions options)
     {
         var ob = new DbContextOptionsBuilder<OptunaRdbContext>();
@@ -461,7 +490,7 @@ public sealed partial class RDBStorage : BaseStorage, ICachedStorageBackend, IOu
     /// <param name="options">The storage and provider configuration applied before schema initialization.</param>
     /// <returns>Configured MySQL EF Core options shared by operation-scoped contexts.</returns>
     /// <exception cref="MySqlException">The server does not answer the version query, or refuses the login.</exception>
-    private static DbContextOptions<OptunaRdbContext> BuildMySqlOptions(string connString, EFCoreRdbOptions options)
+    private DbContextOptions<OptunaRdbContext> BuildMySqlOptions(string connString, EFCoreRdbOptions options)
     {
         var ob = new DbContextOptionsBuilder<OptunaRdbContext>();
         ServerVersion version = options.MySqlServerVersion ?? ServerVersion.AutoDetect(connString);
@@ -475,7 +504,7 @@ public sealed partial class RDBStorage : BaseStorage, ICachedStorageBackend, IOu
     /// <returns>Configured MySQL EF Core options shared by operation-scoped contexts.</returns>
     /// <exception cref="InvalidOperationException">The data source's connection string lacks a flag that Pomelo needs.</exception>
     /// <exception cref="MySqlException">The server does not answer the version query, or refuses the login.</exception>
-    private static DbContextOptions<OptunaRdbContext> BuildMySqlOptions(DbDataSource dataSource, EFCoreRdbOptions options)
+    private DbContextOptions<OptunaRdbContext> BuildMySqlOptions(DbDataSource dataSource, EFCoreRdbOptions options)
     {
         var ob = new DbContextOptionsBuilder<OptunaRdbContext>();
         ServerVersion? version = options.MySqlServerVersion;
@@ -493,7 +522,7 @@ public sealed partial class RDBStorage : BaseStorage, ICachedStorageBackend, IOu
     /// <param name="ob">The options, with the provider wired up.</param>
     /// <param name="options">The storage's configuration.</param>
     /// <returns>The finished options.</returns>
-    private static DbContextOptions<OptunaRdbContext> FinishMySql(
+    private DbContextOptions<OptunaRdbContext> FinishMySql(
         DbContextOptionsBuilder<OptunaRdbContext> ob, EFCoreRdbOptions options)
     {
         if (options.EnforceStrictMode)
@@ -505,7 +534,7 @@ public sealed partial class RDBStorage : BaseStorage, ICachedStorageBackend, IOu
     /// <param name="ob">The options, with the provider wired up.</param>
     /// <param name="options">The storage's configuration.</param>
     /// <returns>The finished options.</returns>
-    private static DbContextOptions<OptunaRdbContext> Finish(
+    private DbContextOptions<OptunaRdbContext> Finish(
         DbContextOptionsBuilder<OptunaRdbContext> ob, EFCoreRdbOptions options)
     {
         // From the 20th distinct address on (on .NET 8: address, credentials or password provider) EF Core throws from every
@@ -513,6 +542,8 @@ public sealed partial class RDBStorage : BaseStorage, ICachedStorageBackend, IOu
         // rotated password would break after some hours; it goes on with a little more memory per address instead.
         ob.ConfigureWarnings(w => w.Log(CoreEventId.ManyServiceProvidersCreatedWarning));
         options.ConfigureDbContext?.Invoke(ob);
+        if (_primaryEpoch is not null)
+            ob.AddInterceptors(_primaryEpoch, new RdbPrimaryEpoch.BeforeCommit(_primaryEpoch));
         return ob.Options;
     }
 
@@ -591,16 +622,53 @@ public sealed partial class RDBStorage : BaseStorage, ICachedStorageBackend, IOu
     {
         try
         {
-            using var ctx = NewContext();
-            return operation(ctx);
+            return RunOnce(operation);
         }
         catch (Exception e) when (_renewDataSource is not null && RdbFailures.IsUnknownType(e) && RenewEnumTypes())
         {
             // The driver found out while it prepared a statement or read a row, so the transaction was rolled back.
-            using var ctx = NewContext();
-            return operation(ctx);
+            return RunOnce(operation);
         }
     }, _classify);
+
+    /// <summary>Discards sessions routed to a former primary before the outage watch retries.</summary>
+    /// <typeparam name="T">The operation's result.</typeparam>
+    /// <param name="operation">One attempt against the current provider.</param>
+    /// <returns>The successful result.</returns>
+    private T RunOnce<T>(Func<OptunaRdbContext, T> operation)
+    {
+        var source = _dataSource;
+        using var ctx = NewContext();
+        try
+        {
+            return operation(ctx);
+        }
+        catch (Exception error) when (_hasWritten && RdbFailures.IsReadOnly(error))
+        {
+            // The DNS record or proxy now routes fresh connections to the new writer.
+            // Reusing the old session until the end of the outage budget starves this operation.
+            DiscardPool(ctx.Database.GetDbConnection(), source);
+            throw;
+        }
+    }
+
+    /// <summary>Retires only the pool serving the demoted database.</summary>
+    /// <param name="connection">The affected data connection.</param>
+    /// <param name="source">The PostgreSQL data source in use at the start of the attempt.</param>
+    private void DiscardPool(DbConnection connection, NpgsqlDataSource? source)
+    {
+        if (connection is MySqlConnection mysql)
+            MySqlConnection.ClearPool(mysql);
+#if NET8_0
+        else if (_refreshWriter is not null && source is not null)
+            _refreshWriter(source);
+#else
+        else if (source is not null)
+            source.Clear();
+#endif
+        else
+            NpgsqlConnection.ClearPool((NpgsqlConnection)connection);
+    }
 
     /// <summary>Reads a record and all its child tables from a single database snapshot.</summary>
     /// <typeparam name="T">Materialized result.</typeparam>
@@ -1976,8 +2044,18 @@ public sealed partial class RDBStorage : BaseStorage, ICachedStorageBackend, IOu
         {
             try
             {
-                using var ctx = NewContext();
-                ctx.Database.ExecuteSqlRaw(sql, trialId);
+                RunOnce(ctx =>
+                {
+                    if (_primaryEpoch is null)
+                        return ctx.Database.ExecuteSqlRaw(sql, trialId);
+                    return ctx.Database.CreateExecutionStrategy().Execute(() =>
+                    {
+                        using var transaction = ctx.Database.BeginTransaction();
+                        int written = ctx.Database.ExecuteSqlRaw(sql, trialId);
+                        transaction.Commit();
+                        return written;
+                    });
+                });
                 _watch.Answered();
                 return;
             }

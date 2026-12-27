@@ -61,6 +61,21 @@ public sealed class EFCoreRdbOptions
     public TimeSpan? OutageTolerance { get; set; }
 
     /// <summary>
+    ///     Optional external authority for deployments that can have two writable servers. Return a unique,
+    ///     stable election term only when this connection reaches the elected primary. Return null when
+    ///     leadership is unknown or the connection points elsewhere.
+    /// </summary>
+    /// <remarks>
+    ///     The storage binds to the first confirmed term. Open a new storage after an election and reload
+    ///     the study. The callback receives the open connection and its current transaction, if any. It
+    ///     must be thread-safe, use bounded waits and consult an independent source of leadership. It
+    ///     must leave the connection and transaction open. Never infer authority solely from writability.
+    ///     The check supplements server-side fencing. A client cannot prevent a demoted server accepting
+    ///     a commit after the final check.
+    /// </remarks>
+    public Func<DbConnection, DbTransaction?, string?>? PrimaryEpochProvider { get; set; }
+
+    /// <summary>
     ///     Supplies the password each time a new connection to the server is opened: for a secret that is rotated, and for access
     ///     tokens that expire, such as AWS IAM and Microsoft Entra ID issue them. <c>null</c>, the default, uses the password of
     ///     the URL or connection string for as long as the storage lives.
