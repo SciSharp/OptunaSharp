@@ -136,18 +136,20 @@ public static class ArtifactFunctions
     {
         // Python's os.path.exists is true for a directory too; File.Exists alone let a directory through, and opening it
         // as a file then failed with UnauthorizedAccessException instead of Optuna's FileExistsError (QA-78).
-        if (File.Exists(filePath) || Directory.Exists(filePath))
-            throw new FileExistsError($"File already exists: {filePath}");
+        string target = Path.GetFullPath(filePath);
+        FileExistsError AlreadyExists() => new($"File already exists: {filePath}");
+        if (File.Exists(target) || Directory.Exists(target))
+            throw AlreadyExists();
 
         if (artifactStore is IArtifactDownload direct)
         {
             // Straight into the file: what OpenReader returns would have to be complete in memory or on disk first.
-            DurableFile.Publish(filePath, destination => direct.Download(artifactId, destination), overwrite: false);
+            DurableFile.Publish(target, destination => direct.Download(artifactId, destination), overwrite: false, AlreadyExists);
             return;
         }
         // The reader first, so that an artifact that does not exist touches nothing on the disk.
         using var reader = artifactStore.OpenReader(artifactId);
-        DurableFile.Publish(filePath, reader.CopyTo, overwrite: false);
+        DurableFile.Publish(target, reader.CopyTo, overwrite: false, AlreadyExists);
     }
 
     /// <summary>

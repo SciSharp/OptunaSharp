@@ -32,6 +32,7 @@
   </ItemGroup>
 
   <ItemGroup>
+    <ProjectReference Include="..\OptunaSharp.StorageProbe\OptunaSharp.StorageProbe.csproj" />
     <!-- All three client backends under test (each transitively brings the shared package + Core +
          its Redis client). The shared package + Core are referenced explicitly too, for RedisUrl.Parse
          / RedisJournalProtocol and JournalStorage / Optuna.CreateStudy used across the suite. -->

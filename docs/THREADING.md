@@ -479,8 +479,8 @@ trial, and the others skip it.
 
 | Lock | Where | Protects | Held during I/O |
 |---|---|---|---|
-| Tell stripe | `BaseStorage.TellLockFor(trialId)` selects one of 64 monitors per backend instance | a tell's "still running" check, the sampler's `AfterTrial` and the final state write | yes, the storage writes |
-| Enqueue stripe | `BaseStorage.EnqueueLockFor(studyId)` selects one of 64 monitors allocated on demand | duplicate check and insertion for `skipIfExists` callers | yes, the history read and the insertion |
+| Tell lock | `BaseStorage.EnterTell` takes a named mutex per trial or a local monitor | a tell's "still running" check, the sampler's `AfterTrial` and the final state write | yes, the storage writes |
+| Enqueue lock | `BaseStorage.EnterEnqueue` takes a named mutex per study or a local monitor | duplicate check and insertion for `skipIfExists` callers | yes, the history read and the insertion |
 | Trial monitor | `Trial._syncRoot`, one per `Trial` | the trial's caches; every check-then-write (report, suggest, user attribute, constraint) | yes, storage calls inside |
 | Sampler monitor | `BaseSampler.SyncRoot`, one per sampler instance | every call the study makes into the sampler, and its random generator | yes, samplers read the study |
 | Pruner monitor | `BasePruner.SyncRoot`, one per pruner instance | `Prune` and `FilterStudy` | yes |
@@ -496,8 +496,8 @@ trial, and the others skip it.
 | OpenBLAS thread count | `BlasThreadPolicy._gate` (static) | the counts held by running calls, and the native setting | no; one native call when the smallest count changes |
 | Python start-up | `PythonRuntime._gate` | starting the engine | once |
 
-Every monitor is a .NET monitor, so a thread can re-enter a monitor it already holds. The tell and
-enqueue stripes, the trial monitor, and the sampler and pruner monitors precede the GIL in the lock
+The monitors and named mutexes are reentrant on the thread that holds them. The tell and
+enqueue locks, the trial monitor, and the sampler and pruner monitors precede the GIL in the lock
 order (§5.2). They use `MonitorGate`. The storage monitors held while a server answers also use
 `MonitorGate` because a thread may need to take the GIL back after an outage (§7.4). This applies
 to `CachedStorage`, `JournalStorage` and the gRPC client cache. Without a Python bridge the gate uses
@@ -543,7 +543,7 @@ concurrent insertion-ordered map is needed.
 
 Outermost first. A thread that holds a lock takes only locks further down the list:
 
-1. the tell stripe or the enqueue stripe, depending on the operation;
+1. the tell lock or the enqueue lock, depending on the operation
 2. the trial monitor;
 3. the sampler monitor or the pruner monitor, never one inside the other;
 4. inside a sampler: its private locks, and for the Python bridges the Python thread and the GIL it
@@ -602,10 +602,9 @@ and ends, around one native call to OpenBLAS).
 - Every enqueued trial is popped exactly once. `PopWaitingTrialId` claims a `WAITING` trial with
   `SetTrialStateValues(RUNNING)`, which the storage arbitrates. A worker that loses the race gets `false`
   or an `UpdateFinishedTrialError`, and tries the next trial.
-- Calls to `EnqueueTrial(skipIfExists: true)` on the same backend instance take turns checking and
-  inserting for a study, even through separate caches. The parameter comparison, including numeric
-  tolerance, is unchanged. Calls with `skipIfExists: false` can still enqueue duplicates. Independent
-  backend instances and processes do not share this lock.
+- Calls to `EnqueueTrial(skipIfExists: true)` take turns checking and inserting for a study, even
+  through separate caches and local processes sharing an operation lock (§7.1). The parameter
+  comparison keeps its numeric tolerance. Calls with `skipIfExists: false` can still enqueue duplicates.
 - A record read with `deepcopy: false` never changes under its reader. `InMemoryStorage` writes a running
   trial's record in place only while no reader holds it (plan 13, item S4): every read that returns the
   stored record (`GetTrial`, `GetAllTrials(deepcopy: false)`, the attribute reads, an unfinished record
@@ -836,15 +835,13 @@ sampler:
 
 ### 6.5 Tell
 
-- A tell runs under one of 64 monitors per backend instance, selected by trial id. The
-  "still running" check, the sampler's `AfterTrial` and the final state write happen together.
-- Of several tells of one trial, from any thread and from the optimize loop, exactly one stores its
-  result and reaches `AfterTrial`. The others are refused with `ValueError: Cannot tell a COMPLETE trial.`,
-  or return the stored trial when `skipIfFinished` is set. Before 2026-10-28, about one round in 150
-  passed both tells.
-- RDB storages get a separate `CachedStorage` for each `Study` object. These wrappers share the
-  underlying backend's tell and enqueue monitors. Tells through independent backend instances or
-  processes rely on storage arbitration. The losing caller can get `UpdateFinishedTrialError`.
+- Each tell holds the trial's operation lock across the running-state check, the sampler's
+  `AfterTrial` and the final state write. This also applies to the optimize loop.
+- Once one tell succeeds, later callers sharing the lock see the finished trial before calling the
+  sampler. They get a `ValueError` or the stored trial when `skipIfFinished` is set.
+- Each `Study` gets its own `CachedStorage` over an RDB backend. These wrappers share the
+  underlying backend's operation locks. Another writer outside those locks can still win at
+  the storage layer, leaving the caller with `UpdateFinishedTrialError` (§7.1).
 
 ### 6.6 Callbacks, logging, warnings and the progress bar
 
@@ -933,9 +930,51 @@ sampler:
 | `JournalStorage` over `JournalFileBackend` | one monitor, held across each operation's sync and append, as in Python | the lock file around each append, on the same path and protocol as Python's, so C# and Python workers exclude each other. Reads take no lock. More in the notes below the table. |
 | `JournalStorage` over a Redis backend | the same monitor | one Lua script per append: it makes sure that the server still has what this storage has read (§7.6), numbers the records and stores them, in one step. In a cluster that needs a prefix with a hash tag, such as `{study-42}`; without one the commands are separate, as in Python (see below the table). |
 | SQLite `RDBStorage` (inside `CachedStorage`) | one connection under one lock | SQLite's database lock. A writer waits up to the busy timeout, 30 s by default (`SqliteRdbOptions.BusyTimeoutMs`, or the URL's `?timeout=`). |
-| EF Core `RDBStorage` (PostgreSQL, MySQL) | a `DbContext` per operation and no instance lock. PostgreSQL storages built from a URL or a connection string share one `NpgsqlDataSource` (one connection pool) per connection string for the life of the process; it is never disposed. MySQL storages use MySqlConnector's pool, also one per connection string. | the database: `SELECT … FOR UPDATE` where Optuna locks rows (trial creation holds the study's row), and PostgreSQL schema creation under an advisory lock |
+| EF Core `RDBStorage` (PostgreSQL, MySQL) | a `DbContext` per operation and no instance lock. PostgreSQL storages built from a URL or a connection string share one `NpgsqlDataSource` (one connection pool) per connection string for the life of the process; it is never disposed. MySQL storages use MySqlConnector's pool, also one per connection string. | the database: `SELECT … FOR UPDATE` where Optuna locks rows (trial creation holds the study's row), and a schema lock for missing tables (transaction-scoped on PostgreSQL, session-scoped on MySQL and MariaDB) |
 | `GrpcStorageProxy` | one cache monitor per study, held across that study's remote read | the server's storage. Each call runs synchronously and holds a Kestrel pool thread until the storage returns. |
 | `CachedStorage` | a per-study monitor for refreshes and parameter checks, plus a short lock for publishing records and indexing trial ids | — |
+
+**Operation locks across processes.** A file journal or SQLite file uses its absolute path.
+Named SQLite memory databases shared by several connections use their name and process id.
+A Redis journal uses its server, database and prefix when the adapter knows them. The gRPC
+client uses its channel target. PostgreSQL and MySQL use the configured server, port and
+database, plus the configured search path on PostgreSQL. The name contains a hash of the
+storage identity, the operation and the study or trial id. Separate trials can finish while
+one worker is paused. The lock spans the sampler call without holding a database transaction
+or a journal append lock. Backends without a shared identity use 64 local monitors for tells
+and another 64 allocated on demand for duplicate checks.
+
+Both runtime targets use the global mutex namespace so .NET 8 and .NET 10 workers can run
+together. The workers must share that OS namespace and use matching identities. Different
+hosts, isolated namespaces, aliases such as two DNS names, Python clients and direct storage
+writes can bypass this coordination. If an owner exits, a waiting worker takes ownership
+and checks the recorded state again. A callback that ran before a crash can have external
+effects even if the state write never happened.
+
+**SQLite snapshots.** Multi-query reads of studies and trials use a single deferred transaction,
+reusing an existing transaction on a caller's connection. SQLite can reuse study and trial ids
+after a deletion. A cache checks `PRAGMA data_version` for commits from other connections and
+tracks deletions on its own connection. An external commit invalidates the cached indexes.
+If the version changes during an incremental refresh, a single fresh read avoids merging two
+histories or retrying under a steady stream of writes. Parameter checks verify the revision
+inside the write transaction.
+
+**Server database snapshots.** PostgreSQL and MySQL use one repeatable-read transaction
+for each multi-query study or trial read. A retry repeats the whole read. Study attribute
+upserts and uncached parameter checks take the study row lock. A second trial defining the
+same parameter then sees the first distribution. Deletion locks the study and its trial rows
+before removing child records, in the same parent-first order.
+
+**Incremental reads.** OptunaSharp gRPC peers exchange an optional history token in request
+metadata and response trailers. A new server, a replaced journal history or a SQLite revision
+change invalidates the previous cursor. The next complete response replaces the client's
+records, even if empty. Python peers use Optuna's original protocol. They do not send history
+tokens, so clients should reconnect with a fresh cache when a Python server is replaced.
+
+Cached inserts can return their committed id during a pending refresh. The next read fills
+any gap. A parameter writer that finds the cache busy asks the backend to validate the
+distribution. A gRPC template insert uses the last published recovery cursor without
+waiting for a history request to finish.
 
 The RDB and gRPC caches keep fetching from the previous position while a trial number is missing.
 Otherwise a later completed trial could hide an earlier insert permanently. A slow read of one study
@@ -995,8 +1034,13 @@ container disposes a scoped or transient storage twice.
   included, gets its two threads too. The Redis integration page, `storage.md` and the backends' XML
   remarks say so.
 
-  **StackExchange.Redis 2.x**, the `net8.0` builds' client (2.13.17 for the StackExchange.Redis backend,
-  2.12.14 under NRedisStack 1.5.0; a process loads one), has no such flag and silently ignores the name.
+  **Initial connections on both runtimes.** A socket can report a refusal before the Redis
+  client registers its connection observers. On the standard single-attempt path the adapters
+  defer the initial socket work until the observers are registered. They preserve the configured
+  timeout. Custom transports, asynchronous DNS resolution, sentinel configurations and
+  client-managed retries keep the provider's connection path.
+
+  **StackExchange.Redis 2.x**, the client for both `net8.0` packages, ignores the feature flag.
   It is slow until the pool grows, and it can time out too: the measurement below passed, but on a machine
   busy with other work the Storage suite's host case (twice the pool's minimum plus 8 callers) timed out in
   1 of 3 runs on the code before plan 10's item 2.7 and 2 of 3 after it (2026-11-07). On `net8.0`, keep the
@@ -1402,6 +1446,11 @@ parameters, for every worker.
     NaN or changed scores rather than as an exception.
 - **Artifacts.** Uploads from concurrent trials do not interfere. Each upload gets a new artifact id (a
   GUID) and its own file or object, and one attribute write records it on the trial or study.
+  Downloads resolve their destination before opening the source. When independent transfers
+  target the same new file, only one may publish it. Other publishers get `FileExistsError`.
+  Linux uses a no-replace rename where supported. The Unix fallback creates a hard link
+  in the same directory and removes the staging name. These operations require filesystem
+  support for exclusive publication.
 - **Choosing an executor** (§3.5). Keep the default, `DedicatedThreads`, unless you have a reason to put
   trials on the thread pool, such as a host that sizes and monitors its pool itself. Set the choice once
   for the process (`TrialExecutorOptions.Default`), per DI container
@@ -1449,6 +1498,9 @@ parameters, for every worker.
 | `OptimizeConcurrencyCoverageTests` | one `Study` object (§3.4, §4, §6.1): a sampler or pruner swapped without pause while others work runs every call on one instance; concurrent `Optimize` calls are never nested invocations, and `Stop()` outside a loop is refused; `Optimize(nJobs: 2)` from every thread at once gives one perfect study; one callback's `Stop()` stops every `Optimize` call on the object |
 | `SamplerSharingConcurrencyCoverageTests` | one sampler instance serving a study per thread at once, every study with id 0 (§1.5, §6.3): `PerStudyState` resolved for every study at once keeps one state per study; a genetic sampler gives each study the generations of a solo run; each of 29 Core samplers completes every trial of every study |
 | `MLNetEstimatorNJobsTests` (Integration.ML.NET suite) | `OptunaSearchCV(nJobs: 4)` over one `MLNetEstimator`: 16 trials that overlap in time, every fold score equal to a sequential evaluation and none NaN |
+| `StudyCoordinationProcessTests` | independent backend instances and child processes enqueueing and telling one trial, termination of the lock owner, progress on an unrelated trial, and Redis clients using different adapters |
+| `DatabaseInterleavingTests` | independent PostgreSQL and MySQL connections reading during commits and deletions, racing on attributes and parameter distributions, and inserting trial metadata during deletion |
+| `SqliteInterleavingTests` | concurrent initialization, snapshots during completion or deletion, identifier reuse across caches, and ownership of caller transactions |
 | `StorageConcurrencyTestsBase` and its SQLite, PostgreSQL, MySQL and gRPC subclasses (Storage suite) | one storage under `nJobs: 8`, eight separate storages, enqueued pops, sixteen storages creating one study name |
 | `RedisJournalConcurrencyTests` (Storage suite) | separate storages on one study; `nJobs` at four times the pool's minimum does not starve the client; dispose races |
 | `RedisJournalCostAndThreadsTests` (Storage suite) | plan 10, items 2.2 and 2.3: a two-parameter trial costs 12 client commands, all script calls; snapshots at the configured interval under OptunaSharp's key only; with no snapshot of its own a backend reads only the first byte of Python's pickle; the owning constructors turn the `DedicatedThreads` flag on by default, `false` leaves it alone, an injected multiplexer is untouched (Inconclusive on 2.x, which has no flag); more thread-pool callers than twice the pool's minimum ask and tell without losing a trial, on 3.x and on 2.x |
@@ -1585,4 +1637,4 @@ thread-pool executor option, was built on 2026-11-07 (§3.5). Phase 2 covers the
 | `Logger.addHandler` ignores a handler already registered | The same since 2026-11-08 |
 | `n_jobs` threads share the study's one sampler; samplers sample in parallel only as separate processes | `SamplerConcurrency.Shared`, the default, is the same; `PerWorker` gives each worker an instance of its own, as separate processes would have, for the samplers that propose no point twice that way (§6.3) |
 | GPSampler limits its own OpenBLAS and torch threads to one (`optuna/_gp/thread_limiting.py`) | `BlasThreads`: OpenBLAS single-threaded while several `nJobs` workers run, whatever the sampler; untouched at `nJobs: 1` (§9) |
-| Two tells of one trial: the GIL makes one practically always win | The tell stripe guarantees it |
+| Two tells of one trial: the GIL makes one practically always win | Workers sharing a tell lock take turns (§7.1) |

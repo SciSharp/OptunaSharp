@@ -53,13 +53,18 @@ public abstract class BaseStorage
     /// <param name="backend">The wrapped storage, or null for an independent storage.</param>
     private protected BaseStorage(BaseStorage? backend) => _coordination = backend?._coordination ?? new Coordination();
 
-    /// <summary>Gets the monitor for checking and inserting a queued trial in this study.</summary>
+    /// <summary>The key for same-host coordination, or null to use the backend's own monitors.</summary>
+    internal virtual string? CoordinationKey => null;
+
+    /// <summary>Serializes the check and insertion of a queued trial with other duplicate checks.</summary>
     /// <param name="studyId">Storage identifier of the study.</param>
-    /// <returns>A bounded, lazily allocated lock stripe independent of the tell monitors.</returns>
-    internal object EnqueueLockFor(int studyId)
+    /// <returns>A scope independent of the tell monitors.</returns>
+    internal StudyOperationScope EnterEnqueue(int studyId)
     {
+        if (CoordinationKey is { } key)
+            return new StudyOperationScope(key, "enqueue", studyId);
         var gates = LazyInitializer.EnsureInitialized(ref _coordination.Enqueues, static () => new object?[TellLockStripes]);
-        return LazyInitializer.EnsureInitialized(ref gates[(uint)studyId % TellLockStripes]);
+        return new StudyOperationScope(LazyInitializer.EnsureInitialized(ref gates[(uint)studyId % TellLockStripes]));
     }
 
     /// <summary>
@@ -96,36 +101,33 @@ public abstract class BaseStorage
     ///         that holds the GIL while it calls <c>Tell</c> used to deadlock against a concurrent tell (P3-1). Every
     ///         caller therefore enters this monitor through <see cref="TellLocked{T}" />, i.e. through
     ///         <c>MonitorGate</c>, which releases the GIL while it waits. Caches over the same backend instance
-    ///         share these monitors. Separate backend instances and processes rely on storage arbitration,
-    ///         where the loser gets <see cref="UpdateFinishedTrialError" />.
+    ///         share these monitors. Backends with a <see cref="CoordinationKey" /> use a per-trial mutex
+    ///         instead, including across local processes in the same mutex namespace.
     ///     </para>
     /// </remarks>
     internal object TellLockFor(int trialId) => _coordination.Tells[(uint)trialId % TellLockStripes];
 
+    /// <summary>Serializes a trial's final check, sampler update and state write.</summary>
+    /// <param name="trialId">The storage-wide trial identifier.</param>
+    /// <returns>The scope held until the tell completes or fails.</returns>
+    private StudyOperationScope EnterTell(int trialId)
+        => CoordinationKey is { } key
+            ? new StudyOperationScope(key, "tell", trialId)
+            : new StudyOperationScope(TellLockFor(trialId));
+
     /// <summary>
-    ///     Runs <paramref name="body" /> under the tell monitor of <paramref name="trialId" />
-    ///     (<see cref="TellLockFor" />), entered through <c>MonitorGate</c>, so a thread holding the Python GIL never
-    ///     blocks on it with the GIL held.
+    ///     Runs <paramref name="body" /> under the tell lock of <paramref name="trialId" />.
+    ///     A thread holding the Python GIL releases it while waiting for the lock.
     /// </summary>
     /// <typeparam name="T">The tell's result type.</typeparam>
     /// <param name="trialId">The storage identifier of the trial being told.</param>
     /// <param name="body">The read-check-write of the tell.</param>
     /// <returns>What <paramref name="body" /> returned.</returns>
-    /// <exception cref="Exception">Whatever <paramref name="body" /> throws; the monitor is released first.</exception>
+    /// <exception cref="Exception">The operation releases the lock before propagating an exception from <paramref name="body" />.</exception>
     internal T TellLocked<T>(int trialId, Func<T> body)
     {
-        object monitor = TellLockFor(trialId);
-        bool taken = false;
-        try
-        {
-            OptunaSharp.Internal.MonitorGate.Enter(monitor, ref taken);
-            return body();
-        }
-        finally
-        {
-            if (taken)
-                System.Threading.Monitor.Exit(monitor);
-        }
+        using var scope = EnterTell(trialId);
+        return body();
     }
 
     /// <summary>
@@ -139,21 +141,11 @@ public abstract class BaseStorage
     /// <param name="state">The body's arguments.</param>
     /// <param name="body">The read-check-write of the tell.</param>
     /// <returns>What <paramref name="body" /> returned.</returns>
-    /// <exception cref="Exception">Whatever <paramref name="body" /> throws; the monitor is released first.</exception>
+    /// <exception cref="Exception">The operation releases the lock before propagating an exception from <paramref name="body" />.</exception>
     internal T TellLocked<TState, T>(int trialId, TState state, Func<TState, T> body)
     {
-        object monitor = TellLockFor(trialId);
-        bool taken = false;
-        try
-        {
-            OptunaSharp.Internal.MonitorGate.Enter(monitor, ref taken);
-            return body(state);
-        }
-        finally
-        {
-            if (taken)
-                System.Threading.Monitor.Exit(monitor);
-        }
+        using var scope = EnterTell(trialId);
+        return body(state);
     }
 
     // ------------------------------------------------------------------ study manipulation

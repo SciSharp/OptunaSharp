@@ -47,6 +47,9 @@ public abstract partial class JournalRedisBackend : BaseJournalBackend, IBaseJou
     // What one append request takes at most. Large enough for a trial's attributes in one step, small enough for a slow line.
     private const int AppendBytes = 1024 * 1024;
 
+    /// <inheritdoc />
+    internal override string? CoordinationKey { get; }
+
     private readonly IRedisCommands _redis;
     private readonly string _prefix;
     private readonly bool _useCluster;
@@ -76,6 +79,9 @@ public abstract partial class JournalRedisBackend : BaseJournalBackend, IBaseJou
         _scripted = !useCluster || HasHashTag(prefix);
         _route = useCluster && _scripted ? RedisJournalProtocol.LogNumberKey(prefix) : null;
         _server = redis.Address.Length == 0 ? "Redis" : "Redis at " + redis.Address;
+        if (redis.Address.Length != 0 && redis.Database is long db)
+            CoordinationKey = StudyOperationScope.Key("redis", string.Create(CultureInfo.InvariantCulture,
+                $"{redis.Address.ToUpperInvariant()}\0{db}\0{prefix}"));
         _watch = new OutageWatch(_server, tolerance: null, RedisFailures.Reason);
         _pace = new Pace(this);
     }

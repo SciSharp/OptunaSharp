@@ -24,15 +24,20 @@ internal sealed class ServiceStackRedisCommands : IRedisCommands
     /// <param name="manager">The manager.</param>
     /// <param name="ownsManager">Whether it is closed with the backend.</param>
     /// <param name="address">The server as the log names it; empty for an application's manager, which does not tell.</param>
-    public ServiceStackRedisCommands(IRedisClientsManager manager, bool ownsManager, string address)
+    /// <param name="database">The configured database number, when known.</param>
+    public ServiceStackRedisCommands(IRedisClientsManager manager, bool ownsManager, string address, long? database = null)
     {
         _manager = manager;
         _ownsManager = ownsManager;
         Address = address;
+        Database = database;
     }
 
     /// <inheritdoc />
     public string Address { get; }
+
+    /// <inheritdoc />
+    public long? Database { get; }
 
     /// <inheritdoc />
     /// <remarks>

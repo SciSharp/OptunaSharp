@@ -66,6 +66,23 @@ public interface ICachedStorageBackend : IBaseHeartbeat
         int trialIdGreaterThan);
 }
 
+/// <summary>Guards cache shortcuts for backends that can recycle study and trial identifiers.</summary>
+internal interface IVersionedCacheBackend
+{
+    /// <summary>Changes when another connection commits or this backend deletes a study.</summary>
+    long CacheVersion { get; }
+
+    /// <summary>Checks the cached distribution's version inside the write transaction.</summary>
+    /// <param name="trialId">Trial to update.</param>
+    /// <param name="paramName">Parameter to store.</param>
+    /// <param name="value">Internal numeric representation.</param>
+    /// <param name="distribution">Distribution of the new value.</param>
+    /// <param name="cached">Previously validated distribution.</param>
+    /// <param name="version">Version that supplied the cached distribution.</param>
+    void SetTrialParamAtVersion(int trialId, string paramName, double value,
+        BaseDistribution distribution, BaseDistribution cached, long version);
+}
+
 /// <summary>
 ///     A wrapper class of storage backends. Port of
 ///     <c>optuna/storages/_cached_storage.py: _CachedStorage</c> (public in C# so the satellite
@@ -126,6 +143,30 @@ public class CachedStorage : BaseStorage, IBaseHeartbeat, IOutageAware
     // A per-study monitor serializes incremental reads and distribution checks that can wait for the server.
     private readonly object _lock = new();
     private long _deletions;
+    private readonly IVersionedCacheBackend? _versioned;
+    private long _cacheVersion;
+
+    /// <summary>Discards indexes that may identify rows from a deleted study.</summary>
+    private void CheckCacheVersion()
+    {
+        if (_versioned is null)
+            return;
+        // Read the backend outside the index lock. A delayed observation cannot roll
+        // back an invalidation another reader has already published.
+        long version = _versioned.CacheVersion;
+        if (version <= Volatile.Read(ref _cacheVersion))
+            return;
+        using (MonitorGate.Scope(_lock))
+        {
+            if (version <= _cacheVersion)
+                return;
+            Interlocked.Increment(ref _deletions);
+            _studies.Clear();
+            _trialIdToStudyIdAndNumber.Clear();
+            _studyIdAndNumberToTrialId.Clear();
+            Volatile.Write(ref _cacheVersion, version);
+        }
+    }
 
     /// <summary>Returns the current cache entry with the index lock held.</summary>
     /// <param name="studyId">The backend's study id.</param>
@@ -148,10 +189,15 @@ public class CachedStorage : BaseStorage, IBaseHeartbeat, IOutageAware
                 nameof(backend));
         _backendStorage = backend;
         _backend = cachedBackend;
+        _versioned = backend as IVersionedCacheBackend;
+        _cacheVersion = _versioned?.CacheVersion ?? 0;
     }
 
     /// <summary>The wrapped backend.</summary>
     public BaseStorage Backend => _backendStorage;
+
+    /// <inheritdoc />
+    internal override string? CoordinationKey => _backendStorage.CoordinationKey;
 
     /// <param name="directions">Objective directions in the same order as the objective values.</param>
     /// <param name="studyName">Name identifying the study in the selected storage.</param>
@@ -237,6 +283,7 @@ public class CachedStorage : BaseStorage, IBaseHeartbeat, IOutageAware
     /// <inheritdoc />
     public override string GetStudyNameFromId(int studyId)
     {
+        CheckCacheVersion();
         long version;
         using (MonitorGate.Scope(_lock))
         {
@@ -258,6 +305,7 @@ public class CachedStorage : BaseStorage, IBaseHeartbeat, IOutageAware
     /// <inheritdoc />
     public override List<StudyDirection> GetStudyDirections(int studyId)
     {
+        CheckCacheVersion();
         long version;
         using (MonitorGate.Scope(_lock))
         {
@@ -302,17 +350,27 @@ public class CachedStorage : BaseStorage, IBaseHeartbeat, IOutageAware
                 return trial.TrialId;
             study = StudyLocked(studyId);
         }
-        using (MonitorGate.Scope(study))
-        using (MonitorGate.Scope(_lock))
+        // The insert is committed. A refresh or distribution check may be waiting
+        // for a remote reply. Let the next incremental refresh pick up this row in
+        // that case, exactly as it would pick up a different worker's insert.
+        if (!Monitor.TryEnter(study))
+            return trial.TrialId;
+        try
         {
-            // Another worker can finish and refresh this trial before the creator receives
-            // its reply. The create snapshot is always the oldest possible record.
-            if (_studies.TryGetValue(studyId, out var current) && current == study && !study.Trials.ContainsKey(trial.Number))
+            using (MonitorGate.Scope(_lock))
             {
-                AddTrialToCache(studyId, study, trial);
-                if (!trial.State.IsFinished())
-                    study.UnfinishedTrialIds.Add(trial.TrialId);
+                // A delayed create reply must never replace a fresher record.
+                if (_studies.TryGetValue(studyId, out var current) && current == study && !study.Trials.ContainsKey(trial.Number))
+                {
+                    AddTrialToCache(studyId, study, trial);
+                    if (!trial.State.IsFinished())
+                        study.UnfinishedTrialIds.Add(trial.TrialId);
+                }
             }
+        }
+        finally
+        {
+            Monitor.Exit(study);
         }
         return trial.TrialId;
     }
@@ -333,23 +391,39 @@ public class CachedStorage : BaseStorage, IBaseHeartbeat, IOutageAware
         int trialId, string paramName, double paramValueInternal, BaseDistribution distribution)
     {
         StudyInfo? study;
+        long version;
         using (MonitorGate.Scope(_lock))
+        {
+            version = _cacheVersion;
             study = _trialIdToStudyIdAndNumber.TryGetValue(trialId, out var location) ? _studies[location.StudyId] : null;
+        }
 
-        if (study is null)
+        // A busy cache is a miss. The backend performs the compatibility check
+        // in its transaction and arbitrates simultaneous first writes.
+        if (study is null || !Monitor.TryEnter(study))
         {
             _backend.SetTrialParamWithCachedDistribution(
                 trialId, paramName, paramValueInternal, distribution, cachedDistribution: null);
             return;
         }
 
-        using (MonitorGate.Scope(study))
+        try
         {
             var cachedDist = study.ParamDistribution.GetValueOrDefault(paramName);
+            if (cachedDist is not null && _versioned is not null)
+            {
+                _versioned.SetTrialParamAtVersion(
+                    trialId, paramName, paramValueInternal, distribution, cachedDist, version);
+                return;
+            }
             _backend.SetTrialParamWithCachedDistribution(
                 trialId, paramName, paramValueInternal, distribution, cachedDist);
             if (cachedDist is null)
                 study.ParamDistribution[paramName] = distribution;
+        }
+        finally
+        {
+            Monitor.Exit(study);
         }
     }
 
@@ -358,6 +432,7 @@ public class CachedStorage : BaseStorage, IBaseHeartbeat, IOutageAware
     /// <inheritdoc />
     public override int GetTrialIdFromStudyIdTrialNumber(int studyId, int trialNumber)
     {
+        CheckCacheVersion();
         var key = (studyId, trialNumber);
         using (MonitorGate.Scope(_lock))
         {
@@ -372,6 +447,9 @@ public class CachedStorage : BaseStorage, IBaseHeartbeat, IOutageAware
     /// <inheritdoc />
     public override FrozenTrial GetBestTrial(int studyId)
     {
+        // Direction, winning id and trial must all come from the same database snapshot.
+        if (_versioned is not null)
+            return _backendStorage.GetBestTrial(studyId);
         var directions = GetStudyDirections(studyId);
         if (directions.Count > 1)
             throw new RuntimeError("Best trial can be obtained only for single-objective optimization.");
@@ -446,6 +524,7 @@ public class CachedStorage : BaseStorage, IBaseHeartbeat, IOutageAware
     /// <inheritdoc />
     public override FrozenTrial GetTrial(int trialId)
     {
+        CheckCacheVersion();
         using (MonitorGate.Scope(_lock))
         {
             var trial = GetCachedTrial(trialId);
@@ -464,6 +543,8 @@ public class CachedStorage : BaseStorage, IBaseHeartbeat, IOutageAware
         int studyId, bool deepcopy = true, IReadOnlyCollection<TrialState>? states = null)
     {
         var study = ReadTrialsFromRemoteStorage(studyId);
+        if (study is null)
+            return _backendStorage.GetAllTrials(studyId, deepcopy, states);
         var trials = CopyInNumberOrder(study);
         // State filters can be supplied by the caller. Run them and deep copies outside
         // the index lock. The backend publishes new records instead of mutating these.
@@ -510,6 +591,8 @@ public class CachedStorage : BaseStorage, IBaseHeartbeat, IOutageAware
     public override IReadOnlyList<FrozenTrial> GetTrialsPrefixView(int studyId)
     {
         var study = ReadTrialsFromRemoteStorage(studyId);
+        if (study is null)
+            return _backendStorage.GetTrialsPrefixView(studyId);
 
         using (MonitorGate.Scope(_lock))
         {
@@ -521,12 +604,17 @@ public class CachedStorage : BaseStorage, IBaseHeartbeat, IOutageAware
 
     /// <param name="studyId">Storage identifier of the study; distinct from its name.</param>
     /// <summary>Refreshes unfinished and newly created trials before advancing the completed-trial high-water mark.</summary>
-    /// <returns>The entry refreshed by this call, even if a later deletion detaches it.</returns>
-    private StudyInfo ReadTrialsFromRemoteStorage(int studyId)
+    /// <returns>The refreshed entry, or null to read one uncached snapshot after a concurrent invalidation.</returns>
+    private StudyInfo? ReadTrialsFromRemoteStorage(int studyId)
     {
+        CheckCacheVersion();
         StudyInfo study;
+        long version;
         using (MonitorGate.Scope(_lock))
+        {
             study = StudyLocked(studyId);
+            version = _cacheVersion;
+        }
 
         using (MonitorGate.Scope(study))
         {
@@ -535,13 +623,22 @@ public class CachedStorage : BaseStorage, IBaseHeartbeat, IOutageAware
                 states: null,
                 includedTrialIds: study.UnfinishedTrialIds,
                 trialIdGreaterThan: study.LastFinishedTrialId);
+            // A worker can replace the study between the version check and the SELECT.
+            // Never splice its new suffix onto the old prefix. Use a single full read
+            // instead of retrying indefinitely while other processes keep writing.
+            if (_versioned is not null && study.Trials.Count != 0 && version != _versioned.CacheVersion)
+                return null;
             if (trials.Count == 0)
                 return study;
 
             using (MonitorGate.Scope(_lock))
             {
                 if (!_studies.TryGetValue(studyId, out var current) || current != study)
+                {
+                    if (_versioned is not null)
+                        return null;
                     throw new KeyError("Record does not exist.");
+                }
                 int finished = study.LastFinishedTrialId;
                 foreach (var trial in trials)
                 {

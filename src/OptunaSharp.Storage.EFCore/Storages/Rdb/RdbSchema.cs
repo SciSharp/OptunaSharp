@@ -1,4 +1,6 @@
+using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Linq;
 using Microsoft.EntityFrameworkCore;
 
@@ -29,6 +31,9 @@ internal static class RdbSchema
     /// </summary>
     private const string PostgreSqlSchemaLockSql = "SELECT pg_advisory_xact_lock(8030046183313452403)";
 
+    /// <summary>One server lock per database, within MySQL's limit of 64 characters.</summary>
+    private const string MySqlSchemaLockName = "CONCAT('optuna:', SHA2(DATABASE(), 224))";
+
     /// <summary>
     ///     Creates Optuna's tables that the context's database does not have yet. With all of them in place it only looks, so a
     ///     worker's role needs no right to create anything once an administrator, a migration job or the first worker has
@@ -52,9 +57,8 @@ internal static class RdbSchema
     ///         Optuna 5.0 fails the same way (15 of 16 storages opening one fresh database; on MySQL its
     ///         <c>create_all</c> also fails 15 of 16 with "Table 'studies' already exists"). On PostgreSQL the DDL now runs
     ///         in one transaction holding an advisory lock, and DDL is transactional there, so a later session waits, then
-    ///         finds every type and table in place. MySQL needs nothing: its <c>CREATE TABLE IF NOT EXISTS</c> is atomic
-    ///         under the server's metadata locks, and DDL commits implicitly, so a transaction could not hold a lock
-    ///         across it anyway.
+    ///         finds every type and table in place. MySQL commits DDL implicitly. A session lock spans the entire
+    ///         sequence so concurrent workers cannot race to install a parent table and its foreign keys.
     ///     </para>
     /// </remarks>
     internal static void EnsureCreated(OptunaRdbContext ctx, RdbProvider provider)
@@ -64,7 +68,7 @@ internal static class RdbSchema
             return;
         if (provider != RdbProvider.PostgreSql)
         {
-            Create(ctx, MySql, missing);
+            ctx.Database.CreateExecutionStrategy().Execute(() => CreateMySqlSchema(ctx));
             return;
         }
 
@@ -78,6 +82,39 @@ internal static class RdbSchema
             Create(ctx, PostgreSql, MissingTables(ctx, provider));
             tx.Commit();
         });
+    }
+
+    /// <summary>Holds the MySQL schema lock on one physical connection across the DDL commits.</summary>
+    /// <param name="ctx">The context for this attempt at initializing a database.</param>
+    /// <exception cref="TimeoutException">The server did not grant the schema lock.</exception>
+    private static void CreateMySqlSchema(OptunaRdbContext ctx)
+    {
+        ctx.Database.OpenConnection();
+        try
+        {
+            using var command = ctx.Database.GetDbConnection().CreateCommand();
+            command.CommandTimeout = ctx.Database.GetCommandTimeout() ?? command.CommandTimeout;
+            int seconds = command.CommandTimeout == 0 ? int.MaxValue : command.CommandTimeout;
+            command.CommandText = string.Create(CultureInfo.InvariantCulture,
+                $"SELECT GET_LOCK({MySqlSchemaLockName}, {seconds})");
+            var acquired = command.ExecuteScalar();
+            if (acquired is null or DBNull || Convert.ToInt32(acquired, CultureInfo.InvariantCulture) != 1)
+                throw new TimeoutException("MySQL did not grant the Optuna schema lock.");
+            try
+            {
+                Create(ctx, MySql, MissingTables(ctx, RdbProvider.MySql));
+            }
+            finally
+            {
+                // Even a failed DDL statement must release the lock before returning a pooled session.
+                command.CommandText = $"SELECT RELEASE_LOCK({MySqlSchemaLockName})";
+                command.ExecuteScalar();
+            }
+        }
+        finally
+        {
+            ctx.Database.CloseConnection();
+        }
     }
 
     /// <summary>Asks which of Optuna's tables a session does not see, the way SQLAlchemy looks for them.</summary>

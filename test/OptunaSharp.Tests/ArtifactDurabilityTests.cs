@@ -35,6 +35,17 @@ public sealed class ArtifactDurabilityTests
     }
 
     [TestMethod]
+    public void ModelPublisher_RetainsItsThreeArgumentEntryPoint()
+    {
+        // A previously compiled trainer cannot bind to an added optional parameter.
+        Action<string, Action<Stream>, bool> publish = DurableFile.Publish;
+        publish(FilePath, stream => stream.WriteByte(42), false);
+        CollectionAssert.AreEqual(new byte[] { 42 }, File.ReadAllBytes(FilePath));
+        Assert.ThrowsExactly<IOException>(() => publish(FilePath, stream => stream.WriteByte(43), false));
+        CollectionAssert.AreEqual(new byte[] { 42 }, File.ReadAllBytes(FilePath));
+    }
+
+    [TestMethod]
     public void InterruptedReplacement_PreservesPriorBytes()
     {
         File.WriteAllText(FilePath, "original");
@@ -100,6 +111,62 @@ public sealed class ArtifactDurabilityTests
         }
 
         public void Remove(string id) { }
+    }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public void DownloadLosingPublicationRace_ReportsExistingFileAndPreservesWinner(bool retry)
+    {
+        var competing = new FileSystemArtifactStore(_dir.FullName);
+        IArtifactStore reader = new InterleavedRead(() =>
+        {
+            using var source = new MemoryStream("winner"u8.ToArray());
+            competing.Write("model", source);
+        });
+        if (retry)
+            reader = new Backoff(reader, maxRetries: 2, minDelay: 0.001);
+        var error = Assert.ThrowsExactly<NumSharp.FileExistsError>(() =>
+            ArtifactFunctions.DownloadArtifact(reader, FilePath, "a"));
+        Assert.AreEqual($"File already exists: {FilePath}", error.Message);
+        Assert.AreEqual("winner", File.ReadAllText(FilePath));
+        Assert.AreEqual(1, _dir.GetFiles().Length);
+    }
+
+    [TestMethod]
+    [DoNotParallelize]
+    [DataRow(false)]
+    [DataRow(true)]
+    public void RelativeDownloadDestination_IsResolvedBeforeOpeningTheSource(bool retry)
+    {
+        string original = Environment.CurrentDirectory;
+        try
+        {
+            Environment.CurrentDirectory = _dir.FullName;
+            var other = _dir.CreateSubdirectory("other");
+            IArtifactStore reader = new InterleavedRead(() => Environment.CurrentDirectory = other.FullName);
+            if (retry)
+                reader = new Backoff(reader, maxRetries: 2, minDelay: 0.001);
+            ArtifactFunctions.DownloadArtifact(reader, "model", "a");
+            Assert.IsTrue(File.Exists(FilePath), "The source changed the directory while the transfer was starting.");
+            Assert.AreEqual(0, other.GetFiles().Length);
+        }
+        finally
+        {
+            Environment.CurrentDirectory = original;
+        }
+    }
+
+    private sealed class InterleavedRead(Action beforeOpen) : IArtifactStore
+    {
+        public Stream OpenReader(string artifactId)
+        {
+            beforeOpen();
+            return new MemoryStream("incoming"u8.ToArray());
+        }
+
+        public void Write(string artifactId, Stream contentBody) => throw new NotSupportedException();
+        public void Remove(string artifactId) => throw new NotSupportedException();
     }
 
     private sealed class InterruptedStream : MemoryStream

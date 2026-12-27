@@ -18,6 +18,47 @@ namespace OptunaSharp.Storages.Journal;
 /// </summary>
 internal sealed class StackExchangeRedisCommands : IRedisCommands, IDisposable, IAsyncDisposable
 {
+    /// <summary>Opens an owned connection after installing the initial connection observers.</summary>
+    /// <param name="options">The provider's configuration, which may be reused for reconnects.</param>
+    /// <returns>The connected or reconnecting multiplexer.</returns>
+    internal static ConnectionMultiplexer Open(ConfigurationOptions options)
+    {
+        // Both supported client versions start sockets before registering the tasks that
+        // observe their first result. A fast refusal can beat registration and
+        // leave the whole connect timeout to expire. For the standard one-attempt
+        // path, defer socket startup until ConnectAsync has registered the observers.
+        // Preserve application-provided transports and asynchronous DNS resolution.
+        if (options.Tunnel is null && !options.ResolveDns && options.ConnectRetry == 1
+            && string.IsNullOrEmpty(options.ServiceName))
+        {
+            var copy = options.Clone();
+            var startup = new InitialConnectGate();
+            copy.Tunnel = startup;
+            Task<ConnectionMultiplexer> pending;
+            try
+            {
+                pending = ConnectionMultiplexer.ConnectAsync(copy);
+            }
+            finally
+            {
+                startup.Ready.TrySetResult();
+            }
+            return pending.GetAwaiter().GetResult();
+        }
+        return ConnectionMultiplexer.Connect(options);
+    }
+
+    /// <summary>Delays only the first socket attempts. Reconnects see a completed task.</summary>
+    private sealed class InitialConnectGate : StackExchange.Redis.Configuration.Tunnel
+    {
+        /// <summary>Completed when the client has installed its initial connection observers.</summary>
+        internal readonly TaskCompletionSource Ready = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        /// <inheritdoc />
+        public override ValueTask BeforeSocketConnectAsync(EndPoint endPoint, ConnectionType connectionType,
+            System.Net.Sockets.Socket? socket, CancellationToken cancellationToken) => new(Ready.Task);
+    }
+
     private readonly object _gate = new();
     private readonly Func<IConnectionMultiplexer>? _connect;
     private IConnectionMultiplexer _connection;
@@ -44,6 +85,9 @@ internal sealed class StackExchangeRedisCommands : IRedisCommands, IDisposable, 
 
     /// <inheritdoc />
     public string Address { get; }
+
+    /// <inheritdoc />
+    public long? Database => Db.Database;
 
     /// <inheritdoc />
     public bool RepeatsCommands => false;

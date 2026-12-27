@@ -113,6 +113,59 @@ public sealed class GrpcCacheConcurrencyTests
         Assert.AreEqual(id, cache.GetAllTrials(study, filter).Single().TrialId);
     }
 
+    [TestMethod]
+    public void TemplateCreation_DoesNotNeedAStalledHistoryReply()
+    {
+        using var entered = new ManualResetEventSlim();
+        using var resume = new ManualResetEventSlim();
+        var storage = new PausedHistory(entered, resume);
+        int id = storage.CreateNewStudy(new[] { StudyDirection.Minimize });
+        int original = storage.CreateNewTrial(id, FrozenTrial.CreateTrial(value: 0.25));
+        int port = TestServer.FreePort();
+        using var server = TestServer.Over(storage, port);
+        using var client = new GrpcStorageProxy("127.0.0.1", port);
+        Assert.AreEqual(original, client.GetAllTrials(id).Single().TrialId);
+        storage.Pause = true;
+        var read = Task.Factory.StartNew(() => client.GetAllTrials(id),
+            CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+        Task<int>? write = null;
+        var limit = TimeSpan.FromSeconds(15);
+        try
+        {
+            Assert.IsTrue(entered.Wait(limit));
+            write = Task.Factory.StartNew(() => client.CreateNewTrial(id, FrozenTrial.CreateTrial(value: 1.25)),
+                CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+            Assert.IsTrue(write.Wait(TimeSpan.FromSeconds(2)), "A cache hint held up a write behind a remote read.");
+        }
+        finally
+        {
+            resume.Set();
+            read.WaitAsync(limit).GetAwaiter().GetResult();
+            write?.WaitAsync(limit).GetAwaiter().GetResult();
+        }
+        Assert.AreEqual(original, read.Result.Single().TrialId);
+        CollectionAssert.AreEqual(new[] { original, write!.Result }, client.GetAllTrials(id).Select(t => t.TrialId).ToArray());
+    }
+
+    private sealed class PausedHistory(ManualResetEventSlim entered, ManualResetEventSlim resume) : InMemoryStorage
+    {
+        public volatile bool Pause;
+
+        public override System.Collections.Generic.List<FrozenTrial> GetAllTrials(int studyId,
+            bool deepcopy = true, System.Collections.Generic.IReadOnlyCollection<TrialState>? states = null)
+        {
+            var result = base.GetAllTrials(studyId, deepcopy, states);
+            if (Pause)
+            {
+                Pause = false;
+                entered.Set();
+                if (!resume.Wait(TimeSpan.FromSeconds(15)))
+                    throw new TimeoutException();
+            }
+            return result;
+        }
+    }
+
     private sealed class Filter(Action check) : System.Collections.Generic.IReadOnlyCollection<TrialState>
     {
         public int Count => 1;

@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Runtime.CompilerServices;
 using System.Threading.Tasks;
 using Grpc.Core;                    // RpcException, Status, StatusCode, ServerCallContext
 using NumSharp;                     // KeyError, ValueError
@@ -31,6 +32,21 @@ namespace OptunaSharp.Storages.Grpc;
 public sealed class OptunaStorageProxyService : ProtoApi.StorageService.StorageServiceBase
 {
     private readonly BaseStorage _backend;
+
+    /// <summary>Optional cache identity exchanged only with clients that request it.</summary>
+    internal const string HistoryHeader = "optunasharp-history";
+    private static readonly ConditionalWeakTable<object, string> HistoryIds = new();
+
+    /// <summary>Identifies the history behind the endpoint without exposing the backend or its address.</summary>
+    /// <returns>A new token after a server replacement, a journal rollback or a possible reuse of SQLite ids.</returns>
+    private string HistoryToken()
+    {
+        var backend = _backend is CachedStorage cache ? cache.Backend : _backend;
+        string id = HistoryIds.GetValue(backend.History, static _ => Guid.NewGuid().ToString("N"));
+        return backend is IVersionedCacheBackend versioned
+            ? string.Create(System.Globalization.CultureInfo.InvariantCulture, $"{id}-{versioned.CacheVersion}")
+            : id;
+    }
 
     // Optuna's servicer also builds a `threading.Lock()` in __init__ but never takes it — the wrapped
     // BaseStorage is itself thread-safe (CachedStorage / RDBStorage hold their own locks), so no lock is
@@ -449,10 +465,21 @@ public sealed class OptunaStorageProxyService : ProtoApi.StorageService.StorageS
         var includedTrialIds = new HashSet<long>(request.IncludedTrialIds);
         long trialIdGreaterThan = request.TrialIdGreaterThan;
 
+        string? known = context.RequestHeaders.GetValue(HistoryHeader);
         List<FrozenTrial> trials;
+        bool replace = false;
         try
         {
+            string? before = known is null ? null : HistoryToken();
             trials = _backend.GetAllTrials((int)request.StudyId, deepcopy: false);
+            if (before is not null)
+            {
+                // A change during the read means this snapshot cannot be attributed to
+                // either history. A one-use token forces the next refresh to start fresh too.
+                string token = before == HistoryToken() ? before : Guid.NewGuid().ToString("N");
+                replace = token != known;
+                context.ResponseTrailers.Add(HistoryHeader, token);
+            }
         }
         catch (KeyError e)
         {
@@ -462,7 +489,7 @@ public sealed class OptunaStorageProxyService : ProtoApi.StorageService.StorageS
         var reply = new ProtoApi.GetTrialsReply();
         foreach (var t in trials)
         {
-            if (t.TrialId > trialIdGreaterThan || includedTrialIds.Contains(t.TrialId))
+            if (replace || t.TrialId > trialIdGreaterThan || includedTrialIds.Contains(t.TrialId))
                 reply.Trials.Add(GrpcProto.ToProtoTrial(t));
         }
         return Task.FromResult(reply);

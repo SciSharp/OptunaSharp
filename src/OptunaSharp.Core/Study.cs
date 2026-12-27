@@ -757,13 +757,13 @@ public class Study
     /// <exception cref="NumSharp.ValueError">The trial number is invalid, the trial is not running, its requested state and values disagree, or explicit completion has invalid objective values.</exception>
     /// <exception cref="NumSharp.KeyError">The requested trial cannot be found.</exception>
     /// <exception cref="System.Exception">The sampler AfterTrial hook or the storage backend fails.</exception>
-    /// <exception cref="UpdateFinishedTrialError">Another storage instance or process finished the trial while this tell was writing it; the storage admits one of them.</exception>
+    /// <exception cref="UpdateFinishedTrialError">A writer outside the shared lock finished the trial during this tell.</exception>
     /// <remarks>
-    ///     Thread-safe for one trial: tells of it through this study's storage instance, from any thread and from
-    ///     the optimize loop, act in turn. Exactly one stores its result and reaches the sampler's <c>AfterTrial</c>;
-    ///     every later one is refused with <c>Cannot tell a COMPLETE trial.</c> (or the trial's state), or skipped
-    ///     when <c>skipIfFinished</c> is set. Optuna behaves the same in practice, because its GIL makes that order
-    ///     near certain; without the ordering, two tells could both pass the check and both reach <c>AfterTrial</c>.
+    ///     Tells of one trial through the same backend take turns, including those from the optimize loop.
+    ///     Local workers using the same file or server identity share this lock in the same OS mutex namespace.
+    ///     After a successful tell, later callers see the finished trial before running the sampler's
+    ///     <c>AfterTrial</c>. They get an error or the stored trial when <c>skipIfFinished</c> is set.
+    ///     A crash before the state write can leave the trial running even if the hook already ran.
     /// </remarks>
     public FrozenTrial Tell(Trial trial, double value, bool skipIfFinished = false)
         => TellInternal(trial, new[] { value }, null, skipIfFinished);
@@ -791,13 +791,13 @@ public class Study
     /// <exception cref="NumSharp.ValueError">The trial number is invalid, the trial is not running, its requested state and values disagree, or explicit completion has invalid objective values.</exception>
     /// <exception cref="NumSharp.KeyError">The requested trial cannot be found.</exception>
     /// <exception cref="System.Exception">The sampler AfterTrial hook or the storage backend fails.</exception>
-    /// <exception cref="UpdateFinishedTrialError">Another storage instance or process finished the trial while this tell was writing it; the storage admits one of them.</exception>
+    /// <exception cref="UpdateFinishedTrialError">A writer outside the shared lock finished the trial during this tell.</exception>
     /// <remarks>
-    ///     Thread-safe for one trial: tells of it through this study's storage instance, from any thread and from
-    ///     the optimize loop, act in turn. Exactly one stores its result and reaches the sampler's <c>AfterTrial</c>;
-    ///     every later one is refused with <c>Cannot tell a COMPLETE trial.</c> (or the trial's state), or skipped
-    ///     when <c>skipIfFinished</c> is set. Optuna behaves the same in practice, because its GIL makes that order
-    ///     near certain; without the ordering, two tells could both pass the check and both reach <c>AfterTrial</c>.
+    ///     Tells of one trial through the same backend take turns, including those from the optimize loop.
+    ///     Local workers using the same file or server identity share this lock in the same OS mutex namespace.
+    ///     After a successful tell, later callers see the finished trial before running the sampler's
+    ///     <c>AfterTrial</c>. They get an error or the stored trial when <c>skipIfFinished</c> is set.
+    ///     A crash before the state write can leave the trial running even if the hook already ran.
     /// </remarks>
     public FrozenTrial Tell(
         Trial trial, IReadOnlyList<double>? values = null, TrialState? state = null, bool skipIfFinished = false)
@@ -811,13 +811,13 @@ public class Study
     /// <exception cref="NumSharp.ValueError">The trial number is invalid, the trial is not running, its requested state and values disagree, or explicit completion has invalid objective values.</exception>
     /// <exception cref="NumSharp.KeyError">The requested trial cannot be found.</exception>
     /// <exception cref="System.Exception">The sampler AfterTrial hook or the storage backend fails.</exception>
-    /// <exception cref="UpdateFinishedTrialError">Another storage instance or process finished the trial while this tell was writing it; the storage admits one of them.</exception>
+    /// <exception cref="UpdateFinishedTrialError">A writer outside the shared lock finished the trial during this tell.</exception>
     /// <remarks>
-    ///     Thread-safe for one trial: tells of it through this study's storage instance, from any thread and from
-    ///     the optimize loop, act in turn. Exactly one stores its result and reaches the sampler's <c>AfterTrial</c>;
-    ///     every later one is refused with <c>Cannot tell a COMPLETE trial.</c> (or the trial's state), or skipped
-    ///     when <c>skipIfFinished</c> is set. Optuna behaves the same in practice, because its GIL makes that order
-    ///     near certain; without the ordering, two tells could both pass the check and both reach <c>AfterTrial</c>.
+    ///     Tells of one trial through the same backend take turns, including those from the optimize loop.
+    ///     Local workers using the same file or server identity share this lock in the same OS mutex namespace.
+    ///     After a successful tell, later callers see the finished trial before running the sampler's
+    ///     <c>AfterTrial</c>. They get an error or the stored trial when <c>skipIfFinished</c> is set.
+    ///     A crash before the state write can leave the trial running even if the hook already ran.
     /// </remarks>
     public FrozenTrial Tell(int trialNumber, double value, bool skipIfFinished = false)
         => TellInternal(trialNumber, new[] { value }, null, skipIfFinished);
@@ -831,13 +831,13 @@ public class Study
     /// <exception cref="NumSharp.ValueError">The trial number is invalid, the trial is not running, its requested state and values disagree, or explicit completion has invalid objective values.</exception>
     /// <exception cref="NumSharp.KeyError">The requested trial cannot be found.</exception>
     /// <exception cref="System.Exception">The sampler AfterTrial hook or the storage backend fails.</exception>
-    /// <exception cref="UpdateFinishedTrialError">Another storage instance or process finished the trial while this tell was writing it; the storage admits one of them.</exception>
+    /// <exception cref="UpdateFinishedTrialError">A writer outside the shared lock finished the trial during this tell.</exception>
     /// <remarks>
-    ///     Thread-safe for one trial: tells of it through this study's storage instance, from any thread and from
-    ///     the optimize loop, act in turn. Exactly one stores its result and reaches the sampler's <c>AfterTrial</c>;
-    ///     every later one is refused with <c>Cannot tell a COMPLETE trial.</c> (or the trial's state), or skipped
-    ///     when <c>skipIfFinished</c> is set. Optuna behaves the same in practice, because its GIL makes that order
-    ///     near certain; without the ordering, two tells could both pass the check and both reach <c>AfterTrial</c>.
+    ///     Tells of one trial through the same backend take turns, including those from the optimize loop.
+    ///     Local workers using the same file or server identity share this lock in the same OS mutex namespace.
+    ///     After a successful tell, later callers see the finished trial before running the sampler's
+    ///     <c>AfterTrial</c>. They get an error or the stored trial when <c>skipIfFinished</c> is set.
+    ///     A crash before the state write can leave the trial running even if the hook already ran.
     /// </remarks>
     public FrozenTrial Tell(
         int trialNumber, IReadOnlyList<double>? values = null, TrialState? state = null, bool skipIfFinished = false)
@@ -948,8 +948,9 @@ public class Study
     /// <param name="userAttrs">A dictionary of user-specific attributes other than <c>params</c>.</param>
     /// <param name="skipIfExists">When <c>true</c>, prevents duplicate trials from being enqueued again.</param>
     /// <remarks>
-    ///     Concurrent callers using <paramref name="skipIfExists" /> on the same backend instance share a
-    ///     check-and-insert lock. Separate backend instances or processes can still enqueue duplicates.
+    ///     Concurrent callers using <paramref name="skipIfExists" /> take turns checking and inserting for a study.
+    ///     Local workers using the same file or server identity share this lock across processes in the same OS
+    ///     mutex namespace. Other hosts, aliases and clients that bypass the lock can still enqueue duplicates.
     /// </remarks>
     public void EnqueueTrial(
         OrderedDict<string, object?> @params,
@@ -968,7 +969,7 @@ public class Study
             return;
         }
 
-        using (MonitorGate.Scope(Storage.EnqueueLockFor(StudyId)))
+        using (Storage.EnterEnqueue(StudyId))
         {
             if (!ShouldSkipEnqueue(@params))
             {

@@ -349,6 +349,57 @@ public class CachedStorageOrderedReadsTests
         });
     }
 
+    [TestMethod]
+    [DataRow("read", "create")]
+    [DataRow("read", "param")]
+    [DataRow("param", "create")]
+    [DataRow("param", "param")]
+    public void StalledResponse_DoesNotHoldUnrelatedWritesInTheSameStudy(string waiting, string operation)
+    {
+        var backend = new FakeDatabase();
+        var cached = new CachedStorage(backend);
+        int study = cached.CreateNewStudy(Minimize);
+        int first = cached.CreateNewTrial(study);
+        int second = cached.CreateNewTrial(study);
+        var distribution = new FloatDistribution(0, 1);
+        int created = -1;
+
+        DelayReply(pause =>
+        {
+            if (waiting == "read")
+            {
+                backend.BeforeRead = _ => { backend.BeforeRead = null; pause(); };
+                cached.GetAllTrials(study);
+            }
+            else
+            {
+                backend.BeforeParam = () => { backend.BeforeParam = null; pause(); };
+                cached.SetTrialParam(first, "a", 0.125, distribution);
+            }
+            return 0;
+        }, () =>
+        {
+            var write = Task.Factory.StartNew(() =>
+            {
+                if (operation == "create")
+                    created = cached.CreateNewTrial(study, FrozenTrial.CreateTrial(value: 2.5));
+                else
+                    cached.SetTrialParam(second, "b", Math.BitIncrement(0.5), distribution);
+            }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+            Assert.IsTrue(write.Wait(TimeSpan.FromSeconds(2)), "The writer waited for another trial's response.");
+        });
+
+        var all = cached.GetAllTrials(study);
+        Assert.AreEqual(operation == "create" ? 3 : 2, all.Count);
+        if (operation == "create")
+        {
+            Assert.AreEqual(created, cached.GetTrialIdFromStudyIdTrialNumber(study, 2));
+            Assert.AreEqual(2.5, all[2].Value);
+        }
+        else
+            Assert.AreEqual(Math.BitIncrement(0.5), all[1].Params["b"]);
+    }
+
     private static T DelayReply<T>(Func<Action, T> operation, Action meanwhile)
     {
         using var entered = new ManualResetEventSlim();

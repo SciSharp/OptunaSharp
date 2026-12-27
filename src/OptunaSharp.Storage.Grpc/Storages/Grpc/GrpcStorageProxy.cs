@@ -64,6 +64,9 @@ public sealed class GrpcStorageProxy : BaseStorage, IOutageAware, IDisposable, I
     private readonly TimeSpan? _outageTolerance;
     private readonly GrpcClientCache _cache;
 
+    /// <inheritdoc />
+    internal override string? CoordinationKey => _connection.CoordinationKey;
+
     // Four ways in, from "just give it host+port" (Optuna-identical) to "here is the channel I already
     // built". The richer overloads expose the whole Grpc.Net.Client surface (TLS credentials, a custom
     // HttpHandler, timeouts/retry via GrpcChannelOptions.ServiceConfig, max message sizes, compression,
@@ -152,7 +155,24 @@ public sealed class GrpcStorageProxy : BaseStorage, IOutageAware, IDisposable, I
         // it as stable, so that warning is intentionally omitted (deliberate divergence).
         _connection = connection;
         _watch = NewWatch(tolerance: null);
-        _cache = new GrpcClientCache(request => Call((client, options, _) => client.GetTrials(request, options)));
+        _cache = new GrpcClientCache((request, known) => Call((client, options, attempt) =>
+        {
+            if (attempt == 0)
+                options.Headers!.Add(OptunaStorageProxyService.HistoryHeader, known ?? "initial");
+            using var call = client.GetTrialsAsync(request, options);
+            var reply = call.ResponseAsync.GetAwaiter().GetResult();
+            string? token = call.GetTrailers().GetValue(OptunaStorageProxyService.HistoryHeader);
+            if (known is not null && token is null)
+            {
+                // A proxy without history support took over. Rebuild once with a full
+                // standard request, then use Optuna's ordinary incremental protocol.
+                reply = client.GetTrials(new ProtoApi.GetTrialsRequest
+                {
+                    StudyId = request.StudyId, TrialIdGreaterThan = -1
+                }, options);
+            }
+            return (reply, token);
+        }));
     }
 
     /// <summary>
@@ -755,11 +775,17 @@ internal sealed class GrpcClientCache
     // A stalled RPC should hold up only callers refreshing that study. Entries can be
     // detached while the RPC runs. Its reply belongs only to that particular entry.
     private readonly ConcurrentDictionary<int, GrpcClientCacheEntry> _studies = new();
-    private readonly Func<ProtoApi.GetTrialsRequest, ProtoApi.GetTrialsReply> _getTrials;
+    private readonly Func<ProtoApi.GetTrialsRequest, string?, (ProtoApi.GetTrialsReply, string?)> _getTrials;
 
     /// <summary>Creates an incremental trial cache.</summary>
     /// <param name="getTrials">Fetches the updates from the server, and waits for it when it is away.</param>
-    internal GrpcClientCache(Func<ProtoApi.GetTrialsRequest, ProtoApi.GetTrialsReply> getTrials) => _getTrials = getTrials;
+    internal GrpcClientCache(Func<ProtoApi.GetTrialsRequest, ProtoApi.GetTrialsReply> getTrials)
+        : this((request, _) => (getTrials(request), null)) { }
+
+    /// <summary>Creates a cache that can detect a replacement server or history.</summary>
+    /// <param name="getTrials">Fetches one update and the optional history token that covers it.</param>
+    internal GrpcClientCache(Func<ProtoApi.GetTrialsRequest, string?, (ProtoApi.GetTrialsReply, string?)> getTrials)
+        => _getTrials = getTrials;
 
     /// <summary>Drops locally cached trial state for a deleted study.</summary>
     /// <param name="studyId">The storage-wide study identifier, not its display name.</param>
@@ -775,8 +801,9 @@ internal sealed class GrpcClientCache
     {
         if (!_studies.TryGetValue(studyId, out var study))
             return -1;
-        using (MonitorGate.Scope(study))
-            return study.GreatestTrialId;
+        // This is only a lower bound for recovering an ambiguous write. Use
+        // the last published cursor even if a history RPC is still in flight.
+        return study.GreatestTrialId;
     }
 
     /// <param name="studyId">The storage-wide study identifier, not its display name.</param>
@@ -816,7 +843,15 @@ internal sealed class GrpcClientCache
         ProtoApi.GetTrialsReply response;
         try
         {
-            response = _getTrials(request);
+            (response, string? token) = _getTrials(request, study.HistoryToken);
+            if (token != study.HistoryToken)
+            {
+                // A full response can be empty. Discard the old cursor before the early return.
+                study.Trials.Clear();
+                study.UnfinishedTrialIds.Clear();
+                study.GreatestTrialNumber = study.LastFinishedTrialId = study.GreatestTrialId = -1;
+                study.HistoryToken = token;
+            }
         }
         catch (RpcException e) when (e.StatusCode == StatusCode.NotFound)
         {
@@ -827,12 +862,13 @@ internal sealed class GrpcClientCache
             return;
 
         int finished = study.LastFinishedTrialId;
+        int greatest = study.GreatestTrialId;
         foreach (var trialProto in response.Trials)
         {
             var trial = GrpcProto.FromProtoTrial(trialProto);
             study.Trials[trial.Number] = trial;
             study.GreatestTrialNumber = Math.Max(study.GreatestTrialNumber, trial.Number);
-            study.GreatestTrialId = Math.Max(study.GreatestTrialId, trial.TrialId);
+            greatest = Math.Max(greatest, trial.TrialId);
             if (!trial.State.IsFinished())
             {
                 study.UnfinishedTrialIds.Add(trial.TrialId);
@@ -841,6 +877,7 @@ internal sealed class GrpcClientCache
             finished = Math.Max(finished, trial.TrialId);
             study.UnfinishedTrialIds.Remove(trial.TrialId);
         }
+        study.GreatestTrialId = greatest;
         // The server may have returned a later completion before an earlier insert became
         // visible. Advancing past the hole would permanently exclude the missing trial.
         if (study.GreatestTrialNumber == study.Trials.Count - 1)
@@ -851,6 +888,8 @@ internal sealed class GrpcClientCache
 /// <summary>Per-study cache entry (Optuna's <c>GrpcClientCacheEntry</c>). Trials are keyed by number.</summary>
 internal sealed class GrpcClientCacheEntry
 {
+    /// <summary>The server history for which the incremental cursor is valid.</summary>
+    internal string? HistoryToken { get; set; }
     /// <summary>Highest per-study number received, used to detect gaps before advancing the cursor.</summary>
     internal int GreatestTrialNumber { get; set; } = -1;
     /// <summary>Cached trial snapshots keyed by their per-study number.</summary>
@@ -860,5 +899,5 @@ internal sealed class GrpcClientCacheEntry
     /// <summary>The greatest finished trial identifier already seen by the incremental cache.</summary>
     internal int LastFinishedTrialId { get; set; } = -1;
     /// <summary>The greatest trial identifier already seen, finished or not.</summary>
-    internal int GreatestTrialId { get; set; } = -1;
+    internal volatile int GreatestTrialId = -1;
 }

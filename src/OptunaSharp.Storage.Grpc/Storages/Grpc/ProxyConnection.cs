@@ -85,10 +85,15 @@ internal sealed class ProxyConnection : IDisposable
         _connect = connect;
         _link = new Link(channel, new ProtoApi.StorageService.StorageServiceClient(channel));
         Server = address.Length > 0 ? "Storage server at " + address : "Storage server";
+        if (channel.Target.Length > 0)
+            CoordinationKey = StudyOperationScope.Key("grpc", channel.Target);
     }
 
     /// <summary>What the log calls the server: its host and port, never a password.</summary>
     internal string Server { get; }
+
+    /// <summary>The stable channel target used by local workers across reconnects.</summary>
+    internal string? CoordinationKey { get; }
 
     /// <summary>The channel in use and its client.</summary>
     internal Link Current => _link;

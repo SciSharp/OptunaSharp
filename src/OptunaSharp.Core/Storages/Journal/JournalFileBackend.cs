@@ -30,6 +30,10 @@ public class JournalFileBackend : BaseJournalBackend
     internal const string RenameFileSuffix = ".rename";
 
     private readonly string _filePath;
+    private readonly string? _fixedKey;
+
+    /// <summary>Relative journal paths follow changes to the process working directory.</summary>
+    internal override string CoordinationKey => _fixedKey ?? StudyOperationScope.FileKey(_filePath);
     private JournalFilePath? _resolved;
     private readonly BaseJournalFileLock _lock;
 
@@ -99,6 +103,8 @@ public class JournalFileBackend : BaseJournalBackend
     public JournalFileBackend(string filePath, BaseJournalFileLock? lockObj = null)
     {
         _filePath = filePath;
+        if (Path.IsPathFullyQualified(filePath))
+            _fixedKey = StudyOperationScope.FileKey(filePath);
         _lock = lockObj ?? new JournalFileDefaultLock(_filePath);
         CanReuseHandle = OperatingSystem.IsWindows() && GetType() == typeof(JournalFileBackend)
             && (_lock is JournalFileDefaultLock

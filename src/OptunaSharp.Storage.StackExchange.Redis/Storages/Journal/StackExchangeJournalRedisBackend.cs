@@ -179,7 +179,7 @@ public class StackExchangeJournalRedisBackend : JournalRedisBackend, IDisposable
     {
         if (dedicatedThreads)
             ConnectionMultiplexer.SetFeatureFlag(DedicatedThreadsFeatureFlag, true);
-        return ConnectionMultiplexer.Connect(options);
+        return StackExchangeRedisCommands.Open(options);
     }
 
     /// <summary>

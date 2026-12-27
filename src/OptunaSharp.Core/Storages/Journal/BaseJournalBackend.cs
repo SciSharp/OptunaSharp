@@ -17,6 +17,9 @@ namespace OptunaSharp.Storages.Journal;
 /// </summary>
 public abstract class BaseJournalBackend
 {
+    /// <summary>The journal's identity for coordination across processes on this host, if known.</summary>
+    internal virtual string? CoordinationKey => null;
+
     /// <summary>
     ///     Read logs with a log number greater than or equal to <paramref name="logNumberFrom" />.
     ///     If <paramref name="logNumberFrom" /> is 0, read all the logs.

@@ -22,6 +22,31 @@ namespace OptunaSharp.Tests.Storage;
 [TestCategory("Integration")]
 public class RedisServerKindsTests
 {
+    [TestMethod]
+    [DataRow("StackExchange")]
+    [DataRow("NRedisStack")]
+    public void RefusedLoopbackConnection_DoesNotWaitForTheConnectDeadline(string client)
+    {
+        using var stopped = new OutageProxy("127.0.0.1", 0);
+        stopped.Stop();
+        string url = $"redis://127.0.0.1:{stopped.Port}/0";
+        for (int attempt = 0; attempt < 3; attempt++)
+        {
+            var clock = Stopwatch.StartNew();
+            JournalRedisBackend backend = client == "NRedisStack"
+                ? new NRedisStackJournalRedisBackend(url)
+                : new StackExchangeJournalRedisBackend(url);
+            using var owned = (IDisposable)backend;
+            var opening = clock.Elapsed;
+            var error = Record.Exception(() => new JournalStorage(backend));
+            var elapsed = clock.Elapsed;
+            Console.WriteLine($"Connect {opening.TotalMilliseconds:F0} ms, opening {elapsed.TotalMilliseconds:F0} ms.");
+            Assert.IsInstanceOfType<RedisException>(error);
+            Assert.IsTrue(elapsed < TimeSpan.FromSeconds(4),
+                $"Refused connection took {elapsed} including {opening} constructing the client.");
+        }
+    }
+
     /// <summary>The three clients, for tests that all must pass.</summary>
     public static IEnumerable<object[]> Clients => new[] { "StackExchange", "NRedisStack", "ServiceStack" }.Select(client => new object[] { client });
 

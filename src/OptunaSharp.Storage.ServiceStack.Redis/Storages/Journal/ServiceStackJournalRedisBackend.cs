@@ -130,7 +130,7 @@ public class ServiceStackJournalRedisBackend : JournalRedisBackend, IDisposable,
     /// <param name="endpoint">The endpoint that every client of the pool connects to.</param>
     /// <returns>The journal's commands on the pool.</returns>
     private static ServiceStackRedisCommands Open(SsRedisEndpoint endpoint)
-        => new(PoolFor(endpoint), ownsManager: true, string.Create(CultureInfo.InvariantCulture, $"{endpoint.Host}:{endpoint.Port}"));
+        => new(PoolFor(endpoint), ownsManager: true, string.Create(CultureInfo.InvariantCulture, $"{endpoint.Host}:{endpoint.Port}"), endpoint.Db);
 
     /// <summary>Binds the client manager, append strategy and key namespace for all constructor paths.</summary>
     /// <param name="commands">The journal's commands on the manager, which know whether to close it.</param>

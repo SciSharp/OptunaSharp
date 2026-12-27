@@ -41,7 +41,7 @@ namespace OptunaSharp.Storages;
 ///     study.Optimize(t => Math.Pow(t.SuggestFloat("x", -100, 100), 2), nTrials: 10);
 ///     </code>
 /// </example>
-public sealed partial class RDBStorage : BaseStorage, ICachedStorageBackend, IDisposable, IAsyncDisposable
+public sealed partial class RDBStorage : BaseStorage, ICachedStorageBackend, IVersionedCacheBackend, IDisposable, IAsyncDisposable
 {
     private static readonly Logger _logger = OptunaLogging.GetLogger("optuna.storages._rdb.storage");
 
@@ -63,6 +63,61 @@ public sealed partial class RDBStorage : BaseStorage, ICachedStorageBackend, IDi
     ///     the storage uses. Not part of the public API.
     /// </summary>
     internal SqliteConnection Connection => _conn;
+
+    private string? _coordinationKey;
+    private long _lastDataVersion;
+    private long _cacheVersion;
+
+    /// <inheritdoc />
+    long IVersionedCacheBackend.CacheVersion
+    {
+        get
+        {
+            lock (_lock)
+                return ReadCacheVersion();
+        }
+    }
+
+    /// <summary>Tracks commits from other connections and deletions on this connection under its lock.</summary>
+    /// <returns>A monotone revision local to this backend and its caches.</returns>
+    private long ReadCacheVersion()
+    {
+        // SQLite can reuse both a study id and a trial id. PRAGMA data_version changes
+        // for other connections' commits, including writers outside this process.
+        long dataVersion = ScalarLong("PRAGMA data_version", null);
+        if (dataVersion != _lastDataVersion)
+        {
+            _lastDataVersion = dataVersion;
+            _cacheVersion++;
+        }
+        return _cacheVersion;
+    }
+
+    /// <inheritdoc />
+    internal override string? CoordinationKey => _coordinationKey;
+
+    /// <summary>Identifies named in-memory databases shared between connections in this process.</summary>
+    /// <param name="connectionString">The opened connection's settings.</param>
+    /// <returns>The process-local identity, or null for a private connection.</returns>
+    private static string? SharedMemoryKey(string connectionString)
+    {
+        var settings = new SqliteConnectionStringBuilder(connectionString);
+        string name = settings.DataSource;
+        bool shared = settings.Cache == SqliteCacheMode.Shared;
+        if (name.StartsWith("file:", StringComparison.Ordinal))
+        {
+            string[] parts = name[5..].Split('#', 2)[0].Split('?', 2);
+            name = Uri.UnescapeDataString(parts[0]);
+            if (parts.Length == 2)
+                foreach (string option in parts[1].Split('&'))
+                    if (Uri.UnescapeDataString(option) == "cache=shared")
+                        shared = true;
+        }
+        if (!shared || name.Length == 0)
+            return null;
+        return StudyOperationScope.Key("sqlite-memory",
+            string.Create(CultureInfo.InvariantCulture, $"{Environment.ProcessId}-{name}"));
+    }
 
     /// <summary>
     ///     Create an RDB storage from a SQLAlchemy-style SQLite URL — the Optuna-faithful constructor
@@ -241,6 +296,13 @@ public sealed partial class RDBStorage : BaseStorage, ICachedStorageBackend, IDi
             : options.BusyTimeoutMs;
         try
         {
+            // Ask SQLite for the opened file, including URI and relative paths. Temporary
+            // and in-memory databases have no on-disk name.
+            string? file = SQLitePCL.raw.sqlite3_db_filename(_conn.Handle!, "main").utf8_to_string();
+            _coordinationKey = string.IsNullOrEmpty(file)
+                ? SharedMemoryKey(_conn.ConnectionString)
+                : StudyOperationScope.FileKey(file);
+
             // Microsoft.Data.Sqlite retains connection-local pragmas across pooled leases.
             // Caller-owned connections keep their requested configuration.
             if (ownsConnection && (options.Synchronous is not null || options.AdditionalPragmas is not null
@@ -477,7 +539,10 @@ public sealed partial class RDBStorage : BaseStorage, ICachedStorageBackend, IDi
         if (count > 0)
             return;
         string revision = IsAlembicSupported() ? RdbModels.HeadVersion : RdbMigrations.BaseVersion;
-        Exec("INSERT INTO alembic_version (version_num) VALUES ($p0)", null, revision);
+        // Another opener can stamp this database after the count above. Check again
+        // in the write statement, including when an upgrade stamped a different revision.
+        Exec("INSERT INTO alembic_version (version_num) SELECT $p0 WHERE NOT EXISTS " +
+            "(SELECT 1 FROM alembic_version)", null, revision);
     }
 
     // Port of `_VersionManager._is_alembic_supported`: `version_info` is guaranteed to exist by the
@@ -575,6 +640,7 @@ public sealed partial class RDBStorage : BaseStorage, ICachedStorageBackend, IDi
             Exec("DELETE FROM study_system_attributes WHERE study_id = $p0", tx, studyId);
             Exec("DELETE FROM studies WHERE study_id = $p0", tx, studyId);
             tx.Commit();
+            _cacheVersion++; // data_version excludes our own commits. Sibling caches need this one.
         }
     }
 
@@ -672,18 +738,30 @@ public sealed partial class RDBStorage : BaseStorage, ICachedStorageBackend, IDi
         }
     }
 
+    /// <summary>Starts one deferred read transaction for a multi-statement result.</summary>
+    /// <returns>The transaction to finish here, or null when a caller already owns the snapshot.</returns>
+    /// <remarks>
+    ///     CreateCommand enlists in the current transaction. Both nested reads and an injected
+    ///     connection's existing transaction must remain under the original owner's control.
+    /// </remarks>
+    private SqliteTransaction? BeginReadSnapshot()
+        => _conn.Handle is { } db && SQLitePCL.raw.sqlite3_get_autocommit(db) == 0
+            ? null : _conn.BeginTransaction(deferred: true);
+
     /// <inheritdoc />
     public override List<StudyDirection> GetStudyDirections(int studyId)
     {
         lock (_lock)
         {
-            EnsureStudyExists(studyId, null);
+            using var snapshot = BeginReadSnapshot();
+            EnsureStudyExists(studyId, snapshot);
             var directions = new List<StudyDirection>();
             Query(
                 "SELECT direction FROM study_directions WHERE study_id = $p0 ORDER BY objective",
                 null,
                 r => directions.Add(RdbModels.DirectionFromDb(r.GetString(0))),
                 studyId);
+            snapshot?.Commit();
             return directions;
         }
     }
@@ -712,13 +790,15 @@ public sealed partial class RDBStorage : BaseStorage, ICachedStorageBackend, IDi
     {
         lock (_lock)
         {
-            EnsureStudyExists(studyId, null);
+            using var snapshot = BeginReadSnapshot();
+            EnsureStudyExists(studyId, snapshot);
             var attrs = new OrderedDict<string, object?>();
             Query(
                 $"SELECT \"key\", value_json FROM {table} WHERE study_id = $p0 ORDER BY \"key\"",
                 null,
                 r => attrs[r.GetString(0)] = PyJson.Loads(r.GetString(1)),
                 studyId);
+            snapshot?.Commit();
             return attrs;
         }
     }
@@ -728,6 +808,7 @@ public sealed partial class RDBStorage : BaseStorage, ICachedStorageBackend, IDi
     {
         lock (_lock)
         {
+            using var snapshot = BeginReadSnapshot();
             var studyRows = new List<(int Id, string Name)>();
             Query(
                 "SELECT study_id, study_name FROM studies ORDER BY study_id",
@@ -748,6 +829,7 @@ public sealed partial class RDBStorage : BaseStorage, ICachedStorageBackend, IDi
 
             var userAttrs = LoadAllStudyAttrs("study_user_attributes", "study_user_attribute_id");
             var systemAttrs = LoadAllStudyAttrs("study_system_attributes", "study_system_attribute_id");
+            snapshot?.Commit();
 
             var result = new List<FrozenStudy>(studyRows.Count);
             foreach (var (id, name) in studyRows)
@@ -903,10 +985,28 @@ public sealed partial class RDBStorage : BaseStorage, ICachedStorageBackend, IDi
         double paramValueInternal,
         BaseDistribution distribution,
         BaseDistribution? cachedDistribution)
+        => WriteTrialParam(trialId, paramName, paramValueInternal, distribution, cachedDistribution, null);
+
+    /// <inheritdoc />
+    void IVersionedCacheBackend.SetTrialParamAtVersion(int trialId, string paramName, double value,
+        BaseDistribution distribution, BaseDistribution cached, long version)
+        => WriteTrialParam(trialId, paramName, value, distribution, cached, version);
+
+    /// <summary>Validates a cache shortcut only after SQLite has acquired the write transaction.</summary>
+    /// <param name="trialId">Trial to update.</param>
+    /// <param name="paramName">Parameter to store.</param>
+    /// <param name="paramValueInternal">Internal numeric representation.</param>
+    /// <param name="distribution">Distribution of the new value.</param>
+    /// <param name="cachedDistribution">Previously validated distribution, if available.</param>
+    /// <param name="version">Cache revision to check when called through a versioned cache.</param>
+    private void WriteTrialParam(int trialId, string paramName, double paramValueInternal,
+        BaseDistribution distribution, BaseDistribution? cachedDistribution, long? version)
     {
         lock (_lock)
         {
             using var tx = _conn.BeginTransaction();
+            if (version.HasValue && version.Value != ReadCacheVersion())
+                cachedDistribution = null;
             SetTrialParamNoCommit(tx, trialId, paramName, paramValueInternal, distribution, cachedDistribution);
             tx.Commit();
         }
@@ -1152,7 +1252,6 @@ public sealed partial class RDBStorage : BaseStorage, ICachedStorageBackend, IDi
     {
         lock (_lock)
         {
-            EnsureTrialExists(trialId, null);
             var trials = GetTrialsInternal(
                 studyId: null, singleTrialId: trialId, states: null, includedTrialIds: null, trialIdGreaterThan: -1);
             return trials[0];
@@ -1165,7 +1264,6 @@ public sealed partial class RDBStorage : BaseStorage, ICachedStorageBackend, IDi
     {
         lock (_lock)
         {
-            EnsureStudyExists(studyId, null);
             // Every trial is reconstructed fresh from the database, so it is already an independent
             // copy — the `deepcopy` flag has no separate effect (matching Optuna's RDB read path).
             return GetTrialsInternal(studyId, singleTrialId: null, states, includedTrialIds: null, trialIdGreaterThan: -1);
@@ -1186,7 +1284,6 @@ public sealed partial class RDBStorage : BaseStorage, ICachedStorageBackend, IDi
     {
         lock (_lock)
         {
-            EnsureStudyExists(studyId, null);
             return GetTrialsInternal(studyId, singleTrialId: null, states, includedTrialIds, trialIdGreaterThan);
         }
     }
@@ -1241,7 +1338,10 @@ public sealed partial class RDBStorage : BaseStorage, ICachedStorageBackend, IDi
                 }
                 sql.Append(')');
                 if (i == 0)
+                {
+                    EnsureStudyExists(studyId.Value, null);
                     return new List<FrozenTrial>();
+                }
             }
 
             // Python's `query`, before the incremental conditions: the fallback below reads it whole.
@@ -1279,6 +1379,14 @@ public sealed partial class RDBStorage : BaseStorage, ICachedStorageBackend, IDi
         }
 
         sql.Append(" ORDER BY trial_id");
+
+        // The state row and every child table must describe one database snapshot.
+        // Finish enumerating the caller's filters before taking the read lock.
+        using var snapshot = BeginReadSnapshot();
+        if (singleTrialId is int id)
+            EnsureTrialExists(id, snapshot);
+        else
+            EnsureStudyExists(studyId!.Value, snapshot);
 
         var trialRows = new List<(int TrialId, int Number, TrialState State, string? Start, string? Complete)>();
         Action<SqliteDataReader> readTrialRow = r => trialRows.Add((
@@ -1319,6 +1427,7 @@ public sealed partial class RDBStorage : BaseStorage, ICachedStorageBackend, IDi
         var intermediateByTrial = LoadTrialIntermediateValues(trialIds);
         var userByTrial = LoadTrialAttrs("trial_user_attributes", trialIds);
         var systemByTrial = LoadTrialAttrs("trial_system_attributes", trialIds);
+        snapshot?.Commit(); // release readers before parsing JSON and constructing the records
 
         // One parse per distinct distribution text for this load (plan 13, item S9 as measured): a 40-parameter study
         // repeats 40 texts, and parsing every parameter row was 40 % of a 10,000-trial cold load, where the attribute
@@ -1512,11 +1621,17 @@ public sealed partial class RDBStorage : BaseStorage, ICachedStorageBackend, IDi
     /// <exception cref="NumSharp.RuntimeError">The study has more than one objective.</exception>
     public override FrozenTrial GetBestTrial(int studyId)
     {
-        var directions = GetStudyDirections(studyId);
-        if (directions.Count > 1)
-            throw new RuntimeError("Best trial can be obtained only for single-objective optimization.");
-        int trialId = GetBestTrialId(studyId, directions[0]);
-        return GetTrial(trialId);
+        lock (_lock)
+        {
+            using var snapshot = BeginReadSnapshot();
+            var directions = GetStudyDirections(studyId);
+            if (directions.Count > 1)
+                throw new RuntimeError("Best trial can be obtained only for single-objective optimization.");
+            int trialId = GetBestTrialId(studyId, directions[0]);
+            var trial = GetTrial(trialId);
+            snapshot?.Commit();
+            return trial;
+        }
     }
 
     /// <summary>Finds the completed trial with the best first-objective value for the requested direction.</summary>

@@ -363,11 +363,16 @@ internal partial class AgeMoeaSurvival
     // NumPy's x86-v3 wheels use a SIMD argsort. DOTNET_EnableHWIntrinsic=0
     // hides the CPU from managed code only. In that case use the pre-AVX2
     // kernels detected by the native OpenBLAS bundled with both libraries.
+    /// <summary>Identifies CPUs where NumPy uses the scalar ordering for equal scores.</summary>
+    /// <returns>Whether to reproduce the scalar sort's tie order.</returns>
     private static bool UsesScalarArgSort() => X86Base.IsSupported
         ? !Avx2.IsSupported
         : OpenBlasEngine.CoreName is "Sandybridge" or "Nehalem" or "Bulldozer" or "Piledriver" or "Steamroller";
 
     /// <summary>Order of <c>np.argsort(np.zeros(count))[::-1]</c> on the splitting front.</summary>
+    /// <param name="count">Number of tied members on the splitting front.</param>
+    /// <param name="scalar">Whether NumPy orders ties with its scalar quicksort.</param>
+    /// <returns>Front indices in descending tie order.</returns>
     internal static int[] TiedFrontOrder(int count, bool scalar)
     {
         int[] order = Enumerable.Range(0, count).ToArray();
@@ -380,6 +385,8 @@ internal partial class AgeMoeaSurvival
     // NumPy's scalar aquicksort with every comparison equal. Median-of-three
     // and insertion sort leave ties alone. Only the pivot and inward swaps
     // of partitions longer than 16 elements move any indices.
+    /// <summary>Reproduces the swaps made by NumPy's scalar quicksort on equal scores.</summary>
+    /// <param name="indices">The current partition of indices, reordered in place.</param>
     private static void PartitionTies(Span<int> indices)
     {
         if (indices.Length <= 16)

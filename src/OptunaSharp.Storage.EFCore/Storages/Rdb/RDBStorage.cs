@@ -58,6 +58,25 @@ public sealed class RDBStorage : BaseStorage, ICachedStorageBackend, IOutageAwar
     private static readonly Logger _logger = OptunaLogging.GetLogger("optuna.storages._rdb.storage");
 
     private RdbProvider _provider;
+    private string? _coordinationKey;
+
+    /// <inheritdoc />
+    internal override string? CoordinationKey => _coordinationKey;
+
+    /// <summary>Identifies a PostgreSQL database without including credentials or pool settings.</summary>
+    /// <param name="address">Effective settings after the caller's configuration.</param>
+    /// <returns>The operation key for this database and search path.</returns>
+    private static string DatabaseKey(NpgsqlConnectionStringBuilder address)
+        => StudyOperationScope.Key("postgres", string.Create(CultureInfo.InvariantCulture,
+            $"{address.Host?.ToUpperInvariant()}\0{address.Port}\0{address.Database ?? address.Username}\0{address.SearchPath}"));
+
+    /// <summary>Identifies a MySQL or MariaDB database independent of pool settings and credentials.</summary>
+    /// <param name="address">Effective settings after the caller's configuration.</param>
+    /// <returns>The operation key for this database.</returns>
+    private static string DatabaseKey(MySqlConnectionStringBuilder address)
+        => StudyOperationScope.Key("mysql", string.Create(CultureInfo.InvariantCulture,
+            $"{address.Server.ToUpperInvariant()}\0{address.Port}\0{address.Database}"));
+
     private volatile DbContextOptions<OptunaRdbContext> _ctxOptions = null!;
     private volatile NpgsqlDataSource? _dataSource; // PostgreSQL: for the reload of its type catalog
     // PostgreSQL with several hosts, when the data source is ours: replaces a data source whose type catalog is out of date,
@@ -241,6 +260,7 @@ public sealed class RDBStorage : BaseStorage, ICachedStorageBackend, IOutageAwar
         _dataSource = dataSource;
         _ownedDataSource = ownsDataSource ? dataSource : null;
         var address = new NpgsqlConnectionStringBuilder(dataSource.ConnectionString);
+        _coordinationKey = DatabaseKey(address);
         Open(options, ServerName("PostgreSQL", address.Host, address.Port, 5432), passwordMayChange: true, () =>
         {
 #if NET8_0
@@ -287,6 +307,7 @@ public sealed class RDBStorage : BaseStorage, ICachedStorageBackend, IOutageAwar
         SetHeartbeat(options);
         _ownedDataSource = ownsDataSource ? dataSource : null;
         var address = new MySqlConnectionStringBuilder(dataSource.ConnectionString);
+        _coordinationKey = DatabaseKey(address);
         Open(options, ServerName("MySQL", address.Server, (int)address.Port, 3306), passwordMayChange: true,
             () => _ctxOptions = BuildMySqlOptions(dataSource, options));
     }
@@ -372,6 +393,7 @@ public sealed class RDBStorage : BaseStorage, ICachedStorageBackend, IOutageAwar
         {
             var csb = new NpgsqlConnectionStringBuilder(connString);
             options.ConfigureConnectionString?.Invoke(csb);
+            _coordinationKey = DatabaseKey(csb);
             string final = csb.ConnectionString;
             Open(options, ServerName("PostgreSQL", csb.Host, csb.Port, 5432), passwordMayChange, () =>
             {
@@ -399,6 +421,7 @@ public sealed class RDBStorage : BaseStorage, ICachedStorageBackend, IOutageAwar
                 UseAffectedRows = false,
             };
             options.ConfigureConnectionString?.Invoke(csb);
+            _coordinationKey = DatabaseKey(csb);
             string final = csb.ConnectionString;
             Open(options, ServerName("MySQL", csb.Server, (int)csb.Port, 3306), passwordMayChange,
                 () => _ctxOptions = options.PasswordProvider is { } password
@@ -575,6 +598,19 @@ public sealed class RDBStorage : BaseStorage, ICachedStorageBackend, IOutageAwar
             return operation(ctx);
         }
     }, _classify);
+
+    /// <summary>Reads a record and all its child tables from a single database snapshot.</summary>
+    /// <typeparam name="T">Materialized result.</typeparam>
+    /// <param name="read">The complete read, repeated as a unit if the execution strategy retries.</param>
+    /// <returns>The records visible at the first query in this attempt.</returns>
+    private T ReadSnapshot<T>(Func<OptunaRdbContext, T> read)
+        => Run(ctx => ctx.Database.CreateExecutionStrategy().Execute(() =>
+        {
+            using var snapshot = ctx.Database.BeginTransaction(System.Data.IsolationLevel.RepeatableRead);
+            var result = read(ctx);
+            snapshot.Commit();
+            return result;
+        }));
 
     /// <summary>
     ///     Replaces a data source with several hosts that does not know Optuna's enum types, so that a worker goes on after the
@@ -860,7 +896,11 @@ public sealed class RDBStorage : BaseStorage, ICachedStorageBackend, IOutageAwar
             // That attempt was stored after all: the study is gone because this call deleted it.
             if (sent && !ctx.Studies.AsNoTracking().Any(s => s.StudyId == studyId))
                 return;
-            EnsureStudyExists(ctx, studyId);
+            // Prevent new trials and acquire each trial before removing its children.
+            // A late attribute or parameter would otherwise break the foreign key at DELETE.
+            FindStudyForUpdate(ctx, studyId);
+            ctx.Database.ExecuteSqlRaw(
+                "SELECT trial_id FROM trials WHERE study_id = {0} ORDER BY trial_id FOR UPDATE", studyId);
 
             // Foreign keys are enforced by these servers, so children are deleted deepest-first (Optuna
             // cascades in the ORM layer). Executed as set-based deletes over the trial scope.
@@ -923,7 +963,7 @@ public sealed class RDBStorage : BaseStorage, ICachedStorageBackend, IOutageAwar
         {
             // Disposed without Commit on any exception, which rolls the whole batch back.
             using var tx = ctx.Database.BeginTransaction();
-            EnsureStudyExists(ctx, studyId);
+            FindStudyForUpdate(ctx, studyId);
             foreach (var (key, value) in attrs)
             {
                 string json = PyJson.Dumps(value);
@@ -957,7 +997,7 @@ public sealed class RDBStorage : BaseStorage, ICachedStorageBackend, IOutageAwar
     private void SetStudyAttr(bool isUser, int studyId, string key, object? value) => Mutate(ctx =>
     {
         using var tx = ctx.Database.BeginTransaction();
-        EnsureStudyExists(ctx, studyId);
+        FindStudyForUpdate(ctx, studyId);
         string json = PyJson.Dumps(value);
 
         if (isUser)
@@ -1003,7 +1043,7 @@ public sealed class RDBStorage : BaseStorage, ICachedStorageBackend, IOutageAwar
     });
 
     /// <inheritdoc />
-    public override List<StudyDirection> GetStudyDirections(int studyId) => Run(ctx =>
+    public override List<StudyDirection> GetStudyDirections(int studyId) => ReadSnapshot(ctx =>
     {
         EnsureStudyExists(ctx, studyId);
         return ctx.StudyDirections.AsNoTracking()
@@ -1013,7 +1053,7 @@ public sealed class RDBStorage : BaseStorage, ICachedStorageBackend, IOutageAwar
     });
 
     /// <inheritdoc />
-    public override OrderedDict<string, object?> GetStudyUserAttrs(int studyId) => Run(ctx =>
+    public override OrderedDict<string, object?> GetStudyUserAttrs(int studyId) => ReadSnapshot(ctx =>
     {
         EnsureStudyExists(ctx, studyId);
         var attrs = new OrderedDict<string, object?>();
@@ -1024,7 +1064,7 @@ public sealed class RDBStorage : BaseStorage, ICachedStorageBackend, IOutageAwar
     });
 
     /// <inheritdoc />
-    public override OrderedDict<string, object?> GetStudySystemAttrs(int studyId) => Run(ctx =>
+    public override OrderedDict<string, object?> GetStudySystemAttrs(int studyId) => ReadSnapshot(ctx =>
     {
         EnsureStudyExists(ctx, studyId);
         var attrs = new OrderedDict<string, object?>();
@@ -1050,7 +1090,7 @@ public sealed class RDBStorage : BaseStorage, ICachedStorageBackend, IOutageAwar
     private bool AttributesInKeyOrder => _provider == RdbProvider.MySql;
 
     /// <inheritdoc />
-    public override List<FrozenStudy> GetAllStudies() => Run(ctx =>
+    public override List<FrozenStudy> GetAllStudies() => ReadSnapshot(ctx =>
     {
         var studyRows = ctx.Studies.AsNoTracking().OrderBy(s => s.StudyId)
             .Select(s => new { s.StudyId, s.StudyName }).ToList();
@@ -1276,7 +1316,20 @@ public sealed class RDBStorage : BaseStorage, ICachedStorageBackend, IOutageAwar
         BaseDistribution distribution,
         BaseDistribution? cachedDistribution) => Mutate(ctx =>
     {
-        using var tx = ctx.Database.BeginTransaction();
+        // A parameter's first distribution is a study-wide decision. Lock parent before
+        // child, as in deletion. A lookup made before a lock wait must not pin a MySQL
+        // snapshot that predates the other writer's commit.
+        using var tx = cachedDistribution is null
+            ? ctx.Database.BeginTransaction(System.Data.IsolationLevel.ReadCommitted)
+            : ctx.Database.BeginTransaction();
+        if (cachedDistribution is null)
+        {
+            var studyId = ctx.Trials.AsNoTracking().Where(t => t.TrialId == trialId)
+                .Select(t => (int?)t.StudyId).SingleOrDefault();
+            if (studyId is null)
+                throw new KeyError(RdbModels.NotFoundMsg);
+            FindStudyForUpdate(ctx, studyId.Value);
+        }
         var trial = FindTrialForUpdate(ctx, trialId);
         CheckTrialIsUpdatableOrRaise(trial);
 
@@ -1590,7 +1643,7 @@ public sealed class RDBStorage : BaseStorage, ICachedStorageBackend, IOutageAwar
     });
 
     /// <inheritdoc />
-    public override FrozenTrial GetTrial(int trialId) => Run(ctx =>
+    public override FrozenTrial GetTrial(int trialId) => ReadSnapshot(ctx =>
     {
         EnsureTrialExists(ctx, trialId);
         var trials = GetTrialsInternal(ctx, studyId: null, singleTrialId: trialId, states: null,
@@ -1600,7 +1653,7 @@ public sealed class RDBStorage : BaseStorage, ICachedStorageBackend, IOutageAwar
 
     /// <inheritdoc />
     public override List<FrozenTrial> GetAllTrials(
-        int studyId, bool deepcopy = true, IReadOnlyCollection<TrialState>? states = null) => Run(ctx =>
+        int studyId, bool deepcopy = true, IReadOnlyCollection<TrialState>? states = null) => ReadSnapshot(ctx =>
     {
         EnsureStudyExists(ctx, studyId);
         return GetTrialsInternal(ctx, studyId, singleTrialId: null, states, includedTrialIds: null, trialIdGreaterThan: -1,
@@ -1617,7 +1670,7 @@ public sealed class RDBStorage : BaseStorage, ICachedStorageBackend, IOutageAwar
         int studyId,
         IReadOnlyCollection<TrialState>? states,
         IReadOnlyCollection<int> includedTrialIds,
-        int trialIdGreaterThan) => Run(ctx =>
+        int trialIdGreaterThan) => ReadSnapshot(ctx =>
     {
         EnsureStudyExists(ctx, studyId);
         return GetTrialsInternal(ctx, studyId, singleTrialId: null, states, includedTrialIds, trialIdGreaterThan,

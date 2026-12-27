@@ -79,6 +79,9 @@ public partial class JournalStorage : BaseStorage
 
     private readonly string _workerIdPrefix = Guid.NewGuid() + "-";
     private readonly BaseJournalBackend _backend;
+
+    /// <inheritdoc />
+    internal override string? CoordinationKey => _backend.CoordinationKey;
     // Held through every round trip to the backend, and so also while a Redis server is away. A thread that holds Python's GIL gives
     // it up for such a wait and needs it back before it lets go of this lock, so nobody may wait for this lock with the GIL in hand:
     // it is entered through MonitorGate everywhere (docs/THREADING.md, section 7.4).

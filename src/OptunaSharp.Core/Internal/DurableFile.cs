@@ -73,7 +73,17 @@ internal static class DurableFile
     /// <param name="write">Writes the complete content without disposing the stream.</param>
     /// <param name="overwrite">Whether to replace an existing destination.</param>
     /// <exception cref="IOException">The content could not be saved or published.</exception>
+    /// <remarks>Previously compiled LightGBM integrations bind to this three-argument overload.</remarks>
     internal static void Publish(string path, Action<Stream> write, bool overwrite)
+        => Publish(path, write, overwrite, null);
+
+    /// <summary>Publishes a complete file with a caller-specific conflict error.</summary>
+    /// <param name="path">The final file name.</param>
+    /// <param name="write">Writes the complete content without disposing the stream.</param>
+    /// <param name="overwrite">Whether to replace an existing destination.</param>
+    /// <param name="onConflict">Optional error for a competing publisher that created the destination first.</param>
+    /// <exception cref="IOException">The content could not be saved or published.</exception>
+    internal static void Publish(string path, Action<Stream> write, bool overwrite, Func<Exception>? onConflict)
     {
         string target = Path.GetFullPath(path);
         string staging = Path.Combine(Path.GetDirectoryName(target)!, $".optuna-{Guid.NewGuid():N}.tmp");
@@ -85,7 +95,10 @@ internal static class DurableFile
                 write(stream);
                 Flush(stream);
             }
-            File.Move(staging, target, overwrite);
+            if (overwrite)
+                File.Move(staging, target, overwrite: true);
+            else
+                PublishNew(staging, target, onConflict);
         }
         catch
         {
@@ -97,6 +110,76 @@ internal static class DurableFile
         }
         SyncParent(target);
     }
+
+    /// <summary>Installs a complete file only if the destination is absent at publication time.</summary>
+    /// <param name="staging">The flushed, closed file in the destination directory.</param>
+    /// <param name="target">Absolute destination path.</param>
+    /// <param name="onConflict">The caller's error for a destination that already exists.</param>
+    /// <exception cref="IOException">The file system cannot publish the new entry.</exception>
+    private static void PublishNew(string staging, string target, Func<Exception>? onConflict)
+    {
+        if (!OperatingSystem.IsLinux() && !OperatingSystem.IsMacOS())
+        {
+            try
+            {
+                File.Move(staging, target, overwrite: false);
+            }
+            catch (IOException) when (onConflict is not null && (File.Exists(target) || Directory.Exists(target)))
+            {
+                throw onConflict();
+            }
+            return;
+        }
+
+        // File.Move(false) on Unix can check for an absent target and then rename
+        // over a concurrent winner. Both the rename and link below exclude it atomically.
+        if (OperatingSystem.IsLinux())
+        {
+            try
+            {
+                const int atFdcwd = -100;
+                const uint noReplace = 1;
+                if (RenameAt2(atFdcwd, staging, atFdcwd, target, noReplace) == 0)
+                    return;
+                int error = Marshal.GetLastPInvokeError();
+                if (error is not (22 or 38 or 95)) // EINVAL, ENOSYS, EOPNOTSUPP
+                    throw PublishError(error);
+            }
+            catch (EntryPointNotFoundException)
+            {
+                // Older libc. Both names are in the same directory, so link is sufficient.
+            }
+        }
+        if (Link(staging, target) != 0)
+            throw PublishError(Marshal.GetLastPInvokeError());
+        File.Delete(staging);
+
+        Exception PublishError(int error)
+            => error == 17 && onConflict is not null // EEXIST
+                ? onConflict()
+                : new IOException($"Could not publish '{target}' ({Marshal.GetPInvokeErrorMessage(error)}).", error);
+    }
+
+    /// <summary>Renames a file with kernel-enforced publication flags on Linux.</summary>
+    /// <param name="sourceDirectory">Base directory descriptor for the source.</param>
+    /// <param name="source">Source pathname.</param>
+    /// <param name="targetDirectory">Base directory descriptor for the destination.</param>
+    /// <param name="target">Destination pathname.</param>
+    /// <param name="flags">Linux rename options.</param>
+    /// <returns>Zero on success, or minus one with errno set on failure.</returns>
+    [DllImport("libc", EntryPoint = "renameat2", SetLastError = true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.SafeDirectories)]
+    private static extern int RenameAt2(int sourceDirectory, [MarshalAs(UnmanagedType.LPUTF8Str)] string source,
+        int targetDirectory, [MarshalAs(UnmanagedType.LPUTF8Str)] string target, uint flags);
+
+    /// <summary>Creates a second name for a staged file without replacing an existing entry.</summary>
+    /// <param name="source">The complete file.</param>
+    /// <param name="target">The new name.</param>
+    /// <returns>Zero on success, or minus one with errno set on failure.</returns>
+    [DllImport("libc", EntryPoint = "link", SetLastError = true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.SafeDirectories)]
+    private static extern int Link([MarshalAs(UnmanagedType.LPUTF8Str)] string source,
+        [MarshalAs(UnmanagedType.LPUTF8Str)] string target);
 
     /// <summary>Retries interrupted syncs without repeating the write.</summary>
     /// <param name="handle">The file or directory being synced.</param>

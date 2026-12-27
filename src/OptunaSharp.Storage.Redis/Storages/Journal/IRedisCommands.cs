@@ -17,6 +17,9 @@ internal interface IRedisCommands
     /// <summary>The server as the log names it, for example <c>cache.example.com:6379</c>; empty when the library does not tell.</summary>
     string Address { get; }
 
+    /// <summary>Logical database number, or null for commands with no known shared endpoint.</summary>
+    long? Database => null;
+
     /// <summary>
     ///     Whether the library repeats a command by itself after its answer was lost. The journal then looks for its own record at every append,
     ///     and not only after a failure that it has seen.
