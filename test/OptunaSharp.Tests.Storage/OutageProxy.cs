@@ -22,6 +22,9 @@ internal sealed class OutageProxy : IDisposable
     private TcpListener? _listener;
     private volatile Loss? _loss;
 
+    /// <summary>Simulates a one-way partition on existing connections and any reconnects.</summary>
+    public volatile bool DropReplies;
+
     /// <summary>Starts to listen on a free local port.</summary>
     /// <param name="host">The server's host.</param>
     /// <param name="port">The server's port.</param>
@@ -167,6 +170,7 @@ internal sealed class OutageProxy : IDisposable
         private readonly Socket _server = new(SocketType.Stream, ProtocolType.Tcp);
         private volatile Loss? _losing;
         private volatile bool _frozen;
+        private volatile bool _interleaving;
 
         /// <summary>Connects to the server and begins to copy in both directions.</summary>
         /// <param name="proxy">The proxy.</param>
@@ -190,7 +194,10 @@ internal sealed class OutageProxy : IDisposable
                 }
                 finally
                 {
-                    Cut();
+                    // Lose closes the server before running the competing action. The reverse
+                    // pump can finish first, but only Lose may notify the client in that case.
+                    if (!_interleaving)
+                        Cut();
                 }
             });
         }
@@ -231,7 +238,7 @@ internal sealed class OutageProxy : IDisposable
             var buffer = new byte[65536];
             for (int n; (n = await _server.ReceiveAsync(buffer)) > 0;)
             {
-                if (_frozen)
+                if (_frozen || _proxy.DropReplies)
                     continue;
                 if (_losing is { } loss)
                 {
@@ -250,6 +257,7 @@ internal sealed class OutageProxy : IDisposable
 
         private void Lose(Loss loss)
         {
+            _interleaving = true;
             _server.Close(0);
             try
             {
@@ -259,6 +267,43 @@ internal sealed class OutageProxy : IDisposable
             {
                 Cut();
             }
+        }
+    }
+}
+
+[TestClass]
+public sealed class OutageProxyTests
+{
+    [TestMethod]
+    public async Task DroppedRequest_NotifiesTheCallerOnlyAfterTheCompetingAction()
+    {
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        using var proxy = new OutageProxy("127.0.0.1", ((IPEndPoint)listener.LocalEndpoint).Port);
+        using var writer = new TcpClient();
+        await writer.ConnectAsync(IPAddress.Loopback, proxy.Port);
+        using var server = await listener.AcceptTcpClientAsync().WaitAsync(TimeSpan.FromSeconds(5));
+        // Get both relay directions running before ordering the loss.
+        await server.GetStream().WriteAsync(new byte[] { 1 });
+        await writer.GetStream().ReadExactlyAsync(new byte[1]);
+        using var entered = new ManualResetEventSlim();
+        using var proceed = new ManualResetEventSlim();
+        var lost = proxy.Lose("commit", reached: false, meanwhile: () =>
+        {
+            entered.Set();
+            proceed.Wait(TimeSpan.FromSeconds(5));
+        });
+        try
+        {
+            await writer.GetStream().WriteAsync(Encoding.ASCII.GetBytes("commit"));
+            Assert.IsTrue(entered.Wait(TimeSpan.FromSeconds(5)));
+            Assert.IsFalse(writer.Client.Poll(400_000, SelectMode.SelectRead),
+                "A retry can start before the competing writer runs.");
+        }
+        finally
+        {
+            proceed.Set();
+            Assert.IsTrue(SpinWait.SpinUntil(() => lost.Happened, TimeSpan.FromSeconds(5)));
         }
     }
 }

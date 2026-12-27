@@ -284,7 +284,8 @@ public sealed class OptunaStorageProxyService : ProtoApi.StorageService.StorageS
         FrozenTrial? templateTrial = request.TemplateTrialIsNone ? null : GrpcProto.FromProtoTrial(request.TemplateTrial);
         try
         {
-            int trialId = _backend.CreateNewTrial((int)request.StudyId, templateTrial);
+            int trialId = StudyOperationMethods.Publish(_backend, context, "enqueue", (int)request.StudyId,
+                () => _backend.CreateNewTrial((int)request.StudyId, templateTrial));
             return Task.FromResult(new ProtoApi.CreateNewTrialReply { TrialId = trialId });
         }
         catch (KeyError e)
@@ -352,8 +353,8 @@ public sealed class OptunaStorageProxyService : ProtoApi.StorageService.StorageS
         IReadOnlyList<double>? values = request.Values.Count > 0 ? request.Values.ToList() : null;
         try
         {
-            bool trialUpdated = _backend.SetTrialStateValues(
-                (int)request.TrialId, GrpcProto.FromProtoTrialState(request.State), values);
+            bool trialUpdated = StudyOperationMethods.Publish(_backend, context, "tell", (int)request.TrialId,
+                () => _backend.SetTrialStateValues((int)request.TrialId, GrpcProto.FromProtoTrialState(request.State), values));
             return Task.FromResult(new ProtoApi.SetTrialStateValuesReply { TrialUpdated = trialUpdated });
         }
         catch (KeyError e)

@@ -69,7 +69,7 @@ public sealed class GrpcStorageProxy : BaseStorage, IOutageAware, IDisposable, I
 
     /// <inheritdoc />
     internal override IStorageOperation? AcquireOperation(string operation, int id, CancellationToken stop)
-        => Call((_, _, _) => GrpcStudyOperation.Open(_connection.Current.Channel, operation, id, stop));
+        => Call((_, _, _) => GrpcStudyOperation.Open(this, _connection.Current.Channel, operation, id, stop));
 
     // Four ways in, from "just give it host+port" (Optuna-identical) to "here is the channel I already
     // built". The richer overloads expose the whole Grpc.Net.Client surface (TLS credentials, a custom
@@ -553,6 +553,8 @@ public sealed class GrpcStorageProxy : BaseStorage, IOutageAware, IDisposable, I
                 // again, and an added result would count twice, so it is looked for.
                 if (attempt > 0 && templateTrial is not null && CreatedBefore(client, request, known) is { } trialId)
                     return trialId;
+                if (attempt == 0 && StudyOperationScope.Current is GrpcStudyOperation grant)
+                    grant.Attach(this, "enqueue", studyId, options.Headers!);
                 return client.CreateNewTrial(request, options).TrialId;
             }, once: true);
         }
@@ -639,6 +641,8 @@ public sealed class GrpcStorageProxy : BaseStorage, IOutageAware, IDisposable, I
             {
                 try
                 {
+                    if (attempt == 0 && StudyOperationScope.Current is GrpcStudyOperation grant)
+                        grant.Attach(this, "tell", trialId, options.Headers!);
                     return client.SetTrialStateValues(request, options).TrialUpdated;
                 }
                 catch (RpcException e) when (attempt > 0 && e.StatusCode == StatusCode.FailedPrecondition)

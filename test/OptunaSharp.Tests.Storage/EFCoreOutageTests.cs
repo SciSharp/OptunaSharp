@@ -335,6 +335,88 @@ public abstract class EFCoreOutageTestsBase
         storage.GetTrial(second).State.Should().Be(TrialState.Fail);
     }
 
+    /// <summary>After a failed commit the next worker can claim the same queue item in the same second.</summary>
+    [TestMethod]
+    [TestCategory("Integration")]
+    public void LostClaim_OneWorkerOwnsTheRunningTrial()
+    {
+        using var proxy = NewProxy();
+        using var storage = Open(proxy);
+        using var peer = OpenDirectly();
+        int study = storage.CreateNewStudy(new[] { StudyDirection.Minimize }, "claim");
+        int trial = storage.CreateNewTrial(study, FrozenTrial.CreateTrial(state: TrialState.Waiting));
+        Task<bool>? competing = null;
+        var lost = proxy.Lose("commit", reached: false, meanwhile: () =>
+        {
+            competing = Task.Factory.StartNew(() => peer.SetTrialStateValues(trial, TrialState.Running),
+                CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+            // A contender may itself wait for a recovering owner. In that case let the retry proceed.
+            competing.Wait(TimeSpan.FromMilliseconds(500));
+        });
+        bool claimed = storage.SetTrialStateValues(trial, TrialState.Running);
+        Assert.IsTrue(lost.Happened);
+        Assert.IsNotNull(competing);
+        bool otherClaimed = competing.WaitAsync(TimeSpan.FromSeconds(10)).GetAwaiter().GetResult();
+        Assert.AreNotEqual(claimed, otherClaimed, "Only the worker that committed the claim may run the objective.");
+        Assert.AreEqual(TrialState.Running, peer.GetTrial(trial).State);
+    }
+
+    /// <summary>A lost data connection and advisory session end the right to replay a pending write.</summary>
+    /// <param name="enqueue">Drop the queued trial insert or the result insert.</param>
+    [TestMethod]
+    [TestCategory("Integration")]
+    [DataRow(false)]
+    [DataRow(true)]
+    public void DisconnectedWrite_CannotRestartWithoutItsOperationLock(bool enqueue)
+    {
+        using var proxy = NewProxy();
+        using var storage = Open(proxy, new EFCoreRdbOptions { OutageTolerance = TimeSpan.FromSeconds(6) });
+        using var peer = OpenDirectly();
+        var study = Optuna.CreateStudy(storage: storage, studyName: "owner", sampler: new RandomSampler(7));
+        if (!enqueue)
+            study.Ask();
+        var lost = proxy.Lose("insert", reached: false, meanwhile: proxy.Disconnect);
+        Exception? failure = null;
+        try
+        {
+            if (enqueue)
+                study.EnqueueTrial(new OrderedDict<string, object?> { ["x"] = 3.25 }, skipIfExists: true);
+            else
+                study.Tell(0, Math.BitIncrement(3.25));
+        }
+        catch (Exception error) { failure = error; }
+        Assert.IsTrue(lost.Happened);
+        var observer = Optuna.LoadStudy("owner", peer, sampler: new RandomSampler(9));
+        Assert.AreEqual(enqueue ? 0 : 1, observer.Trials.Count, "A stale enqueue was retried.");
+        if (!enqueue)
+            Assert.AreEqual(TrialState.Running, observer.Trials[0].State, "A stale result was retried.");
+        Assert.IsNotNull(failure);
+        if (enqueue)
+            observer.EnqueueTrial(new OrderedDict<string, object?> { ["x"] = 3.5 }, skipIfExists: true);
+        else
+            observer.Tell(0, 3.5);
+        Assert.AreEqual(1, observer.Trials.Count);
+    }
+
+    /// <summary>Two finishes in the same timestamp window can have different objective bits.</summary>
+    [TestMethod]
+    [TestCategory("Integration")]
+    public void LostCommit_DoesNotReportAnotherWorkersObjectiveAsOurOwn()
+    {
+        using var proxy = NewProxy();
+        using var storage = Open(proxy);
+        using var peer = OpenDirectly();
+        int study = storage.CreateNewStudy(new[] { StudyDirection.Minimize, StudyDirection.Minimize }, "race");
+        int trial = storage.CreateNewTrial(study);
+        double winner = Math.BitIncrement(0.75);
+        var lost = proxy.Lose("commit", reached: false, meanwhile: () =>
+            peer.SetTrialStateValues(trial, TrialState.Complete, new[] { 1.0, winner }));
+        var result = Record.Exception(() => storage.SetTrialStateValues(trial, TrialState.Complete, new[] { 1.0, 0.75 }));
+        Assert.IsTrue(lost.Happened);
+        Assert.AreEqual(winner, peer.GetTrial(trial).Values![1]);
+        Assert.IsInstanceOfType<UpdateFinishedTrialError>(result);
+    }
+
     /// <summary>
     ///     A server that has become read-only is the old primary of a failover: writes wait until they are accepted again (DB-11).
     ///     A storage that never wrote is told at once, because it is more likely connected to a replica by mistake.

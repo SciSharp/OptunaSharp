@@ -4,7 +4,9 @@ using System.Data;
 using System.Data.Common;
 using System.Globalization;
 using System.Threading;
+using System.Threading.Tasks;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Storage;
 using MySqlConnector;
 using Npgsql;
 
@@ -37,7 +39,7 @@ public sealed partial class RDBStorage
                         session.OpenAsync(stop).GetAwaiter().GetResult();
                     else
                         session.Open();
-                    return new DatabaseOperation(session, key, operation, id, stop);
+                    return new DatabaseOperation(this, session, key, operation, id, stop);
                 }
                 catch
                 {
@@ -77,6 +79,7 @@ public sealed partial class RDBStorage
             options.MinPoolSize = 0;
             options.Multiplexing = false;
             options.NoResetOnClose = false;
+            options.KeepAlive = 0; // only a successful operation heartbeat should keep an idle lock alive
             options.Pooling &= !_changingPassword && count <= options.MaxPoolSize;
             return pg.CloneWith(options.ConnectionString);
         }
@@ -90,38 +93,91 @@ public sealed partial class RDBStorage
         return mysql.CloneWith(settings.ConnectionString);
     }
 
+    /// <summary>
+    ///     Checks the lock from the session about to commit. An earlier check on the owner connection
+    ///     cannot authorize a replay after a disconnect, or a write routed to a different primary.
+    /// </summary>
+    /// <param name="ctx">The current write transaction's context.</param>
+    /// <param name="operation">The mutation about to commit.</param>
+    /// <param name="id">The trial or study id.</param>
+    private void CheckPublication(OptunaRdbContext ctx, string operation, int id)
+    {
+        if (StudyOperationScope.Current is DatabaseOperation grant && grant.Matches(this, operation, id))
+            grant.CheckLock(ctx.Database.GetDbConnection(), ctx.Database.CurrentTransaction!.GetDbTransaction());
+    }
+
     /// <summary>Holds a database session lock across a compound operation, outside any data transaction.</summary>
     private sealed class DatabaseOperation : IStorageOperation
     {
+        private readonly RDBStorage _owner;
+        private readonly string _operation;
+        private readonly int _sessionId;
         private readonly DbConnection _session;
         private readonly string _database;
         private readonly string _key;
         private readonly int _id;
+        private readonly OperationHeartbeat _heartbeat;
+        private readonly string _resetTimeout;
 
         /// <summary>Waits in the server's lock queue. Closing the owning session also drops its lock.</summary>
+        /// <param name="owner">Storage that owns this operation.</param>
         /// <param name="session">A dedicated session, owned by the caller until construction succeeds.</param>
         /// <param name="database">The local identity registered before opening the session.</param>
-        /// <param name="operation">Enqueue or tell.</param>
+        /// <param name="operation">Enqueue, tell or a waiting trial claim.</param>
         /// <param name="id">The study or trial id.</param>
         /// <param name="stop">Cancellation when a remote client disconnects.</param>
-        internal DatabaseOperation(DbConnection session, string database, string operation, int id, CancellationToken stop)
+        internal DatabaseOperation(RDBStorage owner, DbConnection session, string database, string operation, int id, CancellationToken stop)
         {
+            _owner = owner;
+            _operation = operation;
             _session = session;
+            _sessionId = session is NpgsqlConnection postgres ? postgres.ProcessID : ((MySqlConnection)session).ServerThread;
             _database = database;
             _id = id;
-            if (session is NpgsqlConnection)
+            // Limit idle time on this dedicated session only. A TCP connection can stay
+            // established for hours after a worker or network route has disappeared.
+            if (session is NpgsqlConnection pg)
             {
                 // Use the physical table identity so clients sharing a schema agree even
                 // when their host names or search paths differ.
-                _key = operation == "tell" ? "'trials'::regclass::oid::int" : "'studies'::regclass::oid::int";
-                Execute($"SELECT pg_advisory_lock({_key}, @id)", stop);
+                _key = operation switch
+                {
+                    "tell" => "'trials'::regclass::oid::int",
+                    "claim" => "'trial_values'::regclass::oid::int",
+                    _ => "'studies'::regclass::oid::int"
+                };
+                bool canExpire = pg.PostgreSqlVersion.Major >= 14;
+                string setup = canExpire
+                    ? FormattableString.Invariant($"SET idle_session_timeout = '{OperationHeartbeat.IdleSeconds}s'; ")
+                    : "";
+                _resetTimeout = canExpire ? "; RESET idle_session_timeout" : "";
+                Execute($"{setup}SELECT pg_advisory_lock({_key}, @id)", stop);
             }
             else
             {
-                _key = operation == "tell" ? "':tell:'" : "':enqueue:'";
-                if (Convert.ToInt32(Execute($"SELECT GET_LOCK({MySqlName}, 30)", stop), CultureInfo.InvariantCulture) != 1)
+                _key = operation switch
+                {
+                    "tell" => "':tell:'",
+                    "claim" => "':claim:'",
+                    _ => "':enqueue:'"
+                };
+                string setup = FormattableString.Invariant($"SET SESSION wait_timeout = {OperationHeartbeat.IdleSeconds}; ");
+                _resetTimeout = "; SET SESSION wait_timeout = DEFAULT";
+                if (Convert.ToInt32(Execute($"{setup}SELECT GET_LOCK({MySqlName}, 30)", stop), CultureInfo.InvariantCulture) != 1)
                     throw new TimeoutException("MySQL did not grant the study operation lock.");
             }
+            _heartbeat = new OperationHeartbeat(Renew);
+        }
+
+        /// <summary>Refreshes only the connection holding the advisory lock, without opening a transaction.</summary>
+        /// <param name="stop">Deadline for hearing back from the server.</param>
+        /// <returns>Completion of one session round trip.</returns>
+        private async Task Renew(CancellationToken stop)
+        {
+            using var command = _session.CreateCommand();
+            command.CommandText = "SELECT 1";
+            command.CommandTimeout = OperationHeartbeat.ReplySeconds;
+            await command.ExecuteScalarAsync(stop).ConfigureAwait(false);
         }
 
         /// <summary>The database name and operation form a bounded name in MySQL's server-wide namespace.</summary>
@@ -135,6 +191,10 @@ public sealed partial class RDBStorage
         {
             using var command = _session.CreateCommand();
             command.CommandText = sql;
+            // Keep the provider's lock-queue timeout for acquisition. Once granted, the
+            // session must answer checks and releases before the server's idle deadline.
+            if (_heartbeat is not null && (command.CommandTimeout == 0 || command.CommandTimeout > OperationHeartbeat.ReplySeconds))
+                command.CommandTimeout = OperationHeartbeat.ReplySeconds;
             AddParam(command, "@id", _id);
             return stop.CanBeCanceled
                 ? command.ExecuteScalarAsync(stop).GetAwaiter().GetResult()
@@ -142,13 +202,35 @@ public sealed partial class RDBStorage
         }
 
         /// <inheritdoc />
-        public void Verify()
+        public void Verify() => _heartbeat.Check(() => CheckLock(_session, null));
+
+        /// <summary>Distinguishes this write from unrelated storage calls nested in a sampler.</summary>
+        /// <param name="storage">The backend about to write.</param>
+        /// <param name="operation">The mutation about to commit.</param>
+        /// <param name="id">The trial or study id.</param>
+        /// <returns>Whether this lock protects the write.</returns>
+        internal bool Matches(RDBStorage storage, string operation, int id)
+            => _owner == storage && _operation == operation && _id == id;
+
+        /// <summary>Confirms that the original session still holds the specific lock on this server.</summary>
+        /// <param name="connection">The owner or the connection making the write.</param>
+        /// <param name="transaction">The transaction about to commit, when checking a write.</param>
+        /// <exception cref="InvalidOperationException">The lock is no longer held.</exception>
+        internal void CheckLock(DbConnection connection, DbTransaction? transaction)
         {
-            bool held = _session is NpgsqlConnection
-                ? Execute($"SELECT EXISTS (SELECT 1 FROM pg_locks WHERE locktype = 'advisory' AND pid = pg_backend_pid() " +
-                    $"AND classid = ({_key})::oid AND objid = @id::oid AND objsubid = 2 AND granted)") is true
-                : Convert.ToInt32(Execute($"SELECT IS_USED_LOCK({MySqlName}) = CONNECTION_ID()"), CultureInfo.InvariantCulture) == 1;
-            if (!held)
+            using var command = connection.CreateCommand();
+            command.Transaction = transaction;
+            if (command.CommandTimeout == 0 || command.CommandTimeout > OperationHeartbeat.ReplySeconds)
+                command.CommandTimeout = OperationHeartbeat.ReplySeconds;
+            command.CommandText = connection is NpgsqlConnection
+                ? $"SELECT EXISTS (SELECT 1 FROM pg_locks WHERE locktype = 'advisory' AND pid = @owner " +
+                    $"AND database = (SELECT oid FROM pg_database WHERE datname = current_database()) " +
+                    $"AND classid = ({_key})::oid AND objid = @id::oid AND objsubid = 2 AND granted)"
+                : $"SELECT IS_USED_LOCK({MySqlName}) = @owner";
+            AddParam(command, "@id", _id);
+            AddParam(command, "@owner", _sessionId);
+            object? result = command.ExecuteScalar();
+            if (result is null or DBNull || !Convert.ToBoolean(result, CultureInfo.InvariantCulture))
                 throw new InvalidOperationException("The database session lost its study operation lock.");
         }
 
@@ -157,12 +239,13 @@ public sealed partial class RDBStorage
         {
             try
             {
+                _heartbeat.Dispose();
                 using (_session)
                 {
                     if (_session.State == ConnectionState.Open)
                         Execute(_session is NpgsqlConnection
-                            ? $"SELECT pg_advisory_unlock({_key}, @id)"
-                            : $"SELECT RELEASE_LOCK({MySqlName})");
+                            ? $"SELECT pg_advisory_unlock({_key}, @id){_resetTimeout}"
+                            : $"SELECT RELEASE_LOCK({MySqlName}){_resetTimeout}");
                 }
             }
             finally { Detach(_database); }

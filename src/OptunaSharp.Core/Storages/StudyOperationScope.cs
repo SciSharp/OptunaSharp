@@ -44,6 +44,26 @@ internal readonly ref struct StudyOperationScope
             held.Operation.Verify();
     }
 
+    /// <summary>Verifies and applies a write under a lease held by a remote worker's coordination stream.</summary>
+    /// <typeparam name="T">Return type of the storage write.</typeparam>
+    /// <param name="storage">Store behind the proxy.</param>
+    /// <param name="operation">Lease held by the stream, or null for a private backend.</param>
+    /// <param name="write">The synchronous write, including the journal's atomic ownership check.</param>
+    /// <returns>The storage result.</returns>
+    internal static T Publish<T>(BaseStorage storage, IStorageOperation? operation, Func<T> write)
+    {
+        if (operation is null)
+            return write();
+        var parent = _current;
+        _current = new Held("", storage, operation, parent, Owns: false);
+        try
+        {
+            operation.Verify();
+            return write();
+        }
+        finally { _current = parent; }
+    }
+
     /// <summary>Enters an in-process stripe, releasing the GIL if the monitor is busy.</summary>
     /// <param name="gate">The storage's operation monitor.</param>
     internal StudyOperationScope(object gate) => _local = MonitorGate.Scope(gate);

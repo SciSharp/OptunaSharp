@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
+using System.Net.Http;
 using System.Threading;
 using System.Threading.Tasks;
 using OptunaSharp.Collections;
@@ -313,6 +314,209 @@ public sealed class StudyCoordinationProcessTests
         Assert.AreEqual(Math.BitIncrement(5.0), peer.Trials[0].Value);
     }
 
+    [TestMethod]
+    [DataRow("postgres", true)]
+    [DataRow("mysql", true)]
+    [DataRow("grpc", true)]
+    [DataRow("postgres", false)]
+    [DataRow("mysql", false)]
+    [DataRow("grpc", false)]
+    public void SilentPartition_OnlyAReachableOwnerCanKeepTheTrial(string kind, bool freeze)
+    {
+        using var server = Prepare(kind);
+        var direct = Open(kind);
+        using var lifetime = direct as IDisposable;
+        var peer = Optuna.CreateStudy(storage: direct, studyName: "shared", sampler: new RandomSampler(6));
+        peer.Ask();
+        peer.Ask();
+        _endpoint = Relay(kind);
+        var relayed = Open(kind);
+        using var relayedLifetime = relayed as IDisposable;
+        using var inside = new ManualResetEventSlim();
+        using var release = new ManualResetEventSlim();
+        var owner = Optuna.LoadStudy("shared", relayed, sampler: new BlockingSampler(inside, release));
+        Exception? failure = null;
+        var writing = LongRunning(() =>
+        {
+            try { owner.Tell(0, Math.BitIncrement(3.75)); }
+            catch (Exception error) { failure = error; }
+        });
+        Task? waiting = null;
+        try
+        {
+            Assert.IsTrue(inside.Wait(Limit));
+            if (freeze)
+                _route!.Freeze(); // no FIN or RST to tell the server that the owner went away
+            waiting = LongRunning(() => peer.Tell(0, Math.BitIncrement(5.0), skipIfFinished: true));
+            var other = LongRunning(() => peer.Tell(1, 2.25));
+            Assert.IsTrue(other.Wait(TimeSpan.FromSeconds(4)), "A separate trial starved.");
+            bool tookOver = waiting.Wait(TimeSpan.FromSeconds(12));
+            Assert.AreEqual(freeze, tookOver, freeze
+                ? "A silent connection stranded the next worker."
+                : "A live owner lost its trial during a slow callback.");
+        }
+        finally
+        {
+            if (freeze)
+                _route!.Disconnect();
+            release.Set();
+            Task.WhenAll(writing, waiting ?? Task.CompletedTask).WaitAsync(Limit).GetAwaiter().GetResult();
+        }
+        Assert.AreEqual(freeze, failure is not null);
+        Assert.AreEqual(Math.BitIncrement(freeze ? 5.0 : 3.75), peer.Trials[0].Value);
+        Assert.AreEqual(2.25, peer.Trials[1].Value);
+    }
+
+    [TestMethod]
+    [DataRow(true)]
+    [DataRow(false)]
+    public void GrpcFailover_ReplacementWithReusedIdsNeverAcceptsOldOwnersWrite(bool enqueue)
+    {
+        var old = new InMemoryStorage();
+        var replacement = new InMemoryStorage();
+        var study = Optuna.CreateStudy(storage: old, studyName: "shared");
+        var other = Optuna.CreateStudy(storage: replacement, studyName: "shared");
+        if (!enqueue)
+        {
+            study.Ask();
+            other.Ask();
+        }
+        int a = TestServer.FreePort();
+        using var original = TestServer.Over(old, a);
+        int b = TestServer.FreePort();
+        using var successor = TestServer.Over(replacement, b);
+        // A load balancer routes the final unary request to a different server
+        // while the ownership stream remains connected to the original.
+        using var route = new WriteRedirect(b, enqueue ? "CreateNewTrial" : "SetTrialStateValues");
+        using var client = new GrpcStorageProxy("127.0.0.1", a, options => options.HttpHandler = route);
+        var owner = Optuna.LoadStudy("shared", client, sampler: new RandomSampler(6));
+        Exception? failure = null;
+        try
+        {
+            if (enqueue)
+                owner.EnqueueTrial(new OrderedDict<string, object?> { ["x"] = Math.BitIncrement(0.5) }, skipIfExists: true);
+            else
+                owner.Tell(0, Math.BitIncrement(3.75));
+        }
+        catch (Exception error) { failure = error; }
+        Assert.IsTrue(route.Redirected);
+        Assert.AreEqual(enqueue ? 0 : 1, other.Trials.Count, "A foreign enqueue was applied to the replacement.");
+        Assert.AreEqual(enqueue ? 0 : 1, study.Trials.Count, "The write did not leave the old server.");
+        if (!enqueue)
+            Assert.AreEqual(TrialState.Running, study.Trials[0].State, "The write did not leave the old server.");
+        if (!enqueue)
+            Assert.AreEqual(TrialState.Running, other.Trials[0].State);
+        Assert.IsInstanceOfType<global::Grpc.Core.RpcException>(failure);
+        Assert.AreEqual(global::Grpc.Core.StatusCode.Aborted, ((global::Grpc.Core.RpcException)failure).StatusCode);
+    }
+
+    [TestMethod]
+    public void DisconnectedGrpcOwner_DrainsAnAdmittedWriteBeforeTheNextSampler()
+    {
+        using var inside = new ManualResetEventSlim();
+        using var release = new ManualResetEventSlim();
+        var store = new PausedWriteStore(inside, release);
+        int port = TestServer.FreePort();
+        using var server = TestServer.Over(store, port, o => o.MaxWorkers = 4);
+        using var route = new OutageProxy("127.0.0.1", port);
+        using var first = new GrpcStorageProxy("127.0.0.1", route.Port) { OutageTolerance = TimeSpan.Zero };
+        using var second = new GrpcStorageProxy("127.0.0.1", port);
+        var owner = Optuna.CreateStudy(storage: first, studyName: "shared", sampler: new RandomSampler(4));
+        owner.Ask();
+        var counter = new CountingSampler();
+        var peer = Optuna.LoadStudy("shared", second, sampler: counter);
+        Exception? failure = null;
+        var writing = LongRunning(() => failure = Record.Exception(() => owner.Tell(0, Math.BitIncrement(4.0))));
+        Task? competing = null;
+        try
+        {
+            Assert.IsTrue(inside.Wait(Limit));
+            route.Disconnect();
+            Assert.IsTrue(writing.Wait(Limit));
+            Assert.IsNotNull(failure);
+            competing = LongRunning(() => peer.Tell(0, 7.5, skipIfFinished: true));
+            Assert.IsFalse(SpinWait.SpinUntil(() => competing.IsCompleted, TimeSpan.FromMilliseconds(700)),
+                "The connection was gone, but the server was still applying its write.");
+        }
+        finally
+        {
+            release.Set();
+            Task.WhenAll(writing, competing ?? Task.CompletedTask).WaitAsync(Limit).GetAwaiter().GetResult();
+        }
+        Assert.AreEqual(0, counter.Calls);
+        Assert.AreEqual(Math.BitIncrement(4.0), peer.Trials.Single().Value);
+    }
+
+    private sealed class PausedWriteStore(ManualResetEventSlim inside, ManualResetEventSlim release) : InMemoryStorage
+    {
+        private int _entered;
+
+        public override bool SetTrialStateValues(int trialId, TrialState state, IReadOnlyList<double>? values = null)
+        {
+            if (state == TrialState.Complete && Interlocked.Exchange(ref _entered, 1) == 0)
+            {
+                inside.Set();
+                Assert.IsTrue(release.Wait(Limit));
+            }
+            return base.SetTrialStateValues(trialId, state, values);
+        }
+    }
+
+    [TestMethod]
+    public void RedisFailoverAfterGrpcVerification_CannotAppendUnderAnotherOwnersToken()
+    {
+        using var fixture = Prepare("redis");
+        using var raw = RedisSession.RawConnection();
+        var db = raw.GetDatabase();
+        var store = Open("redis");
+        using var lifetime = store as IDisposable;
+        var peer = Optuna.CreateStudy(storage: store, studyName: "shared", sampler: new RandomSampler(5));
+        int id = peer.Ask().TrialId;
+        string key = $"{Database}:optunasharp:tell:{id}";
+        int port = TestServer.FreePort();
+        using var server = TestServer.Over(store, port);
+        using var route = new WriteRedirect(port, "SetTrialStateValues",
+            () => db.StringSet(key, "replacement", TimeSpan.FromMinutes(1)));
+        using var proxy = new GrpcStorageProxy("127.0.0.1", port, options => options.HttpHandler = route);
+        var owner = Optuna.LoadStudy("shared", proxy, sampler: new RandomSampler(6));
+        try
+        {
+            var error = Record.Exception(() => owner.Tell(0, 0.75));
+            Assert.IsTrue(route.Redirected);
+            Assert.AreEqual(TrialState.Running, peer.Trials.Single().State,
+                "The token changed after stream verification but before the journal append.");
+            Assert.IsNotNull(error);
+            Assert.AreEqual("replacement", (string?)db.StringGet(key));
+        }
+        finally { db.KeyDelete(key); }
+    }
+
+    private sealed class WriteRedirect(int port, string method, Action? beforeSend = null)
+        : DelegatingHandler(new SocketsHttpHandler { UseProxy = false, EnableMultipleHttp2Connections = true })
+    {
+        private readonly HttpMessageInvoker _replacement = new(new SocketsHttpHandler { UseProxy = false });
+        internal bool Redirected;
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+                _replacement.Dispose();
+            base.Dispose(disposing);
+        }
+
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken stop)
+        {
+            if (request.RequestUri!.AbsolutePath.EndsWith("/" + method, StringComparison.Ordinal))
+            {
+                request.RequestUri = new UriBuilder(request.RequestUri) { Port = port }.Uri;
+                beforeSend?.Invoke();
+                Redirected = true;
+                return _replacement.SendAsync(request, stop);
+            }
+            return base.SendAsync(request, stop);
+        }
+    }
+
     private sealed class BlockingSampler(ManualResetEventSlim inside, ManualResetEventSlim release) : RandomSampler(7)
     {
         public override void AfterTrial(Study study, FrozenTrial trial, TrialState state, IReadOnlyList<double>? values)
@@ -415,6 +619,52 @@ public sealed class StudyCoordinationProcessTests
         Compete("redis", true, "tell", () => study.Tell(0, 7.5, skipIfFinished: true));
         Assert.AreEqual(0, counter.Calls);
         Assert.AreEqual(Math.BitIncrement(0.5), study.Trials.Single().Value);
+    }
+
+    [TestMethod]
+    public void LostRedisReplies_StopAnIsolatedOwnerFromRenewingForever()
+    {
+        using var fixture = Prepare("redis");
+        var server = RedisUrl.Parse(RedisSession.Url);
+        using var relay = new OutageProxy(server.Host, server.Port);
+        var options = StackExchangeJournalRedisBackend.ToConfiguration(server);
+        options.EndPoints.Clear();
+        options.EndPoints.Add("127.0.0.1", relay.Port);
+        options.SyncTimeout = 600;
+        using var mux = StackExchange.Redis.ConnectionMultiplexer.Connect(options);
+        using var adapter = new StackExchangeJournalRedisBackend(mux, prefix: Database)
+            { OutageTolerance = TimeSpan.FromSeconds(3) };
+        using var raw = RedisSession.RawConnection();
+        var db = raw.GetDatabase();
+        using var inside = new ManualResetEventSlim();
+        using var release = new ManualResetEventSlim();
+        var study = Optuna.CreateStudy(storage: new JournalStorage(adapter), studyName: "shared",
+            sampler: new BlockingSampler(inside, release));
+        int id = study.Ask().TrialId;
+        string key = $"{Database}:optunasharp:tell:{id}";
+        var direct = Open("redis");
+        using var lifetime = direct as IDisposable;
+        var peer = Optuna.LoadStudy("shared", direct, sampler: new RandomSampler(17));
+        Exception? failure = null;
+        var writing = LongRunning(() => failure = Record.Exception(() => study.Tell(0, 1.25)));
+        try
+        {
+            Assert.IsTrue(inside.Wait(Limit));
+            Assert.IsTrue(db.KeyExists(key));
+            relay.DropReplies = true;
+            Assert.IsTrue(SpinWait.SpinUntil(() => !db.KeyExists(key), TimeSpan.FromSeconds(11)),
+                "The owner kept sending renewals without ever hearing back.");
+            peer.Tell(0, Math.BitIncrement(5.0));
+        }
+        finally
+        {
+            relay.DropReplies = false;
+            relay.Disconnect();
+            release.Set();
+            writing.WaitAsync(Limit).GetAwaiter().GetResult();
+        }
+        Assert.IsNotNull(failure);
+        Assert.AreEqual(Math.BitIncrement(5.0), peer.Trials[0].Value);
     }
 
     [TestMethod]

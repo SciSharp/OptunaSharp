@@ -1194,6 +1194,7 @@ public sealed partial class RDBStorage : BaseStorage, ICachedStorageBackend, IOu
             }
             return CreateNewTrialOnce(ctx, studyId, templateTrial, (created, start) =>
             {
+                CheckPublication(ctx, "enqueue", studyId);
                 sent = created;
                 sentStart = start;
             });
@@ -1390,11 +1391,15 @@ public sealed partial class RDBStorage : BaseStorage, ICachedStorageBackend, IOu
     /// <exception cref="NumSharp.KeyError">The trial does not exist.</exception>
     /// <exception cref="UpdateFinishedTrialError">The trial has finished, by another worker's hand or an earlier call.</exception>
     /// <remarks>
-    ///     When the answer to the commit is lost, the next attempt recognizes its own write by the state and the time it wrote.
-    ///     Optuna reports the stored result as "already finished" then, or leaves an enqueued trial <c>RUNNING</c> that nobody runs.
+    ///     After a lost commit reply, a retry compares the state, timestamp and stored objective bits.
+    ///     A queue claim holds its own session lock across retries. Two claimants may otherwise report
+    ///     success for a single transition to <c>RUNNING</c> in the same timestamp window.
     /// </remarks>
     public override bool SetTrialStateValues(int trialId, TrialState state, IReadOnlyList<double>? values = null)
     {
+        using var claim = state == TrialState.Running
+            ? (DatabaseOperation)AcquireOperation("claim", trialId, default)
+            : null;
         DateTime? sent = null; // the time written by an attempt whose commit went out, in case its answer does not arrive
         return Mutate(ctx =>
         {
@@ -1402,8 +1407,11 @@ public sealed partial class RDBStorage : BaseStorage, ICachedStorageBackend, IOu
             try
             {
                 var trial = FindTrialForUpdate(ctx, trialId);
+                // The claim must still be ours even on the read-only recovery path.
+                claim?.CheckLock(ctx.Database.GetDbConnection(), tx.GetDbTransaction());
                 if (sent is not null && trial.State == RdbModels.StateToDb(state)
-                    && SameMoment(state == TrialState.Running ? trial.DatetimeStart : trial.DatetimeComplete, sent))
+                    && SameMoment(state == TrialState.Running ? trial.DatetimeStart : trial.DatetimeComplete, sent)
+                    && SameObjectives(ctx, trialId, values))
                     return true;
                 CheckTrialIsUpdatableOrRaise(trial);
 
@@ -1426,6 +1434,7 @@ public sealed partial class RDBStorage : BaseStorage, ICachedStorageBackend, IOu
                     trial.DatetimeComplete = RdbModels.ToDbUtc(DateTime.Now);
 
                 ctx.SaveChanges();
+                CheckPublication(ctx, "tell", trialId);
                 sent = state == TrialState.Running ? trial.DatetimeStart : trial.DatetimeComplete;
                 tx.Commit();
             }
@@ -1436,6 +1445,26 @@ public sealed partial class RDBStorage : BaseStorage, ICachedStorageBackend, IOu
             }
             return true;
         });
+    }
+
+    /// <summary>Disambiguates two finishes in the same timestamp window after a lost commit reply.</summary>
+    /// <param name="ctx">The retry transaction holding the trial row lock.</param>
+    /// <param name="trialId">The trial being recovered.</param>
+    /// <param name="expected">Objectives sent by this worker, in order.</param>
+    /// <returns>Whether the stored objectives match every bit, including the number and order of values.</returns>
+    private static bool SameObjectives(OptunaRdbContext ctx, int trialId, IReadOnlyList<double>? expected)
+    {
+        var stored = ctx.TrialValues.AsNoTracking().Where(v => v.TrialId == trialId).OrderBy(v => v.Objective).ToList();
+        if (stored.Count != (expected?.Count ?? 0))
+            return false;
+        for (int i = 0; i < stored.Count; i++)
+        {
+            var row = stored[i];
+            if (row.Objective != i || BitConverter.DoubleToInt64Bits(RdbModels.StoredReprToValue(row.Value, row.ValueType))
+                != BitConverter.DoubleToInt64Bits(expected![i]))
+                return false;
+        }
+        return true;
     }
 
     /// <summary>Adds a tagged objective-value entity to the current context without saving it.</summary>

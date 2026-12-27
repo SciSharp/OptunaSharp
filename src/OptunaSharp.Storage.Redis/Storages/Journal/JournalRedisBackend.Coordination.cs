@@ -90,6 +90,8 @@ public abstract partial class JournalRedisBackend
         private readonly Turn _turn;
         private readonly Timer _timer;
         private int _renewing;
+        private volatile bool _unconfirmed;
+
         /// <summary>The exact cursor verified on acquisition, consumed by the first replay.</summary>
         internal (int Next, string Mark)? Checked;
         /// <summary>Whether the sampler has returned and the final append is due.</summary>
@@ -121,12 +123,15 @@ public abstract partial class JournalRedisBackend
                 return;
             try
             {
-                Owner._redis.Evaluate(RenewOperation, _route, Key, Token, Bytes(LeaseMilliseconds));
+                // A one-way partition can deliver every renewal and lose every reply.
+                // Never send the next one until the previous round trip succeeded.
+                if (!_unconfirmed)
+                    _unconfirmed = !Says(Owner._redis.Evaluate(RenewOperation, _route, Key, Token,
+                        Bytes(LeaseMilliseconds)), "ok");
             }
             catch (Exception)
             {
-                // The server can be offline or the backend closing. The foreground
-                // command checks the token again and reports loss to the caller.
+                _unconfirmed = true;
             }
             finally { Volatile.Write(ref _renewing, 0); }
         }
@@ -134,10 +139,12 @@ public abstract partial class JournalRedisBackend
         /// <inheritdoc />
         public void Verify()
         {
+            if (_unconfirmed)
+                throw Lost();
             if (Owner._scripted && StudyOperationScope.Current == this)
             {
-                // GuardedAppend checks the token atomically with the write. A gRPC stream
-                // or a journal spanning multiple slots needs an explicit ownership check.
+                // GuardedAppend checks the token atomically with the write. Legacy RPC
+                // streams and a journal spanning multiple slots need a separate check.
                 Publishing = true;
                 return;
             }

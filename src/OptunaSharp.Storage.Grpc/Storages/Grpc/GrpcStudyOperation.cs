@@ -14,7 +14,8 @@ namespace OptunaSharp.Storages.Grpc;
 
 /// <summary>
 ///     An optional duplex RPC for compound operations. The first response grants ownership.
-///     A second request checks ownership after the sampler returns. Closing the stream releases it.
+///     A renewed stream protects long callbacks and its grant identifies the final write.
+///     Closing or expiring the stream releases it after any admitted write completes.
 ///     Ordinary Optuna messages and the vendored service descriptor remain unchanged.
 /// </summary>
 internal sealed class GrpcStudyOperation : IStorageOperation
@@ -24,56 +25,114 @@ internal sealed class GrpcStudyOperation : IStorageOperation
     internal static readonly Method<byte[], byte[]> Method = new(MethodType.DuplexStreaming,
         ProtoApi.StorageService.Descriptor.FullName, "CoordinateStudyOperation", Bytes, Bytes);
 
+    /// <summary>Header associating a final unary write with the stream that granted ownership.</summary>
+    internal const string GrantHeader = "optunasharp-study-operation";
+    private readonly GrpcStorageProxy _owner;
+    private readonly string _operation;
+    private readonly int _id;
     private readonly AsyncDuplexStreamingCall<byte[], byte[]> _call;
+    private readonly string? _grant;
+    private readonly OperationHeartbeat? _heartbeat;
 
     /// <summary>Takes ownership of an open coordination stream.</summary>
+    /// <param name="owner">The originating client.</param>
+    /// <param name="operation">Enqueue or tell.</param>
+    /// <param name="id">Study or trial identifier.</param>
     /// <param name="call">The operation's dedicated RPC.</param>
-    private GrpcStudyOperation(AsyncDuplexStreamingCall<byte[], byte[]> call) => _call = call;
+    /// <param name="grant">Server-issued token, empty on a server supporting only stream checks.</param>
+    private GrpcStudyOperation(GrpcStorageProxy owner, string operation, int id,
+        AsyncDuplexStreamingCall<byte[], byte[]> call, byte[] grant)
+    {
+        _owner = owner;
+        _operation = operation;
+        _id = id;
+        _call = call;
+        if (grant.Length > 0)
+        {
+            _grant = Convert.ToHexString(grant);
+            _heartbeat = new OperationHeartbeat(Ping);
+        }
+    }
 
     /// <summary>Waits for a grant, falling back to local locks on servers that lack this RPC.</summary>
+    /// <param name="owner">The client whose writes use this grant.</param>
     /// <param name="channel">Channel also used for the storage's ordinary calls.</param>
     /// <param name="operation">Enqueue or tell.</param>
     /// <param name="id">Study or trial identifier.</param>
     /// <param name="stop">Cancellation for the lifetime of the stream.</param>
     /// <returns>Ownership on a supporting server, otherwise null.</returns>
-    internal static GrpcStudyOperation? Open(GrpcChannel channel, string operation, int id, CancellationToken stop)
+    internal static GrpcStudyOperation? Open(GrpcStorageProxy owner, GrpcChannel channel, string operation, int id, CancellationToken stop)
     {
         var request = new byte[5];
         request[0] = operation == "tell" ? (byte)1 : (byte)0;
         BinaryPrimitives.WriteInt32LittleEndian(request.AsSpan(1), id);
-        var lease = new GrpcStudyOperation(channel.CreateCallInvoker().AsyncDuplexStreamingCall(
-            Method, null, new CallOptions(cancellationToken: stop)));
+        var headers = new Metadata { { GrantHeader, "1" } };
+        var call = channel.CreateCallInvoker().AsyncDuplexStreamingCall(
+            Method, null, new CallOptions(headers, cancellationToken: stop));
         try
         {
-            lease.Exchange(request);
-            return lease;
+            call.RequestStream.WriteAsync(request).GetAwaiter().GetResult();
+            if (!call.ResponseStream.MoveNext(stop).GetAwaiter().GetResult())
+                throw new InvalidOperationException("The storage server closed the stream before granting ownership.");
+            return new GrpcStudyOperation(owner, operation, id, call, call.ResponseStream.Current);
         }
         catch (RpcException error) when (error.StatusCode == StatusCode.Unimplemented)
         {
-            lease.Dispose();
+            call.Dispose();
             return null;
         }
         catch
         {
-            lease.Dispose();
+            call.Dispose();
             throw;
         }
     }
 
-    /// <summary>Requires the server to confirm that this stream still owns the operation.</summary>
-    /// <param name="request">First message or an empty ownership check.</param>
-    private void Exchange(byte[] request)
+    /// <summary>Attaches a grant only to the matching operation. Retries carry the original grant.</summary>
+    /// <param name="owner">Client issuing the write.</param>
+    /// <param name="operation">The guarded request type.</param>
+    /// <param name="id">The request's storage identifier.</param>
+    /// <param name="headers">Headers reused for all attempts of this call.</param>
+    internal void Attach(GrpcStorageProxy owner, string operation, int id, Metadata headers)
     {
-        _call.RequestStream.WriteAsync(request).GetAwaiter().GetResult();
-        if (!_call.ResponseStream.MoveNext(CancellationToken.None).GetAwaiter().GetResult())
+        if (_grant is not null && _owner == owner && _operation == operation && _id == id)
+            headers.Add(GrantHeader, _grant);
+    }
+
+    /// <summary>Exchanges a liveness message. Silence in either direction must stop the next renewal.</summary>
+    /// <param name="stop">The round-trip deadline.</param>
+    /// <returns>Completion after a response from the original server.</returns>
+    /// <exception cref="InvalidOperationException">The server ended the stream.</exception>
+    private async Task Ping(CancellationToken stop)
+    {
+        using var cancel = stop.Register(static state => ((IDisposable)state!).Dispose(), _call);
+        await _call.RequestStream.WriteAsync([]).ConfigureAwait(false);
+        if (!await _call.ResponseStream.MoveNext(stop).ConfigureAwait(false))
             throw new InvalidOperationException("The storage server released the study operation.");
     }
 
     /// <inheritdoc />
-    public void Verify() => Exchange([]);
+    public void Verify()
+    {
+        if (_heartbeat is null)
+            Ping(CancellationToken.None).GetAwaiter().GetResult();
+        else
+            _heartbeat.Check(Confirm);
+    }
+
+    /// <summary>Requires a fresh reply after the sampler, even on a short call that needed no renewal.</summary>
+    private void Confirm()
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(OperationHeartbeat.ReplySeconds));
+        Ping(timeout.Token).GetAwaiter().GetResult();
+    }
 
     /// <inheritdoc />
-    public void Dispose() => _call.Dispose();
+    public void Dispose()
+    {
+        _call.Dispose();
+        _heartbeat?.Dispose();
+    }
 }
 
 /// <summary>
@@ -94,6 +153,12 @@ internal sealed class StudyOperationMethods : IServiceMethodProvider<OptunaStora
         internal readonly SemaphoreSlim Turn = new(1, 1);
         /// <summary>Count of both the current owner and queued callers.</summary>
         internal int Users;
+        /// <summary>The current grant. Null while changing owners or using the legacy protocol.</summary>
+        internal string? Token;
+        /// <summary>The backend's lock for this grant.</summary>
+        internal IStorageOperation? Shared;
+        /// <summary>Signals when a pending mutation has left the storage, including on failure.</summary>
+        internal TaskCompletionSource? Writing;
     }
 
     private static readonly ConditionalWeakTable<BaseStorage, Dictionary<(string, int), Gate>> Gates = new();
@@ -101,6 +166,47 @@ internal sealed class StudyOperationMethods : IServiceMethodProvider<OptunaStora
     /// <inheritdoc />
     public void OnServiceMethodDiscovery(ServiceMethodProviderContext<OptunaStorageProxyService> context)
         => context.AddDuplexStreamingMethod(GrpcStudyOperation.Method, Array.Empty<object>(), Coordinate);
+
+    /// <summary>
+    ///     Admits a write only under its own live grant. A disconnect closes admission immediately,
+    ///     then drains an already admitted write before surrendering the underlying lock.
+    /// </summary>
+    /// <typeparam name="T">The result of the storage mutation.</typeparam>
+    /// <param name="backend">Store serving the request.</param>
+    /// <param name="context">The RPC containing the original owner's grant.</param>
+    /// <param name="operation">Enqueue or tell.</param>
+    /// <param name="id">Study or trial identifier.</param>
+    /// <param name="write">Synchronous storage mutation.</param>
+    /// <returns>The storage result.</returns>
+    /// <exception cref="RpcException">The caller's grant cannot authorize a write on this server.</exception>
+    internal static T Publish<T>(BaseStorage backend, ServerCallContext context, string operation, int id, Func<T> write)
+    {
+        string? grant = context.RequestHeaders.GetValue(GrpcStudyOperation.GrantHeader);
+        if (grant is null)
+            return write(); // ordinary direct writes and clients using the Optuna protocol
+        var gates = Gates.GetOrCreateValue(backend);
+        Gate gate;
+        IStorageOperation? shared;
+        lock (gates)
+        {
+            if (!gates.TryGetValue((operation, id), out gate!) || grant != gate.Token || gate.Writing is not null)
+                throw new RpcException(new Status(StatusCode.Aborted, "The study operation grant is no longer active on this server."));
+            gate.Writing = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            shared = gate.Shared;
+        }
+        try
+        {
+            return StudyOperationScope.Publish(backend, shared, write);
+        }
+        finally
+        {
+            lock (gates)
+            {
+                gate.Writing!.SetResult();
+                gate.Writing = null;
+            }
+        }
+    }
 
     /// <summary>Holds one operation until its owning RPC completes, disconnects or is cancelled.</summary>
     /// <param name="service">The storage service for this request.</param>
@@ -140,11 +246,40 @@ internal sealed class StudyOperationMethods : IServiceMethodProvider<OptunaStora
                 using var shared = backend.CoordinationKey is null ? null :
                     await Task.Factory.StartNew(() => backend.AcquireOperation(operation, id, stop),
                         stop, TaskCreationOptions.DenyChildAttach, TrialWorkerScheduler.Shared);
-                await output.WriteAsync(Array.Empty<byte>());
-                while (await input.MoveNext(stop))
+                bool renewable = context.RequestHeaders.GetValue(GrpcStudyOperation.GrantHeader) == "1";
+                byte[] token = renewable ? Guid.NewGuid().ToByteArray() : [];
+                lock (gates)
                 {
-                    shared?.Verify();
-                    await output.WriteAsync(Array.Empty<byte>());
+                    gate.Token = renewable ? Convert.ToHexString(token) : null;
+                    gate.Shared = shared;
+                }
+                try
+                {
+                    do
+                    {
+                        // Idle time is measured by this server. There is no clock comparison across hosts.
+                        if (renewable)
+                            lifetime.CancelAfter(TimeSpan.FromSeconds(OperationHeartbeat.IdleSeconds));
+                        await output.WriteAsync(token);
+                        token = [];
+                        if (!await input.MoveNext(stop))
+                            break;
+                        // New clients are checked at publication. Older clients only have the stream.
+                        if (!renewable)
+                            shared?.Verify();
+                    } while (!stop.IsCancellationRequested);
+                }
+                finally
+                {
+                    Task? writing;
+                    lock (gates)
+                    {
+                        gate.Token = null;
+                        gate.Shared = null;
+                        writing = gate.Writing?.Task;
+                    }
+                    if (writing is not null)
+                        await writing;
                 }
             }
             finally { gate.Turn.Release(); }

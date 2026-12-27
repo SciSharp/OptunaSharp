@@ -956,13 +956,35 @@ namespaces coordinate through the shared resource as follows.
 Budget an extra database session per active SQL operation, including remote waiters.
 Lock sessions have a separate pool. When all its slots are in use, a temporary
 unpooled connection lets other trials finish. Include those sessions in the server's
-connection budget, especially for large fleets. The database releases a lock after it
-detects session loss. A gRPC disconnect or shutdown releases the stream's grant. The
-next owner reads the stored state again before deciding whether to run its hook.
+connection budget, especially for large fleets. A waiting-trial claim also uses a
+session lock so a second claimant cannot mistake a lost commit for its own success.
+The write transaction checks the original session's lock on the server receiving
+the write. After a lost commit reply, a retry compares the state, timestamp and
+stored objective bits before reporting a result as already committed.
+
+**Silent partitions.** A healthy worker sends a heartbeat every two seconds while
+it holds a SQL session lock or a renewable gRPC grant. It waits up to four seconds
+for a heartbeat response. MySQL and PostgreSQL 14 or newer expire an idle lock
+session after eight seconds. The timeout applies only to the dedicated connection
+and is reset on release. Older PostgreSQL servers rely on normal session loss
+detection. A gRPC server expires a renewable grant after eight seconds of silence
+and drains an admitted write before granting the next turn. A Redis worker stops
+renewing after a missing reply so a one-way partition cannot keep the token alive
+indefinitely. These intervals describe the idle timers. Detection, scheduling,
+reconnection and any outstanding write can add time to takeover.
+
+**gRPC routing.** Keep the coordination stream and its final write on the same
+server and preserve request metadata. A participating server rejects a foreign
+or expired grant with `ABORTED`, including after a retry reaches a replacement
+with matching trial numbers. Clients and servers negotiate renewable grants.
+A server supporting only the earlier stream protocol checks the stream without
+this expiry or write token. The next owner reads the stored state again before
+deciding whether to run its hook.
 
 These guarantees require participating clients. Python clients, direct writes, older
 workers on other hosts and paths that reach different lock files can bypass them.
-Server or network failure can occur between an ownership check and a write. A callback
+Use one authoritative writable primary. Independent writable replicas cannot enforce
+a common lock. A failure can occur between an ownership check and a write. A callback
 can also run before a crash leaves the trial unfinished. Make external side effects
 idempotent and reconcile the stored result before retrying an interrupted operation.
 
