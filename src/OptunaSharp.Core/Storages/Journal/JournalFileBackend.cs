@@ -34,6 +34,12 @@ public class JournalFileBackend : BaseJournalBackend
 
     /// <summary>Relative journal paths follow changes to the process working directory.</summary>
     internal override string CoordinationKey => _fixedKey ?? StudyOperationScope.FileKey(_filePath);
+
+    /// <inheritdoc />
+    internal override IStorageOperation? AcquireOperation(string operation, int id, CancellationToken stop,
+        (int Next, string Mark)? cursor)
+        => FileStudyOperation.Acquire(_filePath, operation, id, stop);
+
     private JournalFilePath? _resolved;
     private readonly BaseJournalFileLock _lock;
 

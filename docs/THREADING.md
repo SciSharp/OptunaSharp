@@ -479,8 +479,8 @@ trial, and the others skip it.
 
 | Lock | Where | Protects | Held during I/O |
 |---|---|---|---|
-| Tell lock | `BaseStorage.EnterTell` takes a named mutex per trial or a local monitor | a tell's "still running" check, the sampler's `AfterTrial` and the final state write | yes, the storage writes |
-| Enqueue lock | `BaseStorage.EnterEnqueue` takes a named mutex per study or a local monitor | duplicate check and insertion for `skipIfExists` callers | yes, the history read and the insertion |
+| Tell lock | `BaseStorage.EnterTell` takes the trial lock described in §7.1 | a tell's "still running" check, the sampler's `AfterTrial` and the final state write | yes, the storage writes |
+| Enqueue lock | `BaseStorage.EnterEnqueue` takes the study lock described in §7.1 | duplicate check and insertion for `skipIfExists` callers | yes, the history read and the insertion |
 | Trial monitor | `Trial._syncRoot`, one per `Trial` | the trial's caches; every check-then-write (report, suggest, user attribute, constraint) | yes, storage calls inside |
 | Sampler monitor | `BaseSampler.SyncRoot`, one per sampler instance | every call the study makes into the sampler, and its random generator | yes, samplers read the study |
 | Pruner monitor | `BasePruner.SyncRoot`, one per pruner instance | `Prune` and `FilterStudy` | yes |
@@ -603,7 +603,7 @@ and ends, around one native call to OpenBLAS).
   `SetTrialStateValues(RUNNING)`, which the storage arbitrates. A worker that loses the race gets `false`
   or an `UpdateFinishedTrialError`, and tries the next trial.
 - Calls to `EnqueueTrial(skipIfExists: true)` take turns checking and inserting for a study, even
-  through separate caches and local processes sharing an operation lock (§7.1). The parameter
+  through separate caches and workers sharing an operation lock (§7.1). The parameter
   comparison keeps its numeric tolerance. Calls with `skipIfExists: false` can still enqueue duplicates.
 - A record read with `deepcopy: false` never changes under its reader. `InMemoryStorage` writes a running
   trial's record in place only while no reader holds it (plan 13, item S4): every read that returns the
@@ -934,22 +934,37 @@ sampler:
 | `GrpcStorageProxy` | one cache monitor per study, held across that study's remote read | the server's storage. Each call runs synchronously and holds a Kestrel pool thread until the storage returns. |
 | `CachedStorage` | a per-study monitor for refreshes and parameter checks, plus a short lock for publishing records and indexing trial ids | — |
 
-**Operation locks across processes.** A file journal or SQLite file uses its absolute path.
-Named SQLite memory databases shared by several connections use their name and process id.
-A Redis journal uses its server, database and prefix when the adapter knows them. The gRPC
-client uses its channel target. PostgreSQL and MySQL use the configured server, port and
-database, plus the configured search path on PostgreSQL. The name contains a hash of the
-storage identity, the operation and the study or trial id. Separate trials can finish while
-one worker is paused. The lock spans the sampler call without holding a database transaction
-or a journal append lock. Backends without a shared identity use 64 local monitors for tells
-and another 64 allocated on demand for duplicate checks.
+**Compound operations across processes and hosts.** OptunaSharp coordinates `Tell` by trial
+id and `EnqueueTrial(skipIfExists: true)` by study id. The lock covers the check, any
+sampler hook and the write. Unrelated trials can finish while one sampler is paused.
+The lock does not hold a data transaction or the journal append lock across the hook.
 
-Both runtime targets use the global mutex namespace so .NET 8 and .NET 10 workers can run
-together. The workers must share that OS namespace and use matching identities. Different
-hosts, isolated namespaces, aliases such as two DNS names, Python clients and direct storage
-writes can bypass this coordination. If an owner exits, a waiting worker takes ownership
-and checks the recorded state again. A callback that ran before a crash can have external
-effects even if the state write never happened.
+Local workers with matching storage identities use a named mutex in the global .NET 8
+and .NET 10 namespace. Named SQLite memory databases include the process id in their
+identity. Private backends use 64 local monitor stripes for tells and allocate another
+64 on demand for duplicate checks. Workers with different host names, ports or mutex
+namespaces coordinate through the shared resource as follows.
+
+| Backend | What workers share | Deployment considerations |
+|---|---|---|
+| File journal or SQLite file | One byte range per operation and id in an empty `.optunasharp-locks` file beside the data file | All paths must resolve to the same sidecar. Keep it in place while workers are active. The directory must be writable and the filesystem must honor shared byte-range locks. macOS uses local coordination only. SQLite's own filesystem restrictions still apply. |
+| PostgreSQL | A session advisory lock using the table identity and id | Route every worker to the same primary and schema. Use direct connections or session pooling. |
+| MySQL | A session lock named from the database, operation and id | All workers must reach the same server. A lock wait can time out. |
+| Redis | A unique token per owner under the journal prefix, renewed every two seconds and expiring after six seconds without renewal | Use `noeviction`. On standalone Redis or a cluster with a hash-tagged prefix, a direct writer checks ownership and appends in one Lua call. Without a hash tag the check and write can reach different slots. |
+| OptunaSharp gRPC | An optional duplex call holds a server-side gate and the underlying store's operation lock | Use `AddOptunaStorageProxy` or the built-in server. A waiter leaves the unary workers free. Python and older servers without this method retain host-local coordination. |
+
+Budget an extra database session per active SQL operation, including remote waiters.
+Lock sessions have a separate pool. When all its slots are in use, a temporary
+unpooled connection lets other trials finish. Include those sessions in the server's
+connection budget, especially for large fleets. The database releases a lock after it
+detects session loss. A gRPC disconnect or shutdown releases the stream's grant. The
+next owner reads the stored state again before deciding whether to run its hook.
+
+These guarantees require participating clients. Python clients, direct writes, older
+workers on other hosts and paths that reach different lock files can bypass them.
+Server or network failure can occur between an ownership check and a write. A callback
+can also run before a crash leaves the trial unfinished. Make external side effects
+idempotent and reconcile the stored result before retrying an interrupted operation.
 
 **SQLite snapshots.** Multi-query reads of studies and trials use a single deferred transaction,
 reusing an existing transaction on a caller's connection. SQLite can reuse study and trial ids

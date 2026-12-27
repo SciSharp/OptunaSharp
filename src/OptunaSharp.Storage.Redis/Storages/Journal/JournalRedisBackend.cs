@@ -82,6 +82,9 @@ public abstract partial class JournalRedisBackend : BaseJournalBackend, IBaseJou
         if (redis.Address.Length != 0 && redis.Database is long db)
             CoordinationKey = StudyOperationScope.Key("redis", string.Create(CultureInfo.InvariantCulture,
                 $"{redis.Address.ToUpperInvariant()}\0{db}\0{prefix}"));
+        else if (redis.SupportsCoordination)
+            // An injected manager can hide its destination. The server token still covers all clients.
+            CoordinationKey = StudyOperationScope.Key("redis", Guid.NewGuid().ToString("N"));
         _watch = new OutageWatch(_server, tolerance: null, RedisFailures.Reason);
         _pace = new Pace(this);
     }
@@ -288,6 +291,13 @@ public abstract partial class JournalRedisBackend : BaseJournalBackend, IBaseJou
     /// <exception cref="StorageInternalError">The server has thrown away a part of the journal.</exception>
     private IEnumerable<OrderedDict<string, object?>> ReadByScript(JournalTail tail, bool sameHistory)
     {
+        if (sameHistory && StudyOperationScope.Current is Operation operation && operation.Owner == this
+            && operation.Checked is { } position)
+        {
+            operation.Checked = null;
+            if (tail.Next == position.Next && tail.Mark == position.Mark)
+                yield break;
+        }
         long? last = null;
         while (ReadBatch(tail, last, sameHistory) is { } reply)
         {
@@ -327,11 +337,21 @@ public abstract partial class JournalRedisBackend : BaseJournalBackend, IBaseJou
     {
         while (true)
         {
-            byte[][] reply = Run(_ => _pace.Transfer(
-                bytes => _redis.Evaluate(
-                    RedisJournalProtocol.ReadLogsScript, _route, Bytes(_prefix), Bytes(tail.Next), Bytes(tail.Mark),
-                    Bytes(RedisJournalProtocol.ReadLogsBatchLimit), last is null ? [] : Bytes(last.Value), Bytes(bytes)),
-                size: parts => parts.Sum(part => part.Length)));
+            var operation = StudyOperationScope.Current as Operation;
+            byte[]? expected = sameHistory && operation?.Owner == this ? operation.ReadBack : null;
+            byte[][] reply = Run(_ => _pace.Transfer(bytes =>
+            {
+                byte[][] args = [Bytes(_prefix), Bytes(tail.Next), Bytes(tail.Mark),
+                    Bytes(RedisJournalProtocol.ReadLogsBatchLimit), last is null ? [] : Bytes(last.Value), Bytes(bytes)];
+                return expected is null
+                    ? _redis.Evaluate(RedisJournalProtocol.ReadLogsScript, _route, args)
+                    : _redis.Evaluate(ReadAndRelease, _route, [.. args, operation!.Key, operation.Token, expected]);
+            }, size: parts => parts.Sum(part => part.Length)));
+            if (expected is not null)
+            {
+                operation!.ReadBack = null;
+                operation.Released = Says(reply, "released");
+            }
             if (Says(reply, "rewound"))
             {
                 if (!sameHistory)
@@ -379,10 +399,16 @@ public abstract partial class JournalRedisBackend : BaseJournalBackend, IBaseJou
                     repeated |= attempt > 0;
                     bool look = repeated || (tail is not null && _redis.RepeatsCommands);
                     long from = tail?.Next ?? (look ? Math.Max(0, Counter() - 10_000) : 0);
+                    if (StudyOperationScope.Current is Operation operation && operation.Owner == this)
+                        return _redis.Evaluate(GuardedAppend, _route,
+                            [Bytes(_prefix), Bytes(from), Bytes(tail?.Mark ?? ""), Bytes(look ? "again" : ""), Bytes(sign),
+                                .. batch, operation.Key, operation.Token]);
                     return _redis.Evaluate(
                         RedisJournalProtocol.AppendLogScript, _route,
                         [Bytes(_prefix), Bytes(from), Bytes(tail?.Mark ?? ""), Bytes(look ? "again" : ""), Bytes(sign), .. batch]);
                 });
+                if (Says(reply, "lost"))
+                    throw Operation.Lost();
                 if (Says(reply, "torn"))
                     throw Torn(Number(reply[1]), EvictionPolicy());
                 if (Says(reply, "moved"))
@@ -396,6 +422,9 @@ public abstract partial class JournalRedisBackend : BaseJournalBackend, IBaseJou
                     continue;
                 }
                 long number = Number(reply[1]) - batch.Count;
+                if (StudyOperationScope.Current is Operation { Publishing: true } owner && owner.Owner == this
+                    && tail?.Next == number + 1 && records.Count == 1 && records[0].Length <= 4096)
+                    owner.ReadBack = records[0];
                 foreach (byte[] record in batch)
                     tail?.Expect(++number, record);
                 written += batch.Count;

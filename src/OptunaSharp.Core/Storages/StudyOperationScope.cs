@@ -8,16 +8,41 @@ using OptunaSharp.Internal;
 
 namespace OptunaSharp.Storages;
 
+/// <summary>Ownership of a single operation on the shared storage service or file.</summary>
+internal interface IStorageOperation : IDisposable
+{
+    /// <summary>Fails before publication if ownership has been lost.</summary>
+    void Verify() { }
+}
+
 /// <summary>Protects a compound study operation across the calls it makes to storage.</summary>
 /// <remarks>
-///     Workers on the same host can coordinate using the storage file or the server endpoint.
-///     Use a separate mutex per operation and id. No database transaction or journal append
-///     lock is held while a sampler runs. Other backends use their local monitors.
+///     The host mutex coordinates with local workers, including older clients. A storage-specific
+///     lock covers the same operation and id on other hosts. No data transaction or journal
+///     append lock is held while a sampler runs. Private stores use local monitors.
 /// </remarks>
 internal readonly ref struct StudyOperationScope
 {
     private readonly MonitorGate.MonitorScope _local;
     private readonly Mutex? _mutex;
+    private readonly Held? _owned;
+
+    // Sampler hooks can reenter storage on the same synchronous call stack.
+    // A second server session must never wait on its own caller's lock.
+    [ThreadStatic] private static Held? _current;
+
+    private sealed record Held(string Name, BaseStorage Storage, IStorageOperation Operation, Held? Parent, bool Owns);
+
+    /// <summary>The synchronous operation protecting the current storage call, if any.</summary>
+    internal static IStorageOperation? Current => _current?.Operation;
+
+    /// <summary>Checks the innermost operation before writing the result of user code.</summary>
+    /// <param name="storage">The target of this write, which may be nested in a sampler callback.</param>
+    internal static void VerifyOwnership(BaseStorage storage)
+    {
+        if (_current is { } held && ReferenceEquals(storage, held.Storage))
+            held.Operation.Verify();
+    }
 
     /// <summary>Enters an in-process stripe, releasing the GIL if the monitor is busy.</summary>
     /// <param name="gate">The storage's operation monitor.</param>
@@ -27,7 +52,8 @@ internal readonly ref struct StudyOperationScope
     /// <param name="key">Storage identity shared by local processes.</param>
     /// <param name="operation">Enqueue or tell.</param>
     /// <param name="id">Study id for enqueues or trial id for tells.</param>
-    internal StudyOperationScope(string key, string operation, int id)
+    /// <param name="storage">The shared storage to coordinate after taking the local lock.</param>
+    internal StudyOperationScope(string key, string operation, int id, BaseStorage? storage = null)
     {
         string name = string.Create(CultureInfo.InvariantCulture, $"OptunaSharp-{key}-{operation}-{id}");
 #if NET10_0_OR_GREATER
@@ -42,11 +68,46 @@ internal readonly ref struct StudyOperationScope
         {
             if (!Acquire(mutex, 0))
                 Wait(mutex);
-            _mutex = mutex;
+            try
+            {
+                if (storage is not null)
+                    _owned = EnterShared(storage, name, operation, id);
+                _mutex = mutex;
+            }
+            catch
+            {
+                mutex.ReleaseMutex();
+                throw;
+            }
         }
         catch
         {
             mutex.Dispose();
+            throw;
+        }
+    }
+
+    /// <summary>Acquires shared ownership without holding a hosted Python interpreter while waiting.</summary>
+    /// <param name="storage">The storage that owns the operation.</param>
+    /// <param name="name">Local reentrancy key.</param>
+    /// <param name="operation">Enqueue or tell.</param>
+    /// <param name="id">Study or trial identifier.</param>
+    /// <returns>The new ownership record, or null for a local operation.</returns>
+    private static Held? EnterShared(BaseStorage storage, string name, string operation, int id)
+    {
+        for (var held = _current; held is not null; held = held.Parent)
+            if (held.Name == name)
+                return _current = new Held(name, storage, held.Operation, _current, Owns: false);
+
+        IStorageOperation? lease = null;
+        try
+        {
+            MonitorGate.Wait(() => lease = storage.AcquireOperation(operation, id, CancellationToken.None));
+            return lease is null ? null : _current = new Held(name, storage, lease, _current, Owns: true);
+        }
+        catch
+        {
+            lease?.Dispose();
             throw;
         }
     }
@@ -110,8 +171,20 @@ internal readonly ref struct StudyOperationScope
             _local.Dispose();
         else
         {
-            using (_mutex)
-                _mutex.ReleaseMutex();
+            try
+            {
+                if (_owned is not null)
+                {
+                    _current = _owned.Parent;
+                    if (_owned.Owns)
+                        _owned.Operation.Dispose();
+                }
+            }
+            finally
+            {
+                using (_mutex)
+                    _mutex.ReleaseMutex();
+            }
         }
     }
 }

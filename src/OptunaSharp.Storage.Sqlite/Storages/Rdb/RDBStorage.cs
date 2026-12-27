@@ -93,8 +93,15 @@ public sealed partial class RDBStorage : BaseStorage, ICachedStorageBackend, IVe
         return _cacheVersion;
     }
 
+    private string? _databaseFile;
+
     /// <inheritdoc />
     internal override string? CoordinationKey => _coordinationKey;
+
+    /// <inheritdoc />
+    internal override IStorageOperation? AcquireOperation(string operation, int id, System.Threading.CancellationToken stop)
+        => _coordinationKey is null ? null :
+            FileStudyOperation.Acquire(_databaseFile ?? _coordinationKey, operation, id, stop, memory: _databaseFile is null);
 
     /// <summary>Identifies named in-memory databases shared between connections in this process.</summary>
     /// <param name="connectionString">The opened connection's settings.</param>
@@ -299,6 +306,7 @@ public sealed partial class RDBStorage : BaseStorage, ICachedStorageBackend, IVe
             // Ask SQLite for the opened file, including URI and relative paths. Temporary
             // and in-memory databases have no on-disk name.
             string? file = SQLitePCL.raw.sqlite3_db_filename(_conn.Handle!, "main").utf8_to_string();
+            _databaseFile = string.IsNullOrEmpty(file) ? null : file;
             _coordinationKey = string.IsNullOrEmpty(file)
                 ? SharedMemoryKey(_conn.ConnectionString)
                 : StudyOperationScope.FileKey(file);

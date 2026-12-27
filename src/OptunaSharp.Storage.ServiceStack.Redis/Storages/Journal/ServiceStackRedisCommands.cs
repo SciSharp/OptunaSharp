@@ -37,6 +37,9 @@ internal sealed class ServiceStackRedisCommands : IRedisCommands
     public string Address { get; }
 
     /// <inheritdoc />
+    public bool SupportsCoordination => true;
+
+    /// <inheritdoc />
     public long? Database { get; }
 
     /// <inheritdoc />

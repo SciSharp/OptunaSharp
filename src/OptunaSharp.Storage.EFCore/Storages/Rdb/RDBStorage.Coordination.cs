@@ -1,0 +1,171 @@
+using System;
+using System.Collections.Generic;
+using System.Data;
+using System.Data.Common;
+using System.Globalization;
+using System.Threading;
+using Microsoft.EntityFrameworkCore;
+using MySqlConnector;
+using Npgsql;
+
+namespace OptunaSharp.Storages.EFCore;
+
+/// <summary>Coordinates study operations with other sessions on the database server.</summary>
+public sealed partial class RDBStorage
+{
+    private bool _changingPassword;
+
+    // A lock owner may synchronously depend on another trial. Use the separate lock pool
+    // only while a slot is available. An overflow session is short-lived and never pooled.
+    // Count by database across all storages including separate proxy endpoints.
+    private static readonly Dictionary<string, int> Active = new(StringComparer.Ordinal);
+
+    /// <inheritdoc />
+    internal override IStorageOperation AcquireOperation(string operation, int id, CancellationToken stop)
+        => Run(ctx =>
+        {
+            string key = _coordinationKey!;
+            int count;
+            lock (Active)
+                Active[key] = count = Active.GetValueOrDefault(key) + 1;
+            try
+            {
+                var session = NewLockSession(ctx.Database.GetDbConnection(), count);
+                try
+                {
+                    if (stop.CanBeCanceled)
+                        session.OpenAsync(stop).GetAwaiter().GetResult();
+                    else
+                        session.Open();
+                    return new DatabaseOperation(session, key, operation, id, stop);
+                }
+                catch
+                {
+                    session.Dispose();
+                    throw;
+                }
+            }
+            catch
+            {
+                Detach(key);
+                throw;
+            }
+        });
+
+    /// <summary>Forgets finished sessions, including those that failed during setup.</summary>
+    /// <param name="key">The database identity used for local coordination.</param>
+    private static void Detach(string key)
+    {
+        lock (Active)
+        {
+            if (--Active[key] == 0)
+                Active.Remove(key);
+        }
+    }
+
+    /// <summary>Opens locks outside the pool needed by the owner and the other trials.</summary>
+    /// <param name="connection">The unopened connection with the effective driver settings.</param>
+    /// <param name="count">Concurrent operations using this database, including the new owner.</param>
+    /// <returns>A separate connection retaining driver callbacks, outside any ambient transaction.</returns>
+    private DbConnection NewLockSession(DbConnection connection, int count)
+    {
+        if (connection is NpgsqlConnection pg)
+        {
+            var options = new NpgsqlConnectionStringBuilder(pg.ConnectionString);
+            options.ApplicationName = (options.ApplicationName ?? "") + "/OptunaSharp-operations";
+            options.Enlist = false;
+            options.MinPoolSize = 0;
+            options.Multiplexing = false;
+            options.NoResetOnClose = false;
+            options.Pooling &= !_changingPassword && count <= options.MaxPoolSize;
+            return pg.CloneWith(options.ConnectionString);
+        }
+        var mysql = (MySqlConnection)connection;
+        var settings = new MySqlConnectionStringBuilder(mysql.ConnectionString);
+        settings["Application Name"] = settings["Application Name"] + "/OptunaSharp-operations";
+        settings.AutoEnlist = false;
+        settings.ConnectionReset = true;
+        settings.MinimumPoolSize = 0;
+        settings.Pooling &= !_changingPassword && count <= settings.MaximumPoolSize;
+        return mysql.CloneWith(settings.ConnectionString);
+    }
+
+    /// <summary>Holds a database session lock across a compound operation, outside any data transaction.</summary>
+    private sealed class DatabaseOperation : IStorageOperation
+    {
+        private readonly DbConnection _session;
+        private readonly string _database;
+        private readonly string _key;
+        private readonly int _id;
+
+        /// <summary>Waits in the server's lock queue. Closing the owning session also drops its lock.</summary>
+        /// <param name="session">A dedicated session, owned by the caller until construction succeeds.</param>
+        /// <param name="database">The local identity registered before opening the session.</param>
+        /// <param name="operation">Enqueue or tell.</param>
+        /// <param name="id">The study or trial id.</param>
+        /// <param name="stop">Cancellation when a remote client disconnects.</param>
+        internal DatabaseOperation(DbConnection session, string database, string operation, int id, CancellationToken stop)
+        {
+            _session = session;
+            _database = database;
+            _id = id;
+            if (session is NpgsqlConnection)
+            {
+                // Use the physical table identity so clients sharing a schema agree even
+                // when their host names or search paths differ.
+                _key = operation == "tell" ? "'trials'::regclass::oid::int" : "'studies'::regclass::oid::int";
+                Execute($"SELECT pg_advisory_lock({_key}, @id)", stop);
+            }
+            else
+            {
+                _key = operation == "tell" ? "':tell:'" : "':enqueue:'";
+                if (Convert.ToInt32(Execute($"SELECT GET_LOCK({MySqlName}, 30)", stop), CultureInfo.InvariantCulture) != 1)
+                    throw new TimeoutException("MySQL did not grant the study operation lock.");
+            }
+        }
+
+        /// <summary>The database name and operation form a bounded name in MySQL's server-wide namespace.</summary>
+        private string MySqlName => $"CONCAT('optuna:', SHA2(CONCAT(DATABASE(), {_key}, @id), 224))";
+
+        /// <summary>Executes a lock statement with the trial or study identifier bound as a parameter.</summary>
+        /// <param name="sql">The provider-specific statement.</param>
+        /// <param name="stop">A token for canceling an outstanding lock wait.</param>
+        /// <returns>The first value returned by the server.</returns>
+        private object? Execute(string sql, CancellationToken stop = default)
+        {
+            using var command = _session.CreateCommand();
+            command.CommandText = sql;
+            AddParam(command, "@id", _id);
+            return stop.CanBeCanceled
+                ? command.ExecuteScalarAsync(stop).GetAwaiter().GetResult()
+                : command.ExecuteScalar();
+        }
+
+        /// <inheritdoc />
+        public void Verify()
+        {
+            bool held = _session is NpgsqlConnection
+                ? Execute($"SELECT EXISTS (SELECT 1 FROM pg_locks WHERE locktype = 'advisory' AND pid = pg_backend_pid() " +
+                    $"AND classid = ({_key})::oid AND objid = @id::oid AND objsubid = 2 AND granted)") is true
+                : Convert.ToInt32(Execute($"SELECT IS_USED_LOCK({MySqlName}) = CONNECTION_ID()"), CultureInfo.InvariantCulture) == 1;
+            if (!held)
+                throw new InvalidOperationException("The database session lost its study operation lock.");
+        }
+
+        /// <inheritdoc />
+        public void Dispose()
+        {
+            try
+            {
+                using (_session)
+                {
+                    if (_session.State == ConnectionState.Open)
+                        Execute(_session is NpgsqlConnection
+                            ? $"SELECT pg_advisory_unlock({_key}, @id)"
+                            : $"SELECT RELEASE_LOCK({MySqlName})");
+                }
+            }
+            finally { Detach(_database); }
+        }
+    }
+}

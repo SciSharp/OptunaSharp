@@ -82,6 +82,20 @@ public partial class JournalStorage : BaseStorage
 
     /// <inheritdoc />
     internal override string? CoordinationKey => _backend.CoordinationKey;
+
+    /// <inheritdoc />
+    internal override IStorageOperation? AcquireOperation(string operation, int id, CancellationToken stop)
+    {
+        // Capture a hint for the first read. Never wait for another worker under the journal lock.
+        (int Next, string Mark)? cursor = null;
+        if (_server is not null && !stop.CanBeCanceled)
+        {
+            using (MonitorGate.Scope(_threadLock))
+                cursor = (_tail.Next, _tail.Mark);
+        }
+        return _backend.AcquireOperation(operation, id, stop, cursor);
+    }
+
     // Held through every round trip to the backend, and so also while a Redis server is away. A thread that holds Python's GIL gives
     // it up for such a wait and needs it back before it lets go of this lock, so nobody may wait for this lock with the GIL in hand:
     // it is entered through MonitorGate everywhere (docs/THREADING.md, section 7.4).

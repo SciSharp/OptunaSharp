@@ -100,6 +100,9 @@ public static class GrpcProxyServiceExtensions
         if (services.Any(service => service.ServiceType == typeof(StorageCallInterceptor)))
             return services.AddGrpc();
 
+        services.AddSingleton<global::Grpc.AspNetCore.Server.Model.IServiceMethodProvider<OptunaStorageProxyService>,
+            StudyOperationMethods>(provider => new StudyOperationMethods(
+                provider.GetService<IHostApplicationLifetime>()?.ApplicationStopping ?? default));
         services.AddSingleton(provider => new StorageCallInterceptor(
             maxWorkers, provider.GetService<IHostApplicationLifetime>()?.ApplicationStopping ?? default));
         return services.AddGrpc().AddServiceOptions<OptunaStorageProxyService>(options =>

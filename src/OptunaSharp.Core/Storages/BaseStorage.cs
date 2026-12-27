@@ -56,13 +56,20 @@ public abstract class BaseStorage
     /// <summary>The key for same-host coordination, or null to use the backend's own monitors.</summary>
     internal virtual string? CoordinationKey => null;
 
+    /// <summary>Acquires the part of a study operation shared by workers on different hosts.</summary>
+    /// <param name="operation">The enqueue or tell operation.</param>
+    /// <param name="id">Study id for enqueue, trial id for tell.</param>
+    /// <param name="stop">Cancellation while waiting for the resource.</param>
+    /// <returns>Ownership until disposal, or null for local-only stores.</returns>
+    internal virtual IStorageOperation? AcquireOperation(string operation, int id, CancellationToken stop) => null;
+
     /// <summary>Serializes the check and insertion of a queued trial with other duplicate checks.</summary>
     /// <param name="studyId">Storage identifier of the study.</param>
     /// <returns>A scope independent of the tell monitors.</returns>
     internal StudyOperationScope EnterEnqueue(int studyId)
     {
         if (CoordinationKey is { } key)
-            return new StudyOperationScope(key, "enqueue", studyId);
+            return new StudyOperationScope(key, "enqueue", studyId, this);
         var gates = LazyInitializer.EnsureInitialized(ref _coordination.Enqueues, static () => new object?[TellLockStripes]);
         return new StudyOperationScope(LazyInitializer.EnsureInitialized(ref gates[(uint)studyId % TellLockStripes]));
     }
@@ -102,7 +109,7 @@ public abstract class BaseStorage
     ///         caller therefore enters this monitor through <see cref="TellLocked{T}" />, i.e. through
     ///         <c>MonitorGate</c>, which releases the GIL while it waits. Caches over the same backend instance
     ///         share these monitors. Backends with a <see cref="CoordinationKey" /> use a per-trial mutex
-    ///         instead, including across local processes in the same mutex namespace.
+    ///         across local processes and acquire the corresponding file or server lock when supported.
     ///     </para>
     /// </remarks>
     internal object TellLockFor(int trialId) => _coordination.Tells[(uint)trialId % TellLockStripes];
@@ -112,7 +119,7 @@ public abstract class BaseStorage
     /// <returns>The scope held until the tell completes or fails.</returns>
     private StudyOperationScope EnterTell(int trialId)
         => CoordinationKey is { } key
-            ? new StudyOperationScope(key, "tell", trialId)
+            ? new StudyOperationScope(key, "tell", trialId, this)
             : new StudyOperationScope(TellLockFor(trialId));
 
     /// <summary>

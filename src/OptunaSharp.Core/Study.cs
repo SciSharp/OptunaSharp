@@ -760,7 +760,8 @@ public class Study
     /// <exception cref="UpdateFinishedTrialError">A writer outside the shared lock finished the trial during this tell.</exception>
     /// <remarks>
     ///     Tells of one trial through the same backend take turns, including those from the optimize loop.
-    ///     Local workers using the same file or server identity share this lock in the same OS mutex namespace.
+    ///     OptunaSharp workers also coordinate through supported storage servers and shared file locks.
+    ///     Clients outside this protocol can still race with a tell.
     ///     After a successful tell, later callers see the finished trial before running the sampler's
     ///     <c>AfterTrial</c>. They get an error or the stored trial when <c>skipIfFinished</c> is set.
     ///     A crash before the state write can leave the trial running even if the hook already ran.
@@ -794,7 +795,8 @@ public class Study
     /// <exception cref="UpdateFinishedTrialError">A writer outside the shared lock finished the trial during this tell.</exception>
     /// <remarks>
     ///     Tells of one trial through the same backend take turns, including those from the optimize loop.
-    ///     Local workers using the same file or server identity share this lock in the same OS mutex namespace.
+    ///     OptunaSharp workers also coordinate through supported storage servers and shared file locks.
+    ///     Clients outside this protocol can still race with a tell.
     ///     After a successful tell, later callers see the finished trial before running the sampler's
     ///     <c>AfterTrial</c>. They get an error or the stored trial when <c>skipIfFinished</c> is set.
     ///     A crash before the state write can leave the trial running even if the hook already ran.
@@ -814,7 +816,8 @@ public class Study
     /// <exception cref="UpdateFinishedTrialError">A writer outside the shared lock finished the trial during this tell.</exception>
     /// <remarks>
     ///     Tells of one trial through the same backend take turns, including those from the optimize loop.
-    ///     Local workers using the same file or server identity share this lock in the same OS mutex namespace.
+    ///     OptunaSharp workers also coordinate through supported storage servers and shared file locks.
+    ///     Clients outside this protocol can still race with a tell.
     ///     After a successful tell, later callers see the finished trial before running the sampler's
     ///     <c>AfterTrial</c>. They get an error or the stored trial when <c>skipIfFinished</c> is set.
     ///     A crash before the state write can leave the trial running even if the hook already ran.
@@ -834,7 +837,8 @@ public class Study
     /// <exception cref="UpdateFinishedTrialError">A writer outside the shared lock finished the trial during this tell.</exception>
     /// <remarks>
     ///     Tells of one trial through the same backend take turns, including those from the optimize loop.
-    ///     Local workers using the same file or server identity share this lock in the same OS mutex namespace.
+    ///     OptunaSharp workers also coordinate through supported storage servers and shared file locks.
+    ///     Clients outside this protocol can still race with a tell.
     ///     After a successful tell, later callers see the finished trial before running the sampler's
     ///     <c>AfterTrial</c>. They get an error or the stored trial when <c>skipIfFinished</c> is set.
     ///     A crash before the state write can leave the trial running even if the hook already ran.
@@ -949,8 +953,8 @@ public class Study
     /// <param name="skipIfExists">When <c>true</c>, prevents duplicate trials from being enqueued again.</param>
     /// <remarks>
     ///     Concurrent callers using <paramref name="skipIfExists" /> take turns checking and inserting for a study.
-    ///     Local workers using the same file or server identity share this lock across processes in the same OS
-    ///     mutex namespace. Other hosts, aliases and clients that bypass the lock can still enqueue duplicates.
+    ///     OptunaSharp workers coordinate through supported storage servers and shared file locks.
+    ///     Clients that bypass this protocol can still enqueue duplicates.
     /// </remarks>
     public void EnqueueTrial(
         OrderedDict<string, object?> @params,
@@ -973,6 +977,7 @@ public class Study
         {
             if (!ShouldSkipEnqueue(@params))
             {
+                StudyOperationScope.VerifyOwnership(Storage);
                 Enqueue();
                 return;
             }

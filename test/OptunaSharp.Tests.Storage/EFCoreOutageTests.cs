@@ -407,6 +407,7 @@ public abstract class EFCoreOutageTestsBase
         rotating.CreateNewTrial(study);
         Volatile.Read(ref secret).Should().Be("second");
         rotating.GetAllTrials(study).Should().HaveCount(2);
+        Optuna.LoadStudy("rotated", rotating).Tell(1, Math.BitIncrement(2.0)).Value.Should().Be(Math.BitIncrement(2.0));
 
         ((Action)(() => _ = new RDBStorage(Provider, Through(proxy, "rotating", "first")))).Should().Throw<Exception>("opening checks the password");
     }
@@ -830,8 +831,12 @@ public sealed class MySqlOutageTests : EFCoreOutageTestsBase
             .UsePeriodicPasswordProvider((_, _) => ValueTask.FromResult(password), TimeSpan.FromMinutes(1), TimeSpan.FromSeconds(1)).Build();
 
         await using MySqlDataSource mine = Build();
-        using (var storage = new RDBStorage(mine))
-            storage.CreateNewStudy(new[] { StudyDirection.Minimize }, "mine");
+        using (var storage = new RDBStorage(mine, new EFCoreRdbOptions { OutageTolerance = TimeSpan.Zero }))
+        {
+            var study = Optuna.CreateStudy(storage: storage, studyName: "mine");
+            var trial = study.Ask();
+            study.Tell(trial, Math.BitIncrement(1.0)).Value.Should().Be(Math.BitIncrement(1.0));
+        }
         await using (var conn = await mine.OpenConnectionAsync())
             conn.State.Should().Be(System.Data.ConnectionState.Open);
 

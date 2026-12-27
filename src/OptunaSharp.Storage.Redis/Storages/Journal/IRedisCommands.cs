@@ -20,6 +20,9 @@ internal interface IRedisCommands
     /// <summary>Logical database number, or null for commands with no known shared endpoint.</summary>
     long? Database => null;
 
+    /// <summary>Whether this client supports study operation scripts even without a published endpoint.</summary>
+    bool SupportsCoordination => false;
+
     /// <summary>
     ///     Whether the library repeats a command by itself after its answer was lost. The journal then looks for its own record at every append,
     ///     and not only after a failure that it has seen.

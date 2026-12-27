@@ -223,6 +223,7 @@ internal static class TellHelpers
         }
         finally
         {
+            Storages.StudyOperationScope.VerifyOwnership(study.Storage);
             study.Storage.SetTrialStateValues(frozenTrial.TrialId, state!.Value, finalValues);
         }
 

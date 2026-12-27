@@ -21,6 +21,7 @@ public sealed class StudyCoordinationProcessTests
     private static readonly TimeSpan Limit = TimeSpan.FromSeconds(20);
     private readonly string _dir = Directory.CreateTempSubdirectory("study-coordination-").FullName;
     private string? _endpoint;
+    private OutageProxy? _route;
     private string Database => _endpoint ?? Path.Combine(_dir, "data");
     private string Alias => _endpoint ?? Path.Combine(_dir, ".", "data");
 
@@ -39,7 +40,7 @@ public sealed class StudyCoordinationProcessTests
         {
             int port = TestServer.FreePort();
             _endpoint = port.ToString(System.Globalization.CultureInfo.InvariantCulture);
-            return TestServer.Over(new InMemoryStorage(), port);
+            return TestServer.Over(new InMemoryStorage(), port, options => options.MaxWorkers = 1);
         }
         if (kind is "redis" or "NRedisStack" or "ServiceStack")
         {
@@ -55,7 +56,11 @@ public sealed class StudyCoordinationProcessTests
             : StorageWorker.Open(kind, Database);
 
     [TestCleanup]
-    public void Cleanup() => Directory.Delete(_dir, recursive: true);
+    public void Cleanup()
+    {
+        _route?.Dispose();
+        Directory.Delete(_dir, recursive: true);
+    }
 
     [TestMethod]
     [DataRow("postgres", false)]
@@ -132,6 +137,11 @@ public sealed class StudyCoordinationProcessTests
     public void PausedSampler_DoesNotBlockAnUnrelatedTrialOnTheSameStripe(string kind)
     {
         using var server = Prepare(kind);
+        // A paused callback must not occupy the only connection for storage calls.
+        if (kind == "postgres")
+            _endpoint = new Npgsql.NpgsqlConnectionStringBuilder(Database) { MaxPoolSize = 1 }.ConnectionString;
+        if (kind == "mysql")
+            _endpoint = new MySqlConnector.MySqlConnectionStringBuilder(Database) { MaximumPoolSize = 1 }.ConnectionString;
         var backend = Open(kind);
         using var lifetime = backend as IDisposable;
         using var inside = new ManualResetEventSlim();
@@ -162,6 +172,145 @@ public sealed class StudyCoordinationProcessTests
         var trials = other.Trials;
         Assert.AreEqual(1.5, trials[0].Value);
         Assert.AreEqual(2.5, trials[64].Value);
+    }
+
+    [TestMethod]
+    [DataRow("postgres")]
+    [DataRow("mysql")]
+    public void PausedRemoteCallbacks_DoNotExhaustThePoolNeededByAnotherTrial(string kind)
+    {
+        using var fixture = Prepare(kind);
+        _endpoint = kind == "postgres"
+            ? new Npgsql.NpgsqlConnectionStringBuilder(Database) { MaxPoolSize = 2 }.ConnectionString
+            : new MySqlConnector.MySqlConnectionStringBuilder(Database) { MaximumPoolSize = 2 }.ConnectionString;
+        var backend = Open(kind);
+        using var lifetime = backend as IDisposable;
+        int port = TestServer.FreePort();
+        using var server = TestServer.Over(backend, port, o => o.MaxWorkers = 1);
+        using var left = new GrpcStorageProxy("127.0.0.1", port);
+        using var right = new GrpcStorageProxy("127.0.0.1", port);
+        using var a = new ManualResetEventSlim();
+        using var b = new ManualResetEventSlim();
+        using var release = new ManualResetEventSlim();
+        var first = Optuna.CreateStudy(storage: left, studyName: "shared", sampler: new BlockingSampler(a, release));
+        var second = Optuna.LoadStudy("shared", right, sampler: new BlockingSampler(b, release));
+        var peer = Optuna.LoadStudy("shared", backend, sampler: new RandomSampler(7));
+        for (int i = 0; i < 3; i++)
+            peer.Ask();
+        var writingA = LongRunning(() => first.Tell(0, 1.25));
+        var writingB = LongRunning(() => second.Tell(1, 2.25));
+        Task? independent = null;
+        try
+        {
+            Assert.IsTrue(a.Wait(Limit) && b.Wait(Limit));
+            independent = LongRunning(() => peer.Tell(2, 3.25));
+            Assert.IsTrue(independent.Wait(TimeSpan.FromSeconds(3)),
+                "The two held sessions consumed the entire lock pool.");
+        }
+        finally
+        {
+            release.Set();
+            Task.WhenAll(writingA, writingB, independent ?? Task.CompletedTask).WaitAsync(Limit).GetAwaiter().GetResult();
+        }
+        CollectionAssert.AreEqual(new double?[] { 1.25, 2.25, 3.25 }, peer.Trials.Select(t => t.Value).ToArray());
+    }
+
+    [TestMethod]
+    [DataRow("shared-memory")]
+    [DataRow("uri-memory")]
+    [DataRow("sqlite")]
+    [DataRow("journal")]
+    [DataRow("postgres")]
+    [DataRow("mysql")]
+    [DataRow("redis")]
+    public void IndependentGrpcServers_SerializeTellsThroughTheirSharedStore(string kind)
+    {
+        using var fixture = Prepare(kind);
+        var left = Open(kind);
+        using var leftLifetime = left as IDisposable;
+        var right = Open(kind);
+        using var rightLifetime = right as IDisposable;
+        int a = TestServer.FreePort();
+        using var serverA = TestServer.Over(left, a, o => o.MaxWorkers = 1);
+        int b = TestServer.FreePort();
+        using var serverB = TestServer.Over(right, b, o => o.MaxWorkers = 1);
+        using var first = new GrpcStorageProxy("127.0.0.1", a);
+        using var second = new GrpcStorageProxy("127.0.0.1", b);
+        using var inside = new ManualResetEventSlim();
+        using var release = new ManualResetEventSlim();
+        using var started = new ManualResetEventSlim();
+        var owner = Optuna.CreateStudy(storage: first, studyName: "shared", sampler: new BlockingSampler(inside, release));
+        owner.Ask();
+        owner.Ask();
+        var counter = new CountingSampler();
+        var peer = Optuna.LoadStudy("shared", second, sampler: counter);
+        var writing = LongRunning(() => owner.Tell(0, Math.BitIncrement(1.0)));
+        Task? waiting = null;
+        Task? independent = null;
+        try
+        {
+            Assert.IsTrue(inside.Wait(Limit));
+            waiting = LongRunning(() =>
+            {
+                started.Set();
+                peer.Tell(0, 9.0, skipIfFinished: true);
+            });
+            Assert.IsTrue(started.Wait(Limit));
+            Assert.IsFalse(SpinWait.SpinUntil(() => waiting.IsCompleted, TimeSpan.FromMilliseconds(500)),
+                "The second proxy allowed a competing sampler into the same trial.");
+            independent = LongRunning(() => peer.Tell(1, 2.5));
+            Assert.IsTrue(independent.Wait(TimeSpan.FromSeconds(5)), "The blocked RPC starved the other trial.");
+        }
+        finally
+        {
+            release.Set();
+            Task.WhenAll(writing, waiting ?? Task.CompletedTask, independent ?? Task.CompletedTask)
+                .WaitAsync(Limit).GetAwaiter().GetResult();
+        }
+        Assert.AreEqual(1, counter.Calls);
+        Assert.AreEqual(Math.BitIncrement(1.0), peer.Trials[0].Value);
+        Assert.AreEqual(2.5, peer.Trials[1].Value);
+    }
+
+    [TestMethod]
+    [DataRow("postgres")]
+    [DataRow("mysql")]
+    [DataRow("grpc")]
+    public void DroppedSession_CannotPublishAfterACompetitorTakesOver(string kind)
+    {
+        using var server = Prepare(kind);
+        var direct = Open(kind);
+        using var lifetime = direct as IDisposable;
+        var peer = Optuna.CreateStudy(storage: direct, studyName: "shared", sampler: new RandomSampler(6));
+        peer.Ask();
+        _endpoint = Relay(kind);
+        var behindRelay = Open(kind);
+        using var relayedLifetime = behindRelay as IDisposable;
+        using var inside = new ManualResetEventSlim();
+        using var release = new ManualResetEventSlim();
+        var owner = Optuna.LoadStudy("shared", behindRelay, sampler: new BlockingSampler(inside, release));
+        Exception? failure = null;
+        var writing = LongRunning(() =>
+        {
+            try { owner.Tell(0, 3.75); }
+            catch (Exception error) { failure = error; }
+        });
+        try
+        {
+            Assert.IsTrue(inside.Wait(Limit));
+            _route!.Disconnect();
+            var second = LongRunning(() => peer.Tell(0, Math.BitIncrement(5.0)));
+            second.WaitAsync(TimeSpan.FromSeconds(8)).GetAwaiter().GetResult();
+        }
+        finally
+        {
+            release.Set();
+            writing.WaitAsync(Limit).GetAwaiter().GetResult();
+        }
+        Assert.IsNotNull(failure);
+        Assert.IsFalse(failure is UpdateFinishedTrialError,
+            "The old owner tried to publish after losing its session.");
+        Assert.AreEqual(Math.BitIncrement(5.0), peer.Trials[0].Value);
     }
 
     private sealed class BlockingSampler(ManualResetEventSlim inside, ManualResetEventSlim release) : RandomSampler(7)
@@ -218,6 +367,84 @@ public sealed class StudyCoordinationProcessTests
         Assert.IsTrue(waited, "Two processes entered the same tell.");
         Assert.IsTrue(unrelatedFinished, "The other trial could not finish while the owner was paused.");
         CollectionAssert.AreEqual(new[] { 7.25, 2.25 }, study.Trials.Select(t => t.Value!.Value).ToArray());
+    }
+
+    [TestMethod]
+    [DataRow("redis")]
+    [DataRow("NRedisStack")]
+    [DataRow("ServiceStack")]
+    public void SupersededRedisOwner_CannotPublishOrRemoveItsSuccessor(string kind)
+    {
+        using var server = Prepare(kind);
+        using var raw = RedisSession.RawConnection();
+        var db = raw.GetDatabase();
+        var backend = Open(kind);
+        using var lifetime = backend as IDisposable;
+        using var inside = new ManualResetEventSlim();
+        using var release = new ManualResetEventSlim();
+        var study = Optuna.CreateStudy(storage: backend, studyName: "shared",
+            sampler: new BlockingSampler(inside, release));
+        int id = study.Ask().TrialId;
+        string key = $"{Database}:optunasharp:tell:{id}";
+        var writer = LongRunning(() => study.Tell(0, 2.25));
+        try
+        {
+            Assert.IsTrue(inside.Wait(Limit));
+            db.StringSet(key, "successor", TimeSpan.FromMinutes(1));
+        }
+        finally { release.Set(); }
+        try
+        {
+            Assert.ThrowsExactly<InvalidOperationException>(() => writer.WaitAsync(Limit).GetAwaiter().GetResult());
+            Assert.AreEqual(TrialState.Running, backend.GetTrial(id).State);
+            Assert.AreEqual("successor", (string?)db.StringGet(key));
+        }
+        finally { db.KeyDelete(key); }
+    }
+
+    [TestMethod]
+    public void InjectedRedisManager_CoordinatesWithAClientOnAnotherHost()
+    {
+        using var fixture = Prepare("redis");
+        using var manager = ServiceStackJournalRedisBackend.CreateManager(RedisUrl.Parse(RedisSession.Url));
+        using var adapter = new ServiceStackJournalRedisBackend(manager, prefix: Database);
+        var backend = new JournalStorage(adapter);
+        var counter = new CountingSampler();
+        var study = Optuna.CreateStudy(storage: backend, studyName: "shared", sampler: counter);
+        study.Ask();
+        Compete("redis", true, "tell", () => study.Tell(0, 7.5, skipIfFinished: true));
+        Assert.AreEqual(0, counter.Calls);
+        Assert.AreEqual(Math.BitIncrement(0.5), study.Trials.Single().Value);
+    }
+
+    [TestMethod]
+    public void LongRedisCallback_RenewsOwnershipWhilePaused()
+    {
+        using var server = Prepare("redis");
+        using var raw = RedisSession.RawConnection();
+        var db = raw.GetDatabase();
+        var backend = Open("redis");
+        using var lifetime = backend as IDisposable;
+        var study = Optuna.CreateStudy(storage: backend, studyName: "shared", sampler: new RandomSampler(7));
+        int id = study.Ask().TrialId;
+        string key = $"{Database}:optunasharp:tell:{id}";
+        using var process = Start("redis", "tell");
+        try
+        {
+            WaitInside(process);
+            var token = db.StringGet(key);
+            var remaining = db.KeyTimeToLive(key);
+            Assert.IsTrue(token.HasValue && remaining.HasValue && remaining < Limit);
+            Thread.Sleep(remaining.Value + TimeSpan.FromMilliseconds(500));
+            Assert.AreEqual(token, db.StringGet(key));
+        }
+        finally
+        {
+            if (!process.HasExited)
+                process.StandardInput.WriteLine("release");
+            Finish(process);
+        }
+        Assert.AreEqual(Math.BitIncrement(0.5), study.Trials.Single().Value);
     }
 
     [TestMethod]
@@ -382,6 +609,32 @@ public sealed class StudyCoordinationProcessTests
     private static Task LongRunning(Action work) => Task.Factory.StartNew(work,
         CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
 
+    private string Relay(string kind)
+    {
+        if (kind == "postgres")
+        {
+            var options = new Npgsql.NpgsqlConnectionStringBuilder(Database);
+            _route = new OutageProxy(options.Host!, options.Port);
+            options.Host = "127.0.0.1";
+            options.Port = _route.Port;
+            return options.ConnectionString;
+        }
+        else if (kind == "mysql")
+        {
+            var options = new MySqlConnector.MySqlConnectionStringBuilder(Database);
+            _route = new OutageProxy(options.Server, (int)options.Port);
+            options.Server = "127.0.0.1";
+            options.Port = (uint)_route.Port;
+            return options.ConnectionString;
+        }
+        else if (kind == "grpc")
+        {
+            _route = new OutageProxy("127.0.0.1", int.Parse(Database, System.Globalization.CultureInfo.InvariantCulture));
+            return _route.Port.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        }
+        throw new ArgumentOutOfRangeException(nameof(kind));
+    }
+
     private Process Start(string kind, string operation)
     {
         var info = new ProcessStartInfo(Environment.GetEnvironmentVariable("DOTNET_HOST_PATH") ?? "dotnet")
@@ -396,14 +649,25 @@ public sealed class StudyCoordinationProcessTests
         info.ArgumentList.Add(Path.Combine(AppContext.BaseDirectory, "OptunaSharp.StorageProbe.dll"));
         // The child uses StackExchange.Redis even when the parent uses another adapter.
         info.ArgumentList.Add(kind is "NRedisStack" or "ServiceStack" ? "redis" : kind);
+        // Give the process a different route to the very same server. The two
+        // clients cannot rely on matching host-local mutex names, even on CI.
+        string endpoint = _endpoint ?? "./data";
         if (kind is "postgres" or "mysql")
         {
-            // Keep the test database credentials out of the process command line.
-            info.Environment["OPTUNASHARP_PROBE_CONNECTION"] = Database;
-            info.ArgumentList.Add("-");
+            info.Environment["OPTUNASHARP_PROBE_CONNECTION"] = Relay(kind);
+            endpoint = "-";
         }
-        else
-            info.ArgumentList.Add(_endpoint ?? "./data");
+        else if (kind == "grpc")
+            endpoint = Relay(kind);
+        else if (kind is "redis" or "ServiceStack" or "NRedisStack")
+        {
+            var uri = new UriBuilder(RedisSession.Url);
+            _route = new OutageProxy(uri.Host, uri.Port < 0 ? 6379 : uri.Port);
+            uri.Host = "127.0.0.1";
+            uri.Port = _route.Port;
+            info.Environment["OPTUNASHARP_REDIS_URL"] = uri.Uri.AbsoluteUri;
+        }
+        info.ArgumentList.Add(endpoint);
         info.ArgumentList.Add(operation);
         return Process.Start(info)!;
     }

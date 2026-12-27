@@ -33,6 +33,9 @@ public sealed class OptunaStorageProxyService : ProtoApi.StorageService.StorageS
 {
     private readonly BaseStorage _backend;
 
+    /// <summary>The same backend that handles ordinary storage requests.</summary>
+    internal BaseStorage Storage => _backend;
+
     /// <summary>Optional cache identity exchanged only with clients that request it.</summary>
     internal const string HistoryHeader = "optunasharp-history";
     private static readonly ConditionalWeakTable<object, string> HistoryIds = new();

@@ -53,7 +53,7 @@ namespace OptunaSharp.Storages.EFCore;
 ///     study.Optimize(t => Math.Pow(t.SuggestFloat("x", -100, 100), 2), nTrials: 10);
 ///     </code>
 /// </example>
-public sealed class RDBStorage : BaseStorage, ICachedStorageBackend, IOutageAware, IDisposable, IAsyncDisposable
+public sealed partial class RDBStorage : BaseStorage, ICachedStorageBackend, IOutageAware, IDisposable, IAsyncDisposable
 {
     private static readonly Logger _logger = OptunaLogging.GetLogger("optuna.storages._rdb.storage");
 
@@ -255,6 +255,7 @@ public sealed class RDBStorage : BaseStorage, ICachedStorageBackend, IOutageAwar
         ValidateOptions(options);
 
         _provider = RdbProvider.PostgreSql;
+        _changingPassword = true;
         Url = dataSource.ConnectionString;
         SetHeartbeat(options);
         _dataSource = dataSource;
@@ -303,6 +304,7 @@ public sealed class RDBStorage : BaseStorage, ICachedStorageBackend, IOutageAwar
         ValidateOptions(options);
 
         _provider = RdbProvider.MySql;
+        _changingPassword = true;
         Url = dataSource.ConnectionString;
         SetHeartbeat(options);
         _ownedDataSource = ownsDataSource ? dataSource : null;
@@ -385,6 +387,7 @@ public sealed class RDBStorage : BaseStorage, ICachedStorageBackend, IOutageAwar
     private void InitFromConnectionString(RdbProvider provider, string connString, EFCoreRdbOptions options, string url)
     {
         _provider = provider;
+        _changingPassword = options.PasswordProvider is not null;
         Url = url;
         SetHeartbeat(options);
         bool passwordMayChange = options.PasswordProvider is not null;

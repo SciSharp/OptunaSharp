@@ -67,6 +67,10 @@ public sealed class GrpcStorageProxy : BaseStorage, IOutageAware, IDisposable, I
     /// <inheritdoc />
     internal override string? CoordinationKey => _connection.CoordinationKey;
 
+    /// <inheritdoc />
+    internal override IStorageOperation? AcquireOperation(string operation, int id, CancellationToken stop)
+        => Call((_, _, _) => GrpcStudyOperation.Open(_connection.Current.Channel, operation, id, stop));
+
     // Four ways in, from "just give it host+port" (Optuna-identical) to "here is the channel I already
     // built". The richer overloads expose the whole Grpc.Net.Client surface (TLS credentials, a custom
     // HttpHandler, timeouts/retry via GrpcChannelOptions.ServiceConfig, max message sizes, compression,

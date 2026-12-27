@@ -199,6 +199,10 @@ public class CachedStorage : BaseStorage, IBaseHeartbeat, IOutageAware
     /// <inheritdoc />
     internal override string? CoordinationKey => _backendStorage.CoordinationKey;
 
+    /// <inheritdoc />
+    internal override IStorageOperation? AcquireOperation(string operation, int id, CancellationToken stop)
+        => _backendStorage.AcquireOperation(operation, id, stop);
+
     /// <param name="directions">Objective directions in the same order as the objective values.</param>
     /// <param name="studyName">Name identifying the study in the selected storage.</param>
     /// <inheritdoc />

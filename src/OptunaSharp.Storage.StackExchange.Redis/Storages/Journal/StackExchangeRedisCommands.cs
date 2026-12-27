@@ -87,6 +87,9 @@ internal sealed class StackExchangeRedisCommands : IRedisCommands, IDisposable, 
     public string Address { get; }
 
     /// <inheritdoc />
+    public bool SupportsCoordination => true;
+
+    /// <inheritdoc />
     public long? Database => Db.Database;
 
     /// <inheritdoc />

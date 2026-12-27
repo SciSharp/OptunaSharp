@@ -20,6 +20,16 @@ public abstract class BaseJournalBackend
     /// <summary>The journal's identity for coordination across processes on this host, if known.</summary>
     internal virtual string? CoordinationKey => null;
 
+    /// <summary>Coordinates compound operations on the shared journal.</summary>
+    /// <param name="operation">Enqueue or tell.</param>
+    /// <param name="id">Study or trial identifier.</param>
+    /// <param name="stop">Cancellation while waiting.</param>
+    /// <param name="cursor">The reader's position and history mark, if the backend can check them during acquisition.</param>
+    /// <returns>The operation held by the caller, or null for a private journal.</returns>
+    internal virtual IStorageOperation? AcquireOperation(string operation, int id, System.Threading.CancellationToken stop,
+        (int Next, string Mark)? cursor)
+        => null;
+
     /// <summary>
     ///     Read logs with a log number greater than or equal to <paramref name="logNumberFrom" />.
     ///     If <paramref name="logNumberFrom" /> is 0, read all the logs.

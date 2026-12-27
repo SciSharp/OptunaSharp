@@ -128,7 +128,8 @@ public static class RedisJournalProtocol
     // The second part is for a counter that is behind its records or gone. That is no failover, because a replica gets the counter
     // together with the record, but a cache that throws away keys to make room. As long as no record is missing the counter can be found
     // again; a record behind a gap means that the server has thrown away a part of the study as well.
-    private const string CheckHistory =
+    /// <summary>Common history validation for journal reads, writes and operation grants.</summary>
+    internal const string CheckHistory =
         """
         local function key(i) return string.format('%s:log:%d', ARGV[1], i) end
         local function text(i) return string.format('%d', i) end
