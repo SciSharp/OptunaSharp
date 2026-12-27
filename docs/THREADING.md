@@ -999,6 +999,70 @@ prevent a change after its last check, protect a client that bypasses the
 protocol, or make MySQL's implicit DDL commits transactional. A cached result
 is not a fresh election check.
 
+A SQL proxy must keep each advisory session on one physical connection for its
+lifetime. OptunaSharp obtains the owner id from the server granting the lock.
+A session pool may advertise a different id to the driver. Transaction and
+statement pooling cannot provide this guarantee. With an election provider or
+database fence, a waiter rechecks authority between one-second waits in the
+server queue. A confirmed change of term permanently retires the storage.
+A temporary loss of quorum can recover if the same term is confirmed again.
+
+**Fencing writes in the database.** To order a handoff against a commit already
+on the wire, set `EFCoreRdbOptions.DatabaseFenceToken` on every writer. This is
+optional and can be combined with `PrimaryEpochProvider`. Initialize the Optuna
+schema and its version rows first. Fenced workers skip schema creation and
+refuse to initialize missing version rows. In the same database and schema,
+have the operator create and seed one additional table. Use InnoDB on MySQL
+and MariaDB. The example begins at token 41.
+
+```sql
+CREATE TABLE optunasharp_write_fence (
+    fence_id INTEGER PRIMARY KEY,
+    token BIGINT NOT NULL
+);
+INSERT INTO optunasharp_write_fence (fence_id, token) VALUES (1, 41);
+```
+
+```csharp
+var options = new EFCoreRdbOptions { DatabaseFenceToken = 41 };
+using var storage = new RDBStorage(provider, connectionString, options);
+```
+
+Give the worker permission to read and take a shared row lock. Reserve token
+changes for the operator. PostgreSQL requires an update privilege on at least
+one column for locking reads. Use a separate column for this privilege if the
+worker must have no ability to change either key or token.
+
+Each checkout checks the expected token. Immediately before a write commits,
+including a trial heartbeat, the transaction takes a shared lock on row 1 and
+checks the token again. Concurrent writers can share this lock. It lasts through
+commit or rollback and is never held while a sampler runs. A worker encountering
+a locked or changed row aborts the write. The server must support nonblocking
+shared locking reads (`FOR SHARE NOWAIT` on PostgreSQL and MySQL 8, or
+`LOCK IN SHARE MODE NOWAIT` on MariaDB).
+
+To hand off, use a positive, strictly increasing token. Commit the conditional
+update below and verify that exactly one row changed before starting the new
+writers. Set a bounded lock wait on the operator's transaction. If the outcome
+is uncertain, confirm the committed token on the elected writer before proceeding.
+
+```sql
+UPDATE optunasharp_write_fence SET token = 42
+WHERE fence_id = 1 AND token = 41;
+```
+
+A pending commit holding the shared lock must finish before this update can
+commit. Open new storages with token 42 and reload their studies. A paused
+worker that observes the higher token on renewal drops its advisory lock. Its
+host mutex belongs to the old token, so a new worker can proceed even if the
+retired sampler has yet to return.
+
+This ordering requires one authoritative database history. Isolate a former
+primary before allowing writes to an independent copy. A disconnected writer
+that still sees its own old row cannot learn of an election from that row alone.
+Clients that bypass the fence and side effects in user callbacks also fall
+outside this protocol.
+
 **Silent partitions.** A healthy worker sends a heartbeat every two seconds while
 it holds a SQL session lock or a renewable gRPC grant. It waits up to four seconds
 for a heartbeat response. MySQL and PostgreSQL 14 or newer expire an idle lock
@@ -1019,6 +1083,17 @@ with matching trial numbers. Clients and servers negotiate renewable grants.
 A server supporting only the earlier stream protocol checks the stream without
 this expiry or write token. The next owner reads the stored state again before
 deciding whether to run its hook.
+
+When a connection drops after the sampler ran, servers using the built-in
+`InMemoryStorage` can confirm the same interrupted tell. The store keeps up
+to 1,024 recent records without holding a lock. A reconnect must reach the
+same live storage object within eight seconds of its last exchange. A new
+owner, an admitted write, eviction or expiry prevents recovery. The client
+can finish without rerunning the sampler, including when the final request
+was lost before admission. Setting `OutageTolerance` to zero disables client
+recovery. Replacing the storage object loses the records. Other backends and
+enqueues require their original live grant because another process may be
+coordinating the same data.
 
 These guarantees require participating clients. Python clients, direct writes, older
 workers on other hosts and paths that reach different lock files can bypass them.

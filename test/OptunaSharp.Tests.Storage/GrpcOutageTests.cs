@@ -122,29 +122,144 @@ public class GrpcOutageTests
     [DataRow(StatusCode.Unimplemented)]
     [DataRow(StatusCode.Unavailable)]
     [DataRow(StatusCode.Cancelled)]
-    public void EarlyCoordinationReply_PreservesTheServersFinalStatus(StatusCode status)
+    [DataRow(StatusCode.Unavailable, true)]
+    public void EarlyCoordinationReply_PreservesTheServersFinalStatus(StatusCode status, bool reset = false)
     {
         // A server can reject the method from the headers before HTTP/2 sends
         // the request body. The writer is cancelled even for an older server.
         var final = new Status(status, "server response");
         using var call = new AsyncDuplexStreamingCall<byte[], byte[]>(
-            new CancelledWriter(), new EarlyReply(final), Task.FromResult(new Metadata()),
+            new CancelledWriter(reset), new EarlyReply(final), Task.FromResult(new Metadata()),
             () => final, () => new Metadata(), () => { });
         var error = Assert.ThrowsExactly<RpcException>(() => GrpcStudyOperation.RequestGrant(call, new byte[5], default));
         Assert.AreEqual(status, error.StatusCode);
     }
 
-    private sealed class CancelledWriter : IClientStreamWriter<byte[]>
+    private sealed class CancelledWriter(bool reset) : IClientStreamWriter<byte[]>
     {
         public WriteOptions? WriteOptions { get; set; }
         public Task CompleteAsync() => Task.CompletedTask;
-        public Task WriteAsync(byte[] message) => Task.FromException(new RpcException(new Status(StatusCode.Cancelled, "")));
+        public Task WriteAsync(byte[] message) => Task.FromException(reset
+            ? new IOException("The request was aborted.") : new RpcException(new Status(StatusCode.Cancelled, "")));
     }
 
     private sealed class EarlyReply(Status status) : IAsyncStreamReader<byte[]>
     {
         public byte[] Current => throw new InvalidOperationException();
         public Task<bool> MoveNext(CancellationToken cancellationToken) => Task.FromException<bool>(new RpcException(status));
+    }
+
+    [TestMethod]
+    [DataRow("reconnect")]
+    [DataRow("restart")]
+    [DataRow("expired")]
+    [DataRow("offline")]
+    [DataRow("before-write")]
+    [DataRow("competing")]
+    [DataRow("replacement")]
+    [DataRow("no-wait")]
+    public void InterruptedTell_ResumesOnlyAnUncontestedGrantOnTheSameStore(string mode)
+    {
+        var backend = new InMemoryStorage();
+        int port = TestServer.FreePort();
+        using var server = TestServer.Over(backend, port);
+        using var relay = new OutageProxy(Host, port);
+        using var route = new InterruptingRoute(relay);
+        using var client = new GrpcStorageProxy(Host, relay.Port, options =>
+        {
+            if (mode == "before-write")
+                options.HttpHandler = route;
+        })
+        {
+            OutageTolerance = mode == "no-wait" ? TimeSpan.Zero : TimeSpan.FromSeconds(mode == "offline" ? 18 : 6)
+        };
+        var other = new InMemoryStorage();
+        int alternate = TestServer.FreePort();
+        using var replacement = TestServer.Over(other, alternate);
+        var foreign = Optuna.CreateStudy(storage: other, studyName: "same");
+        foreign.Ask();
+        bool intervened = false;
+        var sampler = new InterruptingSampler(id =>
+        {
+            if (mode == "offline")
+                relay.Stop();
+            else if (mode == "before-write")
+                route.Armed = true;
+            else if (mode == "restart")
+            {
+                var clock = Stopwatch.StartNew();
+                server.Stop();
+                Assert.IsTrue(clock.Elapsed < TimeSpan.FromSeconds(7), "A failed renewal stranded server shutdown.");
+                server.Start();
+            }
+            else if (mode == "reconnect")
+                relay.StopFor(TimeSpan.FromMilliseconds(350));
+            else
+            {
+                if (mode == "replacement")
+                    relay.Redirect(Host, alternate);
+                relay.Disconnect();
+                if (mode == "expired")
+                    Thread.Sleep(TimeSpan.FromSeconds(OperationHeartbeat.IdleSeconds + 1));
+                if (mode == "competing")
+                {
+                    using var peer = new GrpcStorageProxy(Host, port);
+                    using var tookOver = peer.AcquireOperation("tell", id, default);
+                    Assert.IsNotNull(tookOver);
+                }
+            }
+            intervened = true;
+        });
+        var study = Optuna.CreateStudy(storage: client, sampler: sampler, studyName: "same");
+        study.Ask();
+        double value = Math.BitIncrement(0.125);
+        var elapsed = Stopwatch.StartNew();
+        var failure = Record.Exception(() => study.Tell(0, value));
+        if (mode == "offline")
+            Assert.IsTrue(elapsed.Elapsed < TimeSpan.FromSeconds(13), "A dead endpoint kept this worker past the grant lifetime.");
+        Assert.IsTrue(intervened);
+        Assert.AreEqual(1, sampler.Calls);
+        Assert.AreEqual(TrialState.Running, foreign.Trials.Single().State);
+        var saved = Optuna.LoadStudy("same", backend).Trials.Single();
+        if (mode == "before-write")
+            Assert.IsFalse(route.Armed);
+        if (mode is "reconnect" or "restart" or "before-write")
+        {
+            Assert.IsNull(failure, failure?.ToString());
+            Assert.AreEqual(TrialState.Complete, saved.State);
+            Assert.AreEqual(BitConverter.DoubleToInt64Bits(value), BitConverter.DoubleToInt64Bits(saved.Value!.Value));
+        }
+        else
+        {
+            Assert.IsNotNull(failure);
+            Assert.AreEqual(TrialState.Running, saved.State);
+        }
+    }
+
+    private sealed class InterruptingRoute(OutageProxy relay)
+        : DelegatingHandler(new SocketsHttpHandler { UseProxy = false, EnableMultipleHttp2Connections = true })
+    {
+        public volatile bool Armed;
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken stop)
+        {
+            if (Armed && request.RequestUri!.AbsolutePath.EndsWith("/SetTrialStateValues", StringComparison.Ordinal))
+            {
+                Armed = false;
+                relay.StopFor(TimeSpan.FromMilliseconds(350));
+                throw new HttpRequestException("The endpoint disconnected before receiving the write.");
+            }
+            return base.SendAsync(request, stop);
+        }
+    }
+
+    private sealed class InterruptingSampler(Action<int> interrupt) : RandomSampler(7)
+    {
+        public int Calls;
+        public override void AfterTrial(Study study, FrozenTrial trial, TrialState state, IReadOnlyList<double>? values)
+        {
+            Calls++;
+            interrupt(trial.TrialId);
+        }
     }
 
     private const string Host = "127.0.0.1";

@@ -71,6 +71,30 @@ public sealed class GrpcStorageProxy : BaseStorage, IOutageAware, IDisposable, I
     internal override IStorageOperation? AcquireOperation(string operation, int id, CancellationToken stop)
         => Call((_, _, _) => GrpcStudyOperation.Open(this, _connection.Current.Channel, operation, id, stop));
 
+    /// <summary>Resumes only a tell whose original grant the server can still account for.</summary>
+    /// <param name="id">The trial identifier.</param>
+    /// <param name="previous">The grant issued before the interruption.</param>
+    /// <param name="stop">Cancellation of the original caller.</param>
+    /// <param name="remaining">Time left since the last successful exchange.</param>
+    /// <returns>A replacement stream under the same exclusive ownership.</returns>
+    /// <exception cref="InvalidOperationException">The client cannot confirm ownership within the grant lifetime.</exception>
+    internal GrpcStudyOperation ResumeTell(int id, byte[] previous, CancellationToken stop, TimeSpan remaining)
+    {
+        // A long general outage budget must not strand a worker past the last possible
+        // renewal. Interrupt both a pending RPC and the outage watch's retry delays.
+        if (remaining <= TimeSpan.Zero || _watch.Tolerance <= TimeSpan.Zero)
+            throw new InvalidOperationException("The original tell can no longer be confirmed.");
+        using var expiry = CancellationTokenSource.CreateLinkedTokenSource(stop, OutageWatch.CurrentStop);
+        expiry.CancelAfter(remaining);
+        using var scope = OutageWatch.UseStopToken(expiry.Token);
+        return Call((_, _, _) =>
+        {
+            expiry.Token.ThrowIfCancellationRequested();
+            return GrpcStudyOperation.Open(this, _connection.Current.Channel, "tell", id, stop, previous)
+                ?? throw new InvalidOperationException("The server cannot resume this tell.");
+        });
+    }
+
     // Four ways in, from "just give it host+port" (Optuna-identical) to "here is the channel I already
     // built". The richer overloads expose the whole Grpc.Net.Client surface (TLS credentials, a custom
     // HttpHandler, timeouts/retry via GrpcChannelOptions.ServiceConfig, max message sizes, compression,

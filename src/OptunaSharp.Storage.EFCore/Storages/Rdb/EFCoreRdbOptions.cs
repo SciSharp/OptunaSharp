@@ -76,6 +76,17 @@ public sealed class EFCoreRdbOptions
     public Func<DbConnection, DbTransaction?, string?>? PrimaryEpochProvider { get; set; }
 
     /// <summary>
+    ///     Positive, never reused token for an externally provisioned writer fence. By default no fence is used.
+    /// </summary>
+    /// <remarks>
+    ///     Initialize the Optuna schema first. Provision an <c>optunasharp_write_fence</c> table with a single
+    ///     row at <c>fence_id = 1</c> and a <c>BIGINT token</c>. Writers lock this row in shared mode through
+    ///     commit. Advance it with an UPDATE during handoff, then open new storages with the new token.
+    ///     Every writer must participate. Independently writable replicas require external isolation as well.
+    /// </remarks>
+    public long? DatabaseFenceToken { get; set; }
+
+    /// <summary>
     ///     Supplies the password each time a new connection to the server is opened: for a secret that is rotated, and for access
     ///     tokens that expire, such as AWS IAM and Microsoft Entra ID issue them. <c>null</c>, the default, uses the password of
     ///     the URL or connection string for as long as the storage lives.

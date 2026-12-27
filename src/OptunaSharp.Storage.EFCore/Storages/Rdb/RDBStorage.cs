@@ -60,9 +60,10 @@ public sealed partial class RDBStorage : BaseStorage, ICachedStorageBackend, IOu
     private RdbProvider _provider;
     private RdbPrimaryEpoch? _primaryEpoch;
     private string? _coordinationKey;
+    private string? _fencedMutexKey;
 
     /// <inheritdoc />
-    internal override string? CoordinationKey => _coordinationKey;
+    internal override string? CoordinationKey => _fencedMutexKey ?? _coordinationKey;
 
     /// <summary>Identifies a PostgreSQL database without including credentials or pool settings.</summary>
     /// <param name="address">Effective settings after the caller's configuration.</param>
@@ -331,8 +332,12 @@ public sealed partial class RDBStorage : BaseStorage, ICachedStorageBackend, IOu
     /// <exception cref="Exception">The failure of the first attempt, or of the second when there was one.</exception>
     private void Open(EFCoreRdbOptions options, string server, bool passwordMayChange, Action connect)
     {
-        if (options.PrimaryEpochProvider is { } resolve)
-            _primaryEpoch = new RdbPrimaryEpoch(resolve);
+        if (options.PrimaryEpochProvider is not null || options.DatabaseFenceToken is not null)
+            _primaryEpoch = new RdbPrimaryEpoch(options.PrimaryEpochProvider, options.DatabaseFenceToken);
+        // A sampler paused in a retired term can hold a host mutex indefinitely. Keep the
+        // server lock and pool accounting shared, but let the successor reach that server.
+        if (options.DatabaseFenceToken is long token)
+            _fencedMutexKey = StudyOperationScope.Key("fenced", FormattableString.Invariant($"{_coordinationKey}/{token}"));
         _watch = new OutageWatch(server, options.OutageTolerance);
         _classify = e => RdbFailures.Classify(e, _hasWritten, passwordMayChange);
         long started = Stopwatch.GetTimestamp();
@@ -555,6 +560,8 @@ public sealed partial class RDBStorage : BaseStorage, ICachedStorageBackend, IOu
     /// <exception cref="NumSharp.ValueError">A heartbeat interval or grace period is nonpositive, or both callback aliases are supplied.</exception>
     private static void ValidateOptions(EFCoreRdbOptions options)
     {
+        if (options.DatabaseFenceToken is <= 0)
+            throw new ArgumentOutOfRangeException(nameof(options.DatabaseFenceToken), "The writer token must be positive.");
         if (options.HeartbeatInterval is not null)
         {
             if (options.HeartbeatInterval <= 0)
@@ -677,6 +684,7 @@ public sealed partial class RDBStorage : BaseStorage, ICachedStorageBackend, IOu
     private T ReadSnapshot<T>(Func<OptunaRdbContext, T> read)
         => Run(ctx => ctx.Database.CreateExecutionStrategy().Execute(() =>
         {
+            ctx.ReadingSnapshot = true;
             using var snapshot = ctx.Database.BeginTransaction(System.Data.IsolationLevel.RepeatableRead);
             var result = read(ctx);
             snapshot.Commit();
@@ -799,7 +807,9 @@ public sealed partial class RDBStorage : BaseStorage, ICachedStorageBackend, IOu
     /// </exception>
     private void Initialize(EFCoreRdbOptions options)
     {
-        if (!options.SkipTableCreation)
+        // A fenced worker must never bootstrap schema or metadata through autocommit.
+        // In particular, MySQL commits DDL implicitly even inside a transaction.
+        if (options.DatabaseFenceToken is null && !options.SkipTableCreation)
         {
             using var schema = NewContext();
             RdbSchema.EnsureCreated(schema, _provider);
@@ -830,8 +840,20 @@ public sealed partial class RDBStorage : BaseStorage, ICachedStorageBackend, IOu
                 + "source and open the storage again, or start the program again. This happens once per database.");
 
         using var ctx = NewContext();
-        InitVersionInfo(ctx);
-        InitAlembic(ctx);
+        if (options.DatabaseFenceToken is null)
+        {
+            InitVersionInfo(ctx);
+            InitAlembic(ctx);
+        }
+        else
+        {
+            if (!ctx.VersionInfos.Any() || !ctx.AlembicVersions.Any())
+                throw new InvalidOperationException("Initialize the Optuna schema before starting a fenced worker.");
+            if (_provider == RdbProvider.MySql && !ctx.Database.SqlQueryRaw<int>(
+                "SELECT 1 AS `Value` FROM information_schema.tables WHERE table_schema = DATABASE() " +
+                "AND table_name = 'optunasharp_write_fence' AND engine = 'InnoDB'").Any())
+                throw new InvalidOperationException("The MySQL writer fence requires an InnoDB table.");
+        }
         if (!options.SkipCompatibilityCheck)
             CheckTableSchemaCompatibility(ctx);
     }

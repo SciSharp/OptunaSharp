@@ -111,6 +111,9 @@ internal sealed class OutageWatch
     /// <summary>Whether the server was away when it was last asked, so that <see cref="Answered" /> has something to report.</summary>
     public bool IsAway => Volatile.Read(ref _awaySince) != 0;
 
+    /// <summary>The run's cancellation token, for waits that also have a shorter protocol deadline.</summary>
+    internal static CancellationToken CurrentStop => _stop.Value;
+
     /// <summary>
     ///     Makes the token of a run known to the storage calls made in it, so that a worker that is told to stop does not sit
     ///     out an outage first.

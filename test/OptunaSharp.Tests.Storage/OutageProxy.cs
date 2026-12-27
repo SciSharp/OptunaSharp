@@ -1,10 +1,12 @@
 using System;
+using System.Buffers.Binary;
 using System.Collections.Concurrent;
 using System.Net;
 using System.Net.Sockets;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
+using OptunaSharp.Storages.EFCore;
 
 namespace OptunaSharp.Tests.Storage;
 
@@ -21,6 +23,16 @@ internal sealed class OutageProxy : IDisposable
     private readonly ConcurrentDictionary<Relay, byte> _relays = new();
     private TcpListener? _listener;
     private volatile Loss? _loss;
+    private volatile Loss? _before;
+
+    /// <summary>Advertise a virtual client id while keeping the real database session pinned.</summary>
+    public RdbProvider? SessionProxy { get; set; }
+
+    /// <summary>Pauses one statement after the client sent it but before it reaches the database.</summary>
+    /// <param name="word">The statement to intercept.</param>
+    /// <param name="action">Runs once on the relay thread before forwarding.</param>
+    public void BeforeForward(string word, Action action)
+        => _before = new Loss(Encoding.ASCII.GetBytes(word.ToLowerInvariant()), true, action);
 
     /// <summary>Simulates a one-way partition on existing connections and any reconnects.</summary>
     public volatile bool DropReplies;
@@ -145,6 +157,9 @@ internal sealed class OutageProxy : IDisposable
         {
             for (int i = 0; i + word.Length <= bytes.Length; i++)
             {
+                // In particular, SET AUTOCOMMIT can precede the write and its actual COMMIT.
+                if (i > 0 && char.IsAsciiLetter((char)bytes[i - 1]))
+                    continue;
                 int n = 0;
                 while (n < word.Length && char.ToLowerInvariant((char)bytes[i + n]) == word[n])
                     n++;
@@ -220,6 +235,8 @@ internal sealed class OutageProxy : IDisposable
             {
                 if (_frozen)
                     continue;
+                if (_proxy._before is { } probe && probe.Takes(buffer.AsSpan(0, n)))
+                    probe.Carry();
                 if (_proxy._loss is { } loss && loss.Takes(buffer.AsSpan(0, n)))
                 {
                     if (!loss.Reached)
@@ -233,9 +250,38 @@ internal sealed class OutageProxy : IDisposable
             }
         }
 
+        // Read whole frames so a split TCP packet cannot leave half an id in the greeting.
+        // Only the server-assigned session id changes. Subsequent SQL runs on the same socket.
+        private async Task ForwardGreeting(RdbProvider provider, byte[] buffer)
+        {
+            using var stream = new NetworkStream(_server, ownsSocket: false);
+            if (provider == RdbProvider.MySql)
+            {
+                await stream.ReadExactlyAsync(buffer.AsMemory(0, 4));
+                int size = BinaryPrimitives.ReadInt32LittleEndian(buffer) & 0xffffff;
+                await stream.ReadExactlyAsync(buffer.AsMemory(4, size));
+                int id = Array.IndexOf(buffer, (byte)0, 5, size - 1) + 1; // after the version string
+                buffer[id + 3] ^= 0x40;
+                await SendAll(_client, buffer.AsMemory(0, size + 4));
+                return;
+            }
+
+            do
+            {
+                await stream.ReadExactlyAsync(buffer.AsMemory(0, 5));
+                int size = BinaryPrimitives.ReadInt32BigEndian(buffer.AsSpan(1)) + 1;
+                await stream.ReadExactlyAsync(buffer.AsMemory(5, size - 5));
+                if (buffer[0] == 'K') // BackendKeyData
+                    buffer[5] ^= 0x40;
+                await SendAll(_client, buffer.AsMemory(0, size));
+            } while (buffer[0] != 'Z'); // ReadyForQuery
+        }
+
         private async Task ToClient()
         {
             var buffer = new byte[65536];
+            if (_proxy.SessionProxy is { } provider)
+                await ForwardGreeting(provider, buffer);
             for (int n; (n = await _server.ReceiveAsync(buffer)) > 0;)
             {
                 if (_frozen || _proxy.DropReplies)

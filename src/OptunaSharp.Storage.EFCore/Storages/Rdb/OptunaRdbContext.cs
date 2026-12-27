@@ -18,6 +18,9 @@ namespace OptunaSharp.Storages.EFCore;
 /// </summary>
 internal sealed class OptunaRdbContext : DbContext
 {
+    /// <summary>Read-only snapshots need no writer lock when they close.</summary>
+    internal bool ReadingSnapshot { get; set; }
+
     /// <summary>Creates an operation-scoped context with the configured relational provider.</summary>
     /// <param name="options">The storage and provider configuration applied before schema initialization.</param>
     public OptunaRdbContext(DbContextOptions<OptunaRdbContext> options) : base(options)

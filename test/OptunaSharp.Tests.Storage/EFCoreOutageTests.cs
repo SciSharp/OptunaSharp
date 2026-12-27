@@ -46,7 +46,7 @@ internal sealed class LogCapture : ILogHandler, IDisposable
 ///     (production review 2026-12-25: DB-4, DB-5, DB-6, DB-8, DB-11, DB-14). The servers are the containers of the conformance
 ///     suite, behind an <see cref="OutageProxy" /> that takes them away.
 /// </summary>
-public abstract class EFCoreOutageTestsBase
+public abstract partial class EFCoreOutageTestsBase
 {
     /// <summary>The server under test.</summary>
     protected abstract RdbProvider Provider { get; }
