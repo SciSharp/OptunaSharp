@@ -30,12 +30,9 @@ namespace OptunaSharp.Storages.Grpc;
 ///     or still unfinished on each call (<c>trial_id_greater_than</c> + <c>included_trial_ids</c>), so a
 ///     growing study is cheap to re-read.</para>
 ///
-///     <para><b>Outages.</b> [Misaligned] A server that is replaced, restarted or out of reach for a while does not end a
-///     worker: the call that meets it waits up to <see cref="OutageTolerance" /> (5 minutes by default) and is then
-///     repeated, and one line in the log says so. A write whose answer was lost is looked up first, or recognized by the
-///     server, so it is not done twice. Python Optuna raises at once and loses the running trial. Up to the server's first
-///     answer nothing waits, so that a wrong address shows when the worker starts; <see cref="WaitServerReady" /> is for a
-///     server that starts together with its workers.</para>
+///     <para><b>Outages.</b> Transient failures use <see cref="OutageTolerance" /> (five minutes by default).
+///     Initial contact also respects <see cref="StorageOutage.StartupTolerance" />. Use <see cref="WaitServerReady" />
+///     when the server starts together with its workers.</para>
 /// </summary>
 /// <remarks>
 ///     <para>
@@ -45,9 +42,9 @@ namespace OptunaSharp.Storages.Grpc;
 ///         of the caller's own gets none of it, except that calls are repeated.
 ///     </para>
 ///     <para>
-///         One write can still be done twice: the creation of a trial without a template, when the server dies after it stored the
-///         trial and before its answer left, or is Python's. That trial stays <c>RUNNING</c>. It has no parameters, and samplers take no
-///         notice of it.
+///         After a lost reply, a trial allocation without a template, a claim or a setter requires proof from
+///         the original server. A restarted or older server may lack that answer. In this case the proxy reports
+///         <c>Aborted</c> and the caller should reload the study before deciding how to proceed.
 ///     </para>
 /// </remarks>
 /// <example>
@@ -228,7 +225,7 @@ public sealed class GrpcStorageProxy : BaseStorage, IOutageAware, IDisposable, I
     /// <summary>The connection, for tests that need to see which channel is in use.</summary>
     internal ProxyConnection Connection => _connection;
 
-    /// <summary>Creates the watch over the server; nothing waits before the server has answered for the first time.</summary>
+    /// <summary>Creates the watch with the shorter retry window for the first call.</summary>
     /// <param name="tolerance">The proxy's own waiting time, or null for the process-wide one.</param>
     /// <returns>The watch.</returns>
     /// <exception cref="ArgumentOutOfRangeException"><paramref name="tolerance" /> is negative.</exception>
@@ -256,11 +253,19 @@ public sealed class GrpcStorageProxy : BaseStorage, IOutageAware, IDisposable, I
         var headers = new Metadata { { StorageCallInterceptor.ClientWaitsHeader, "1" } };
         if (once)
             headers.Add(StorageCallInterceptor.CallIdHeader, Guid.NewGuid().ToString("N"));
-        var options = new CallOptions(headers);
+        using var startup = _watch.Opening ? new RetryWindow(_watch.Tolerance, opening: true) : default;
+        var options = new CallOptions(headers, cancellationToken: OutageWatch.DispatchStop);
+        if (_watch.Tolerance > TimeSpan.Zero && _watch.Tolerance < TimeSpan.FromDays(365))
+            options = options.WithDeadline(DateTime.UtcNow + _watch.Tolerance);
         return _watch.Run(attempt =>
         {
+            OutageWatch.DispatchStop.ThrowIfCancellationRequested();
             if (attempt > 0)
+            {
                 _connection.Hurry();
+                if (RetryWindow.Remaining < TimeSpan.FromDays(365))
+                    options = options.WithDeadline(DateTime.UtcNow + RetryWindow.Remaining);
+            }
             ProxyConnection.Link link = _connection.Current;
             try
             {
@@ -283,6 +288,36 @@ public sealed class GrpcStorageProxy : BaseStorage, IOutageAware, IDisposable, I
                 throw;
             }
         }, GrpcFailures.Classify);
+    }
+
+    /// <summary>Confirms an interrupted setter before another worker's value can be overwritten.</summary>
+    /// <param name="send">The original request with its immutable serialized arguments.</param>
+    /// <param name="trialId">The trial for an independently verifiable parameter or report.</param>
+    /// <param name="confirmed">Checks for exact bytes or rejects a conflicting value. False means the field is absent.</param>
+    private void Write(Action<ProtoApi.StorageService.StorageServiceClient, CallOptions> send, int trialId = -1,
+        Func<ProtoApi.Trial, bool>? confirmed = null)
+    {
+        bool uncertain = false;
+        Call((client, options, _) =>
+        {
+            if (uncertain)
+            {
+                if (confirmed is null)
+                    return GrpcStudyOperation.Recover(_connection.Current.Channel, options.Headers!, WriteOutcome.Setter);
+
+                // Read the trial directly. The cache can lag behind an interrupted call.
+                var trial = client.GetTrial(new ProtoApi.GetTrialRequest { TrialId = trialId }, options.WithHeaders(null)).Trial;
+                if (confirmed(trial))
+                    return 1L;
+            }
+            try { send(client, options); }
+            catch (RpcException e) when (GrpcFailures.Uncertain(e))
+            {
+                uncertain = true;
+                throw;
+            }
+            return 1L;
+        }, once: true);
     }
 
     /// <summary>
@@ -356,7 +391,7 @@ public sealed class GrpcStorageProxy : BaseStorage, IOutageAware, IDisposable, I
                 catch (RpcException e) when (attempt > 0 && e.StatusCode == StatusCode.AlreadyExists)
                 {
                     // An earlier attempt was carried out after all, most likely. Its study must not be reported as a duplicate.
-                    if (CreatedBefore(client, request) is { } studyId)
+                    if (CreatedBefore(client, request, options.WithHeaders(null)) is { } studyId)
                         return studyId;
                     throw;
                 }
@@ -371,16 +406,17 @@ public sealed class GrpcStorageProxy : BaseStorage, IOutageAware, IDisposable, I
     /// <summary>Finds the study that an earlier attempt of the same call has created.</summary>
     /// <param name="client">The client.</param>
     /// <param name="request">The call.</param>
+    /// <param name="options">The original deadline and cancellation token, without the mutation id.</param>
     /// <returns>
     ///     Its id, or null when the study of that name is another one: it has other directions, or trials already. A study that somebody
     ///     else created in the same moment, still empty, cannot be told apart, and makes no difference.
     /// </returns>
     /// <exception cref="RpcException">The server does not answer.</exception>
-    private static long? CreatedBefore(ProtoApi.StorageService.StorageServiceClient client, ProtoApi.CreateNewStudyRequest request)
+    private static long? CreatedBefore(ProtoApi.StorageService.StorageServiceClient client, ProtoApi.CreateNewStudyRequest request, CallOptions options)
     {
-        long studyId = client.GetStudyIdFromName(new ProtoApi.GetStudyIdFromNameRequest { StudyName = request.StudyName }).StudyId;
-        return client.GetStudyDirections(new ProtoApi.GetStudyDirectionsRequest { StudyId = studyId }).Directions.Equals(request.Directions)
-               && client.GetTrials(new ProtoApi.GetTrialsRequest { StudyId = studyId, TrialIdGreaterThan = -1 }).Trials.Count == 0
+        long studyId = client.GetStudyIdFromName(new ProtoApi.GetStudyIdFromNameRequest { StudyName = request.StudyName }, options).StudyId;
+        return client.GetStudyDirections(new ProtoApi.GetStudyDirectionsRequest { StudyId = studyId }, options).Directions.Equals(request.Directions)
+               && client.GetTrials(new ProtoApi.GetTrialsRequest { StudyId = studyId, TrialIdGreaterThan = -1 }, options).Trials.Count == 0
             ? studyId
             : null;
     }
@@ -417,7 +453,7 @@ public sealed class GrpcStorageProxy : BaseStorage, IOutageAware, IDisposable, I
         var request = new ProtoApi.SetStudyUserAttributeRequest { StudyId = studyId, Key = key, Value = PyJson.Dumps(value) };
         try
         {
-            Call((client, options, _) => client.SetStudyUserAttribute(request, options));
+            Write((client, options) => client.SetStudyUserAttribute(request, options));
         }
         catch (RpcException e) when (e.StatusCode == StatusCode.NotFound)
         {
@@ -432,7 +468,7 @@ public sealed class GrpcStorageProxy : BaseStorage, IOutageAware, IDisposable, I
         var request = new ProtoApi.SetStudySystemAttributeRequest { StudyId = studyId, Key = key, Value = PyJson.Dumps(value) };
         try
         {
-            Call((client, options, _) => client.SetStudySystemAttribute(request, options));
+            Write((client, options) => client.SetStudySystemAttribute(request, options));
         }
         catch (RpcException e) when (e.StatusCode == StatusCode.NotFound)
         {
@@ -569,17 +605,25 @@ public sealed class GrpcStorageProxy : BaseStorage, IOutageAware, IDisposable, I
             };
         // Asked now: once the trial may exist, another thread's read could have brought it into the cache.
         long known = templateTrial is null ? -1 : _cache.GreatestTrialId(studyId);
+        bool uncertain = false;
         try
         {
             return (int)Call((client, options, attempt) =>
             {
                 // A server that knows the call's id answers a repetition with the first trial. Another one would add the trial
                 // again, and an added result would count twice, so it is looked for.
-                if (attempt > 0 && templateTrial is not null && CreatedBefore(client, request, known) is { } trialId)
+                if (attempt > 0 && templateTrial is not null && CreatedBefore(client, request, known, options.WithHeaders(null)) is { } trialId)
                     return trialId;
                 if (attempt == 0 && StudyOperationScope.Current is GrpcStudyOperation grant)
                     grant.Attach(this, "enqueue", studyId, options.Headers!);
-                return client.CreateNewTrial(request, options).TrialId;
+                if (uncertain)
+                    return GrpcStudyOperation.Recover(_connection.Current.Channel, options.Headers!, WriteOutcome.Create);
+                try { return client.CreateNewTrial(request, options).TrialId; }
+                catch (RpcException e) when (templateTrial is null && GrpcFailures.Uncertain(e))
+                {
+                    uncertain = true;
+                    throw;
+                }
             }, once: true);
         }
         catch (RpcException e) when (e.StatusCode == StatusCode.NotFound)
@@ -592,13 +636,14 @@ public sealed class GrpcStorageProxy : BaseStorage, IOutageAware, IDisposable, I
     /// <param name="client">The client.</param>
     /// <param name="request">The call, with a template.</param>
     /// <param name="known">The greatest trial id of the study that was known before the first attempt.</param>
+    /// <param name="options">The original deadline and cancellation token, without the mutation id.</param>
     /// <returns>Its id, or null when no newer trial has the template's content.</returns>
     /// <exception cref="RpcException">The server does not answer, or the study does not exist.</exception>
     private static long? CreatedBefore(
-        ProtoApi.StorageService.StorageServiceClient client, ProtoApi.CreateNewTrialRequest request, long known)
+        ProtoApi.StorageService.StorageServiceClient client, ProtoApi.CreateNewTrialRequest request, long known, CallOptions options)
     {
         ProtoApi.Trial template = request.TemplateTrial;
-        var newer = client.GetTrials(new ProtoApi.GetTrialsRequest { StudyId = request.StudyId, TrialIdGreaterThan = known });
+        var newer = client.GetTrials(new ProtoApi.GetTrialsRequest { StudyId = request.StudyId, TrialIdGreaterThan = known }, options);
         foreach (ProtoApi.Trial trial in newer.Trials)
         {
             // MySQL keeps whole seconds of the times, so these are compared apart from the rest.
@@ -634,7 +679,15 @@ public sealed class GrpcStorageProxy : BaseStorage, IOutageAware, IDisposable, I
         };
         try
         {
-            Call((client, options, _) => client.SetTrialParameter(request, options));
+            Write((client, options) => client.SetTrialParameter(request, options), trialId, stored =>
+            {
+                if (!stored.Params.TryGetValue(paramName, out double value))
+                    return false;
+                if (BitConverter.DoubleToInt64Bits(value) != BitConverter.DoubleToInt64Bits(paramValueInternal)
+                    || !stored.Distributions.TryGetValue(paramName, out string? json) || json != request.Distribution)
+                    throw GrpcStudyOperation.UnknownOutcome();
+                return true;
+            });
         }
         catch (RpcException e)
         {
@@ -659,6 +712,7 @@ public sealed class GrpcStorageProxy : BaseStorage, IOutageAware, IDisposable, I
         };
         if (values is not null)
             request.Values.AddRange(values);
+        bool uncertainClaim = false;
         try
         {
             return Call((client, options, attempt) =>
@@ -667,12 +721,19 @@ public sealed class GrpcStorageProxy : BaseStorage, IOutageAware, IDisposable, I
                 {
                     if (attempt == 0 && StudyOperationScope.Current is GrpcStudyOperation grant)
                         grant.Attach(this, "tell", trialId, options.Headers!);
+                    if (uncertainClaim)
+                        return GrpcStudyOperation.Recover(_connection.Current.Channel, options.Headers!, WriteOutcome.Claim) != 0;
                     return client.SetTrialStateValues(request, options).TrialUpdated;
+                }
+                catch (RpcException e) when (state == TrialState.Running && GrpcFailures.Uncertain(e))
+                {
+                    uncertainClaim = true;
+                    throw;
                 }
                 catch (RpcException e) when (attempt > 0 && e.StatusCode == StatusCode.FailedPrecondition)
                 {
                     // The trial is finished. When it holds what this call wrote, an earlier attempt was carried out after all.
-                    ProtoApi.Trial stored = client.GetTrial(new ProtoApi.GetTrialRequest { TrialId = trialId }).Trial;
+                    ProtoApi.Trial stored = client.GetTrial(new ProtoApi.GetTrialRequest { TrialId = trialId }, options.WithHeaders(null)).Trial;
                     if (stored.State == request.State && stored.Values.Equals(request.Values))
                         return true;
                     throw;
@@ -702,7 +763,14 @@ public sealed class GrpcStorageProxy : BaseStorage, IOutageAware, IDisposable, I
         };
         try
         {
-            Call((client, options, _) => client.SetTrialIntermediateValue(request, options));
+            Write((client, options) => client.SetTrialIntermediateValue(request, options), trialId, stored =>
+            {
+                if (!stored.IntermediateValues.TryGetValue(step, out double value))
+                    return false;
+                if (BitConverter.DoubleToInt64Bits(value) != BitConverter.DoubleToInt64Bits(intermediateValue))
+                    throw GrpcStudyOperation.UnknownOutcome();
+                return true;
+            });
         }
         catch (RpcException e)
         {
@@ -721,7 +789,7 @@ public sealed class GrpcStorageProxy : BaseStorage, IOutageAware, IDisposable, I
         var request = new ProtoApi.SetTrialUserAttributeRequest { TrialId = trialId, Key = key, Value = PyJson.Dumps(value) };
         try
         {
-            Call((client, options, _) => client.SetTrialUserAttribute(request, options));
+            Write((client, options) => client.SetTrialUserAttribute(request, options));
         }
         catch (RpcException e)
         {
@@ -740,7 +808,7 @@ public sealed class GrpcStorageProxy : BaseStorage, IOutageAware, IDisposable, I
         var request = new ProtoApi.SetTrialSystemAttributeRequest { TrialId = trialId, Key = key, Value = PyJson.Dumps(value) };
         try
         {
-            Call((client, options, _) => client.SetTrialSystemAttribute(request, options));
+            Write((client, options) => client.SetTrialSystemAttribute(request, options));
         }
         catch (RpcException e)
         {

@@ -135,7 +135,7 @@ PostgreSQL at db.example.com answers again after 48 s.
 - **How long:** `EFCoreRdbOptions.OutageTolerance` for one storage, `StorageOutage.DefaultTolerance` for all of them. A failover takes one to two minutes on most services. `TimeSpan.Zero` is Python Optuna's behavior: the first error ends the run, and the result of the running trial is lost.
 - **Nothing is done twice.** When the connection breaks before the answer to a commit arrives, the storage looks whether its trial or result is there before it repeats the write.
 - **Heartbeats go on.** One that fails is repeated until the server is back, and another worker looks twice before it declares a trial dead, so an outage does not cost live trials.
-- **Opening a storage does not wait**, so that a wrong address shows when the worker starts. Let the orchestrator restart a worker that starts during an outage.
+- **Startup.** Transient connection failures retry within `StorageOutage.StartupTolerance` (one second by default). Set it to zero for a single attempt. The driver still controls pending connection timeouts.
 - **Cancelling** a run through its token ends the wait, too.
 
 EF Core's `EnableRetryOnFailure()` is not needed. It is allowed: its attempts come first, and the storage's wait begins when they are used up. On its own it would leave gaps: about one minute in all, no writes during a failover, and on MySQL no connection that breaks during a statement.

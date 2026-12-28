@@ -97,8 +97,8 @@ public abstract partial class JournalRedisBackend : BaseJournalBackend, IBaseJou
     /// <remarks>
     ///     <para>
     ///         Set it where the backend is created:
-    ///         <c>new StackExchangeJournalRedisBackend(url) { OutageTolerance = TimeSpan.FromMinutes(30) }</c>. Opening a storage never
-    ///         waits, so that a wrong address or password shows at once.
+    ///         <c>new StackExchangeJournalRedisBackend(url) { OutageTolerance = TimeSpan.FromMinutes(30) }</c>. Initial reads also respect
+    ///         <see cref="StorageOutage.StartupTolerance" />. Invalid credentials fail immediately.
     ///     </para>
     ///     <para>
     ///         Zero also keeps this worker from putting records back that the server has lost in a failover. It ends with a

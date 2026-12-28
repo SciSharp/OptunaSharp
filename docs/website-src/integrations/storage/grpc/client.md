@@ -18,7 +18,7 @@ var study = Optuna.CreateStudy(
 study.Optimize(trial => Math.Pow(trial.SuggestFloat("x", -10, 10), 2), nTrials: 20);
 ```
 
-`WaitServerReady(timeout)` waits until the server has answered a question, and throws `TimeoutException` when it has not within the limit; the inner exception says what was in the way. With no argument it waits as long as it takes. Use it where the server starts together with its workers. Without it the first call fails at once when no server answers, so that a wrong address shows when the worker starts.
+`WaitServerReady(timeout)` waits until the server has answered a question, and throws `TimeoutException` when it has not within the limit; the inner exception says what was in the way. With no argument it waits as long as it takes. Use it where the server starts together with its workers. The first request retries transient failures within `StorageOutage.StartupTolerance` (one second by default). Set it to zero for a single attempt.
 
 ## When the server is away
 
@@ -42,7 +42,7 @@ A server that is replaced, restarted or out of reach for a while does not end a 
 
 - **A server whose machine has died** sends no sign of it. While a call is under way the client asks every 20 seconds whether the server is still there, and gives the connection up when nothing comes back for another 20.
 - **A database that is away** behind an OptunaSharp server keeps the workers waiting in the same way, and their logs name it: `… does not answer (PostgreSQL at db.example.com does not answer: Connection refused)`. A Python server reports a failure of its database without saying whether it will pass, so there the call fails.
-- **Nothing is done twice.** When the answer to a write is lost, an OptunaSharp server recognizes the repeated call and gives the first answer again. With a server that cannot (Python's, or one that has just been replaced) the client looks for what its first attempt did. One case remains: the creation of a trial without parameters, stored by a server that died before its answer left. That trial stays `RUNNING`; samplers take no notice of it.
+- **Lost write replies.** The proxy looks up the original outcome of a trial allocation, claim or setter by its call ID. A replacement server or a server without the lookup may lack proof. In that case the proxy reports `Aborted` and leaves the existing data alone. Reload the study before deciding how to proceed.
 - **Told to stop.** A run whose cancellation token is cancelled does not sit out an outage first.
 
 What nothing here replaces is something that starts an ended worker again, such as `restartPolicy: Always`, together with `loadIfExists: true`.

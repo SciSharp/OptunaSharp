@@ -54,6 +54,63 @@ public abstract partial class JournalRedisBackend
         }
     }
 
+    /// <summary>
+    ///     Reserves a log number once even when the caller cannot tell whether the INCR ran.
+    ///     Redis Cluster hashes the text between braces, so the short-lived receipt shares
+    ///     the counter's node without changing any key or record consumed by Optuna.
+    /// </summary>
+    /// <param name="counter">The untagged counter key.</param>
+    /// <returns>The number reserved for this exact append.</returns>
+    private long Allocate(string counter)
+    {
+        string tag = _reservationTag ??= SlotTag(counter);
+        byte[] receipt = Bytes("{" + tag + "}:optunasharp:reserve:" + Guid.NewGuid().ToString("N"));
+        byte[] key = Bytes(counter);
+        long ttl = (long)Math.Clamp(_watch.Tolerance.TotalMilliseconds + 60_000, 60_000, 86_400_000);
+        long started = _clock.Now;
+        return Run(attempt =>
+        {
+            if (attempt > 0 && _clock.Since(started).TotalMilliseconds >= ttl - 1000)
+                throw new InvalidOperationException("The Redis reservation expired before it could be verified.");
+            return Number(_redis.Evaluate(RedisJournalProtocol.AllocateScript, counter, key, receipt, Bytes(ttl))[0]);
+        });
+    }
+
+    /// <summary>Redis Cluster tag for this namespace's untagged counter.</summary>
+    private string? _reservationTag;
+
+    /// <summary>Finds a tag for the same Redis Cluster slot, even for a key containing literal closing braces.</summary>
+    /// <param name="key">A key without a usable hash tag.</param>
+    /// <returns>The text inside the temporary key's braces.</returns>
+    private static string SlotTag(string key)
+    {
+        if (!key.Contains('}'))
+            return key;
+
+        // Redis uses CRC16/XMODEM modulo 16384. Decimal tags through 109757 cover all slots.
+        int target = Slot(Bytes(key));
+        Span<byte> digits = stackalloc byte[6];
+        for (int i = 0; i <= 109757; i++)
+        {
+            System.Buffers.Text.Utf8Formatter.TryFormat(i, digits, out int count);
+            if (Slot(digits[..count]) == target)
+                return System.Text.Encoding.ASCII.GetString(digits[..count]);
+        }
+        throw new InvalidOperationException("No tag for the Redis key.");
+
+        static int Slot(ReadOnlySpan<byte> bytes)
+        {
+            int crc = 0;
+            foreach (byte b in bytes)
+            {
+                crc ^= b << 8;
+                for (int bit = 0; bit < 8; bit++)
+                    crc = ((crc << 1) ^ ((crc & 0x8000) == 0 ? 0 : 0x1021)) & 0xffff;
+            }
+            return crc & 0x3fff;
+        }
+    }
+
     /// <summary>Appends records one by one: takes a number, then writes the record under it.</summary>
     /// <param name="records">The records as they are stored.</param>
     /// <param name="tail">What the caller has read; null for a caller who has read nothing.</param>
@@ -69,8 +126,7 @@ public abstract partial class JournalRedisBackend
             long number;
             while (true)
             {
-                // When the answer is lost the number is, too. Nobody writes under it, and after a while a reader fills its place.
-                number = Run(_ => _redis.Increment(counter));
+                number = Allocate(counter);
                 if (number < tail?.Next)
                 {
                     Compare(tail); // a number of the past, whose record must not be replaced if it is gone

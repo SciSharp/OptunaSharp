@@ -220,7 +220,10 @@ public sealed class HeartbeatThread : BaseHeartbeatThread
                     heartbeat.RecordHeartbeat(trialId);
                     failing = false;
                 }
-                catch (Exception e) when ((watch?.Tolerance ?? StorageOutage.DefaultTolerance) > TimeSpan.Zero)
+                catch (Exception e) when ((watch?.Tolerance ?? StorageOutage.DefaultTolerance) > TimeSpan.Zero &&
+                    e is not OperationCanceledException && (watch?.HeartbeatFailure is { } classify
+                        ? classify(e) != StorageFailure.Permanent
+                        : RetryWindow.Transport(e) || RetryWindow.FileBusy(e)))
                 {
                     // Once per row of failures, and not after the storage has said that its server is away.
                     if (!failing && watch is not { IsAway: true })
@@ -319,7 +322,7 @@ public static class HeartbeatHelpers
             // One second more than a live trial needs at most to repeat a heartbeat that failed.
             TimeSpan interval = TimeSpan.FromSeconds(heartbeat.GetHeartbeatInterval()!.Value);
             TimeSpan pause = HeartbeatThread.RetryPause(interval) + TimeSpan.FromSeconds(1);
-            MonitorGate.Wait(() => Thread.Sleep(pause));
+            RetryWindow.Pause(pause);
             var stillStale = new HashSet<int>(heartbeat.GetStaleTrialIds(study.StudyId));
             staleTrialIds.RemoveAll(id => !stillStale.Contains(id));
         }

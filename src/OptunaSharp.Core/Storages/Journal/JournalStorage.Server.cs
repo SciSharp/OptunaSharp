@@ -71,8 +71,8 @@ public partial class JournalStorage : IOutageAware
     /// <exception cref="Exception">The server does not answer or refuses the connection; the reason comes first in the message.</exception>
     private void OpenOnServer(IServerJournal server)
     {
-        // Nothing waits here: a wrong address or password has to show when the worker starts, not five minutes later.
-        using (OutageWatch.FailAtOnce())
+        // Bound initial reads separately from outages of a running journal.
+        using (new RetryWindow(server.Outages!.Tolerance, opening: true))
         {
             try
             {

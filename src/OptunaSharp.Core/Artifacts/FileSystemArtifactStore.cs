@@ -18,7 +18,7 @@ namespace OptunaSharp.Artifacts;
 ///     ArtifactFunctions.UploadArtifact(artifactStore, filePath, trial);
 ///     </code>
 /// </example>
-public class FileSystemArtifactStore : IArtifactStore
+public class FileSystemArtifactStore : IArtifactStore, IArtifactRetryOwner
 {
     private readonly string _basePath;
 
@@ -65,7 +65,7 @@ public class FileSystemArtifactStore : IArtifactStore
         string filepath = GetFilepath(artifactId);
         try
         {
-            return new FileStream(filepath, FileMode.Open, FileAccess.Read);
+            return RetryWindow.OpenFile(filepath, FileMode.Open, FileAccess.Read, FileShare.Read);
         }
         catch (FileNotFoundException e)
         {

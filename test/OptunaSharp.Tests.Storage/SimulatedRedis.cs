@@ -379,6 +379,16 @@ internal sealed class SimulatedRedis(Simulation simulation, int nodes = 1)
                 return Reply("ok");
             case RedisJournalProtocol.MemoryInfoScript:
                 return [Bytes("maxmemory:0\r\nmaxmemory_policy:noeviction\r\n")];
+            case RedisJournalProtocol.AllocateScript:
+            {
+                if (Get(Text(args[1])) is { } receipt)
+                    return [receipt];
+                string countKey = Text(args[0]);
+                byte[] allocated = Bytes(Number(Get(countKey)!) + 1);
+                Set(countKey, allocated);
+                Set(Text(args[1]), allocated, TimeSpan.FromMilliseconds(Number(args[2])));
+                return [allocated];
+            }
             case RedisJournalProtocol.RaiseCounterScript:
                 if (Get(Text(args[0])) is not { } there2 || Number(there2) < Number(args[1]))
                     Set(Text(args[0]), args[1]);

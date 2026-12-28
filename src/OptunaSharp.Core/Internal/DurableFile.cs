@@ -87,7 +87,7 @@ internal static class DurableFile
     {
         string target = Path.GetFullPath(path);
         string staging = Path.Combine(Path.GetDirectoryName(target)!, $".optuna-{Guid.NewGuid():N}.tmp");
-        var stream = new FileStream(staging, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None);
+        var stream = RetryWindow.OpenFile(staging, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None);
         try
         {
             using (stream)

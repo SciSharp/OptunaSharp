@@ -44,7 +44,7 @@ namespace OptunaSharp.Storages.EFCore;
 ///     end a worker: the operation that meets it waits up to <see cref="EFCoreRdbOptions.OutageTolerance" />
 ///     (5 minutes by default) and is then repeated, and one line in the log says so. A write whose answer was lost
 ///     is looked up first, so it is never done twice. Python Optuna raises at once and loses the running trial.
-///     Opening a storage does not wait.</para>
+///     Initial contact also respects <see cref="StorageOutage.StartupTolerance" />.</para>
 /// </summary>
 /// <example>
 ///     <code>
@@ -322,14 +322,14 @@ public sealed partial class RDBStorage : BaseStorage, ICachedStorageBackend, IOu
     // ------------------------------------------------------------------ bootstrap
 
     /// <summary>
-    ///     Connects for the first time and prepares the schema. Opening does not wait for a server that is away, so that a wrong
-    ///     address, port or password shows when the worker starts. When the error does not say which server it is about, the log does.
+    ///     Connects and prepares the schema within the startup retry budget. When the error
+    ///     omits the server address, the log includes it.
     /// </summary>
     /// <param name="options">The storage's configuration.</param>
     /// <param name="server">What the log calls the server.</param>
     /// <param name="passwordMayChange">Whether a refused login may be cured by asking for the password again.</param>
     /// <param name="connect">Builds the driver's objects and sets the context options; run again on a second attempt.</param>
-    /// <exception cref="Exception">The failure of the first attempt, or of the second when there was one.</exception>
+    /// <exception cref="Exception">The final startup failure.</exception>
     private void Open(EFCoreRdbOptions options, string server, bool passwordMayChange, Action connect)
     {
         if (options.PrimaryEpochProvider is not null || options.DatabaseFenceToken is not null)
@@ -338,25 +338,18 @@ public sealed partial class RDBStorage : BaseStorage, ICachedStorageBackend, IOu
         // server lock and pool accounting shared, but let the successor reach that server.
         if (options.DatabaseFenceToken is long token)
             _fencedMutexKey = StudyOperationScope.Key("fenced", FormattableString.Invariant($"{_coordinationKey}/{token}"));
-        _watch = new OutageWatch(server, options.OutageTolerance);
         _classify = e => RdbFailures.Classify(e, _hasWritten, passwordMayChange);
-        long started = Stopwatch.GetTimestamp();
+        _watch = new OutageWatch(server, options.OutageTolerance) { HeartbeatFailure = _classify };
         try
         {
-            try
+            using var startup = new RetryWindow(_watch.Tolerance, opening: true);
+            _watch.Run(_ =>
             {
                 connect();
+                // Bootstrap rediscovers the schema and singleton rows after ambiguous DDL.
                 Initialize(options);
-            }
-            catch (Exception e) when (_watch.Tolerance > TimeSpan.Zero && _classify(e) == StorageFailure.Outage
-                                      && Stopwatch.GetElapsedTime(started) < TimeSpan.FromSeconds(1))
-            {
-                // Once more, and without a pause. An earlier storage on the same address leaves its connections in the pool, and
-                // those died with the server's last restart; the drivers have dropped them by now, so this attempt connects anew.
-                // A server that is really away refuses again at once, and one that took a second to fail is not asked twice.
-                connect();
-                Initialize(options);
-            }
+                return true;
+            }, _classify);
         }
         catch (Exception e)
         {

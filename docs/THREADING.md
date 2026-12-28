@@ -1297,12 +1297,13 @@ Optuna raises at once, and the result just computed is lost with the run).
 
 - **One watch per storage.** `OutageWatch` (Core, internal) decides whether a failed operation is repeated,
   makes the pause, and logs one warning when the server is away and one line when it is back. Its threads
-  share it. What counts as an outage is the storage's business; a mistake is thrown at once, and so is
-  everything that fails while a storage is being opened.
-- **How long.** `StorageOutage.DefaultTolerance`, five minutes, or the storage's own setting. The time
-  counts from an operation's first failure. Once a storage has given up, its operations fail at once, so
-  that a run ends quickly, until the server answers or nobody has asked for a minute: the next run of a
-  service gets the full time again. Zero switches the waiting off, and with it §6.7's additions.
+  share it. Permanent failures propagate immediately.
+- **Initial contact.** SQL, Redis and the first gRPC request use `StorageOutage.StartupTolerance`
+  (one second by default) to limit retries. Set it to `TimeSpan.Zero` to make one attempt.
+- **Live operations.** The default retry budget is five minutes. A storage may override
+  `StorageOutage.DefaultTolerance`. A nested synchronous operation inherits the earlier deadline.
+  The time spent on the first attempt counts. A driver may still finish an in-flight command after
+  the retry deadline. The command timeout and the deadline for lock ownership remain separate limits.
 - **The pause** starts at a tenth of a second and grows to about three seconds. It holds the locks its
   caller holds, so other threads of the same storage wait behind it, as they would have to anyway. It runs
   through `MonitorGate.Wait`, so a thread that holds the GIL gives it up meanwhile (§8). It needs the GIL
@@ -1310,11 +1311,11 @@ Optuna raises at once, and the result just computed is lost with the run).
   enters it through `MonitorGate`: with a plain `lock`, a second objective inside `Py.GIL()` would take the GIL
   during the pause and wait for the monitor with it in hand, and both threads would wait for ever
   (`StorageOutageTests.WithPythonObjectives_AnOutageDoesNotLockTheWorkersUp`).
-- **Stopping.** A worker loop makes its cancellation token known to the storage calls below it
-  (`OutageWatch.UseStopToken`, one `AsyncLocal` per loop). A run that is told to stop does not sit out an
-  outage: the operation's own failure is thrown.
-- **Doing it twice.** A write whose answer was lost may have happened. Each storage makes sure that
-  repeating it is the same as doing it once.
+- **Stopping.** Cancellation interrupts retries and prevents new trials. An admitted objective
+  that ignores its token can still publish its final result. A cancelled objective records a failure.
+- **Lost replies.** Reconcile the original operation before replay. The gRPC proxy reports
+  `Aborted` when the server cannot prove a previous allocation, claim or setter. Reload the
+  study before deciding what to do. See the [operation register](qa/TRANSIENT_RETRY_COVERAGE.md).
 
 ### 7.5 The gRPC storage server
 

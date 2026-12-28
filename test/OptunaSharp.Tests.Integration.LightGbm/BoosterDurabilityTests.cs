@@ -10,6 +10,19 @@ namespace OptunaSharp.Tests.Integration.LightGbm;
 [TestClass]
 public sealed class BoosterDurabilityTests
 {
+    [TestMethod]
+    [DataRow("*.meta.json")]
+    [DataRow("*.model.zip")]
+    public void TransientModelRead_ResumesWithoutRetraining(string pattern)
+    {
+        _store.SaveBooster(Single(17, Model()), FilePath);
+        using var busy = _dir.GetFiles(pattern).Single().Open(FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+        using var release = new System.Threading.Timer(_ => busy.Dispose(), null, 90, -1);
+        var loaded = _store.LoadBooster(FilePath);
+        Assert.AreEqual(17, loaded.CurrentIteration);
+        Assert.IsNotNull(loaded.Model);
+    }
+
     private readonly DirectoryInfo _dir = Directory.CreateTempSubdirectory();
     private readonly MlNetLightGbmTrainer _store = new();
     private string FilePath => Path.Combine(_dir.FullName, "trial");

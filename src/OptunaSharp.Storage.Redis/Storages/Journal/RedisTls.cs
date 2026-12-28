@@ -1,5 +1,6 @@
 using System;
 using System.IO;
+using OptunaSharp.Internal;
 using System.Linq;
 using System.Net.Security;
 using System.Security.Authentication;
@@ -107,7 +108,7 @@ internal static class RedisTls
                 // Python ignores the password of an unencrypted key; keep the first error if that fails too.
                 try
                 {
-                    loaded = X509Certificate2.CreateFromPemFile(ep.SslCertFile, ep.SslKeyFile);
+                    loaded = RetryWindow.Poll(() => X509Certificate2.CreateFromPemFile(ep.SslCertFile, ep.SslKeyFile), RetryWindow.FileBusy);
                 }
                 catch (CryptographicException)
                 {
@@ -117,7 +118,7 @@ internal static class RedisTls
         }
         else
         {
-            loaded = X509Certificate2.CreateFromPemFile(ep.SslCertFile, ep.SslKeyFile);
+            loaded = RetryWindow.Poll(() => X509Certificate2.CreateFromPemFile(ep.SslCertFile, ep.SslKeyFile), RetryWindow.FileBusy);
         }
         using (loaded)
         {
@@ -155,7 +156,7 @@ internal static class RedisTls
             if (!File.Exists(file))
                 throw new FileNotFoundError(2, "No such file or directory");
             int before = authorities.Count;
-            authorities.ImportFromPemFile(file);
+            authorities.ImportFromPem(RetryWindow.Poll(() => File.ReadAllText(file), RetryWindow.FileBusy));
             if (authorities.Count == before)
                 throw new CryptographicException("[X509: NO_CERTIFICATE_OR_CRL_FOUND] no certificate or crl found");
         }
@@ -167,7 +168,7 @@ internal static class RedisTls
             {
                 try
                 {
-                    authorities.ImportFromPemFile(path);
+                    authorities.ImportFromPem(RetryWindow.Poll(() => File.ReadAllText(path), RetryWindow.FileBusy));
                 }
                 catch (Exception e) when (e is CryptographicException or IOException or UnauthorizedAccessException)
                 {

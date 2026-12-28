@@ -47,7 +47,7 @@ internal sealed class OutageWatch
     private static readonly TimeSpan SameRun = TimeSpan.FromMinutes(1);
 
     // Set once per worker loop, not per trial: it flows into the storage calls below it, which take no token of their own.
-    private static readonly AsyncLocal<CancellationToken> _stop = new();
+    private static readonly AsyncLocal<(CancellationToken Wait, CancellationToken Dispatch)> _stop = new();
 
     // Set around one operation that a storage server carries out for a client which waits by itself.
     private static readonly AsyncLocal<CallerScope?> _caller = new();
@@ -89,9 +89,8 @@ internal sealed class OutageWatch
     public string Server => _server;
 
     /// <summary>
-    ///     While <c>true</c> nothing waits and every failure is thrown at once. A storage sets it while it is being opened: a
-    ///     wrong address, port or password has to show when the worker starts, not minutes later. A storage without an opening
-    ///     step of its own (gRPC) counts everything up to the server's first answer as one.
+    ///     Indicates first contact. The storage supplies a bounded startup window. Without
+    ///     that window this flag keeps the normal live outage policy disabled.
     /// </summary>
     public bool Opening
     {
@@ -101,6 +100,9 @@ internal sealed class OutageWatch
 
     /// <summary>How long an operation waits before it gives up; zero when waiting is switched off.</summary>
     public TimeSpan Tolerance => _tolerance ?? StorageOutage.DefaultTolerance;
+
+    /// <summary>Optional provider-specific classifier for the independent heartbeat thread.</summary>
+    internal Func<Exception, StorageFailure>? HeartbeatFailure { get; init; }
 
     /// <summary>
     ///     How many operations have met an outage so far, whether they waited or not. A storage that has to look after something once
@@ -112,15 +114,22 @@ internal sealed class OutageWatch
     public bool IsAway => Volatile.Read(ref _awaySince) != 0;
 
     /// <summary>The run's cancellation token, for waits that also have a shorter protocol deadline.</summary>
-    internal static CancellationToken CurrentStop => _stop.Value;
+    internal static CancellationToken CurrentStop => _stop.Value.Wait;
+
+    /// <summary>
+    ///     Cancellation for commands and lock admission. A cooperative Optimize cancellation stops
+    ///     retries and future trials while letting an admitted objective store its final result.
+    /// </summary>
+    internal static CancellationToken DispatchStop => _stop.Value.Dispatch;
 
     /// <summary>
     ///     Makes the token of a run known to the storage calls made in it, so that a worker that is told to stop does not sit
     ///     out an outage first.
     /// </summary>
     /// <param name="stop">The run's token; a token that cannot be cancelled is as good as none.</param>
-    /// <returns>A scope that restores the previous token when it is disposed, for a run started inside another one.</returns>
-    public static StopScope UseStopToken(CancellationToken stop) => new(stop);
+    /// <param name="cooperative">Whether in-flight trial work may finish before the worker stops.</param>
+    /// <returns>A scope that restores both tokens when disposed.</returns>
+    public static StopScope UseStopToken(CancellationToken stop, bool cooperative = false) => new(stop, cooperative);
 
     /// <summary>
     ///     Has the operations made in a scope fail at the first outage instead of waiting it out, because whoever has asked for
@@ -152,15 +161,32 @@ internal sealed class OutageWatch
     {
         if (kind == StorageFailure.Outage)
             Interlocked.Increment(ref _outages);
-        if (kind == StorageFailure.Permanent || Opening || _failAtOnce.Value)
+        if (kind == StorageFailure.Permanent || _failAtOnce.Value || (Opening && !RetryWindow.Opening)
+            || CurrentStop.IsCancellationRequested || cause is OperationCanceledException)
             return false;
         attempts.Count++;
+
+        if (RetryWindow.Opening)
+        {
+            // First contact is a separate, quiet budget. A bad address must not
+            // trigger a full live-outage wait or mark an existing worker as down.
+            if (_caller.Value is not null || Tolerance == TimeSpan.Zero || attempts.Count >= 8)
+                return false;
+            var delay = TimeSpan.FromMilliseconds((40 << Math.Min(3, attempts.Count - 1)) * (0.8 + 0.4 * _clock.Chance()));
+            // Leave time for a final probe even when the next exponential pause would overshoot.
+            TimeSpan remaining = RetryWindow.Remaining;
+            if (remaining < TimeSpan.FromMilliseconds(10))
+                return false;
+            return _clock.Sleep(RetryWindow.Min(delay, remaining / 2)) && RetryWindow.Remaining > TimeSpan.Zero;
+        }
 
         if (kind == StorageFailure.Conflict)
         {
             // Optuna's numbers for a deadlock while it creates a trial: five attempts in all, with a random pause of up to two
             // seconds between them. They stay valid when waiting for outages is switched off.
-            return ++attempts.Conflicts < 5 && _clock.Sleep(TimeSpan.FromSeconds(_clock.Chance() * 2.0));
+            var pause = TimeSpan.FromSeconds(_clock.Chance() * 2.0);
+            return ++attempts.Conflicts < 5 && pause < RetryWindow.Remaining
+                && _clock.Sleep(pause) && RetryWindow.Remaining > TimeSpan.Zero;
         }
 
         if (_caller.Value is { } caller)
@@ -181,7 +207,7 @@ internal sealed class OutageWatch
         // client library that has closed its connection after the first one knows nothing better than that it is closed.
         if (cause.GetBaseException() is ObjectDisposedException)
             cause = attempts.First!;
-        TimeSpan left = tolerance - _clock.Since(attempts.Started);
+        TimeSpan left = RetryWindow.Min(tolerance - _clock.Since(attempts.Started), RetryWindow.Remaining);
         if (left <= TimeSpan.Zero)
         {
             GiveUp(cause, attempts.Started, tolerance);
@@ -197,7 +223,12 @@ internal sealed class OutageWatch
         // workers from knocking all at once the moment the server is back.
         double seconds = attempts.Outages switch { 1 => 0.1, 2 => 0.25, 3 => 0.5, 4 => 1, 5 => 2, _ => 3 };
         seconds *= 0.8 + 0.4 * _clock.Chance();
-        return _clock.Sleep(TimeSpan.FromSeconds(Math.Min(seconds, left.TotalSeconds)));
+        if (!_clock.Sleep(TimeSpan.FromSeconds(Math.Min(seconds, left.TotalSeconds))))
+            return false;
+        if (RetryWindow.Remaining > TimeSpan.Zero)
+            return true;
+        GiveUp(cause, attempts.Started, tolerance);
+        return false;
     }
 
     /// <summary>
@@ -269,6 +300,8 @@ internal sealed class OutageWatch
     /// <exception cref="Exception">The last attempt's failure, unchanged, when it is permanent or the time is up.</exception>
     public T Run<T>(Func<int, T> operation, Func<Exception, StorageFailure> classify)
     {
+        TimeSpan limit = Tolerance;
+        using var budget = limit > TimeSpan.Zero && _clock == WaitClock.Real ? new RetryWindow(limit) : default;
         Attempts attempts = default;
         while (true)
         {
@@ -340,9 +373,14 @@ internal sealed class OutageWatch
     /// </summary>
     /// <param name="length">The pause.</param>
     /// <returns><c>false</c> when the run was cancelled meanwhile, so that the caller throws instead of trying again.</returns>
-    internal static bool Sleep(TimeSpan length)
+    internal static bool Sleep(TimeSpan length) => Sleep(length, CurrentStop);
+
+    /// <summary>Pauses without holding the Python interpreter lock.</summary>
+    /// <param name="length">The delay.</param>
+    /// <param name="stop">The token governing this wait.</param>
+    /// <returns>Whether the delay elapsed.</returns>
+    internal static bool Sleep(TimeSpan length, CancellationToken stop)
     {
-        CancellationToken stop = _stop.Value;
         bool stopped = false;
         // Through the gate, because an objective in Python may call a storage with the GIL held: sleeping with it would stop
         // every other Python thread for the whole outage. The GIL is taken back with the caller's storage lock still held, so a
@@ -458,18 +496,19 @@ internal sealed class OutageWatch
     /// <summary>The scope of <see cref="UseStopToken" />.</summary>
     internal readonly struct StopScope : IDisposable
     {
-        private readonly CancellationToken _previous;
+        private readonly (CancellationToken Wait, CancellationToken Dispatch) _previous;
         private readonly bool _set;
 
         /// <summary>Puts the token in force; does nothing for one that cannot be cancelled, which spares runs without a token the bookkeeping.</summary>
         /// <param name="stop">The run's token.</param>
-        internal StopScope(CancellationToken stop)
+        /// <param name="cooperative">Whether cancellation governs only outage waits.</param>
+        internal StopScope(CancellationToken stop, bool cooperative)
         {
             if (!stop.CanBeCanceled)
                 return;
             _previous = _stop.Value;
             _set = true;
-            _stop.Value = stop;
+            _stop.Value = (stop, cooperative ? default : stop);
         }
 
         /// <summary>Restores the token that was in force before.</summary>

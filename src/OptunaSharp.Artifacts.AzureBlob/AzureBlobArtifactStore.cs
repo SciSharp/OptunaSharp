@@ -4,6 +4,10 @@ using Azure;
 using Azure.Core;
 using Azure.Identity;
 using Azure.Storage.Blobs;
+using Azure.Storage.Blobs.Models;
+using System.Net.Http.Headers;
+using System.Threading.Tasks;
+using OptunaSharp.Internal;
 
 namespace OptunaSharp.Artifacts;
 
@@ -22,9 +26,18 @@ namespace OptunaSharp.Artifacts;
 ///     ArtifactFunctions.UploadArtifact(artifactStore, filePath, trial);
 ///     </code>
 /// </example>
-public class AzureBlobArtifactStore : IArtifactStore
+public class AzureBlobArtifactStore : IArtifactStore, IArtifactRetryOwner
 {
     private readonly BlobContainerClient _container;
+    private TimeSpan _timeout = ArtifactTransfer.DefaultTimeout;
+
+    /// <summary>Time limit for a request or stalled read. Defaults to sixty seconds.</summary>
+    /// <exception cref="ArgumentOutOfRangeException">The supplied timeout is invalid.</exception>
+    public TimeSpan Timeout
+    {
+        get => _timeout;
+        set => _timeout = ArtifactTransfer.CheckTimeout(value);
+    }
 
     /// <summary>Use a caller-supplied container client (full control over auth and configuration).</summary>
     /// <param name="container">The container client retained for subsequent requests.</param>
@@ -64,9 +77,42 @@ public class AzureBlobArtifactStore : IArtifactStore
     public Stream OpenReader(string artifactId)
     {
         BlobClient blob = _container.GetBlobClient(artifactId);
+        ETag? version = null;
+        long? length = null;
         try
         {
-            return blob.DownloadStreaming().Value.Content;
+            return new ResumingDownload($"The download of artifact {artifactId} from container {_container.Name}",
+                _timeout, (position, stop) =>
+                {
+                    var options = new BlobDownloadOptions();
+                    if (position > 0)
+                    {
+                        if (version is null)
+                            throw new InvalidOperationException("The interrupted blob has no version to resume.");
+                        options.Range = new HttpRange(position);
+                        options.Conditions = new BlobRequestConditions { IfMatch = version };
+                    }
+                    var response = blob.DownloadStreaming(options, stop).Value;
+                    try
+                    {
+                        var details = response.Details;
+                        if (position > 0 && (details.ETag != version ||
+                            !ContentRangeHeaderValue.TryParse(details.ContentRange, out var range) ||
+                            range.From != position || range.Length != length || range.To != length - 1))
+                            throw new InvalidOperationException("The resumed blob version or range differs from the original.");
+                        if (position == 0)
+                        {
+                            version = details.ETag == default ? null : details.ETag;
+                            length = details.ContentLength;
+                        }
+                        return Task.FromResult((response.Content, length));
+                    }
+                    catch
+                    {
+                        response.Dispose();
+                        throw;
+                    }
+                }, MayPass);
         }
         catch (RequestFailedException e) when (e.Status == 404)
         {
@@ -83,7 +129,20 @@ public class AzureBlobArtifactStore : IArtifactStore
     public void Write(string artifactId, Stream contentBody)
     {
         BlobClient blob = _container.GetBlobClient(artifactId);
-        blob.Upload(contentBody, overwrite: true);
+        using Stream content = ArtifactTransfer.RestOf(contentBody);
+        bool retry = false;
+        ArtifactTransfer.Run($"The upload of artifact {artifactId} to container {_container.Name}", _timeout, 3,
+            watch =>
+            {
+                if (!retry)
+                    blob.Upload(content, overwrite: true, watch.Token);
+                else
+                    blob.Upload(content, new BlobUploadOptions
+                    {
+                        Conditions = new BlobRequestConditions { IfNoneMatch = ETag.All }
+                    }, watch.Token);
+                return Task.CompletedTask;
+            }, MayPass, () => { content.Position = 0; retry = true; });
     }
 
     /// <summary>Deletes the artifact blob.</summary>
@@ -95,7 +154,10 @@ public class AzureBlobArtifactStore : IArtifactStore
         BlobClient blob = _container.GetBlobClient(artifactId);
         try
         {
-            blob.Delete();
+            ArtifactTransfer.Delete($"The deletion of artifact {artifactId} from container {_container.Name}", _timeout, 3,
+                stop => { blob.Delete(cancellationToken: stop); return Task.CompletedTask; },
+                stop => { blob.GetProperties(cancellationToken: stop); return Task.CompletedTask; },
+                e => e is RequestFailedException { Status: 404 }, MayPass);
         }
         catch (RequestFailedException e) when (e.Status == 404)
         {
@@ -103,4 +165,10 @@ public class AzureBlobArtifactStore : IArtifactStore
                 $"Artifact storage with container: {_container.Name}, artifact_id: {artifactId} was not found", e);
         }
     }
+
+    /// <summary>Classifies service responses and underlying transport errors.</summary>
+    /// <param name="failure">The failed request.</param>
+    /// <returns>Whether the service may recover.</returns>
+    private static bool MayPass(Exception failure) => failure is RequestFailedException failed
+        ? RetryWindow.RetryableStatus(failed.Status) : RetryWindow.Transport(failure);
 }

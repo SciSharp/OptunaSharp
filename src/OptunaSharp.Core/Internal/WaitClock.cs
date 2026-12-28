@@ -24,7 +24,7 @@ internal class WaitClock
     /// <summary>Makes a pause that ends early when the run is told to stop.</summary>
     /// <param name="length">The pause.</param>
     /// <returns><c>false</c> when the run was cancelled meanwhile, so that the caller throws instead of going on.</returns>
-    /// <seealso cref="OutageWatch.Sleep" />
+    /// <seealso cref="OutageWatch.Sleep(TimeSpan)" />
     public virtual bool Sleep(TimeSpan length) => OutageWatch.Sleep(length);
 
     /// <summary>A random number for the length of a pause. It never decides anything about a study, whose seed must keep its meaning.</summary>

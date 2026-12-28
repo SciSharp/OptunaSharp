@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Text;
+using OptunaSharp.Internal;
 
 namespace OptunaSharp.Storages.Journal;
 
@@ -126,20 +127,49 @@ public abstract partial class JournalRedisBackend
     /// <exception cref="Exception">The client's exception when the server is away or refuses the value.</exception>
     private void Save(byte[] snapshot, JournalTail? tail)
     {
+        using var budget = new RetryWindow(RetryWindow.Min(_watch.Tolerance, StorageOutage.StartupTolerance));
+        bool publishing = false;
+        Run(attempt =>
+        {
+            if (attempt > 0 && publishing)
+            {
+                // A lost swap reply can mean the rename consumed its source. Never issue
+                // a second publication over another writer, even for an optional snapshot.
+                byte[]? found = Fetch(RedisJournalProtocol.OwnSnapshotKey(_prefix));
+                if (found is not null)
+                {
+                    if (found.AsSpan().SequenceEqual(snapshot) || tail is not null)
+                        return true;
+                    throw new InvalidOperationException("Another Redis snapshot is present after an interrupted publication.");
+                }
+            }
+            Stage(snapshot, tail, ref publishing);
+            return true;
+        });
+    }
+
+    /// <summary>Builds one snapshot under a new key. An incomplete APPEND is never replayed on that key.</summary>
+    /// <param name="snapshot">The original bytes.</param>
+    /// <param name="tail">History to check on the server before publishing.</param>
+    /// <param name="publishing">Whether publication may already have reached the server.</param>
+    private void Stage(byte[] snapshot, JournalTail? tail, ref bool publishing)
+    {
         string key = RedisJournalProtocol.OwnSnapshotKey(_prefix);
         bool test = _scripted && tail is not null;
+        bool conditional = publishing;
         if (snapshot.Length <= SmallSnapshot)
         {
+            publishing = true;
             if (test)
                 Put([], snapshot);
             else
-                _redis.Set(key, snapshot);
+                Single();
             return;
         }
 
         // The pieces go to a key that lives for ten minutes at most, and take the old snapshot's place in one step once they are complete.
         // In a cluster the two keys must be on one node: the braces give the new one the slot of the old one.
-        string parts = _useCluster && !_scripted ? "{" + key + "}:" + Guid.NewGuid().ToString("N") : key + ":" + Guid.NewGuid().ToString("N");
+        string parts = _useCluster && !_scripted ? "{" + SlotTag(key) + "}:" + Guid.NewGuid().ToString("N") : key + ":" + Guid.NewGuid().ToString("N");
         try
         {
             MakeEmpty(parts, _partsLifetime);
@@ -159,19 +189,34 @@ public abstract partial class JournalRedisBackend
                     },
                     size: length => length);
             }
+            publishing = true;
             Put(Bytes(parts), Bytes(snapshot.Length));
         }
         catch (Exception e) when (RedisFailures.IsRefused(e))
         {
             // A user who may only do what Python's Optuna needs has no APPEND and no RENAME. In one piece it may take too long, but it is allowed.
-            _redis.Set(key, snapshot);
+            publishing = true;
+            if (test)
+                Put([], snapshot); // Check history even when this account cannot APPEND or RENAME.
+            else
+                Single();
+        }
+
+        void Single()
+        {
+            if (!conditional)
+                _redis.Set(key, snapshot);
+            else if (!_redis.SetIfAbsent(key, snapshot) && tail is null)
+                throw new InvalidOperationException("The snapshot changed during publication.");
         }
 
         void Put(byte[] from, byte[] what)
         {
             byte[][] reply = _redis.Evaluate(
                 test ? RedisJournalProtocol.SaveSnapshotScript : RedisJournalProtocol.SwapSnapshotScript, Route(key),
-                Bytes(_prefix), Bytes(tail?.Next ?? 0), Bytes(tail?.Mark ?? ""), Bytes(key), from, what);
+                Bytes(_prefix), Bytes(tail?.Next ?? 0), Bytes(tail?.Mark ?? ""), Bytes(key), from, what, Bytes(conditional ? 1 : 0));
+            if (Says(reply, "superseded") && tail is null)
+                throw new InvalidOperationException("The snapshot changed during publication.");
             if (Says(reply, "incomplete"))
                 throw Incomplete();
         }

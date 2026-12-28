@@ -119,6 +119,128 @@ internal sealed class TestServer : IDisposable
 public class GrpcOutageTests
 {
     [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public void LostReport_VerifiesTheExactObjectiveBits(bool replaced)
+    {
+        int port = TestServer.FreePort();
+        using var relay = new OutageProxy(Host, port);
+        var storage = new LossyStorage(relay.Disconnect) { ReplaceReport = replaced };
+        using var server = TestServer.Forgetful(storage, port);
+        using var client = new GrpcStorageProxy(Host, relay.Port);
+        int trial = client.CreateNewTrial(client.CreateNewStudy([StudyDirection.Minimize], "report"));
+        storage.LoseTheNextAnswer();
+        if (replaced)
+            Assert.AreEqual(StatusCode.Aborted,
+                Assert.ThrowsExactly<RpcException>(() => client.SetTrialIntermediateValue(trial, 3, 0.5)).StatusCode);
+        else
+            client.SetTrialIntermediateValue(trial, 3, 0.5);
+        Assert.AreEqual(1, storage.Reports);
+        Assert.AreEqual(BitConverter.DoubleToInt64Bits(replaced ? Math.BitIncrement(0.5) : 0.5),
+            BitConverter.DoubleToInt64Bits(storage.GetTrial(trial).IntermediateValues[3]));
+    }
+
+    [TestMethod]
+    [DataRow(true)]
+    [DataRow(false)]
+    public void TransientCancellation_AnAdmittedTrialCanStillFinish(bool grpc)
+    {
+        int port = TestServer.FreePort();
+        using var server = grpc ? TestServer.Over(new InMemoryStorage(), port) : null;
+        using var proxy = grpc ? new GrpcStorageProxy(Host, port) : null;
+        using var sqlite = grpc ? null : new RDBStorage("sqlite:///:memory:");
+        using var source = new CancellationTokenSource();
+        var study = Optuna.CreateStudy(storage: (BaseStorage?)proxy ?? sqlite!, sampler: new RandomSampler(3));
+        Assert.ThrowsExactly<OperationCanceledException>(() => study.Optimize(t =>
+        {
+            source.Cancel();
+            return t.SuggestFloat("x", 0, 1);
+        }, nTrials: 2, ct: source.Token));
+        Assert.AreEqual(TrialState.Complete, study.Trials.Single().State);
+    }
+
+    [TestMethod]
+    public void TransientUnary_SilentPeerCannotHoldAReadPastItsBudget()
+    {
+        int port = TestServer.FreePort();
+        using var server = TestServer.Over(new InMemoryStorage(), port);
+        using var relay = new OutageProxy(Host, port);
+        using var client = new GrpcStorageProxy(Host, relay.Port) { OutageTolerance = TimeSpan.FromMilliseconds(350) };
+        client.WaitServerReady(TimeSpan.FromSeconds(15));
+        relay.Freeze();
+        using var release = new Timer(_ => relay.Disconnect(), null, 2500, -1);
+        var elapsed = Stopwatch.StartNew();
+        Assert.ThrowsExactly<RpcException>(() => client.GetAllStudies());
+        Assert.IsTrue(elapsed.Elapsed < TimeSpan.FromSeconds(2), $"Read was held for {elapsed.Elapsed}.");
+    }
+
+    [TestMethod]
+    [DataRow(true)]
+    [DataRow(false)]
+    public void TransientUnary_ReplyLossCannotOverwriteANewerAttribute(bool remembers)
+    {
+        int port = TestServer.FreePort();
+        using var relay = new OutageProxy(Host, port);
+        var storage = new LossyStorage(relay.Disconnect);
+        using var server = remembers ? TestServer.Over(storage, port) : TestServer.Forgetful(storage, port);
+        using var client = new GrpcStorageProxy(Host, relay.Port);
+        int id = client.CreateNewStudy([StudyDirection.Minimize], "s");
+        storage.LoseTheNextAnswer();
+        if (remembers)
+            client.SetStudyUserAttr(id, "owner", "original");
+        else
+            Assert.AreEqual(StatusCode.Aborted,
+                Assert.ThrowsExactly<RpcException>(() => client.SetStudyUserAttr(id, "owner", "original")).StatusCode);
+        Assert.AreEqual("successor", storage.GetStudyUserAttrs(id)["owner"]);
+        Assert.AreEqual(1, storage.Lost);
+    }
+
+    [TestMethod]
+    public void TransientBind_RecoversAfterOldServerReleasesTheEndpoint()
+    {
+        // Load Kestrel before measuring the interval between two binds.
+        using (var warm = GrpcProxyServer.MakeServer(new InMemoryStorage(), Host, 0))
+        {
+            warm.Start();
+            warm.StopAsync().GetAwaiter().GetResult();
+        }
+        using var previous = new TcpListener(IPAddress.Loopback, 0);
+        previous.Start();
+        int port = ((IPEndPoint)previous.LocalEndpoint).Port;
+        using var release = new Timer(_ => previous.Stop(), null, 350, -1);
+        using var app = GrpcProxyServer.StartOwned(new InMemoryStorage(), new GrpcProxyServerOptions { Host = Host, Port = port });
+        try
+        {
+            using var client = new GrpcStorageProxy(Host, port);
+            Assert.AreEqual(0, client.GetAllStudies().Count);
+        }
+        finally { app.StopAsync().GetAwaiter().GetResult(); }
+    }
+
+    [TestMethod]
+    public void TransientReadiness_StopsOnCallerCancellation()
+    {
+        using var client = new GrpcStorageProxy(Host, TestServer.FreePort());
+        using var stop = new CancellationTokenSource(80);
+        using var scope = OutageWatch.UseStopToken(stop.Token);
+        Assert.ThrowsExactly<OperationCanceledException>(() => client.WaitServerReady(TimeSpan.FromSeconds(2)));
+    }
+
+    [TestMethod]
+    public void TransientStartup_FirstUnaryRpcCanReachARecoveringEndpoint()
+    {
+        var backend = new InMemoryStorage();
+        int port = TestServer.FreePort();
+        using var server = TestServer.Over(backend, port);
+        using var route = new OutageProxy(Host, port);
+        using var client = new GrpcStorageProxy(Host, route.Port);
+        route.StopFor(TimeSpan.FromMilliseconds(300));
+        int study = client.CreateNewStudy(new[] { StudyDirection.Minimize }, "startup");
+        Assert.AreEqual(study, backend.GetStudyIdFromName("startup"));
+        Assert.AreEqual(1, backend.GetAllStudies().Count);
+    }
+
+    [TestMethod]
     [DataRow(StatusCode.Unimplemented)]
     [DataRow(StatusCode.Unavailable)]
     [DataRow(StatusCode.Cancelled)]
@@ -392,13 +514,11 @@ public class GrpcOutageTests
     }
 
     /// <summary>
-    ///     [Misaligned] The one write that can still be done twice: a server that cannot recognize the call (Python's, or one that died
-    ///     after it stored the trial) creates a second trial, and the first stays without a worker. A worker that ended at the first
-    ///     lost answer, as Python's does, would leave the same trial behind and its study without a worker.
+    ///     An unacknowledged creation on a server without replay support must not allocate a second trial.
     /// </summary>
     [TestMethod]
     [TestCategory("Misaligned")]
-    public void ALostAnswer_FromAServerThatForgets_LeavesAnEmptyTrialBehind()
+    public void ALostAnswer_FromAServerThatForgets_LeavesOnlyOneTrial()
     {
         int port = TestServer.FreePort();
         using var relay = new OutageProxy(Host, port);
@@ -408,11 +528,12 @@ public class GrpcOutageTests
         int studyId = proxy.CreateNewStudy(new[] { StudyDirection.Minimize }, "study");
 
         storage.LoseTheNextAnswer();
-        int running = proxy.CreateNewTrial(studyId);
+        var failure = Record.Exception(() => proxy.CreateNewTrial(studyId));
 
         List<FrozenTrial> trials = storage.GetAllTrials(studyId);
-        trials.Should().HaveCount(2);
-        trials[1].TrialId.Should().Be(running);
+        trials.Should().ContainSingle();
+        Assert.IsInstanceOfType<RpcException>(failure);
+        Assert.AreEqual(StatusCode.Aborted, ((RpcException)failure).StatusCode);
         trials[0].Params.Should().BeEmpty();
         trials[0].State.Should().Be(TrialState.Running);
     }
@@ -757,6 +878,28 @@ public class GrpcOutageTests
         {
             base.DeleteStudy(studyId);
             Lose(0);
+        }
+
+        public bool ReplaceReport { get; init; }
+        public int Reports { get; private set; }
+
+        public override void SetTrialIntermediateValue(int trialId, long step, double intermediateValue)
+        {
+            Reports++;
+            base.SetTrialIntermediateValue(trialId, step, intermediateValue);
+            if (ReplaceReport)
+                base.SetTrialIntermediateValue(trialId, step, Math.BitIncrement(intermediateValue));
+            Lose(0);
+        }
+
+        public override void SetStudyUserAttr(int studyId, string key, object? value)
+        {
+            base.SetStudyUserAttr(studyId, key, value);
+            if (_armed != 0)
+            {
+                base.SetStudyUserAttr(studyId, key, "successor");
+                Lose(0);
+            }
         }
 
         public override int CreateNewTrial(int studyId, FrozenTrial? templateTrial = null) => Lose(base.CreateNewTrial(studyId, templateTrial));

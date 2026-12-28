@@ -168,7 +168,7 @@ public static class CliProgram
             return;
 
         // Opened for append and closed at once: the file exists afterwards, as Optuna's leaves it, and stays as it was.
-        using (new FileStream(logFile, FileMode.Append, FileAccess.Write, FileShare.ReadWrite))
+        using (RetryWindow.OpenFile(logFile, FileMode.Append, FileAccess.Write, FileShare.ReadWrite))
         {
         }
     }

@@ -142,7 +142,11 @@ public class PlotlyPageSafetyTests
         string path = Path.Combine(Path.GetTempPath(), $"optunasharp-{Guid.NewGuid():N}.html");
         try
         {
+            File.WriteAllText(path, "previous");
+            using var previous = File.Open(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
             chart.WriteHtml(path, includePlotlyJs: true);
+            using var reader = new StreamReader(previous);
+            reader.ReadToEnd().Should().Be("previous", "other readers must see a complete publication");
             string offline = File.ReadAllText(path);
             offline.Length.Should().BeGreaterThan(2_000_000);
             offline.Should().NotContain("src=\"https://cdn.plot.ly");

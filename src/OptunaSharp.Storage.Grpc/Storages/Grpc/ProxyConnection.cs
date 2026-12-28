@@ -289,10 +289,12 @@ internal sealed class ProxyConnection : IDisposable
         {
             try
             {
-                _link.Client.GetStudyNameFromId(question, deadline: forEver ? null : DateTime.UtcNow + (timeout - Stopwatch.GetElapsedTime(started)));
+                OutageWatch.CurrentStop.ThrowIfCancellationRequested();
+                _link.Client.GetStudyNameFromId(question, deadline: forEver ? null : DateTime.UtcNow + (timeout - Stopwatch.GetElapsedTime(started)),
+                    cancellationToken: OutageWatch.CurrentStop);
                 return;
             }
-            catch (RpcException e) when (GrpcFailures.IsAnswer(e))
+            catch (RpcException e) when (GrpcFailures.IsAnswer(e) && !OutageWatch.CurrentStop.IsCancellationRequested)
             {
                 return;
             }
@@ -303,10 +305,11 @@ internal sealed class ProxyConnection : IDisposable
                 if (failure is null || e.StatusCode != StatusCode.DeadlineExceeded)
                     failure = e;
             }
+            OutageWatch.CurrentStop.ThrowIfCancellationRequested();
             TimeSpan pause = TimeSpan.FromSeconds(0.25);
             if (!forEver && timeout - Stopwatch.GetElapsedTime(started) <= pause)
                 throw new TimeoutException("GRPC connection timeout", failure);
-            MonitorGate.Wait(() => Thread.Sleep(pause)); // without Python's GIL, if this thread has it
+            RetryWindow.Pause(pause); // without Python's GIL, if this thread has it
             Hurry();
         }
     }

@@ -110,7 +110,7 @@ public abstract class LightGbmBaseTuner : BaseTuner
                     $"`model_dir` requires the trainer to implement {nameof(ILightGbmBoosterStore)} so "
                     + $"boosters can be persisted for a resumed / distributed `GetBestBooster`. The default "
                     + $"{nameof(MlNetLightGbmTrainer)} does; the supplied {Trainer.GetType().Name} does not.");
-            Directory.CreateDirectory(ModelDir);
+            RetryWindow.Poll(() => Directory.CreateDirectory(ModelDir), RetryWindow.FileBusy);
         }
 
         // Should not alter data since `min_child_samples` is tuned (LightGBM `feature_pre_filter`).

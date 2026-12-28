@@ -16,17 +16,35 @@ namespace OptunaSharp.Storages;
 ///     </para>
 ///     <para>
 ///         The wait changes no result: the same trials are suggested and stored, only later. It covers a server that is away,
-///         not a mistake: a wrong password, a missing table or an invalid value fails at once, and so does <i>opening</i> a
-///         storage whose server does not answer, so that a wrong address shows when the worker starts. One warning is
+///         not a mistake: a wrong password, a missing table or an invalid value fails at once. Initial contact
+///         has a shorter budget controlled by <see cref="StartupTolerance" />. One warning is
 ///         logged when an outage begins and one line when it ends. A run whose cancellation token is cancelled stops waiting.
 ///     </para>
 ///     <para>
 ///         Storages take a tolerance of their own where they are configured; one that sets none uses this value. A storage on
-///         the local disk (SQLite, the journal file, in memory) has no server and is not affected.
+///         local disk uses its own lock policy. Short retries for busy file opens also respect the process limits.
 ///     </para>
 /// </remarks>
 public static class StorageOutage
 {
+    private static long _startupTicks = TimeSpan.FromSeconds(1).Ticks;
+
+    /// <summary>
+    ///     Maximum elapsed time for retrying transient failures during initial contact.
+    ///     Defaults to one second. Zero disables startup retries. An in-flight provider
+    ///     call is also subject to its own connection timeout.
+    /// </summary>
+    /// <exception cref="ArgumentOutOfRangeException">The value is negative.</exception>
+    public static TimeSpan StartupTolerance
+    {
+        get => TimeSpan.FromTicks(Volatile.Read(ref _startupTicks));
+        set
+        {
+            ArgumentOutOfRangeException.ThrowIfLessThan(value, TimeSpan.Zero);
+            Volatile.Write(ref _startupTicks, value.Ticks);
+        }
+    }
+
     private static long _defaultTicks = TimeSpan.FromMinutes(5).Ticks;
 
     /// <summary>

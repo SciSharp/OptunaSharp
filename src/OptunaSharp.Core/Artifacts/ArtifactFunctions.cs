@@ -99,21 +99,39 @@ public static class ArtifactFunctions
         if (studyOrTrial is not (Trial or FrozenTrial or Study))
             throw new TypeError(
                 $"study_or_trial must be a Trial, FrozenTrial or Study, but got {studyOrTrial.GetType().Name}.");
-        using (var f = new FileStream(filePath, FileMode.Open, FileAccess.Read))
+        using (var f = RetryWindow.OpenFile(filePath, FileMode.Open, FileAccess.Read, FileShare.Read))
             artifactStore.Write(artifactId, f);
 
-        switch (studyOrTrial)
+        // The object has already been published. Only the metadata step may be repeated.
+        // Built-in remote stores own their transport budget. A custom store can lose its
+        // reply after applying the assignment, so read back this unique key before replay.
+        int? trialId = studyOrTrial switch
         {
-            case Trial trial:
-                storage.SetTrialSystemAttr(trial.TrialId, attrKey, metaJson);
-                break;
-            case FrozenTrial frozenTrial:
-                storage.SetTrialSystemAttr(frozenTrial.TrialId, attrKey, metaJson);
-                break;
-            case Study study:
-                storage.SetStudySystemAttr(study.StudyId, attrKey, metaJson);
-                break;
-        }
+            Trial trial => trial.TrialId,
+            FrozenTrial frozen => frozen.TrialId,
+            _ => null
+        };
+        int studyId = studyOrTrial is Study study ? study.StudyId : -1;
+        bool check = false;
+        RetryWindow.Poll(() =>
+        {
+            if (check)
+            {
+                var attrs = trialId is int id ? storage.GetTrialSystemAttrs(id) : storage.GetStudySystemAttrs(studyId);
+                if (attrs.TryGetValue(attrKey, out var value))
+                {
+                    if (!Equals(value, metaJson))
+                        throw new InvalidOperationException("The artifact metadata changed during publication.");
+                    return true;
+                }
+            }
+            check = true;
+            if (trialId is int trialKey)
+                storage.SetTrialSystemAttr(trialKey, attrKey, metaJson);
+            else
+                storage.SetStudySystemAttr(studyId, attrKey, metaJson);
+            return true;
+        }, e => storage is not IOutageAware { Outages: not null } && RetryWindow.Transport(e));
         return artifactId;
     }
 

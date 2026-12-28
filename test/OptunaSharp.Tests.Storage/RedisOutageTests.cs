@@ -118,6 +118,57 @@ public class RedisOutageTests
     /// <summary>The three clients, for tests that all must pass.</summary>
     public static IEnumerable<object[]> Clients => _clients.Select(client => new object[] { client });
 
+    [TestMethod]
+    [DataRow("set", false)]
+    [DataRow("append", true)]
+    [DataRow("rename", true)]
+    public void TransientSnapshot_RecoversWholeBytes(string command, bool reached)
+    {
+        using var route = NewProxy();
+        var backend = Backend("StackExchange", Url(route), RedisSession.UniquePrefix());
+        using var lifetime = backend as IDisposable;
+        var body = new byte[command == "set" ? 100 : 512 * 1024];
+        new Random(13).NextBytes(body);
+        var lost = route.Lose(command, reached);
+        backend.SaveSnapshot(body);
+        Assert.IsTrue(lost.Happened);
+        CollectionAssert.AreEqual(body, backend.LoadSnapshot());
+    }
+
+    [TestMethod]
+    [DynamicData(nameof(Clients))]
+    public void TransientStartup_RedisRetriesInterruptedSnapshotRead(string client)
+    {
+        using var route = NewProxy();
+        string prefix = "initial-" + Guid.NewGuid().ToString("N");
+        var backend = Backend(client, Url(route), prefix);
+        using var lifetime = backend as IDisposable;
+        var lost = route.Lose("getrange", reached: false);
+        var storage = new JournalStorage(backend);
+        Assert.IsTrue(lost.Happened);
+        Assert.AreEqual(0, storage.GetAllStudies().Count);
+    }
+
+    [TestMethod]
+    [DataRow("StackExchange", "")]
+    [DataRow("NRedisStack", "")]
+    [DataRow("StackExchange", "{}")]
+    public void TransientAllocation_LostCounterReplyDoesNotConsumeTwoNumbers(string client, string tag)
+    {
+        using var route = NewProxy();
+        using var direct = RedisSession.RawConnection();
+        string prefix = tag + RedisSession.UniquePrefix();
+        var backend = Backend(client, Url(route), prefix, cluster: true);
+        using var lifetime = backend as IDisposable;
+        var storage = new JournalStorage(backend);
+        var lost = route.Lose("incr", reached: true);
+        int id = storage.CreateNewStudy(new[] { StudyDirection.Minimize }, "once");
+        Assert.IsTrue(lost.Happened);
+        Assert.AreEqual(0L, (long)direct.GetDatabase().StringGet(RedisJournalProtocol.LogNumberKey(prefix)));
+        Assert.AreEqual(1, Records(direct.GetDatabase(), prefix).Count);
+        Assert.AreEqual(id, storage.GetStudyIdFromName("once"));
+    }
+
     private static OutageProxy NewProxy()
     {
         RedisSession.EnsureReachable();

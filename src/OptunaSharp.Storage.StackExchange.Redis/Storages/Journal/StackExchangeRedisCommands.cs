@@ -71,7 +71,7 @@ internal sealed class StackExchangeRedisCommands : IRedisCommands, IDisposable, 
     public StackExchangeRedisCommands(Func<IConnectionMultiplexer> connect)
     {
         _connect = connect;
-        _connection = connect();
+        _connection = RetryWindow.Poll(connect, error => Classify(error) == StorageFailure.Outage);
         Address = Name(_connection);
     }
 
@@ -223,7 +223,9 @@ internal sealed class StackExchangeRedisCommands : IRedisCommands, IDisposable, 
         // again, from the next attempt.
         for (int i = 0; i < 10 && failure is RedisConnectionException { InnerException: null }; i++)
         {
-            Thread.Sleep(50);
+            if (StorageOutage.StartupTolerance == TimeSpan.Zero || StorageOutage.DefaultTolerance == TimeSpan.Zero
+                || RetryWindow.Remaining <= TimeSpan.FromMilliseconds(50) || !OutageWatch.Sleep(TimeSpan.FromMilliseconds(50)))
+                break;
             try
             {
                 Db.Ping();

@@ -282,7 +282,7 @@ public static class RedisJournalProtocol
     ///     failover yet could leave a snapshot of the lost history, and new workers would begin with trials that do not exist. The mark of that
     ///     history goes next to it (<see cref="SnapshotMarkKey" />), for a snapshot that outlives a later loss.
     /// </summary>
-    internal const string SaveSnapshotScript = CheckHistory +
+    internal const string SaveSnapshotScript = CheckHistory + CheckSnapshot +
         """
         if ARGV[5] == '' or redis.call('strlen', ARGV[5]) == tonumber(ARGV[6]) then
           redis.call('set', ARGV[4] .. ':mark', ARGV[2] .. ' ' .. ARGV[3])
@@ -291,7 +291,14 @@ public static class RedisJournalProtocol
         """ + PutSnapshot;
 
     /// <summary>The same without the test, for a cluster that keeps the snapshot and the records on different nodes.</summary>
-    internal const string SwapSnapshotScript = PutSnapshot;
+    internal const string SwapSnapshotScript = CheckSnapshot + PutSnapshot;
+
+    /// <summary>Do not overwrite a concurrent publication after a lost reply.</summary>
+    private const string CheckSnapshot =
+        """
+        if ARGV[7] == '1' and redis.call('getrange', ARGV[4], 0, 0) ~= '' then return {'superseded'} end
+
+        """;
 
     /// <summary>
     ///     Makes an empty key that lives for <c>ARGV[2]</c> milliseconds: the one to which the parts of a large snapshot are added, so that an abandoned one
@@ -326,6 +333,19 @@ public static class RedisJournalProtocol
     ///     it has asked for administrator commands.
     /// </summary>
     internal const string MemoryInfoScript = "return {redis.call('info', 'memory')}";
+
+    /// <summary>
+    ///     Reserves one record position. The receipt and counter share a slot even when the
+    ///     records themselves do not. A retry after a dropped answer returns the same number.
+    /// </summary>
+    internal const string AllocateScript =
+        """
+        local seen = redis.call('get', ARGV[2])
+        if seen then return {seen} end
+        local n = redis.call('incr', ARGV[1])
+        redis.call('set', ARGV[2], tostring(n), 'PX', ARGV[3])
+        return {tostring(n)}
+        """;
 
     /// <summary>Raises the counter of a journal whose keys are spread over a cluster, when a failover has set it back.</summary>
     internal const string RaiseCounterScript =

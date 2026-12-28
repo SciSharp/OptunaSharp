@@ -436,7 +436,7 @@ internal static class MySqlUrl
     {
         try
         {
-            using FileStream stream = File.OpenRead(path);
+            using FileStream stream = RetryWindow.OpenFile(path, FileMode.Open, FileAccess.Read, FileShare.Read);
             return true;
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)

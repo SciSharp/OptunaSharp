@@ -9,10 +9,22 @@ using System.Threading.Tasks;
 using Grpc.AspNetCore.Server.Model;
 using Grpc.Core;
 using Grpc.Net.Client;
+using Microsoft.Extensions.DependencyInjection;
 using OptunaSharp.Internal;
 using ProtoApi = OptunaSharp.Storages.Grpc.Protobuf;
 
 namespace OptunaSharp.Storages.Grpc;
+
+/// <summary>Read-only outcome requests on the optional coordination stream. Codes 0 and 1 are reserved for grants.</summary>
+internal enum WriteOutcome : byte
+{
+    /// <summary>Trial id.</summary>
+    Create = 2,
+    /// <summary>Whether the waiting trial was claimed.</summary>
+    Claim = 3,
+    /// <summary>Acknowledgment of an attribute, parameter or intermediate value.</summary>
+    Setter = 4,
+}
 
 /// <summary>
 ///     An optional duplex RPC for compound operations. The first response grants ownership.
@@ -109,6 +121,40 @@ internal sealed class GrpcStudyOperation : IStorageOperation
             throw;
         }
     }
+
+    /// <summary>Read-only recovery for write replies that have no safe public replay.</summary>
+    /// <param name="channel">Connection to the storage server.</param>
+    /// <param name="headers">Original unary metadata including its unique call id.</param>
+    /// <param name="kind">The expected reply type.</param>
+    /// <returns>The previously recorded result, without invoking the write.</returns>
+    /// <exception cref="RpcException">The server is unreachable or cannot prove the outcome.</exception>
+    internal static long Recover(GrpcChannel channel, Metadata headers, WriteOutcome kind)
+    {
+        var request = new byte[17];
+        request[0] = (byte)kind;
+        Guid.ParseExact(headers.GetValue(StorageCallInterceptor.CallIdHeader)!, "N").TryWriteBytes(request.AsSpan(1));
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(OutageWatch.CurrentStop);
+        timeout.CancelAfter(RetryWindow.Min(TimeSpan.FromSeconds(OperationHeartbeat.ReplySeconds), RetryWindow.Remaining));
+        using var call = channel.CreateCallInvoker().AsyncDuplexStreamingCall(
+            Method, null, new CallOptions(cancellationToken: timeout.Token));
+        try
+        {
+            RequestGrant(call, request, timeout.Token);
+            byte[] reply = call.ResponseStream.Current;
+            if (reply.Length == sizeof(long))
+                return BinaryPrimitives.ReadInt64LittleEndian(reply);
+        }
+        catch (RpcException e) when (e.StatusCode is StatusCode.Unimplemented or StatusCode.InvalidArgument)
+        {
+            // An older server cannot supply proof. Do not send the original mutation again.
+        }
+        throw UnknownOutcome();
+    }
+
+    /// <summary>Describes an unconfirmed, non-replayable write.</summary>
+    /// <returns>A terminal error distinct from a missing trial or a retryable transport failure.</returns>
+    internal static RpcException UnknownOutcome()
+        => new(new Status(StatusCode.Aborted, "The server cannot confirm the previous write. Reload the study before continuing."));
 
     /// <summary>Reads the grant or the authoritative status of the coordination RPC.</summary>
     /// <param name="call">The newly opened stream.</param>
@@ -372,6 +418,16 @@ internal sealed class StudyOperationMethods : IServiceMethodProvider<OptunaStora
         if (!await input.MoveNext(stop))
             return;
         byte[] request = input.Current;
+        if (request.Length == 17 && request[0] is 2 or 3 or 4)
+        {
+            var calls = context.GetHttpContext().RequestServices.GetRequiredService<StorageCallInterceptor>();
+            string idOfCall = new Guid(request.AsSpan(1)).ToString("N");
+            long result = await calls.RecoverWrite(idOfCall, (WriteOutcome)request[0], stop);
+            byte[] reply = new byte[sizeof(long)];
+            BinaryPrimitives.WriteInt64LittleEndian(reply, result);
+            await output.WriteAsync(reply);
+            return;
+        }
         bool resume = request.Length == 5 + GrpcStudyOperation.ResumableLength;
         if ((!resume && request.Length != 5) || request[0] > 1)
             throw new RpcException(new Status(StatusCode.InvalidArgument, "Expected a study operation and id."));

@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using OptunaSharp.Internal;
 using Python.Runtime;
 
 namespace OptunaSharp.Interop.PythonNet;
@@ -50,8 +51,10 @@ public static class OptunaHub
         if (string.IsNullOrWhiteSpace(package))
             throw new ArgumentException("package must be non-empty, e.g. \"samplers/auto_sampler\".", nameof(package));
 
-        return PythonRuntime.Run(() =>
+        bool fetching = false;
+        return RetryWindow.Poll(() => PythonRuntime.Run(() =>
         {
+            fetching = false;
             PyObject module;
             try
             {
@@ -59,6 +62,7 @@ public static class OptunaHub
             }
             catch (PythonException ex)
             {
+                fetching = IsTransientFetch(ex);
                 throw new OptunaHubInteropException(
                     $"optunahub.load_module(\"{package}\") failed. Check the package name against " +
                     "https://hub.optuna.org/, that `git` is on PATH (the default download path), and that " +
@@ -66,7 +70,64 @@ public static class OptunaHub
             }
 
             return new OptunaHubModule(package, module);
-        });
+        }), error => fetching && error is OptunaHubInteropException);
+    }
+
+    /// <summary>
+    ///     Distinguishes the registry download from executing package code. Inspect the direct
+    ///     call from the installed loader under the GIL. Unknown loader implementations fail closed.
+    /// </summary>
+    /// <param name="error">The exception with its original Python traceback.</param>
+    /// <returns>Whether the loader was in its fetch helper when a transient transport error occurred.</returns>
+    private static bool IsTransientFetch(PythonException error)
+    {
+        if (error.Traceback is not { } trace || error.Value is not { } value)
+            return false;
+        try
+        {
+            using var loader = OptunaHubRuntime.OptunaHub.GetAttr("load_module");
+            using var next = trace.GetAttr("tb_next");
+            if (next.IsNone() || !Matches(trace, loader))
+                return false;
+            using var hub = Py.Import("optunahub.hub");
+            using var git = hub.GetAttr("_download_via_git");
+            using var api = hub.GetAttr("_download_via_github_api");
+            if (!Matches(next, git) && !Matches(next, api))
+                return false;
+
+            using var name = error.Type.GetAttr("__name__");
+            string kind = name.As<string>();
+            if (kind is "TimeoutError" or "ConnectionResetError" or "ConnectionAbortedError" or
+                "ConnectionRefusedError" or "ReadTimeout" or "ConnectTimeout")
+                return true;
+            if (kind == "GithubException" && value.HasAttr("status"))
+            {
+                using var status = value.GetAttr("status");
+                return !status.IsNone() && RetryWindow.RetryableStatus(status.As<int>());
+            }
+            if (kind == "GitCommandError" && value.HasAttr("stderr"))
+            {
+                using var stderr = value.GetAttr("stderr");
+                string detail = stderr.ToString() ?? "";
+                return detail.Contains("Could not resolve host", StringComparison.OrdinalIgnoreCase)
+                    || detail.Contains("Connection reset by peer", StringComparison.OrdinalIgnoreCase)
+                    || detail.Contains("Connection timed out", StringComparison.OrdinalIgnoreCase)
+                    || detail.Contains("Failed to connect to", StringComparison.OrdinalIgnoreCase);
+            }
+            return false;
+        }
+        catch (Exception e) when (e is PythonException or InvalidCastException or OverflowException)
+        {
+            return false;
+        }
+
+        static bool Matches(PyObject traceback, PyObject function)
+        {
+            using var frame = traceback.GetAttr("tb_frame");
+            using var actual = frame.GetAttr("f_code");
+            using var expected = function.GetAttr("__code__");
+            return actual.Equals(expected);
+        }
     }
 
     /// <summary>

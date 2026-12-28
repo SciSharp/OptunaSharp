@@ -340,7 +340,7 @@ internal static class OptimizeLoop
         int iTrial = 0;
         bool cancelled = false;
         // A worker that is told to stop must not sit out a storage outage first (see OutageWatch.Wait).
-        using var stopScope = OutageWatch.UseStopToken(ct);
+        using var stopScope = OutageWatch.UseStopToken(ct, cooperative: true);
 
         timeStart ??= DateTime.Now;
 

@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Data.Common;
 using System.Threading;
 using System.Threading.Tasks;
+using OptunaSharp.Internal;
 using MySqlConnector;
 using Npgsql;
 using Npgsql.NameTranslation;
@@ -289,7 +290,8 @@ internal static class RdbDataSources
             // the address, most often the first one of a rotation, is dropped.
             builder.ConnectionStringBuilder.Password = null;
             builder.ConnectionStringBuilder.Passfile = null;
-            builder.UsePasswordProvider(_ => Ask(password), (_, stop) => password(stop));
+            var refresh = new PasswordRefresh(password);
+            builder.UsePasswordProvider(_ => refresh.Ask(), (_, stop) => password(stop));
         }
         MapEnums(builder, schemas);
         return builder;
@@ -350,15 +352,87 @@ internal static class RdbDataSources
     }
 
     /// <summary>
-    ///     Gets a password for a connection that is opened synchronously, as all of the storage's are. The provider runs on a
-    ///     thread of the pool: waited for on the caller's own, a provider that awaits would lock up an application with a
-    ///     synchronization context, such as a desktop program.
+    ///     Shares a pending synchronous driver lookup only within the pool that requested it.
+    ///     Each waiter has its own budget. The last waiter cancels a provider that is still running.
     /// </summary>
-    /// <param name="password">The application's provider.</param>
-    /// <returns>The password.</returns>
-    /// <exception cref="Exception">Whatever the provider throws; the driver wraps it.</exception>
-    private static string Ask(Func<CancellationToken, ValueTask<string>> password)
-        => Task.Run(() => password(CancellationToken.None).AsTask()).GetAwaiter().GetResult();
+    /// <param name="password">The provider configured for this data source.</param>
+    private sealed class PasswordRefresh(Func<CancellationToken, ValueTask<string>> password)
+    {
+        private readonly object _gate = new();
+        private Request? _current;
+
+        /// <summary>One provider invocation shared by concurrent connection attempts.</summary>
+        private sealed class Request
+        {
+            /// <summary>Upper bound for one application invocation.</summary>
+            internal readonly CancellationTokenSource Stop = new(TimeSpan.FromSeconds(15));
+
+            /// <summary>Shared result of this in-flight lookup.</summary>
+            internal readonly Task<string> Result;
+
+            /// <summary>Active physical opens, counted under the source lock.</summary>
+            internal int Waiters;
+
+            /// <summary>Starts the provider off the caller's synchronization context.</summary>
+            /// <param name="provider">The application's password function.</param>
+            internal Request(Func<CancellationToken, ValueTask<string>> provider)
+            {
+                var token = Stop.Token;
+                Result = Task.Run(() => provider(token).AsTask(), token);
+            }
+
+            /// <summary>Releases the provider and observes late errors without blocking a departing caller.</summary>
+            /// <returns>Completion of cancellation and cleanup, including any late result.</returns>
+            internal async Task Release()
+            {
+                try
+                {
+                    if (!Result.IsCompleted)
+                        await Stop.CancelAsync().ConfigureAwait(false);
+                }
+                catch (AggregateException) { } // A callback cannot replace the original failure.
+                try { await Result.ConfigureAwait(false); }
+                catch (Exception) { } // Already reported to any remaining caller by WaitAsync.
+                finally { Stop.Dispose(); }
+            }
+        }
+
+        /// <summary>Obtains a password. No finished password is reused for a subsequent connection.</summary>
+        /// <returns>The password supplied to this connection.</returns>
+        internal string Ask()
+        {
+            var stop = OutageWatch.DispatchStop;
+            stop.ThrowIfCancellationRequested();
+            var limit = RetryWindow.Remaining;
+            if (limit <= TimeSpan.Zero || limit > TimeSpan.FromSeconds(15))
+                limit = TimeSpan.FromSeconds(15);
+            Request request;
+            lock (_gate)
+            {
+                if (_current is null || _current.Result.IsCompleted)
+                    _current = new Request(password);
+                request = _current;
+                request.Waiters++;
+            }
+            try { return request.Result.WaitAsync(limit, stop).GetAwaiter().GetResult(); }
+            catch (OperationCanceledException) when (!stop.IsCancellationRequested && request.Stop.IsCancellationRequested)
+            {
+                throw new TimeoutException("Credential lookup exceeded the connection budget.");
+            }
+            finally
+            {
+                bool last;
+                lock (_gate)
+                {
+                    last = --request.Waiters == 0;
+                    if (last && ReferenceEquals(request, _current))
+                        _current = null;
+                }
+                if (last)
+                    _ = request.Release();
+            }
+        }
+    }
 
     /// <summary>
     ///     Creates MySQL connections that ask for the password when they connect. MySqlConnector's own data source has only a
@@ -374,7 +448,8 @@ internal static class RdbDataSources
         public MySqlPasswordDataSource(string connectionString, Func<CancellationToken, ValueTask<string>> password)
         {
             ConnectionString = connectionString;
-            _password = _ => Ask(password);
+            var refresh = new PasswordRefresh(password);
+            _password = _ => refresh.Ask();
         }
 
         /// <summary>The connection string, which EF Core's provider checks for the two flags it needs.</summary>

@@ -126,6 +126,28 @@ internal sealed class StorageCallInterceptor : Interceptor
         }
     }
 
+    /// <summary>Returns an already admitted write, without allocating another worker or trial.</summary>
+    /// <param name="id">The id of the interrupted unary call.</param>
+    /// <param name="kind">The expected reply type.</param>
+    /// <param name="stop">The request lifetime.</param>
+    /// <returns>The id of the created trial or the original claim outcome.</returns>
+    /// <exception cref="RpcException">The answer is unavailable on this instance.</exception>
+    internal async Task<long> RecoverWrite(string id, WriteOutcome kind, CancellationToken stop)
+    {
+        if (!_calls.TryGetValue(id, out var pending))
+            throw GrpcStudyOperation.UnknownOutcome();
+        object answer = await pending.WaitAsync(stop).ConfigureAwait(false);
+        return answer switch
+        {
+            Protobuf.CreateNewTrialReply created when kind == WriteOutcome.Create => created.TrialId,
+            Protobuf.SetTrialStateValuesReply updated when kind == WriteOutcome.Claim => updated.TrialUpdated ? 1 : 0,
+            Protobuf.SetTrialSystemAttributeReply or Protobuf.SetTrialUserAttributeReply
+                or Protobuf.SetStudySystemAttributeReply or Protobuf.SetStudyUserAttributeReply
+                when kind == WriteOutcome.Setter => 1,
+            _ => throw GrpcStudyOperation.UnknownOutcome()
+        };
+    }
+
     /// <summary>Runs the service's method on one of the server's threads.</summary>
     /// <typeparam name="TRequest">The request's message type.</typeparam>
     /// <typeparam name="TResponse">The reply's message type.</typeparam>

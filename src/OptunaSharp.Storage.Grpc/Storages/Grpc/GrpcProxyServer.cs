@@ -185,11 +185,40 @@ public static class GrpcProxyServer
         // Optuna decorates run_grpc_proxy_server with @experimental_func("4.2.0"), which raises an
         // ExperimentalWarning on call. OptunaSharp targets the Optuna 5.x surface and treats it as
         // stable, so that warning is intentionally omitted (deliberate divergence).
-        var app = MakeServer(storage, settings);
-        app.Start();
+        using var app = StartOwned(storage, settings);
         _logger.Info(string.Create(CultureInfo.InvariantCulture, $"Server started at {settings.Host}:{settings.Port}"));
         _logger.Info("Listening...");
         app.WaitForShutdown();
+    }
+
+    /// <summary>Starts a host owned by the blocking proxy entry point.</summary>
+    /// <param name="storage">Storage exposed through gRPC.</param>
+    /// <param name="settings">The listening endpoint and application hooks.</param>
+    /// <returns>The started host.</returns>
+    internal static WebApplication StartOwned(BaseStorage storage, GrpcProxyServerOptions settings)
+    {
+        ArgumentNullException.ThrowIfNull(settings);
+        // Host configuration can register arbitrary IHostedServices. Only recreate a built-in listener.
+        if (settings.ConfigureBuilder is not null || settings.ConfigureGrpc is not null || settings.ConfigureListener is not null)
+            return Start();
+        return RetryWindow.Poll(Start, e => e.GetBaseException() is SocketException
+            { SocketErrorCode: SocketError.AddressAlreadyInUse or SocketError.AddressNotAvailable });
+
+        WebApplication Start()
+        {
+            OutageWatch.CurrentStop.ThrowIfCancellationRequested();
+            var app = MakeServer(storage, settings);
+            try
+            {
+                app.StartAsync(OutageWatch.CurrentStop).GetAwaiter().GetResult();
+                return app;
+            }
+            catch
+            {
+                app.DisposeAsync().AsTask().GetAwaiter().GetResult();
+                throw;
+            }
+        }
     }
 
     /// <summary>
@@ -212,7 +241,8 @@ public static class GrpcProxyServer
             address = parsed;
         else
         {
-            var addresses = Dns.GetHostAddresses(host);
+            var addresses = RetryWindow.Poll(() => Dns.GetHostAddressesAsync(host, OutageWatch.CurrentStop)
+                .GetAwaiter().GetResult(), RetryWindow.Transport);
             address = addresses.FirstOrDefault(a => a.AddressFamily == AddressFamily.InterNetwork)
                       ?? addresses.FirstOrDefault()
                       ?? IPAddress.Any;

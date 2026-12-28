@@ -1355,7 +1355,7 @@ public sealed class MlNetLightGbmTrainer : ILightGbmTrainer, ILightGbmBoosterSto
     {
         if (file is null)
             return null;
-        using var stream = File.OpenRead(file);
+        using var stream = RetryWindow.OpenFile(file, FileMode.Open, FileAccess.Read, FileShare.Read);
         return ml.Model.Load(stream, out _);
     }
 
@@ -1395,7 +1395,7 @@ public sealed class MlNetLightGbmTrainer : ILightGbmTrainer, ILightGbmBoosterSto
     /// <exception cref="System.IO.IOException">The metadata file cannot be read.</exception>
     /// <exception cref="System.UnauthorizedAccessException">Access to the metadata file is denied.</exception>
     private static T ReadMeta<T>(string path)
-        => JsonSerializer.Deserialize<T>(File.ReadAllText(path))
+        => JsonSerializer.Deserialize<T>(RetryWindow.Poll(() => File.ReadAllText(path), RetryWindow.FileBusy))
            ?? throw new ValueError($"The booster metadata at {path} could not be read.");
 
     // ---- Param access helpers ----

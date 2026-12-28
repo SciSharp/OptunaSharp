@@ -1,6 +1,8 @@
 # External communication and transient retry plan
 
-**Scope.** This is a code audit and implementation plan for the current `journey2` tree. It includes the local SQL fencing and gRPC recovery work. It makes no change to runtime behavior. The audit covers all 20 production projects in `src`, all 480 C# files under both .NET 8 and .NET 10, linked sources and the gRPC protocol. Tests, benchmarks, sample programs, reference checkouts, build and release automation are outside the runtime inventory.
+**Implementation.** See the [recovery rules and executable checks for all 89 groups](TRANSIENT_RETRY_COVERAGE.md). The line references in this original audit and the call-site CSV describe the source at `23bab1c`. Use the linked checks for the current behavior.
+
+**Scope.** This audit records the `journey2` baseline including SQL fencing and gRPC recovery. The audit covers all 20 production projects in `src`, all 480 C# files under both .NET 8 and .NET 10, linked sources and the gRPC protocol. Tests, benchmarks, sample programs, reference checkouts, build and release automation are outside the runtime inventory.
 
 **Goal.** Every externally fallible operation should have an explicit owner for transient recovery. Poll on demand after a retryable failure. Stop on success, cancellation, a permanent error, loss of authority or expiry of the operation's budget. Healthy requests should incur no extra round trips. An unresolved write requires an outcome check before another write.
 
@@ -8,7 +10,7 @@ The map below groups entry points, actual I/O, handoff to a driver and recovery 
 
 The [call-site index](EXTERNAL_CALL_SITES.csv) links each selected expression to its enclosing member, project, target frameworks and register IDs. It contains 1,003 matched calls and references at 971 source lines, including configuration, application hooks, dispatch, cleanup and control paths. Filter by operation ID to follow a path from caller to adapter. A shared helper can belong to multiple operations.
 
-## What to implement first
+## Original priorities
 
 1. **One deadline and one retry owner.** Extend [OutageWatch](../../src/OptunaSharp.Core/Internal/OutageWatch.cs#L151) and the existing [WaitClock](../../src/OptunaSharp.Core/Internal/WaitClock.cs#L22). Share elapsed time, cancellation and a remaining-attempt limit with adapters. Include the first EF Core, Redis and gRPC contact in the transient policy, with a separate finite startup budget. Start with C08, D01â€“D05, R01, R05, R07 and G02.
 2. **Stop waiting when recovery is impossible.** Narrow the [heartbeat catch](../../src/OptunaSharp.Core/Storages/Heartbeat.cs#L223), bound the [Python stdout read](../../src/OptunaSharp.Interop.pythonnet/PythonRuntime.cs#L411), and limit the [synchronous password callback](../../src/OptunaSharp.Storage.EFCore/Storages/Rdb/RdbDataSources.cs#L361). Test hangs as well as exceptions. Address C05â€“C07, D11â€“D14, R12, G05â€“G06 and I01.

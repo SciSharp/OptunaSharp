@@ -24,6 +24,95 @@ namespace OptunaSharp.Tests.Artifacts;
 [TestClass]
 public class GCSArtifactStoreTests
 {
+    [TestMethod]
+    public void TransientObject_GcsDoesNotDeleteAReplacement()
+    {
+        var client = new Mock<StorageClient>();
+        client.SetupSequence(c => c.DeleteObjectAsync("b", "a", It.IsAny<DeleteObjectOptions>(), It.IsAny<CancellationToken>()))
+            .ThrowsAsync(GcsError(HttpStatusCode.GatewayTimeout)).Returns(Task.CompletedTask);
+        client.Setup(c => c.GetObjectAsync("b", "a", It.IsAny<GetObjectOptions>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new Google.Apis.Storage.v1.Data.Object { Generation = 42 });
+        Assert.ThrowsExactly<InvalidOperationException>(() => new GCSArtifactStore("b", client.Object).Remove("a"));
+        client.Verify(c => c.DeleteObjectAsync("b", "a", It.IsAny<DeleteObjectOptions>(), It.IsAny<CancellationToken>()), Times.Once);
+    }
+
+    [TestMethod]
+    [DataRow(true)]
+    [DataRow(false)]
+    public void TransientTransfer_SilenceBoundAppliesToMutations(bool upload)
+    {
+        var client = new Mock<StorageClient>();
+        int attempts = 0;
+        async Task Wait(CancellationToken token)
+        {
+            if (Interlocked.Increment(ref attempts) == 1)
+                await Task.Delay(2400, token);
+        }
+        client.Setup(c => c.UploadObjectAsync("bucket", "item", null, It.IsAny<Stream>(),
+                It.IsAny<UploadObjectOptions>(), It.IsAny<CancellationToken>(), It.IsAny<IProgress<IUploadProgress>>()))
+            .Returns(async (string _, string _, string _, Stream source, UploadObjectOptions _, CancellationToken stop,
+                IProgress<IUploadProgress> _) =>
+            {
+                Assert.AreEqual(23, source.ReadByte());
+                await Wait(stop);
+                return new Google.Apis.Storage.v1.Data.Object();
+            });
+        client.Setup(c => c.DeleteObjectAsync("bucket", "item", It.IsAny<DeleteObjectOptions>(), It.IsAny<CancellationToken>()))
+            .Returns((string _, string _, DeleteObjectOptions _, CancellationToken stop) => Wait(stop));
+        client.Setup(c => c.GetObjectAsync("bucket", "item", It.IsAny<GetObjectOptions>(), It.IsAny<CancellationToken>()))
+            .Returns(() =>
+            {
+                attempts++;
+                throw GcsError(HttpStatusCode.NotFound);
+            });
+        var store = new GCSArtifactStore("bucket", client.Object) { Timeout = TimeSpan.FromMilliseconds(150) };
+        using var body = new MemoryStream([23]);
+        if (upload)
+            store.Write("item", body);
+        else
+            store.Remove("item");
+        Assert.AreEqual(2, attempts);
+    }
+
+    [TestMethod]
+    public void TransientTransfer_DoesNotReuseAStreamStillInUse()
+    {
+        int attempts = 0;
+        using var release = new CancellationTokenSource();
+        var store = new GCSArtifactStore("bucket", Downloads(async (_, output, _) =>
+        {
+            if (Interlocked.Increment(ref attempts) == 1)
+                await Task.Delay(TimeSpan.FromSeconds(10), release.Token);
+            else
+                output.WriteByte(99);
+        }).Object) { Timeout = TimeSpan.FromMilliseconds(90) };
+        try
+        {
+            Assert.ThrowsExactly<TimeoutException>(() => store.OpenReader("item").Dispose());
+            Assert.AreEqual(1, attempts);
+        }
+        finally { release.Cancel(); }
+    }
+
+    [TestMethod]
+    public void TransientTransfer_ExplicitCancellationStopsBackoff()
+    {
+        using var stop = new CancellationTokenSource();
+        using var scope = OptunaSharp.Internal.OutageWatch.UseStopToken(stop.Token);
+        int attempts = 0;
+        var store = new GCSArtifactStore("bucket", Downloads((_, _, _) =>
+        {
+            if (++attempts == 1)
+            {
+                stop.Cancel();
+                throw new TaskCanceledException();
+            }
+            return Task.CompletedTask;
+        }).Object);
+        Assert.Throws<OperationCanceledException>(() => store.OpenReader("item").Dispose());
+        Assert.AreEqual(1, attempts);
+    }
+
     private static GoogleApiException GcsError(HttpStatusCode status)
         => new("storage", "err") { HttpStatusCode = status };
 
@@ -98,6 +187,8 @@ public class GCSArtifactStoreTests
               });
         client.Setup(c => c.DeleteObjectAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<DeleteObjectOptions>(), It.IsAny<CancellationToken>()))
               .Returns(() => throw GcsError(deletions++ == 0 ? status : HttpStatusCode.NotFound));
+        client.Setup(c => c.GetObjectAsync("bucket", "a", It.IsAny<GetObjectOptions>(), It.IsAny<CancellationToken>()))
+              .ThrowsAsync(GcsError(HttpStatusCode.NotFound));
         var store = new GCSArtifactStore("bucket", client.Object);
 
         string path = Path.Combine(Path.GetTempPath(), $"optunasharp-{Guid.NewGuid():N}");
@@ -116,7 +207,11 @@ public class GCSArtifactStoreTests
         uploads.Should().Be(2);
 
         store.Invoking(s => s.Remove("a")).Should().NotThrow("the first attempt deleted it, and only its answer was an error");
-        deletions.Should().Be(2);
+        deletions.Should().Be(1, "only a read can safely establish the outcome of the delete");
+        client.Verify(c => c.GetObjectAsync("bucket", "a", It.IsAny<GetObjectOptions>(), It.IsAny<CancellationToken>()), Times.Once);
+        client.Verify(c => c.UploadObjectAsync("bucket", "a", null, It.IsAny<Stream>(),
+            It.Is<UploadObjectOptions>(o => o != null && o.IfGenerationMatch == 0), It.IsAny<CancellationToken>(),
+            It.IsAny<IProgress<IUploadProgress>>()), Times.Once);
     }
 
     /// <summary>A broken connection and the client's own time limit are repeated; five attempts are made in all.</summary>

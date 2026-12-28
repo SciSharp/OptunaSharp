@@ -45,11 +45,13 @@ study.Optimize(t =>
 other storage. It keeps a **client-side trial cache** (exactly like Optuna's): each `GetAllTrials` fetches
 only the trials that are new or still unfinished, so a growing study stays cheap to re-read.
 
-**When the server is away** — replaced, restarted, out of reach — a worker keeps its running trial, waits up
-to five minutes, says so once in the log, and goes on; nothing is stored twice. Python Optuna's client raises
-instead, and its worker ends. Set the time with
-`new GrpcStorageProxy(host, port) { OutageTolerance = TimeSpan.FromMinutes(30) }`; `TimeSpan.Zero` switches
-the waiting off. The first call does not wait, so that a wrong address shows when the worker starts.
+**Recovery.** A worker retries transient failures for up to five minutes by default. Set
+`OutageTolerance` on the proxy to change that interval. Initial contact also uses
+`StorageOutage.StartupTolerance`, one second by default. A zero tolerance disables retries.
+
+If a trial allocation, claim or setter loses its reply, the proxy requests the original
+answer. A server that has lost its record or lacks this feature may return `Aborted`.
+Reload the study before deciding whether to issue another write.
 
 ## Server — `GrpcProxyServer`
 

@@ -13,6 +13,86 @@ namespace OptunaSharp.Tests.Storage;
 
 public abstract partial class EFCoreOutageTestsBase
 {
+    [TestMethod, TestCategory("Integration")]
+    public void TransientCredentials_OnlyOverlappingConnectionsShareOneLookup()
+    {
+        string connection = EFCoreDbSession.ConnectionString(Provider);
+        string secret = Provider == RdbProvider.PostgreSql
+            ? new NpgsqlConnectionStringBuilder(connection).Password!
+            : new MySqlConnectionStringBuilder(connection).Password;
+        int calls = 0;
+        using var ready = new ManualResetEventSlim();
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        async ValueTask<string> Provide(CancellationToken stop)
+        {
+            Interlocked.Increment(ref calls);
+            ready.Set();
+            await release.Task.WaitAsync(stop);
+            return secret;
+        }
+
+        using DbDataSource source = Provider == RdbProvider.PostgreSql
+            ? RdbDataSources.BuildPostgres(new NpgsqlConnectionStringBuilder(connection) { Pooling = false }.ConnectionString, Provide, default)
+            : RdbDataSources.SharedMySql(new MySqlConnectionStringBuilder(connection) { Pooling = false }.ConnectionString, Provide);
+
+        void Connect()
+        {
+            using var opened = source.OpenConnection();
+        }
+        using var start = new Barrier(4);
+        Task[] workers = Enumerable.Range(0, 4).Select(_ => Task.Factory.StartNew(() =>
+        {
+            Assert.IsTrue(start.SignalAndWait(TimeSpan.FromSeconds(10)));
+            Connect();
+        }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default)).ToArray();
+        try
+        {
+            Assert.IsTrue(ready.Wait(TimeSpan.FromSeconds(5)));
+            SpinWait.SpinUntil(() => Volatile.Read(ref calls) > 1, 500);
+        }
+        finally { release.TrySetResult(); }
+        Task.WaitAll(workers);
+        Assert.AreEqual(1, calls);
+        Connect();
+        Assert.AreEqual(2, calls, "A finished password must not become a cache.");
+    }
+
+    [TestMethod]
+    [TestCategory("Integration")]
+    public void TransientStartup_PasswordLookupCannotOutliveStartup()
+    {
+        using var existing = OpenDirectly();
+        using var route = NewProxy();
+        int entered = 0;
+        using var cancelled = new ManualResetEventSlim();
+        async System.Threading.Tasks.ValueTask<string> Password(CancellationToken token)
+        {
+            Interlocked.Increment(ref entered);
+            using var notice = token.Register(cancelled.Set);
+            await Task.Delay(4000, token);
+            return "irrelevant";
+        }
+        var timer = System.Diagnostics.Stopwatch.StartNew();
+        var error = Record.Exception(() => Open(route, new EFCoreRdbOptions { PasswordProvider = Password }).Dispose());
+        Assert.IsNotNull(error);
+        Assert.AreEqual(1, entered);
+        Assert.IsTrue(cancelled.Wait(TimeSpan.FromSeconds(1)), "Provider never received cancellation.");
+        Assert.IsTrue(timer.Elapsed < TimeSpan.FromSeconds(3), "Waiting for credentials held the caller past the deadline.");
+    }
+
+    [TestMethod]
+    [TestCategory("Integration")]
+    public void TransientStartup_ReachesWriterAfterBriefRouteLoss()
+    {
+        using var existing = OpenDirectly();
+        int id = existing.CreateNewStudy(new[] { StudyDirection.Minimize }, "brief");
+        using var route = NewProxy();
+        route.StopFor(TimeSpan.FromMilliseconds(320));
+        using var storage = Open(route);
+        Assert.AreEqual(id, storage.GetStudyIdFromName("brief"));
+        Assert.AreEqual(1, storage.GetAllStudies().Count);
+    }
+
     [TestMethod]
     [TestCategory("Integration")]
     public void SessionProxy_VirtualSessionIdCanPublishUnderItsRealLock()

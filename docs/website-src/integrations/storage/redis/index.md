@@ -147,7 +147,7 @@ using var backend = new StackExchangeJournalRedisBackend(
 };
 ```
 
-Opening a storage never waits, so a wrong address or password ends the worker at its start, with the reason in the message. A write whose answer was lost is stored once, whether the server had carried it out or not.
+Initial journal reads retry temporary connection failures for up to one second by default. Set `StorageOutage.StartupTolerance` to zero for a single attempt. On a cluster, an interrupted allocation uses a short-lived receipt on the counter’s node. Snapshot chunks use a fresh temporary key on retry.
 
 The connections that a backend opens itself are set up for this: they report a broken line at once and connect again every second. A connection or client manager of your own keeps its settings. If those let the client retry silently (StackExchange.Redis's `BacklogPolicy.Default`, ServiceStack.Redis's `RetryTimeout`), the log's first line comes that much later.
 

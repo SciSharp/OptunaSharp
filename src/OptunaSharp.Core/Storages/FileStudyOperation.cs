@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Threading;
+using OptunaSharp.Internal;
 
 namespace OptunaSharp.Storages;
 
@@ -29,7 +30,7 @@ internal sealed class FileStudyOperation : IStorageOperation
         internal readonly Dictionary<long, Range> Ranges = new();
         /// <summary>Shared descriptor, opened outside the registry lock.</summary>
         internal readonly Lazy<FileStream> Stream = new(() =>
-            new FileStream(path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.ReadWrite));
+            RetryWindow.OpenFile(path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.ReadWrite));
     }
 
     private static readonly Dictionary<string, SharedFile> Files = new(

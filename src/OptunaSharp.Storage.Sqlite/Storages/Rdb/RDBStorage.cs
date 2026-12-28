@@ -294,15 +294,25 @@ public sealed partial class RDBStorage : BaseStorage, ICachedStorageBackend, IVe
         _conn = connection;
         _ownsConnection = ownsConnection;
 
-        if (_conn.State != System.Data.ConnectionState.Open)
-            _conn.Open();
-
         // connect_args beat the URL query in SQLAlchemy; here an explicitly assigned BusyTimeoutMs beats ?timeout=.
         int? busyTimeoutMs = urlBusyTimeoutMs is not null && !options.BusyTimeoutMsSpecified
             ? urlBusyTimeoutMs
             : options.BusyTimeoutMs;
         try
         {
+            OutageWatch.DispatchStop.ThrowIfCancellationRequested();
+            if (_conn.State != System.Data.ConnectionState.Open)
+            {
+                // SQLite already owns busy waits after open. Do not multiply a command's
+                // timeout or repeat a transaction whose commit may have taken effect.
+                if (busyTimeoutMs == 0)
+                    _conn.Open();
+                else
+                    RetryWindow.Poll(() => { _conn.Open(); return true; },
+                        e => e is SqliteException { SqliteErrorCode: 5 or 6 } &&
+                             _conn.State == System.Data.ConnectionState.Closed);
+            }
+
             // Ask SQLite for the opened file, including URI and relative paths. Temporary
             // and in-memory databases have no on-disk name.
             string? file = SQLitePCL.raw.sqlite3_db_filename(_conn.Handle!, "main").utf8_to_string();
@@ -592,7 +602,7 @@ public sealed partial class RDBStorage : BaseStorage, ICachedStorageBackend, IVe
         {
             studyName ??= CreateUniqueStudyName();
 
-            using var tx = _conn.BeginTransaction();
+            using var tx = BeginWrite();
             using var insert = NewCommand(
                 "INSERT INTO studies (study_name) VALUES ($p0) ON CONFLICT(study_name) DO NOTHING", tx, studyName);
             if (insert.ExecuteNonQuery() == 0)
@@ -630,7 +640,7 @@ public sealed partial class RDBStorage : BaseStorage, ICachedStorageBackend, IVe
     {
         lock (_lock)
         {
-            using var tx = _conn.BeginTransaction();
+            using var tx = BeginWrite();
             EnsureStudyExists(studyId, tx);
 
             // Foreign keys are not enforced (Optuna leaves PRAGMA foreign_keys off and cascades in the
@@ -669,7 +679,7 @@ public sealed partial class RDBStorage : BaseStorage, ICachedStorageBackend, IVe
     {
         lock (_lock)
         {
-            using var tx = _conn.BeginTransaction();
+            using var tx = BeginWrite();
             EnsureStudyExists(studyId, tx);
             Exec(
                 $"INSERT INTO {table} (study_id, \"key\", value_json) VALUES ($p0, $p1, $p2) " +
@@ -707,7 +717,7 @@ public sealed partial class RDBStorage : BaseStorage, ICachedStorageBackend, IVe
         lock (_lock)
         {
             // Disposed without Commit on any exception, which rolls every upsert of the batch back.
-            using var tx = _conn.BeginTransaction();
+            using var tx = BeginWrite();
             EnsureStudyExists(studyId, tx);
             foreach (var (key, value) in attrs)
             {
@@ -888,7 +898,7 @@ public sealed partial class RDBStorage : BaseStorage, ICachedStorageBackend, IVe
     {
         lock (_lock)
         {
-            using var tx = _conn.BeginTransaction();
+            using var tx = BeginWrite();
             EnsureStudyExists(studyId, tx);
 
             long trialId;
@@ -1012,7 +1022,7 @@ public sealed partial class RDBStorage : BaseStorage, ICachedStorageBackend, IVe
     {
         lock (_lock)
         {
-            using var tx = _conn.BeginTransaction();
+            using var tx = BeginWrite();
             if (version.HasValue && version.Value != ReadCacheVersion())
                 cachedDistribution = null;
             SetTrialParamNoCommit(tx, trialId, paramName, paramValueInternal, distribution, cachedDistribution);
@@ -1083,7 +1093,7 @@ public sealed partial class RDBStorage : BaseStorage, ICachedStorageBackend, IVe
     {
         lock (_lock)
         {
-            using var tx = _conn.BeginTransaction();
+            using var tx = BeginWrite();
             var trial = FindTrialOrRaise(trialId, tx);
             CheckTrialIsUpdatableOrRaise(trial);
 
@@ -1131,7 +1141,7 @@ public sealed partial class RDBStorage : BaseStorage, ICachedStorageBackend, IVe
     {
         lock (_lock)
         {
-            using var tx = _conn.BeginTransaction();
+            using var tx = BeginWrite();
             SetTrialIntermediateValueNoCommit(tx, trialId, step, intermediateValue);
             tx.Commit();
         }
@@ -1173,7 +1183,7 @@ public sealed partial class RDBStorage : BaseStorage, ICachedStorageBackend, IVe
     {
         lock (_lock)
         {
-            using var tx = _conn.BeginTransaction();
+            using var tx = BeginWrite();
             SetTrialAttrNoCommit(tx, table, trialId, key, value);
             tx.Commit();
         }
@@ -1208,7 +1218,7 @@ public sealed partial class RDBStorage : BaseStorage, ICachedStorageBackend, IVe
         lock (_lock)
         {
             // Disposed without Commit on any exception, which rolls every upsert of the batch back.
-            using var tx = _conn.BeginTransaction();
+            using var tx = BeginWrite();
             var trial = FindTrialOrRaise(trialId, tx);
             CheckTrialIsUpdatableOrRaise(trial);
             foreach (var (key, value) in attrs)
@@ -1677,6 +1687,7 @@ public sealed partial class RDBStorage : BaseStorage, ICachedStorageBackend, IVe
     {
         lock (_lock)
         {
+            OutageWatch.DispatchStop.ThrowIfCancellationRequested();
             Exec(
                 "INSERT INTO trial_heartbeats (trial_id, heartbeat) VALUES ($p0, CURRENT_TIMESTAMP) " +
                 "ON CONFLICT(trial_id) DO UPDATE SET heartbeat = CURRENT_TIMESTAMP",
@@ -1691,6 +1702,7 @@ public sealed partial class RDBStorage : BaseStorage, ICachedStorageBackend, IVe
     {
         lock (_lock)
         {
+            OutageWatch.DispatchStop.ThrowIfCancellationRequested();
             int gracePeriod = _gracePeriod ?? 2 * _heartbeatInterval!.Value;
             string? nowStr = ScalarString("SELECT CURRENT_TIMESTAMP", null);
             var now = DateTime.SpecifyKind(
@@ -1822,6 +1834,14 @@ public sealed partial class RDBStorage : BaseStorage, ICachedStorageBackend, IVe
                 sql.Append(" ORDER BY ").Append(orderBy);
             Query(sql.ToString(), null, onRow, args);
         }
+    }
+
+    /// <summary>Checks cancellation before requesting the writer lock. The driver owns busy polling.</summary>
+    /// <returns>A single write transaction. The caller commits it at most once.</returns>
+    private SqliteTransaction BeginWrite()
+    {
+        OutageWatch.DispatchStop.ThrowIfCancellationRequested();
+        return _conn.BeginTransaction();
     }
 
     /// <summary>Creates a parameterized SQLite command associated with the selected transaction.</summary>

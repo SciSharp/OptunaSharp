@@ -5,6 +5,8 @@ using System.Diagnostics;
 using System.IO;
 using System.Reflection;
 using System.Threading;
+using System.Threading.Tasks;
+using OptunaSharp.Internal;
 using Python.Runtime;
 using OptunaSharp.Logging;
 
@@ -371,8 +373,9 @@ public static class PythonRuntime
     ///     just moves on to the next candidate.
     /// </summary>
     /// <param name="exe">The candidate interpreter executable or path.</param>
+    /// <param name="timeoutMilliseconds">Total budget for the discovery process and its pipes.</param>
     /// <returns>The discovered shared-library path and import directories, or null entries when probing fails.</returns>
-    private static (string? Dll, string? SitePackages) ProbeEnvironment(string exe)
+    internal static (string? Dll, string? SitePackages) ProbeEnvironment(string exe, int timeoutMilliseconds = 15000)
     {
         const string script =
             "import sys,sysconfig,os,site\n" +
@@ -405,11 +408,38 @@ public static class PythonRuntime
                 UseShellExecute = false,
                 CreateNoWindow = true,
             };
-            using Process? p = Process.Start(psi);
+            using var deadline = CancellationTokenSource.CreateLinkedTokenSource(OutageWatch.CurrentStop);
+            deadline.CancelAfter(timeoutMilliseconds);
+            var token = deadline.Token;
+            using Process? p = RetryWindow.Poll(() =>
+            {
+                token.ThrowIfCancellationRequested();
+                return Process.Start(psi);
+            }, static e => e is System.ComponentModel.Win32Exception w &&
+                (OperatingSystem.IsWindows() ? w.NativeErrorCode == 32 : w.NativeErrorCode is 4 or 11 or 26),
+                TimeSpan.FromMilliseconds(timeoutMilliseconds));
             if (p is null)
                 return (null, null);
-            string outp = p.StandardOutput.ReadToEnd();
-            p.WaitForExit(15_000);
+            string outp;
+            try
+            {
+                // Both pipes must drain while the child is alive. Waiting for stdout alone
+                // can deadlock when the interpreter fills stderr during initialization.
+                var output = p.StandardOutput.ReadToEndAsync(token);
+                var errors = p.StandardError.BaseStream.CopyToAsync(Stream.Null, token);
+                Task.WhenAll(output, errors, p.WaitForExitAsync(token)).WaitAsync(token).GetAwaiter().GetResult();
+                if (p.ExitCode != 0)
+                    return (null, null);
+                outp = output.GetAwaiter().GetResult();
+            }
+            finally
+            {
+                if (!p.HasExited)
+                {
+                    p.Kill(entireProcessTree: true);
+                    p.WaitForExit(1000);
+                }
+            }
 
             string[] lines = outp.Replace("\r", "").Split('\n');
             string? dll = lines.Length > 0 && lines[0].Trim().Length > 0 ? lines[0].Trim() : null;

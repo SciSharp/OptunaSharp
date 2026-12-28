@@ -21,6 +21,70 @@ namespace OptunaSharp.Tests.Artifacts;
 [TestClass]
 public class Boto3ArtifactStoreTests
 {
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public void TransientObject_LostUploadReplyCannotReplaceAnotherWriter(bool r2)
+    {
+        var client = new Mock<IAmazonS3>();
+        int calls = 0;
+        client.Setup(c => c.PutObjectAsync(It.IsAny<PutObjectRequest>(), It.IsAny<CancellationToken>()))
+            .Returns((PutObjectRequest request, CancellationToken _) =>
+            {
+                Assert.AreEqual(42, request.InputStream.ReadByte());
+                if (++calls == 1)
+                    throw S3Error("SlowDown", HttpStatusCode.ServiceUnavailable);
+                Assert.AreEqual("*", request.IfNoneMatch);
+                return System.Threading.Tasks.Task.FromResult(new PutObjectResponse());
+            });
+        IArtifactStore store = r2 ? new R2ArtifactStore(client.Object, "bucket") : new Boto3ArtifactStore("bucket", client.Object);
+        store.Write("item", new MemoryStream([0, 42]) { Position = 1 });
+        Assert.AreEqual(2, calls);
+    }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public void TransientObject_LostDeleteReplyOnlyChecksForAbsence(bool replaced)
+    {
+        var client = new Mock<IAmazonS3>();
+        client.Setup(c => c.DeleteObjectAsync(It.IsAny<DeleteObjectRequest>(), It.IsAny<CancellationToken>()))
+            .ThrowsAsync(S3Error("Unavailable", HttpStatusCode.ServiceUnavailable));
+        client.Setup(c => c.GetObjectMetadataAsync(It.IsAny<GetObjectMetadataRequest>(), It.IsAny<CancellationToken>()))
+            .Returns(() => replaced ? System.Threading.Tasks.Task.FromResult(new GetObjectMetadataResponse())
+                : throw S3Error("NoSuchKey", HttpStatusCode.NotFound));
+        var store = new Boto3ArtifactStore("bucket", client.Object);
+        if (replaced)
+            Assert.ThrowsExactly<InvalidOperationException>(() => store.Remove("item"));
+        else
+            store.Remove("item");
+        client.Verify(c => c.DeleteObjectAsync(It.IsAny<DeleteObjectRequest>(), It.IsAny<CancellationToken>()), Times.Once);
+        client.Verify(c => c.GetObjectMetadataAsync(It.Is<GetObjectMetadataRequest>(r => r.Key == "item"),
+            It.IsAny<CancellationToken>()), Times.Once);
+    }
+
+    [TestMethod]
+    public void TransientObject_BackoffCannotRestartACompletedRetrySequence()
+    {
+        var client = new Mock<IAmazonS3>();
+        client.Setup(c => c.PutObjectAsync(It.IsAny<PutObjectRequest>(), It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new TimeoutException("unknown write outcome"));
+        var store = new Backoff(new Boto3ArtifactStore("bucket", client.Object), maxRetries: 2, minDelay: 0.001);
+        Assert.ThrowsExactly<TimeoutException>(() => store.Write("item", new MemoryStream([1])));
+        client.Verify(c => c.PutObjectAsync(It.IsAny<PutObjectRequest>(), It.IsAny<CancellationToken>()), Times.Exactly(3));
+    }
+
+    [TestMethod]
+    public void TransientObject_RefusesChangedBytesEvenIfRangeWasAccepted()
+    {
+        var client = new Mock<IAmazonS3>();
+        client.SetupSequence(c => c.GetObjectAsync(It.IsAny<GetObjectRequest>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new GetObjectResponse { ResponseStream = new MemoryStream([1]), ContentLength = 2, ETag = "v1" })
+            .ReturnsAsync(new GetObjectResponse { ResponseStream = new MemoryStream([2]), ContentLength = 1, ETag = "v2" });
+        using var reader = new Boto3ArtifactStore("bucket", client.Object).OpenReader("item");
+        Assert.ThrowsExactly<InvalidOperationException>(() => reader.CopyTo(Stream.Null));
+    }
+
     private static AmazonS3Exception S3Error(string code, HttpStatusCode status)
         => new("err", ErrorType.Sender, code, "req-id", status);
 

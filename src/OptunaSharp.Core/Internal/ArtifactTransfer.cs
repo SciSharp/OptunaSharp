@@ -8,6 +8,9 @@ using OptunaSharp.Logging;
 
 namespace OptunaSharp.Internal;
 
+/// <summary>The backend owns recovery. Wrappers must not replay an exhausted mutation.</summary>
+internal interface IArtifactRetryOwner { }
+
 /// <summary>
 ///     An artifact store that can write an artifact straight into the file it is meant for, without holding it in memory or
 ///     in a temporary file first. <see cref="ArtifactFunctions.DownloadArtifact" /> uses it where a store offers it.
@@ -31,7 +34,8 @@ internal interface IArtifactDownload
 /// </summary>
 internal sealed class TransferWatch : IDisposable
 {
-    private readonly CancellationTokenSource _silence = new();
+    private readonly CancellationTokenSource _silence = OutageWatch.CurrentStop.CanBeCanceled
+        ? CancellationTokenSource.CreateLinkedTokenSource(OutageWatch.CurrentStop) : new();
     private readonly TimeSpan _limit;
 
     /// <summary>Starts to watch.</summary>
@@ -75,6 +79,31 @@ internal sealed class TransferWatch : IDisposable
 /// </summary>
 internal static class ArtifactTransfer
 {
+    /// <summary>After a lost delete reply, only check for absence. A later object at this key can belong to a different writer.</summary>
+    /// <param name="what">Operation in diagnostics.</param>
+    /// <param name="timeout">Silence limit per request.</param>
+    /// <param name="attempts">Total attempts including status checks.</param>
+    /// <param name="delete">The original delete.</param>
+    /// <param name="lookup">Reads metadata for the key.</param>
+    /// <param name="missing">The provider's missing object response.</param>
+    /// <param name="mayPass">The provider's transient failure classifier.</param>
+    internal static void Delete(string what, TimeSpan timeout, int attempts, Func<CancellationToken, Task> delete,
+        Func<CancellationToken, Task> lookup, Func<Exception, bool> missing, Func<Exception, bool> mayPass)
+    {
+        bool verify = false;
+        Run(what, timeout, attempts, async watch =>
+        {
+            if (!verify)
+            {
+                await delete(watch.Token).ConfigureAwait(false);
+                return;
+            }
+            try { await lookup(watch.Token).ConfigureAwait(false); }
+            catch (Exception error) when (missing(error)) { return; }
+            throw new InvalidOperationException($"{what} could not be confirmed. An object is present and may have been replaced.");
+        }, mayPass, () => verify = true);
+    }
+
     private static readonly Logger _logger = OptunaLogging.GetLogger("optuna.artifacts");
 
     /// <summary>The usual limit on silence: 60 seconds, as botocore and google-cloud-storage have it.</summary>
@@ -101,20 +130,34 @@ internal static class ArtifactTransfer
     internal static void Run(string what, TimeSpan timeout, int attempts, Func<TransferWatch, Task> transfer,
         Func<Exception, bool> mayPass, Action undo)
     {
+        using var budget = new RetryWindow(Storages.StorageOutage.DefaultTolerance);
         for (int attempt = 1; ; attempt++)
         {
+            OutageWatch.CurrentStop.ThrowIfCancellationRequested();
             using var watch = new TransferWatch(timeout);
             string reason;
+            Task pending = Task.Run(() => transfer(watch));
             try
             {
-                Finish(Task.Run(() => transfer(watch)), watch);
+                Finish(pending, watch);
                 return;
             }
             catch (Exception e)
             {
+                if (!pending.IsCompleted)
+                {
+                    // A provider ignored cancellation. It may still be using this stream.
+                    // Never rewind or start another transfer on top of it.
+                    _ = pending.ContinueWith(static task => _ = task.Exception,
+                        CancellationToken.None, TaskContinuationOptions.OnlyOnFaulted |
+                        TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+                    OutageWatch.CurrentStop.ThrowIfCancellationRequested();
+                    throw Silence(what, timeout, e);
+                }
+                OutageWatch.CurrentStop.ThrowIfCancellationRequested();
                 if (watch.FellSilent)
                 {
-                    if (attempt >= attempts)
+                    if (attempt >= attempts || RetryWindow.Remaining <= TimeSpan.Zero)
                         throw Silence(what, timeout, e);
                     reason = "no answer for " + OutageWatch.Text(timeout);
                 }
@@ -124,10 +167,16 @@ internal static class ArtifactTransfer
                         throw;
                     reason = e.Message.TrimEnd('.');
                 }
+                if (RetryWindow.Remaining <= TimeSpan.Zero)
+                    throw;
+                TimeSpan pause = Again(what, reason, attempt, attempts);
+                if (pause >= RetryWindow.Remaining || !OutageWatch.Sleep(pause) || RetryWindow.Remaining <= TimeSpan.Zero)
+                {
+                    OutageWatch.CurrentStop.ThrowIfCancellationRequested();
+                    throw;
+                }
+                undo();
             }
-            TimeSpan pause = Again(what, reason, attempt, attempts);
-            MonitorGate.Wait(() => Thread.Sleep(pause));
-            undo();
         }
     }
 
@@ -589,6 +638,7 @@ internal sealed class ResumingDownload : Stream
         {
             bool silent = _watch?.FellSilent ?? false;
             Drop();
+            OutageWatch.CurrentStop.ThrowIfCancellationRequested();
             if (stop.IsCancellationRequested || !silent && !(e is IOException || _mayPass(e)))
                 throw;
             if (++_failures >= Attempts)
@@ -599,7 +649,8 @@ internal sealed class ResumingDownload : Stream
             }
             reason = silent ? "no answer for " + OutageWatch.Text(_timeout) : e.Message.TrimEnd('.');
         }
-        await Task.Delay(ArtifactTransfer.Again(_what, reason, _failures, Attempts), stop).ConfigureAwait(false);
+        using var cancelled = CancellationTokenSource.CreateLinkedTokenSource(stop, OutageWatch.CurrentStop);
+        await Task.Delay(ArtifactTransfer.Again(_what, reason, _failures, Attempts), cancelled.Token).ConfigureAwait(false);
         return false;
     }
 }

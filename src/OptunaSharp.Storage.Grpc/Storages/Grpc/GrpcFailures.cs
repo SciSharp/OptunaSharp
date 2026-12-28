@@ -24,6 +24,20 @@ internal static class GrpcFailures
     internal static StorageFailure Classify(Exception e)
         => e is RpcException rpc && !IsAnswer(rpc) ? StorageFailure.Outage : StorageFailure.Permanent;
 
+    /// <summary>Recognizes an unacknowledged mutation for which a second dispatch may duplicate work.</summary>
+    /// <param name="error">The original unary failure.</param>
+    /// <returns>Whether the result must be looked up by the original call id.</returns>
+    internal static bool Uncertain(RpcException error)
+    {
+        if (IsAnswer(error))
+            return false;
+        for (Exception? cause = error.Status.DebugException; cause is not null; cause = cause.InnerException)
+            if (cause is SocketException { SocketErrorCode: SocketError.ConnectionRefused or SocketError.HostNotFound
+                or SocketError.NetworkUnreachable or SocketError.HostUnreachable })
+                return false;
+        return true;
+    }
+
     /// <summary>Whether the server, or the storage behind it, has answered the call, if only with a refusal.</summary>
     /// <param name="e">What the call failed with.</param>
     /// <returns><c>false</c> when the connection broke or never came about, or the server says that it cannot serve now.</returns>

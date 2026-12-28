@@ -31,7 +31,7 @@ internal static class JournalWriterQueue
 
         try
         {
-            MonitorGate.Wait(node.Value.Task.GetAwaiter().GetResult);
+            MonitorGate.Wait(() => node.Value.Task.WaitAsync(OutageWatch.DispatchStop).GetAwaiter().GetResult());
         }
         catch
         {

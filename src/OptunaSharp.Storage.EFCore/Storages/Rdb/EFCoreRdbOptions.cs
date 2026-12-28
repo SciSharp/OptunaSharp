@@ -53,10 +53,9 @@ public sealed class EFCoreRdbOptions
     ///     <see cref="TimeSpan.Zero" /> fails at the first error, as Python Optuna does.
     /// </summary>
     /// <remarks>
-    ///     Covers every read and write, heartbeats included, but not the opening of a storage, so that a wrong address or password
-    ///     shows at once. A write whose answer was lost is looked up before it is repeated, so no result is stored twice and no
-    ///     trial is created twice. <c>EnableRetryOnFailure()</c> is not needed for any of this; where an application sets it,
-    ///     EF Core's own attempts come first, and the wait begins when they are used up.
+    ///     Covers reads, writes and heartbeats. Startup retries also respect <see cref="StorageOutage.StartupTolerance" />.
+    ///     Provider timeouts still govern pending calls. A write with a lost answer is looked up before retrying.
+    ///     An EF execution strategy configured by the application runs inside this budget.
     /// </remarks>
     public TimeSpan? OutageTolerance { get; set; }
 
@@ -93,7 +92,8 @@ public sealed class EFCoreRdbOptions
     /// </summary>
     /// <remarks>
     ///     <para>
-    ///         Called for new physical connections only, not for each operation, because connections are pooled; a connection
+    ///         Called for new physical connections. Concurrent synchronous opens of the same pool share a pending lookup.
+    ///         The result is discarded once the callers have received it. A connection
     ///         that is open already keeps working after a rotation. The provider should cache what is expensive to get, and it has
     ///         to be safe to call from several threads. A password in the URL is ignored once a provider is set. Applies when
     ///         OptunaSharp builds the connections from a URL or connection string; a data source that you pass in brings its own.

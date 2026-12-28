@@ -20,6 +20,8 @@ public sealed class RedisDurabilityTests
             switch (method!.Name)
             {
                 case "GetDatabase": return Db;
+                case "ScriptEvaluate" when args![0] is string script && script == RedisJournalProtocol.AllocateScript:
+                    return RedisResult.Create(new RedisValue[] { Increments++ });
                 case "StringIncrement": return (long)Increments++;
                 case "StringSet": return true;
                 case "GetEndPoints": return Array.Empty<System.Net.EndPoint>();

@@ -24,6 +24,29 @@ namespace OptunaSharp.Tests.Storage;
 [TestClass]
 public class SqliteRdbStorageTests
 {
+    [TestMethod]
+    [DataRow(true)]
+    [DataRow(false)]
+    public void TransientSqlite_NoNewWorkAfterCancellation(bool open)
+    {
+        using var db = new RDBStorage("sqlite:///:memory:");
+        using (OutageWatch.UseStopToken(new CancellationToken(canceled: true)))
+        {
+            if (open)
+            {
+                using var connection = new SqliteConnection("Data Source=:memory:");
+                Assert.ThrowsExactly<OperationCanceledException>(() =>
+                {
+                    using var ignored = new RDBStorage(connection);
+                });
+                Assert.AreEqual(System.Data.ConnectionState.Closed, connection.State);
+            }
+            else
+                Assert.ThrowsExactly<OperationCanceledException>(() => db.CreateNewStudy([StudyDirection.Minimize], "late"));
+        }
+        Assert.AreEqual(0, db.GetAllStudies().Count);
+    }
+
     private readonly List<string> _tempFiles = new();
 
     [TestCleanup]

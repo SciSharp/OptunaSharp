@@ -23,6 +23,26 @@ namespace OptunaSharp.Tests.Storage;
 [TestClass]
 public class EFCoreDriverParityTests
 {
+    [TestMethod, DoNotParallelize]
+    public void TransientServiceFile_OpensAfterRotation()
+    {
+        string file = Path.GetTempFileName();
+        string? previous = Environment.GetEnvironmentVariable("PGSERVICEFILE");
+        try
+        {
+            File.WriteAllText(file, "[writer]\nhost=rotated\n");
+            Environment.SetEnvironmentVariable("PGSERVICEFILE", file);
+            using var busy = File.Open(file, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+            using var release = new System.Threading.Timer(_ => busy.Dispose(), null, 90, -1);
+            Pg("postgresql://u@/db?service=writer").Host.Should().Be("rotated");
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("PGSERVICEFILE", previous);
+            File.Delete(file);
+        }
+    }
+
     /// <summary>The libpq parameters psycopg2 would hand libpq for a URL, as <c>parse_dsn</c> lists them.</summary>
     /// <param name="url">The storage URL.</param>
     /// <returns><c>key=value</c> pairs sorted by key, joined with <c>;</c>.</returns>

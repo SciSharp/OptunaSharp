@@ -58,6 +58,52 @@ public class AzureBlobArtifactStoreTests
         store.Should().NotBeNull();
     }
 
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public void TransientBlob_ResumesAtExactOffsetOrRefusesChangedContent(bool replaced)
+    {
+        var (container, blob) = NewContainer();
+        int requests = 0;
+        var version = new ETag("\"one\"");
+        blob.Setup(b => b.DownloadStreaming(It.IsAny<BlobDownloadOptions>(), It.IsAny<CancellationToken>()))
+            .Returns((BlobDownloadOptions? options, CancellationToken _) =>
+            {
+                bool retry = ++requests > 1;
+                if (retry)
+                {
+                    Assert.AreEqual(2L, options!.Range.Offset);
+                    Assert.AreEqual(version, options.Conditions.IfMatch);
+                    if (replaced)
+                        throw new RequestFailedException(412, "version changed");
+                }
+                var details = BlobsModelFactory.BlobDownloadDetails(contentLength: retry ? 2 : 4, eTag: version,
+                    contentRange: retry ? "bytes 2-3/4" : null);
+                var body = new MemoryStream(retry ? "cd"u8.ToArray() : "ab"u8.ToArray());
+                return Response.FromValue(BlobsModelFactory.BlobDownloadStreamingResult(body, details), Mock.Of<Response>());
+            });
+        using var reader = new AzureBlobArtifactStore(container.Object).OpenReader("item");
+        using var copy = new MemoryStream();
+        if (replaced)
+            Assert.ThrowsExactly<RequestFailedException>(() => reader.CopyTo(copy));
+        else
+            reader.CopyTo(copy);
+        Assert.AreEqual(2, requests);
+        Assert.AreEqual(replaced ? "ab" : "abcd", System.Text.Encoding.ASCII.GetString(copy.ToArray()));
+    }
+
+    [TestMethod]
+    public void TransientBlob_PollsAnOverloadedReader()
+    {
+        var (container, blob) = NewContainer();
+        blob.SetupSequence(b => b.DownloadStreaming(It.IsAny<BlobDownloadOptions>(), It.IsAny<CancellationToken>()))
+            .Throws(new RequestFailedException(429, "busy"))
+            .Returns(Response.FromValue(BlobsModelFactory.BlobDownloadStreamingResult(new MemoryStream([42]),
+                BlobsModelFactory.BlobDownloadDetails(contentLength: 1)), Mock.Of<Response>()));
+        using var reader = new AzureBlobArtifactStore(container.Object).OpenReader("item");
+        Assert.AreEqual(42, reader.ReadByte());
+    }
+
     // ---- OpenReader ----
 
     [TestMethod]
@@ -98,6 +144,30 @@ public class AzureBlobArtifactStoreTests
 
         container.Verify(c => c.GetBlobClient("art-1"), Times.Once);
         blob.Verify(b => b.Upload(It.IsAny<Stream>(), true, It.IsAny<CancellationToken>()), Times.Once);
+    }
+
+    [TestMethod]
+    public void TransientObject_AzureRetriesWithAnEmptyTargetCondition()
+    {
+        var (container, blob) = NewContainer();
+        blob.Setup(b => b.Upload(It.IsAny<Stream>(), true, It.IsAny<CancellationToken>()))
+            .Throws(new RequestFailedException(503, "writer unavailable"));
+        new AzureBlobArtifactStore(container.Object).Write("item", new MemoryStream([23]));
+        blob.Verify(b => b.Upload(It.IsAny<Stream>(), It.Is<BlobUploadOptions>(o => o.Conditions.IfNoneMatch == ETag.All),
+            It.IsAny<CancellationToken>()), Times.Once);
+    }
+
+    [TestMethod]
+    public void TransientObject_AzureLostDeleteReplyChecksAbsence()
+    {
+        var (container, blob) = NewContainer();
+        blob.Setup(b => b.Delete(It.IsAny<DeleteSnapshotsOption>(), It.IsAny<BlobRequestConditions>(), It.IsAny<CancellationToken>()))
+            .Throws(new RequestFailedException(503, "writer unavailable"));
+        blob.Setup(b => b.GetProperties(It.IsAny<BlobRequestConditions>(), It.IsAny<CancellationToken>()))
+            .Throws(new RequestFailedException(404, "gone"));
+        new AzureBlobArtifactStore(container.Object).Remove("item");
+        blob.Verify(b => b.Delete(It.IsAny<DeleteSnapshotsOption>(), It.IsAny<BlobRequestConditions>(),
+            It.IsAny<CancellationToken>()), Times.Once);
     }
 
     // ---- Remove ----

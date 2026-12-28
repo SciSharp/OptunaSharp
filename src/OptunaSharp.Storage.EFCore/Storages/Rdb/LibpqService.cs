@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
+using OptunaSharp.Internal;
 using System.Text;
 using OptunaSharp.Collections;
 
@@ -116,7 +117,7 @@ internal static class LibpqService
         byte[] content;
         try
         {
-            content = File.ReadAllBytes(path);
+            content = RetryWindow.Poll(() => File.ReadAllBytes(path), RetryWindow.FileBusy);
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
         {

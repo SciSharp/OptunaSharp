@@ -47,16 +47,17 @@ catch (OperationCanceledException) when (signals.Token.IsCancellationRequested)
 ```
 
 - **All workers are the same program.** With `loadIfExists: true` the first one creates the study and the others join it.
-- **Opening a storage does not wait.** A wrong address or password ends the worker at its start, with the reason, and
-  not five minutes later. So let your orchestrator restart a worker that ends with an error: a worker that happens to
-  start during an outage then tries again.
+- **Startup.** The first connection retries transient failures for up to one second by default.
+  Set `StorageOutage.StartupTolerance = TimeSpan.Zero` to disable these retries. Driver timeouts
+  still apply to each pending connection. Invalid credentials and configuration errors fail immediately.
 - **Do not give the samplers of a fleet one fixed seed.** They would propose the same points.
 
 ## When the server is away
 
-A PostgreSQL, MySQL, Redis or gRPC server may restart, fail over or be out of reach for a while. The operation that
-meets this waits and is repeated. The trial goes on, and its result is stored once, also when an answer was lost on the
-way. The log has one line for the beginning and one for the end:
+When a server restarts or fails over, the worker retries transient failures within its budget.
+A lost write reply requires confirmation. If the original gRPC server can no longer confirm
+a trial allocation, claim or setter, reload the study after `Aborted` before issuing another write.
+The worker logs the start and end of an outage.
 
 ```text
 PostgreSQL at db.example.com does not answer (Failed to connect to 10.0.0.5:5432: Connection refused). Running trials are kept, and their results are stored when it is back; giving up after 5 min.

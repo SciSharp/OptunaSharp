@@ -1,5 +1,6 @@
 using System;
 using System.IO;
+using OptunaSharp.Internal;
 using System.Text;
 using OptunaSharp.Visualization.Plotly.Internal;
 using Plotly.NET;
@@ -65,7 +66,12 @@ public static class PlotlyChartExtensions
     public static void WriteHtml(this GenericChart chart, string path, bool includePlotlyJs = false)
     {
         ArgumentNullException.ThrowIfNull(path);
-        File.WriteAllText(path, chart.ToHtml(includePlotlyJs), new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
+        string html = chart.ToHtml(includePlotlyJs);
+        DurableFile.Publish(path, stream =>
+        {
+            using var writer = new StreamWriter(stream, new UTF8Encoding(false), leaveOpen: true);
+            writer.Write(html);
+        }, overwrite: true);
     }
 
     /// <summary>

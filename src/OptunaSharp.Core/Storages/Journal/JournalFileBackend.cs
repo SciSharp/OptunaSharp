@@ -119,7 +119,7 @@ public class JournalFileBackend : BaseJournalBackend
         if (!File.Exists(_filePath))
         {
             // Create a file if it does not exist.
-            using var _ = new FileStream(_filePath, FileMode.Append, FileAccess.Write, FileShare.ReadWrite);
+            using var _ = RetryWindow.OpenFile(_filePath, FileMode.Append, FileAccess.Write, FileShare.ReadWrite);
         }
     }
 
@@ -163,7 +163,7 @@ public class JournalFileBackend : BaseJournalBackend
         // pinned append handle. Offset reads leave that handle's position alone.
         string path = ResolveJournalPath();
         using var reader = appendHandle is null
-            ? File.OpenHandle(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite)
+            ? RetryWindow.Poll(() => File.OpenHandle(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite), RetryWindow.FileBusy)
             : null;
         SafeFileHandle file = appendHandle ?? reader!;
         // An explicit replay from zero does not rely on cached offsets.
@@ -452,7 +452,7 @@ public class JournalFileBackend : BaseJournalBackend
         FileMode mode;
         lock (_offsetLock)
             mode = _latestLogOffset == 0 ? FileMode.OpenOrCreate : FileMode.Open;
-        return new FileStream(path, mode, FileAccess.ReadWrite, FileShare.ReadWrite, bufferSize: 1);
+        return RetryWindow.OpenFile(path, mode, FileAccess.ReadWrite, FileShare.ReadWrite, bufferSize: 1);
     }
 
     /// <summary>Resolves a relative journal path and keeps its seek offsets local to that file.</summary>
@@ -800,7 +800,7 @@ public class JournalFileSymlinkLock : BaseJournalFileLock
                 }
             }
 
-            Thread.Sleep(TimeSpan.FromSeconds(sleepSecs));
+            RetryWindow.Pause(TimeSpan.FromSeconds(sleepSecs), admission: true);
             sleepSecs = Math.Min(sleepSecs * 2, JournalFileLockProtocol.MaxRetrySleepSeconds);
         }
         return true;
@@ -942,7 +942,7 @@ public class JournalFileOpenLock : BaseJournalFileLock
                 if (lease is null)
                 {
                     deniedSince = -1;
-                    Thread.Sleep(TimeSpan.FromSeconds(sleepSecs));
+                    RetryWindow.Pause(TimeSpan.FromSeconds(sleepSecs), admission: true);
                     sleepSecs = Math.Min(sleepSecs * 2, JournalFileLockProtocol.MaxRetrySleepSeconds);
                     continue;
                 }
@@ -971,7 +971,7 @@ public class JournalFileOpenLock : BaseJournalFileLock
                 else if (now - deniedSince > JournalFileLockProtocol.MaxDeniedStreakMilliseconds)
                     throw;
 
-                Thread.Sleep(TimeSpan.FromSeconds(sleepSecs));
+                RetryWindow.Pause(TimeSpan.FromSeconds(sleepSecs), admission: true);
                 sleepSecs = Math.Min(sleepSecs * 2, JournalFileLockProtocol.MaxRetrySleepSeconds);
             }
             catch (IOException e) when (JournalFileLockProtocol.IsAlreadyExists(e))
@@ -1017,7 +1017,7 @@ public class JournalFileOpenLock : BaseJournalFileLock
                     }
                 }
 
-                Thread.Sleep(TimeSpan.FromSeconds(sleepSecs));
+                RetryWindow.Pause(TimeSpan.FromSeconds(sleepSecs), admission: true);
                 sleepSecs = Math.Min(sleepSecs * 2, JournalFileLockProtocol.MaxRetrySleepSeconds);
             }
         }

@@ -1,6 +1,7 @@
 using System;
 using System.IO;
 using System.Net;
+using System.Net.Http.Headers;
 using System.Threading;
 using System.Threading.Tasks;
 using Amazon.S3;
@@ -30,7 +31,7 @@ namespace OptunaSharp.Artifacts;
 ///     ArtifactFunctions.UploadArtifact(artifactStore, filePath, trial);
 ///     </code>
 /// </example>
-public class Boto3ArtifactStore : IArtifactStore
+public class Boto3ArtifactStore : IArtifactStore, IArtifactRetryOwner
 {
     private readonly string _bucket;
     private readonly IAmazonS3 _client;
@@ -52,7 +53,7 @@ public class Boto3ArtifactStore : IArtifactStore
     public Boto3ArtifactStore(string bucketName, IAmazonS3? client = null, bool avoidBufCopy = false)
     {
         _bucket = bucketName;
-        _client = client ?? new AmazonS3Client();
+        _client = client ?? RetryWindow.Poll(() => new AmazonS3Client(), RetryWindow.Transport);
     }
 
     /// <summary>
@@ -94,6 +95,7 @@ public class Boto3ArtifactStore : IArtifactStore
     public Stream OpenReader(string artifactId)
     {
         string? version = null;
+        long? length = null;
         try
         {
             return new ResumingDownload($"The download of artifact {artifactId} from bucket {_bucket}", _timeout,
@@ -102,12 +104,28 @@ public class Boto3ArtifactStore : IArtifactStore
                     var request = new GetObjectRequest { BucketName = _bucket, Key = artifactId };
                     if (position > 0)
                     {
+                        if (string.IsNullOrEmpty(version))
+                            throw new InvalidOperationException("The interrupted object has no version to resume.");
                         request.ByteRange = new ByteRange(FormattableString.Invariant($"bytes={position}-"));
                         request.EtagToMatch = version; // two halves of different versions would be worse than an error
                     }
                     GetObjectResponse response = await _client.GetObjectAsync(request, stop).ConfigureAwait(false);
-                    version ??= response.ETag;
-                    return (response.ResponseStream, response.ContentLength > 0 ? position + response.ContentLength : null);
+                    if (position == 0)
+                    {
+                        version = response.ETag;
+                        length = response.ContentLength > 0 ? response.ContentLength : null;
+                    }
+                    else if (response.ETag != version ||
+                             !ContentRangeHeaderValue.TryParse(response.ContentRange, out var range) ||
+                             range.Unit != "bytes" || range.From != position || range.Length is null ||
+                             range.To != range.Length - 1 || (length is not null && range.Length != length))
+                    {
+                        response.Dispose();
+                        throw new InvalidOperationException("The resumed object version or range differs from the original.");
+                    }
+                    else
+                        length ??= range.Length;
+                    return (response.ResponseStream, length);
                 }, MayPass);
         }
         catch (AmazonS3Exception e) when (IsNotFoundError(e))
@@ -132,18 +150,19 @@ public class Boto3ArtifactStore : IArtifactStore
     public void Write(string artifactId, Stream contentBody)
     {
         using Stream content = ArtifactTransfer.RestOf(contentBody);
+        bool retry = false;
         ArtifactTransfer.Run($"The upload of artifact {artifactId} to bucket {_bucket}", _timeout, 3,
-            watch => Upload(artifactId, content, watch),
-            mayPass: _ => false, // the client has repeated these by itself
-            undo: () => content.Position = 0);
+            watch => Upload(artifactId, content, watch, retry), MayPass,
+            undo: () => { content.Position = 0; retry = true; });
     }
 
     /// <summary>Makes one attempt at an upload.</summary>
     /// <param name="artifactId">The destination object key.</param>
     /// <param name="content">The content, at its start.</param>
     /// <param name="watch">Gets the progress, and cancels the attempt when there is none.</param>
+    /// <param name="retry">Require an empty key on another attempt.</param>
     /// <returns>The upload.</returns>
-    private async Task Upload(string artifactId, Stream content, TransferWatch watch)
+    private async Task Upload(string artifactId, Stream content, TransferWatch watch, bool retry)
     {
         // Without a signature the content needs the protection of HTTPS, and the client insists on it.
         bool unsigned = UnsignedPayload, unsignedContent = unsigned && !IsPlainHttp();
@@ -159,6 +178,8 @@ public class Boto3ArtifactStore : IArtifactStore
                 AutoCloseStream = false,
                 AutoResetStreamPosition = false,
             };
+            if (retry)
+                single.IfNoneMatch = "*";
             if (unsigned)
                 (single.DisableDefaultChecksumValidation, single.DisablePayloadSigning) = (true, unsignedContent);
             single.StreamTransferProgress += (_, _) => watch.Moved();
@@ -167,7 +188,9 @@ public class Boto3ArtifactStore : IArtifactStore
         }
 
         var request = new TransferUtilityUploadRequest { BucketName = _bucket, Key = artifactId, ContentType = Neutral };
-        if (FileToRead(content) is { } path)
+        if (retry)
+            request.IfNoneMatch = "*";
+        if (!retry && FileToRead(content) is { } path)
             request.FilePath = path;
         else
             (request.InputStream, request.AutoCloseStream, request.AutoResetStreamPosition) = (content, false, false);
@@ -235,19 +258,18 @@ public class Boto3ArtifactStore : IArtifactStore
     {
         // S3 delete_object is idempotent — deleting a missing key succeeds (no ArtifactNotFound),
         // matching boto3's behavior.
-        ArtifactTransfer.Run($"The deletion of artifact {artifactId} from bucket {_bucket}", _timeout, 3,
-            watch => _client.DeleteObjectAsync(new DeleteObjectRequest { BucketName = _bucket, Key = artifactId }, watch.Token),
-            mayPass: _ => false, undo: () => { });
+        ArtifactTransfer.Delete($"The deletion of artifact {artifactId} from bucket {_bucket}", _timeout, 3,
+            stop => _client.DeleteObjectAsync(new DeleteObjectRequest { BucketName = _bucket, Key = artifactId }, stop),
+            stop => _client.GetObjectMetadataAsync(new GetObjectMetadataRequest { BucketName = _bucket, Key = artifactId }, stop),
+            e => e is AmazonS3Exception s3 && IsNotFoundError(s3), MayPass);
     }
 
-    /// <summary>
-    ///     Whether a request for the rest of a download may succeed after this failure. The client repeats a request by itself, but
-    ///     not one whose answer broke off half way.
-    /// </summary>
+    /// <summary>Recognizes transient service or transport errors.</summary>
     /// <param name="e">The failure.</param>
-    /// <returns><c>true</c> for a failure of the service or the network.</returns>
+    /// <returns>Whether a guarded retry or status check may succeed.</returns>
     private static bool MayPass(Exception e)
-        => e is System.Net.Http.HttpRequestException || e is AmazonS3Exception { StatusCode: >= HttpStatusCode.InternalServerError };
+        => e is AmazonS3Exception s3 ? RetryWindow.RetryableStatus((int)s3.StatusCode) ||
+           (s3.StatusCode == 0 && s3.InnerException is { } cause && RetryWindow.Transport(cause)) : RetryWindow.Transport(e);
 
     /// <summary>Port of <c>optuna/artifacts/_boto3.py: _is_not_found_error</c>.</summary>
     /// <param name="e">The SDK failure to classify.</param>

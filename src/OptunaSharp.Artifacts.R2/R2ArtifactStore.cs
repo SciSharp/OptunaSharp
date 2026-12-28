@@ -1,5 +1,6 @@
 using System;
 using System.IO;
+using OptunaSharp.Internal;
 using Amazon.S3;
 
 namespace OptunaSharp.Artifacts;
@@ -25,7 +26,7 @@ namespace OptunaSharp.Artifacts;
 ///     ArtifactFunctions.UploadArtifact(artifactStore, filePath, trial);
 ///     </code>
 /// </example>
-public class R2ArtifactStore : IArtifactStore
+public class R2ArtifactStore : IArtifactStore, IArtifactRetryOwner
 {
     private readonly Boto3ArtifactStore _inner;
 

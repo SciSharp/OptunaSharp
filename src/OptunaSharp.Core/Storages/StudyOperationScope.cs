@@ -122,7 +122,7 @@ internal readonly ref struct StudyOperationScope
         IStorageOperation? lease = null;
         try
         {
-            MonitorGate.Wait(() => lease = storage.AcquireOperation(operation, id, CancellationToken.None));
+            MonitorGate.Wait(() => lease = storage.AcquireOperation(operation, id, OutageWatch.DispatchStop));
             return lease is null ? null : _current = new Held(name, storage, lease, _current, Owns: true);
         }
         catch
@@ -174,7 +174,15 @@ internal readonly ref struct StudyOperationScope
         bool acquired = false;
         try
         {
-            MonitorGate.Wait(() => acquired = Acquire(mutex, Timeout.Infinite));
+            MonitorGate.Wait(() =>
+            {
+                var stop = OutageWatch.DispatchStop;
+                while (!acquired)
+                {
+                    stop.ThrowIfCancellationRequested();
+                    acquired = Acquire(mutex, stop.CanBeCanceled ? 50 : Timeout.Infinite);
+                }
+            });
         }
         catch
         {

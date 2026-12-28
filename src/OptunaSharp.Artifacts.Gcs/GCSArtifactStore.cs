@@ -28,7 +28,7 @@ namespace OptunaSharp.Artifacts;
 ///     does that by itself, its .NET client does not. The store therefore tries every operation up to five times. An artifact
 ///     may be larger than 2 GB, and <see cref="ArtifactFunctions.DownloadArtifact" /> writes it straight to its file.
 /// </remarks>
-public class GCSArtifactStore : IArtifactStore, IArtifactDownload
+public class GCSArtifactStore : IArtifactStore, IArtifactRetryOwner, IArtifactDownload
 {
     private const int Attempts = 5;
 
@@ -45,7 +45,7 @@ public class GCSArtifactStore : IArtifactStore, IArtifactDownload
     public GCSArtifactStore(string bucketName, StorageClient? client = null)
     {
         _bucketName = bucketName;
-        _client = client ?? StorageClient.Create();
+        _client = client ?? RetryWindow.Poll(() => StorageClient.Create(), RetryWindow.Transport);
     }
 
     /// <summary>
@@ -148,11 +148,12 @@ public class GCSArtifactStore : IArtifactStore, IArtifactDownload
         // IArtifactStore round-trip, so the port passes null and lets GCS default it — a
         // deliberate, invisible divergence.
         using Stream content = ArtifactTransfer.RestOf(contentBody);
+        bool retry = false;
         ArtifactTransfer.Run($"The upload of artifact {artifactId} to bucket {_bucketName}",
-            System.Threading.Timeout.InfiniteTimeSpan, Attempts, // the client's own requests have a limit already
+            _timeout, Attempts,
             watch => _client.UploadObjectAsync(_bucketName, artifactId, contentType: null, source: content,
-                cancellationToken: watch.Token),
-            MayPass, undo: () => content.Position = 0);
+                options: retry ? new UploadObjectOptions { IfGenerationMatch = 0 } : null, cancellationToken: watch.Token),
+            MayPass, undo: () => { content.Position = 0; retry = true; });
     }
 
     /// <summary>Deletes an artifact from GCS.</summary>
@@ -162,31 +163,23 @@ public class GCSArtifactStore : IArtifactStore, IArtifactDownload
     {
         // Matches Optuna: delete_blob raises when the object is missing (google's NotFound). The
         // port lets the SDK's GoogleApiException propagate rather than mapping it to ArtifactNotFound.
-        bool again = false;
-        try
-        {
-            ArtifactTransfer.Run($"The deletion of artifact {artifactId} from bucket {_bucketName}",
-                System.Threading.Timeout.InfiniteTimeSpan, Attempts,
-                watch => _client.DeleteObjectAsync(_bucketName, artifactId, cancellationToken: watch.Token),
-                MayPass, undo: () => again = true);
-        }
-        catch (GoogleApiException e) when (again && e.HttpStatusCode == HttpStatusCode.NotFound)
-        {
-            // Deleted by the attempt before, whose answer did not arrive.
-        }
+        ArtifactTransfer.Delete($"The deletion of artifact {artifactId} from bucket {_bucketName}", _timeout, Attempts,
+            stop => _client.DeleteObjectAsync(_bucketName, artifactId, cancellationToken: stop),
+            stop => _client.GetObjectAsync(_bucketName, artifactId, cancellationToken: stop),
+            e => e is GoogleApiException { HttpStatusCode: HttpStatusCode.NotFound }, MayPass);
     }
 
     /// <summary>
     ///     Whether an operation may succeed when it is repeated: the codes that Google's documentation asks clients to repeat, a
-    ///     broken connection, and the client's own time limit. Repeating is safe, because an artifact's name is used once.
+    ///     broken connection, and the client's own time limit.
     /// </summary>
     /// <param name="e">The failure.</param>
     /// <returns><c>true</c> when it is worth another attempt.</returns>
     private static bool MayPass(Exception e) => e switch
     {
-        GoogleApiException google => (int)google.HttpStatusCode is 408 or 429 or 500 or 502 or 503 or 504,
-        HttpRequestException or IOException or TaskCanceledException => true,
-        _ => false,
+        GoogleApiException google => RetryWindow.RetryableStatus((int)google.HttpStatusCode),
+        HttpRequestException { StatusCode: null, HttpRequestError: HttpRequestError.Unknown } or TaskCanceledException => true,
+        _ => RetryWindow.Transport(e),
     };
 
     /// <summary>Hands the client's progress on at once; <see cref="Progress{T}" /> would do it later, on another thread.</summary>
