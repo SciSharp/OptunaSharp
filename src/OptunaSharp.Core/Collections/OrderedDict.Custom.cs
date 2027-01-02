@@ -4,9 +4,8 @@ namespace OptunaSharp.Collections;
 
 // Members shared across both target frameworks (net8.0 vendored impl + net9.0+ in-box subclass).
 // These sit on OrderedDict regardless of which base it has, so OptunaSharp code sees one surface.
-/// <summary>Insertion-order-preserving dictionary helpers shared by all target frameworks.</summary>
-/// <typeparam name="TKey">The non-null key type compared by the dictionary comparer.</typeparam>
-/// <typeparam name="TValue">The type of values stored with each key.</typeparam>
+// Each framework-specific declaration supplies the ordering contract and both type parameters.
+/// <inheritdoc cref="IDictionary{TKey,TValue}" />
 public sealed partial class OrderedDict<TKey, TValue>
 {
     /// <summary>Python <c>dict.get(key, default)</c>.</summary>

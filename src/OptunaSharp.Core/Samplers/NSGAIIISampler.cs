@@ -135,6 +135,7 @@ public class NSGAIIISampler : BaseGASampler
         _elitePopulationSelectionStrategy = elitePopulationSelectionStrategy
             ?? new NSGAIIIElitePopulationSelectionStrategy(
                 populationSize, _rng, constraintsFunc, referencePoints, dividingParameter).Select;
+        HasCustomChildGeneration = childGenerationStrategy is not null;
         _childGenerationStrategy = childGenerationStrategy
             ?? new NSGAIIChildGenerationStrategy(
                 mutation, mutationProb, crossover, crossoverProb, swappingProb, constraintsFunc, _rng).Generate;
@@ -153,32 +154,13 @@ public class NSGAIIISampler : BaseGASampler
 
     /// <inheritdoc />
     public override OrderedDict<string, BaseDistribution> InferRelativeSearchSpace(Study study, FrozenTrial trial)
-    {
-        var calculated = _searchSpace.Calculate(study);
-        // Calculate returns a sorted dictionary of its own on every call. When none of its distributions is a single value
-        // (the usual case) it already is the result, entry for entry, and is handed out instead of copied, as NSGA-II does
-        // (2026-12-08 perf pass; nothing else holds it, see RelativeSearchSpaceFilter). Otherwise the copy is sized for the
-        // whole calculated space instead of growing from empty on every trial.
-        if (RelativeSearchSpaceFilter.HasNoSingleValue(calculated))
-            return calculated;
-
-        var searchSpace = new OrderedDict<string, BaseDistribution>(calculated.Count);
-        foreach (var (name, distribution) in calculated)
-        {
-            // The untransform of _SearchSpaceTransform does not assume a single value, so single
-            // value objects are sampled via sample_independent, not sample_relative.
-            if (distribution.Single())
-                continue;
-            searchSpace[name] = distribution;
-        }
-        return searchSpace;
-    }
+        => RelativeSearchSpaceFilter.MultiValued(_searchSpace.Calculate(study));
 
     /// <inheritdoc />
     public override List<FrozenTrial> SelectParent(Study study, int generation)
     {
         var combined = GetPopulation(study, generation - 1);
-        combined.AddRange(GetParentPopulation(study, generation - 1));
+        combined.AddRange(ReadParents(study, generation - 1, copy: false));
         return _elitePopulationSelectionStrategy(study, combined);
     }
 
@@ -187,7 +169,7 @@ public class NSGAIIISampler : BaseGASampler
         Study study, FrozenTrial trial, OrderedDict<string, BaseDistribution> searchSpace)
     {
         int generation = GetTrialGeneration(study, trial);
-        var parentPopulation = GetParentPopulation(study, generation);
+        var parentPopulation = ReadParents(study, generation, copy: HasCustomChildGeneration);
         if (parentPopulation.Count == 0)
             return new OrderedDict<string, object?>();
         var child = _childGenerationStrategy(study, searchSpace, parentPopulation);

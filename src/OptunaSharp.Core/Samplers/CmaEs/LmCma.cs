@@ -10,8 +10,10 @@
 
 using System;
 using System.Collections.Generic;
-using System.Linq;
+using System.Numerics;
+using System.Runtime.InteropServices;
 using NumSharp;
+using OptunaSharp.Internal;
 
 namespace OptunaSharp.Samplers.CmaEs;
 
@@ -126,7 +128,7 @@ internal sealed class LmCma : ICmaOptimizer
 
         // w_i = (ln(μ+1) - ln(i)) / Σ_{j=1}^μ (ln(μ+1) - ln(j)) ,  i = 1..μ   (normalized log-weights).
         // Σ builtin `sum` semantics → sequential accumulation (matches SepCma's weight sums).
-        var weightsPrime = new double[mu];
+        Span<double> weightsPrime = mu <= 128 ? stackalloc double[mu] : new double[mu];
         for (int i = 0; i < mu; i++)
             weightsPrime[i] = Math.Log(mu + 1) - Math.Log(i + 1);
         double wpSum = 0; foreach (double w in weightsPrime) wpSum += w;
@@ -245,42 +247,51 @@ internal sealed class LmCma : ICmaOptimizer
     /// <returns>The unmirrored proposal used to construct its antithetic pair.</returns>
     private double[] OddCandidate(int k)
     {
-        double[] z = Rademacher(_nDim);
-        int[] subset = SelectSubset(k);
-        double[] az = Az(z, subset);
         var x = new double[_nDim];
-        for (int i = 0; i < _nDim; i++) x[i] = _mean[i] + _sigma * az[i];
+        Rademacher(x);
+        int first = SelectSubset(k);
+        if (first != _nStored)
+            ApplyDirections(x, first);
+        int i = 0;
+        if (Vector.IsHardwareAccelerated && Vector<double>.Count >= 4 && _nDim >= 8)
+        {
+            var scale = new Vector<double>(_sigma);
+            var means = MemoryMarshal.Cast<double, Vector<double>>(_mean.AsSpan());
+            var values = MemoryMarshal.Cast<double, Vector<double>>(x.AsSpan());
+            for (int v = 0; v < values.Length; v++)
+                values[v] = means[v] + scale * values[v];
+            i = values.Length * Vector<double>.Count;
+        }
+        for (; i < _nDim; i++) x[i] = _mean[i] + _sigma * x[i];
         return x;
     }
 
     /// <summary>Rademacher sampling (Loshchilov 2015, §4.4): each component is −1 or +1 with equal probability.</summary>
-    /// <param name="n">Number of vector entries to produce.</param>
-    /// <returns>A vector of independent values equal to minus one or plus one.</returns>
-    private double[] Rademacher(int n)
+    /// <param name="z">Receives one independent sign per coordinate.</param>
+    private void Rademacher(Span<double> z)
     {
-        int[] bits = _rng.randint(0, 2, new Shape(n), typeof(int)).ToArray<int>();
-        var z = new double[n];
-        for (int i = 0; i < n; i++) z[i] = 2 * bits[i] - 1;   // {0,1} → {-1,+1}
-        return z;
+        // randint(0, 2, dtype=int32) uses one masked word per entry.
+        var generator = _rng.get_bit_generator();
+        lock (generator.@lock)
+            for (int i = 0; i < z.Length; i++)
+                z[i] = 2 * (int)(generator.NextUInt32() & 1) - 1;
     }
 
     /// <summary>
     ///     SelectSubset (Loshchilov 2015, Algorithm 6): return the ordering positions of the <c>m*</c> newest
     ///     stored vectors. The paper's <c>m</c> here is the CURRENT stored count <c>_nStored</c> (early on
     ///     fewer than <c>_mVec</c> vectors exist); <c>m*=0 ⇒</c> isotropic sampling, which falls out naturally
-    ///     (an empty subset makes <see cref="Az" /> return <c>z</c>).
+    ///     (an empty subset leaves the initial sign vector unchanged).
     /// </summary>
     /// <param name="k">Zero-based candidate slot in the current generation.</param>
-    /// <returns>Stored evolution-path indices participating in the proposal transform.</returns>
-    private int[] SelectSubset(int k)
+    /// <returns>The first position in the contiguous suffix of selected paths.</returns>
+    private int SelectSubset(int k)
     {
         double mSigma = 4.0;                 // m_σ = 4
         if (k == 1) mSigma *= 10.0;          // force the oldest information for one of λ (Alg. 6 l.2–3)
-        double gauss = Math.Abs(_rng.randn(1).ToArray<double>()[0]);   // |N(0,1)|
+        double gauss = Math.Abs(_rng.randn<double>());   // |N(0,1)|, including the cached second draw
         int mStar = Math.Min((int)Math.Floor(mSigma * gauss), _nStored);
-        var subset = new int[mStar];
-        for (int t = 0; t < mStar; t++) subset[t] = _nStored - mStar + t;  // newest m*, oldest→newest
-        return subset;
+        return _nStored - mStar;
     }
 
     /// <summary>
@@ -288,20 +299,18 @@ internal sealed class LmCma : ICmaOptimizer
     ///     The dot product uses the ORIGINAL <c>z</c> at every step (the unrolled <c>A^t z</c> expansion of
     ///     §4.1), not the running <c>x</c>.
     /// </summary>
-    /// <param name="z">Standardized observation or standard-normal coordinate array.</param>
-    /// <param name="subset">Ordered indices of stored evolution paths used by the transform.</param>
-    /// <returns>The vector after applying the selected limited-memory covariance factors.</returns>
-    private double[] Az(double[] z, int[] subset)
+    /// <param name="x">The original signs on entry and the transformed vector on return.</param>
+    /// <param name="first">First selected position, traversed from oldest to newest.</param>
+    private void ApplyDirections(double[] x, int first)
     {
-        var x = (double[])z.Clone();
-        foreach (int pos in subset)
+        Span<double> z = _nDim <= 128 ? stackalloc double[_nDim] : new double[_nDim];
+        x.CopyTo(z);
+        for (int pos = first; pos < _nStored; pos++)
         {
             int slot = _jarr[pos];
-            double dot = Dot(_V, slot, z);                 // V[slot,:] · z
-            double kk = _b[slot] * dot;
-            for (int i = 0; i < _nDim; i++) x[i] = _a * x[i] + kk * _P[slot, i];
+            double kk = _b[slot] * Dot(Row(_V, slot), z);
+            UpdateDirection(x, _a, kk, Row(_P, slot), subtract: false);
         }
-        return x;
     }
 
     /// <summary>
@@ -311,18 +320,17 @@ internal sealed class LmCma : ICmaOptimizer
     /// </summary>
     /// <param name="p">Numerical coordinates used by the operator.</param>
     /// <param name="count">Number of active inverse-transform factors to apply.</param>
-    /// <returns>The vector after applying the active inverse covariance factors.</returns>
-    private double[] Ainvz(double[] p, int count)
+    /// <param name="x">Destination for the transformed vector.</param>
+    private void Ainvz(ReadOnlySpan<double> p, int count, Span<double> x)
     {
-        var x = (double[])p.Clone();
+        p.CopyTo(x);
         for (int pos = 0; pos < count; pos++)
         {
             int slot = _jarr[pos];
-            double dot = Dot(_V, slot, x);                 // V[slot,:] · x
-            double kk = _d[slot] * dot;
-            for (int i = 0; i < _nDim; i++) x[i] = _cInv * x[i] - kk * _V[slot, i];
+            var direction = Row(_V, slot);
+            double kk = _d[slot] * Dot(direction, x);
+            UpdateDirection(x, _cInv, kk, direction, subtract: true);
         }
-        return x;
     }
 
     // ---- Tell (Loshchilov 2015, Algorithm 7 lines 11–21) --------------------------------------
@@ -344,11 +352,27 @@ internal sealed class LmCma : ICmaOptimizer
         for (int i = 0; i < _popsize; i++) fCur[i] = solutions[i].Value;
 
         // best μ by value → new mean  m^{t+1} = Σ_{i=1}^μ w_i x_{i:λ}   (Alg. 7 l.12)
-        var sorted = solutions.OrderBy(s => s.Value).ToList();
+        Span<(double Value, int Index)> order = _popsize <= 64
+            ? stackalloc (double, int)[_popsize]
+            : new (double, int)[_popsize];
+        MathUtil.OrderByFitness(solutions, order);
         var newMean = new double[_nDim];
+        // One lane per coordinate. Every coordinate still visits the parents
+        // in rank order, so the weighted sum has the original rounding.
         for (int i = 0; i < _mu; i++)
-            for (int j = 0; j < _nDim; j++)
-                newMean[j] += _weights[i] * sorted[i].X[j];
+        {
+            double[] parent = solutions[order[i].Index].X;
+            double weight = _weights[i];
+            int j = 0;
+            if (Vector.IsHardwareAccelerated && Vector<double>.Count >= 4 && _nDim >= 8)
+            {
+                var w = new Vector<double>(weight);
+                for (; j <= _nDim - Vector<double>.Count; j += Vector<double>.Count)
+                    (new Vector<double>(newMean, j) + w * new Vector<double>(parent, j)).CopyTo(newMean, j);
+            }
+            for (; j < _nDim; j++)
+                newMean[j] += weight * parent[j];
+        }
 
         // evolution path  p_c^{t+1} = (1-c_c) p_c^t + √(c_c(2-c_c)) √μ_w (m^{t+1} - m^t)/σ^t   (l.13)
         double pcCoef = Math.Sqrt(_cc * (2 - _cc) * _muEff);
@@ -397,7 +421,7 @@ internal sealed class LmCma : ICmaOptimizer
             int slot = _nStored;
             _jarr[_nStored] = slot;
             _l[slot] = tOrig;
-            SetRow(_P, slot, pc);
+            pc.AsSpan().CopyTo(Row(_P, slot));
             changePos = _nStored;
             _nStored++;
         }
@@ -421,7 +445,7 @@ internal sealed class LmCma : ICmaOptimizer
             for (int i = imin; i < _mVec - 1; i++) _jarr[i] = _jarr[i + 1];
             _jarr[_mVec - 1] = recycled;
             _l[recycled] = tOrig;
-            SetRow(_P, recycled, pc);
+            pc.AsSpan().CopyTo(Row(_P, recycled));
             changePos = imin;
         }
         return changePos;
@@ -438,11 +462,11 @@ internal sealed class LmCma : ICmaOptimizer
         for (int pos = changePos; pos < _nStored; pos++)
         {
             int slot = _jarr[pos];
-            double[] pcVec = GetRow(_P, slot);
-            double[] v = Ainvz(pcVec, pos);           // reconstruct with the `pos` older vectors
-            SetRow(_V, slot, v);
+            // Ainvz reads only earlier slots in _jarr. Write this slot directly.
+            Span<double> v = Row(_V, slot);
+            Ainvz(Row(_P, slot), pos, v);
 
-            double vv = 0; for (int i = 0; i < _nDim; i++) vv += v[i] * v[i];   // ‖v‖²
+            double vv = Dot(v, v);
             if (vv < Eps)
             {
                 _b[slot] = 0.0;
@@ -469,21 +493,22 @@ internal sealed class LmCma : ICmaOptimizer
         int lam = _popsize;
         // (value, group, index): group 0 = previous population, 1 = current. Stable ascending sort; ties
         // break by (group, index) so previous-population members take the lower rank.
-        var mixed = new (double Val, int Grp, int Idx)[2 * lam];
+        Span<(double Val, int Grp, int Idx)> mixed = lam <= 128
+            ? stackalloc (double, int, int)[2 * lam]
+            : new (double, int, int)[2 * lam];
         for (int i = 0; i < lam; i++)
         {
             mixed[i] = (fPrev[i], 0, i);
             mixed[lam + i] = (fCur[i], 1, i);
         }
-        var order = mixed
-            .Select((e, idx) => (e, idx))
-            .OrderBy(t => t.e.Val).ThenBy(t => t.idx)
-            .ToArray();
+        // The tuple's lexicographic order uses Double.CompareTo, then (group, index)
+        // in original insertion order, just as the stable sort did for every tie.
+        mixed.Sort();
 
         double sumPrev = 0, sumCur = 0;
         for (int rank = 1; rank <= 2 * lam; rank++)
         {
-            var e = order[rank - 1].e;
+            var e = mixed[rank - 1];
             if (e.Grp == 0) sumPrev += rank; else sumCur += rank;
         }
         return (sumPrev - sumCur) / ((double)lam * lam) - _zTarget;
@@ -491,36 +516,52 @@ internal sealed class LmCma : ICmaOptimizer
 
     // ---- helpers ------------------------------------------------------------------------------
 
-    /// <summary>Computes a scalar dot product using the reference accumulation order.</summary>
-    /// <param name="mat">Matrix whose specified row participates in the operation.</param>
-    /// <param name="row">Zero-based matrix row.</param>
-    /// <param name="vec">Vector with entries aligned to the matrix coordinates.</param>
-    /// <returns>The scalar inner product.</returns>
-    private double Dot(double[,] mat, int row, double[] vec)
+    /// <summary>Exposes one stored direction for reading or updating in place.</summary>
+    /// <param name="matrix">Matrix of evolution paths or their inverse transforms.</param>
+    /// <param name="row">Physical slot of the stored direction.</param>
+    /// <returns>A writable span limited to the actual column count of the matrix.</returns>
+    /// <exception cref="IndexOutOfRangeException">The slot is outside the matrix or the row has no columns.</exception>
+    private static Span<double> Row(double[,] matrix, int row)
+        => MemoryMarshal.CreateSpan(ref matrix[row, 0], matrix.GetLength(1));
+
+    /// <summary>Computes a dot product in coordinate order to preserve scalar rounding.</summary>
+    /// <param name="row">Stored direction with one entry per coordinate.</param>
+    /// <param name="x">Vector whose length determines the number of products.</param>
+    /// <returns>The sum of <c>row[i] * x[i]</c> accumulated from left to right.</returns>
+    private static double Dot(ReadOnlySpan<double> row, ReadOnlySpan<double> x)
     {
-        double s = 0;
-        for (int i = 0; i < _nDim; i++) s += mat[row, i] * vec[i];
-        return s;
+        double sum = 0.0;
+        for (int i = 0; i < x.Length; i++) sum += row[i] * x[i];
+        return sum;
     }
 
-    /// <summary>Copies a matrix row into a contiguous vector.</summary>
-    /// <param name="mat">Matrix whose specified row participates in the operation.</param>
-    /// <param name="row">Zero-based matrix row.</param>
-    /// <returns>A detached copy of the selected row.</returns>
-    private double[] GetRow(double[,] mat, int row)
+    /// <summary>Scales the current vector in place and adds or subtracts a weighted direction.</summary>
+    /// <param name="x">Vector to update.</param>
+    /// <param name="scale">Multiplier for each original coordinate of <paramref name="x" />.</param>
+    /// <param name="weight">Coefficient of the stored direction.</param>
+    /// <param name="direction">Evolution path for a forward update, or the transformed path for an inverse update.</param>
+    /// <param name="subtract">True for the inverse update, false for the forward update.</param>
+    /// <remarks>Each product rounds separately before the addition or subtraction, even in SIMD lanes.</remarks>
+    private static void UpdateDirection(Span<double> x, double scale, double weight,
+        ReadOnlySpan<double> direction, bool subtract)
     {
-        var r = new double[_nDim];
-        for (int i = 0; i < _nDim; i++) r[i] = mat[row, i];
-        return r;
-    }
-
-    /// <summary>Writes a vector into the specified matrix row.</summary>
-    /// <param name="mat">Matrix whose specified row participates in the operation.</param>
-    /// <param name="row">Zero-based matrix row.</param>
-    /// <param name="vec">Vector with entries aligned to the matrix coordinates.</param>
-    private void SetRow(double[,] mat, int row, double[] vec)
-    {
-        for (int i = 0; i < _nDim; i++) mat[row, i] = vec[i];
+        int i = 0;
+        if (Vector.IsHardwareAccelerated && Vector<double>.Count >= 4 && x.Length >= 8)
+        {
+            var a = new Vector<double>(scale);
+            var b = new Vector<double>(weight);
+            for (; i <= x.Length - Vector<double>.Count; i += Vector<double>.Count)
+            {
+                var scaled = a * new Vector<double>(x[i..]);
+                var step = b * new Vector<double>(direction[i..]);
+                (subtract ? scaled - step : scaled + step).CopyTo(x[i..]);
+            }
+        }
+        for (; i < x.Length; i++)
+        {
+            double scaled = scale * x[i], step = weight * direction[i];
+            x[i] = subtract ? scaled - step : scaled + step;
+        }
     }
 
     // ---- state serialization (own JSON; mirrors the SepCma pattern) ---------------------------

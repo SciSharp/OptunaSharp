@@ -92,6 +92,302 @@ public class FrozenTrial : BaseTrial
     /// </remarks>
     internal Internal.TrialRecordWriteCounts WriteCounts;
 
+    // Random search can finish a study without reading the stored dictionaries.
+    // While storage owns the record, keep the original boxes and distributions
+    // together in insertion order. Public access always returns the ordinary
+    // mutable OrderedDicts, shared by any shallow copies of this record.
+    private volatile PendingFields? _pending;
+
+    /// <summary>Layout size at which a lookup that breaks the predicted order switches to dictionary access.</summary>
+    internal const int WideLayoutThreshold = 64;
+
+    private sealed class PendingFields
+    {
+        // A full layout never changes. Names and distributions can then be
+        // shared with later records while each keeps its original value boxes.
+        /// <summary>
+        ///     Parameter names and distributions in insertion order. Shared entries describe the expected order
+        ///     of later writes.
+        /// </summary>
+        internal (string Name, BaseDistribution Distribution)[] Layout;
+        /// <summary>Original boxed parameter values indexed by layout position and owned by this trial.</summary>
+        internal readonly object?[] Values;
+        /// <summary>
+        ///     Whether the layout must remain unchanged when this trial diverges from its predicted order.
+        /// </summary>
+        internal bool Shared;
+        /// <summary>Number of populated entries at the start of the layout.</summary>
+        internal int Count;
+        /// <summary>
+        ///     Parameter dictionary published on first access, or null while the values exist only in the buffer.
+        /// </summary>
+        internal OrderedDict<string, object?>? Parameters;
+        /// <summary>Remaining dictionaries shared by state versions after expansion, or null while deferred.</summary>
+        internal ExpandedMaps? Maps;
+
+        // Most records only expose Params. The other four maps are always
+        // materialized together, and state versions share the original maps
+        // even if a caller later replaces one version's dictionary.
+        /// <summary>
+        ///     Holds the four dictionaries that can stay deferred when a caller reads only parameter values.
+        /// </summary>
+        internal sealed class ExpandedMaps
+        {
+            /// <summary>Distribution for each recorded parameter, in insertion order.</summary>
+            internal readonly OrderedDict<string, BaseDistribution> Distributions;
+            /// <summary>User attributes shared by trial versions that use these fields.</summary>
+            internal readonly OrderedDict<string, object?> UserAttrs = new();
+            /// <summary>System attributes shared by trial versions that use these fields.</summary>
+            internal readonly OrderedDict<string, object?> SystemAttrs = new();
+            /// <summary>Intermediate objective values keyed by reporting step.</summary>
+            internal readonly OrderedDict<long, double> Reports = new();
+
+            /// <summary>
+            ///     Copies the populated distribution entries and initializes empty attribute and report
+            ///     dictionaries.
+            /// </summary>
+            /// <param name="source">Buffered fields whose populated prefix defines the distribution order.</param>
+            internal ExpandedMaps(PendingFields source)
+            {
+                Distributions = new(source.Values.Length);
+                for (int i = 0; i < source.Count; i++)
+                    Distributions.Add(source.Layout[i].Name, source.Layout[i].Distribution);
+            }
+        }
+
+        /// <summary>Allocates private value slots and chooses a reusable or predicted layout when available.</summary>
+        /// <param name="capacity">Number of values the buffer can hold.</param>
+        /// <param name="previous">
+        ///     Previous fields whose shared or complete layout may be reused if the capacity matches.
+        /// </param>
+        /// <param name="registry">
+        ///     Study registry to snapshot as a predicted layout when the previous layout cannot be reused.
+        /// </param>
+        internal PendingFields(int capacity, PendingFields? previous,
+            Dictionary<string, (string Name, BaseDistribution Distribution)>? registry = null)
+        {
+            Values = new object?[capacity];
+            if (previous is not null && previous.Layout.Length == capacity
+                && (previous.Shared || previous.Count == capacity))
+            {
+                Layout = previous.Layout;
+                Shared = true;
+            }
+            else if (registry is not null)
+            {
+                // Only a prediction. Verify each name and distribution before
+                // recording its value. The registry itself stays under the storage lock.
+                Layout = registry.Values.ToArray();
+                Shared = true;
+            }
+            else
+                Layout = new (string, BaseDistribution)[capacity];
+        }
+
+        // Reading just Params is common when exporting a study. Materialize only
+        // that dictionary, preserving the boxes, key instances and order.
+        /// <summary>Materializes just the parameter dictionary and publishes it atomically for all readers.</summary>
+        /// <returns>The shared dictionary in insertion order, preserving the original boxed values.</returns>
+        internal OrderedDict<string, object?> GetParameters()
+        {
+            if (Volatile.Read(ref Parameters) is { } existing)
+                return existing;
+            var map = new OrderedDict<string, object?>(Values.Length);
+            for (int i = 0; i < Count; i++)
+                map.Add(Layout[i].Name, Values[i]);
+            return Interlocked.CompareExchange(ref Parameters, map, null) ?? map;
+        }
+    }
+
+    // Only an in-memory record created here can have deferred fields. The
+    // caller either starts a fresh trial or copies a record under the lock.
+    /// <summary>
+    ///     Creates a running trial or copies a trial's metadata while leaving its dictionaries deferred.
+    /// </summary>
+    /// <param name="fields">Backing fields to install before the trial is exposed.</param>
+    /// <param name="source">
+    ///     Trial supplying identity, state, timestamps and values, or null to start a fresh trial.
+    /// </param>
+    private FrozenTrial(PendingFields fields, FrozenTrial? source = null)
+    {
+        // ExpandFields installs these dictionaries before any access.
+        _params = _userAttrs = _systemAttrs = null!;
+        _distributions = null!;
+        _intermediateValues = null!;
+        _pending = fields;
+        if (source is null)
+        {
+            _number = TrialId = -1;
+            State = TrialState.Running;
+            _datetimeStart = DateTime.Now;
+            return;
+        }
+        _number = source._number;
+        TrialId = source.TrialId;
+        State = source.State;
+        _datetimeStart = source._datetimeStart;
+        DatetimeComplete = source.DatetimeComplete;
+        _values = source._values;
+        WriteCounts = source.WriteCounts;
+    }
+
+    /// <summary>Starts a running trial that can reuse this record's layout while storing its own values.</summary>
+    /// <param name="capacity">Number of parameter slots to reserve.</param>
+    /// <param name="registry">Optional study registry from which to predict names and distributions.</param>
+    /// <returns>A new trial awaiting its number and storage identifier.</returns>
+    internal FrozenTrial CreateDeferredSuccessor(int capacity,
+        Dictionary<string, (string Name, BaseDistribution Distribution)>? registry = null)
+        => new(new PendingFields(capacity, _pending, registry));
+
+    /// <summary>Current parameter count, including edits to a materialized dictionary.</summary>
+    internal int StoredParameterCount => _pending is { } p ? p.Parameters?.Count ?? p.Count : _params.Count;
+
+    // The normal constructor reserves each dictionary from the previous
+    // record's own count. A wide layout reserves equal parameter and
+    // distribution counts and starts the three other maps at zero.
+    /// <summary>
+    ///     Checks whether deferring the next wide trial preserves the ordinary dictionary capacity choices.
+    /// </summary>
+    /// <param name="count">Parameter count proposed for the next layout.</param>
+    /// <returns>
+    ///     True if the prior fields are untouched or the materialized counts and attribute state permit deferral.
+    /// </returns>
+    internal bool CanDeferWideSuccessor(int count)
+    {
+        if (_pending is { } fields)
+            return fields.Parameters is null && fields.Maps is null;
+        return _systemAttrsLoader is null && _distributions.Count == count
+            && _userAttrs.Count == 0 && _systemAttrs.Count == 0 && _intermediateValues.Count == 0;
+    }
+
+    /// <summary>Whether the trial still uses a deferred record for at least some dictionaries.</summary>
+    internal bool HasDeferredFields => _pending is not null;
+
+    /// <summary>
+    ///     Looks up a recorded parameter, expanding the distribution map when a wide layout needs a lookup.
+    /// </summary>
+    /// <param name="name">Parameter name to find.</param>
+    /// <param name="distribution">Recorded distribution if present, or null if absent.</param>
+    /// <returns>True if this trial already recorded the named parameter.</returns>
+    internal bool HasBufferedParameter(string name, out BaseDistribution? distribution)
+    {
+        if (_pending is not { } pending || name is null)
+            return DistributionsDict.TryGetValue(name!, out distribution);
+        // A shared layout has unique keys. Its next key cannot be in this prefix.
+        if (pending.Shared && pending.Count < pending.Layout.Length && pending.Layout[pending.Count].Name == name)
+        {
+            distribution = null;
+            return false;
+        }
+        // A repeat or reordering in a wide space must not start a linear scan.
+        if (pending.Layout.Length >= WideLayoutThreshold)
+            return DistributionsDict.TryGetValue(name, out distribution);
+        for (int i = 0; i < pending.Count; i++)
+        {
+            if (pending.Layout[i].Name == name)
+            {
+                distribution = pending.Layout[i].Distribution;
+                return true;
+            }
+        }
+        distribution = null;
+        return false;
+    }
+
+    // Called under the storage or trial lock only on a private record.
+    /// <summary>Attempts to record a parameter while the caller holds the lock protecting the private trial.</summary>
+    /// <param name="name">Parameter name in suggestion order.</param>
+    /// <param name="value">Original value to retain, including its object identity.</param>
+    /// <param name="distribution">Distribution to associate with the parameter.</param>
+    /// <returns>
+    ///     True if the buffer accepted the write. On false the caller must write through the dictionaries.
+    /// </returns>
+    internal bool TryBufferParameter(string name, object? value, BaseDistribution distribution)
+    {
+        var pending = _pending;
+        if (pending is null || pending.Parameters is not null)
+            return false;
+        var layout = pending.Layout;
+        int count = pending.Count;
+        // The expected next key cannot be a repeat because a layout contains
+        // unique keys. Both references must match, even for equal strings.
+        if (pending.Shared && count < layout.Length && ReferenceEquals(layout[count].Name, name)
+            && ReferenceEquals(layout[count].Distribution, distribution))
+        {
+            pending.Values[pending.Count++] = value;
+            return true;
+        }
+        if (layout.Length >= WideLayoutThreshold)
+            return false;
+        for (int i = 0; i < pending.Count; i++)
+        {
+            if (layout[i].Name == name)
+            {
+                // Replacing a distribution may affect a shared layout. Let
+                // the normal dictionary write handle that uncommon case.
+                if (!ReferenceEquals(layout[i].Distribution, distribution))
+                    return false;
+                pending.Values[i] = value;
+                return true;
+            }
+        }
+        if (count == layout.Length)
+            return false;
+        if (pending.Shared)
+        {
+            pending.Layout = new (string, BaseDistribution)[layout.Length];
+            Array.Copy(layout, pending.Layout, count);
+            pending.Shared = false;
+        }
+        pending.Layout[count] = (name, distribution);
+        pending.Values[pending.Count++] = value;
+        return true;
+    }
+
+    /// <summary>Prepares a private trial copy before storage has recorded any parameters.</summary>
+    /// <returns>
+    ///     A copy with independent empty buffers, or null if the record is already populated, expanded or shared.
+    /// </returns>
+    internal FrozenTrial? CopyEmptyForTrial()
+        => StorageExclusive && _pending is { Count: 0 } pending
+            ? new FrozenTrial(new PendingFields(pending.Values.Length, pending), this) : null;
+
+    // A stored state transition shares the fields with the earlier version.
+    // Neither version receives any further in-place writes from storage.
+    /// <summary>Creates a state version that shares the existing parameter and attribute data.</summary>
+    /// <returns>A shallow copy that retains any pending fields across the state transition.</returns>
+    internal FrozenTrial CopyForStateChange()
+        => _pending is { } pending ? new FrozenTrial(pending, this) : ShallowCopy();
+
+    /// <summary>Ensures the trial's dictionary fields are available before direct access.</summary>
+    private void EnsureFields()
+    {
+        if (_pending is { } pending)
+            ExpandFields(pending);
+    }
+
+    /// <summary>
+    ///     Installs the shared dictionaries under the pending record's lock before clearing the deferred marker.
+    /// </summary>
+    /// <param name="pending">
+    ///     Pending record observed by the caller, which another reader may already have expanded.
+    /// </param>
+    private void ExpandFields(PendingFields pending)
+    {
+        lock (pending)
+        {
+            if (_pending is null)
+                return;
+            var maps = pending.Maps ??= new PendingFields.ExpandedMaps(pending);
+            _params = pending.GetParameters();
+            _distributions = maps.Distributions;
+            _userAttrs = maps.UserAttrs;
+            _systemAttrs = maps.SystemAttrs;
+            _intermediateValues = maps.Reports;
+            _pending = null;
+        }
+    }
+
     // Lazy system-attrs loading used by Trial._get_latest_trial (Python: _LazyTrialSystemAttrs).
     private Func<OrderedDict<string, object?>>? _systemAttrsLoader;
 
@@ -164,6 +460,7 @@ public class FrozenTrial : BaseTrial
     {
         get
         {
+            EnsureFields();
             OrderedDict<long, double> current = _intermediateValues;
             if (!ReferenceEquals(current, CompactEmptyIntermediateValues))
                 return current;
@@ -172,14 +469,17 @@ public class FrozenTrial : BaseTrial
             OrderedDict<long, double> witnessed = Interlocked.CompareExchange(ref _intermediateValues, own, current);
             return ReferenceEquals(witnessed, current) ? own : witnessed;
         }
-        set => _intermediateValues = value;
+        set { EnsureFields(); _intermediateValues = value; }
     }
 
     /// <summary>
     ///     The intermediate values for internal reads that change nothing: the record's dictionary, or the shared empty
     ///     one of a compact record, which <see cref="IntermediateValues" /> would replace with a dictionary of its own.
     /// </summary>
-    internal OrderedDict<long, double> IntermediateValuesForRead => _intermediateValues;
+    internal OrderedDict<long, double> IntermediateValuesForRead
+    {
+        get { EnsureFields(); return _intermediateValues; }
+    }
 
     // ------------------------------------------------------------------ suggest API
 
@@ -306,6 +606,7 @@ public class FrozenTrial : BaseTrial
                 throw new ValueError("values should not contain NaN.");
         }
 
+        EnsureFields();
         var paramKeys = new HashSet<string>(_params.Keys);
         var distKeys = new HashSet<string>(_distributions.Keys);
         if (!paramKeys.SetEquals(distKeys))
@@ -332,6 +633,7 @@ public class FrozenTrial : BaseTrial
     /// <exception cref="NumSharp.ValueError">A required parameter is absent, its representation is invalid, or distributions are incompatible.</exception>
     internal object? Suggest(string name, BaseDistribution distribution)
     {
+        EnsureFields();
         if (!_params.ContainsKey(name))
             throw new ValueError(
                 $"The value of the parameter '{name}' is not found. " +
@@ -413,7 +715,10 @@ public class FrozenTrial : BaseTrial
     ///     order, each numeric value a new box with the stored bits on every read, and not an
     ///     <see cref="OrderedDict{TKey,TValue}" />. <see cref="ParamsDict" /> returns a real dictionary in every case.
     /// </remarks>
-    public override IReadOnlyDictionary<string, object?> Params => _params;
+    public override IReadOnlyDictionary<string, object?> Params
+    {
+        get => _pending is { } pending ? pending.GetParameters() : _params;
+    }
 
     /// <summary>The mutable parameter dictionary (Python's <c>params</c> setter).</summary>
     /// <remarks>
@@ -423,8 +728,9 @@ public class FrozenTrial : BaseTrial
     /// </remarks>
     public OrderedDict<string, object?> ParamsDict
     {
-        get => _params as OrderedDict<string, object?> ?? Decompact(ref _params);
-        set => _params = value;
+        get => _params as OrderedDict<string, object?>
+            ?? (_pending is { } pending ? pending.GetParameters() : Decompact(ref _params));
+        set { EnsureFields(); _params = value; }
     }
 
     /// <summary>Dictionary that contains the distributions of <see cref="Params" />.</summary>
@@ -432,14 +738,25 @@ public class FrozenTrial : BaseTrial
     ///     On a compact record (see <see cref="Params" />), a read-only view that every trial of the same parameter
     ///     schema shares; <see cref="DistributionsDict" /> returns a real dictionary in every case.
     /// </remarks>
-    public override IReadOnlyDictionary<string, BaseDistribution> Distributions => _distributions;
+    public override IReadOnlyDictionary<string, BaseDistribution> Distributions
+    {
+        get { EnsureFields(); return _distributions; }
+    }
 
     /// <summary>Gets or replaces the mutable distribution dictionary; entries are shared distribution objects.</summary>
     /// <remarks>A compact record gets a dictionary of its own on the first read, as <see cref="ParamsDict" /> does.</remarks>
     public OrderedDict<string, BaseDistribution> DistributionsDict
     {
-        get => _distributions as OrderedDict<string, BaseDistribution> ?? Decompact(ref _distributions);
-        set => _distributions = value;
+        get => _distributions as OrderedDict<string, BaseDistribution> ?? ResolveDistributions();
+        set { EnsureFields(); _distributions = value; }
+    }
+
+    /// <summary>Expands deferred fields and converts compact distributions to mutable storage on demand.</summary>
+    /// <returns>The trial's writable distribution dictionary.</returns>
+    private OrderedDict<string, BaseDistribution> ResolveDistributions()
+    {
+        EnsureFields();
+        return _distributions as OrderedDict<string, BaseDistribution> ?? Decompact(ref _distributions);
     }
 
     /// <summary>Dictionary that contains the user attributes.</summary>
@@ -447,14 +764,17 @@ public class FrozenTrial : BaseTrial
     ///     On a compact record (see <see cref="Params" />), a read-only view: long ASCII strings come back as new string
     ///     instances with the stored characters, every other value as the stored object.
     /// </remarks>
-    public override IReadOnlyDictionary<string, object?> UserAttrs => _userAttrs;
+    public override IReadOnlyDictionary<string, object?> UserAttrs
+    {
+        get { EnsureFields(); return _userAttrs; }
+    }
 
     /// <summary>Gets or replaces the mutable user-attribute dictionary.</summary>
     /// <remarks>A compact record gets a dictionary of its own on the first read, as <see cref="ParamsDict" /> does.</remarks>
     public OrderedDict<string, object?> UserAttrsDict
     {
-        get => _userAttrs as OrderedDict<string, object?> ?? Decompact(ref _userAttrs);
-        set => _userAttrs = value;
+        get { EnsureFields(); return _userAttrs as OrderedDict<string, object?> ?? Decompact(ref _userAttrs); }
+        set { EnsureFields(); _userAttrs = value; }
     }
 
     /// <summary>
@@ -485,6 +805,7 @@ public class FrozenTrial : BaseTrial
         }
         set
         {
+            EnsureFields();
             _systemAttrsLoader = null;
             _systemAttrs = value;
         }
@@ -494,6 +815,7 @@ public class FrozenTrial : BaseTrial
     /// <exception cref="System.Exception">The deferred storage loader fails; the loader remains available for a later attempt.</exception>
     private void ResolveLazySystemAttrs()
     {
+        EnsureFields();
         if (_systemAttrsLoader is not null)
         {
             // Clear the loader only after success, allowing a transient backend failure to be
@@ -674,6 +996,8 @@ public class FrozenTrial : BaseTrial
     {
         if (obj is not FrozenTrial other)
             return false;
+        EnsureFields();
+        other.EnsureFields();
         return _number == other._number
             && State == other.State
             && ValuesEqual(_values, other._values)
@@ -789,6 +1113,7 @@ public class FrozenTrial : BaseTrial
     /// </remarks>
     internal FrozenTrial ShallowCopy()
     {
+        EnsureFields();
         // Field by field rather than through the accessors: SystemAttrsDict would run a pending deferred loader, which
         // a shallow copy hands over unrun instead.
         var copy = new FrozenTrial(
@@ -819,6 +1144,7 @@ public class FrozenTrial : BaseTrial
     /// </remarks>
     public FrozenTrial DeepCopy()
     {
+        EnsureFields();
         // Nested JSON-compatible values need separate containers because users commonly mutate
         // copied trial metadata; distributions remain shared under the port's immutable-use convention.
         var copy = new FrozenTrial(
@@ -850,11 +1176,20 @@ public class FrozenTrial : BaseTrial
     /// <summary>Copies an attribute dictionary through the Python-compatible nested-value copier.</summary>
     /// <param name="attrs">Attribute dictionary to copy; a dictionary or a compact record's read-only view.</param>
     /// <returns>A new dictionary with supported nested containers copied.</returns>
-    private static OrderedDict<string, object?> DeepCopyAttrs(IReadOnlyDictionary<string, object?> attrs)
+    internal static OrderedDict<string, object?> DeepCopyAttrs(IReadOnlyDictionary<string, object?> attrs)
     {
         var copy = new OrderedDict<string, object?>(attrs.Count);
-        foreach (var (key, value) in attrs)
-            copy[key] = PyJson.DeepCopy(value);
+        if (attrs is OrderedDict<string, object?> dictionary)
+        {
+            // Use the struct enumerator for ordinary trials, including empty attribute sets.
+            foreach (var (key, value) in dictionary)
+                copy[key] = PyJson.DeepCopy(value);
+        }
+        else
+        {
+            foreach (var (key, value) in attrs)
+                copy[key] = PyJson.DeepCopy(value);
+        }
         return copy;
     }
 
@@ -862,6 +1197,7 @@ public class FrozenTrial : BaseTrial
     /// <returns>Python-style representation of the recorded trial fields.</returns>
     public override string ToString()
     {
+        EnsureFields();
         var parts = new List<string>
         {
             string.Create(CultureInfo.InvariantCulture, $"number={_number}"),

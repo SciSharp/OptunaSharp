@@ -1,7 +1,9 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Runtime.Intrinsics.X86;
 using NumSharp;
+using NumSharp.Interop.OpenBLAS;
 
 namespace OptunaSharp.Samplers.AgeMoea;
 
@@ -85,7 +87,11 @@ internal partial class AgeMoeaSurvival
 
         // fill the splitting front by descending crowding distance
         int[] last = Where(frontNo, maxFNo);
-        int[] order = ArgsortDescending(last.Select(i => crowdDist[i]).ToArray());
+        // pymoo stops scoring *before* the last nonzero rank. Its scores are all
+        // zero, so the tie permutation alone decides who mates next.
+        int[] order = maxFNo == 0
+            ? ArgsortDescending(last.Select(i => crowdDist[i]).ToArray())
+            : TiedFrontOrder(last.Length, UsesScalarArgSort());
         int nAlready = selected.Count(b => b);
         int take = nSurvive - nAlready;
         for (int k = 0; k < take && k < order.Length; k++)
@@ -129,7 +135,8 @@ internal partial class AgeMoeaSurvival
         double[] normalization;
         (front, normalization) = Normalize(front, extreme);
 
-        var selected = new bool[m];
+        Span<bool> selected = m <= 256 ? stackalloc bool[m] : new bool[m];
+        selected.Clear();
         foreach (int e in extreme)
         {
             crowdDist[e] = double.PositiveInfinity;
@@ -141,61 +148,57 @@ internal partial class AgeMoeaSurvival
         // nn = np.linalg.norm(front, p, axis=1);  distances = pairwise / nn[:, None]
         double[] nn = RowNorms(front, p);
 
-        double[][] sym = PairwiseDistances(front, p);
-        // distances[a][b] = sym[a][b] / nn[a]
-        var distances = new double[m][];
-        for (int a = 0; a < m; a++)
+        double[][] distances = PairwiseDistances(front, p);
+
+        // Each selection adds just one distance to each remaining point. Keep
+        // the two minima instead of rescanning the entire selected set. As in
+        // the original < comparisons, a NaN never enters either minimum.
+        Span<double> nearest = m <= 128 ? stackalloc double[m] : new double[m];
+        Span<double> second = m <= 128 ? stackalloc double[m] : new double[m];
+        nearest.Fill(double.PositiveInfinity);
+        second.Fill(double.PositiveInfinity);
+        static void AddDistances(double[] row, double norm, ReadOnlySpan<bool> taken,
+            Span<double> nearest, Span<double> second)
         {
-            distances[a] = new double[m];
-            for (int b = 0; b < m; b++)
-                distances[a][b] = sym[a][b] / nn[a];
+            for (int i = 0; i < taken.Length; i++)
+            {
+                if (taken[i]) continue;
+                double v = row[i] / norm;
+                if (v < nearest[i]) { second[i] = nearest[i]; nearest[i] = v; }
+                else if (v < second[i]) second[i] = v;
+            }
         }
 
-        var remaining = new List<int>();
+        int nSelected = 0;
+        int first = -1;
         for (int i = 0; i < m; i++)
-            if (!selected[i]) remaining.Add(i);
-
-        int nSelected = selected.Count(b => b);
-        for (int iter = 0; iter < m - nSelected; iter++)
-        {
-            int[] sel = Enumerable.Range(0, m).Where(i => selected[i]).ToArray();
-
-            // D_mg[r][c] = distances[sel[c]][remaining[r]]  (meshgrid(selected, remaining) indexing)
-            int bestPos = -1;
-            double bestVal = double.NegativeInfinity;
-            for (int r = 0; r < remaining.Count; r++)
+            if (selected[i])
             {
-                double dr;
-                if (sel.Length > 1)
-                {
-                    // sum of the two smallest distances from remaining[r] to the selected set
-                    double m1 = double.PositiveInfinity, m2 = double.PositiveInfinity;
-                    foreach (int c in sel)
-                    {
-                        double v = distances[c][remaining[r]];
-                        if (v < m1) { m2 = m1; m1 = v; }
-                        else if (v < m2) { m2 = v; }
-                    }
-                    dr = m1 + m2;
-                }
-                else
-                {
-                    dr = distances[sel[0]][remaining[r]];
-                }
-
-                if (bestPos == -1 || dr > bestVal) // np.argmax: first occurrence of the maximum
-                {
-                    bestVal = dr;
-                    bestPos = r;
-                }
+                first = i;
+                nSelected++;
+                AddDistances(distances[i], nn[i], selected, nearest, second);
             }
 
-            int best = remaining[bestPos];
-            remaining.RemoveAt(bestPos);
+        for (; nSelected < m; nSelected++)
+        {
+            int best = -1;
+            double bestVal = double.NegativeInfinity;
+            for (int i = 0; i < m; i++)
+            {
+                if (selected[i]) continue;
+                // With one selected point pymoo uses its distance directly,
+                // including NaN. Visit candidates in the original tie order.
+                double dr = nSelected == 1 ? distances[first][i] / nn[first] : nearest[i] + second[i];
+                if (best == -1 || dr > bestVal)
+                {
+                    bestVal = dr;
+                    best = i;
+                }
+            }
             selected[best] = true;
             crowdDist[best] = bestVal;
+            AddDistances(distances[best], nn[best], selected, nearest, second);
         }
-
         return (crowdDist, p, normalization);
     }
 
@@ -357,12 +360,53 @@ internal partial class AgeMoeaSurvival
         return idx;
     }
 
-    /// <summary><c>argsort(x)[::-1]</c> — indices ordered by descending value (ascending stable, reversed).</summary>
+    // NumPy's x86-v3 wheels use a SIMD argsort. DOTNET_EnableHWIntrinsic=0
+    // hides the CPU from managed code only. In that case use the pre-AVX2
+    // kernels detected by the native OpenBLAS bundled with both libraries.
+    /// <summary>Identifies CPUs where NumPy uses the scalar ordering for equal scores.</summary>
+    /// <returns>Whether to reproduce the scalar sort's tie order.</returns>
+    private static bool UsesScalarArgSort() => X86Base.IsSupported
+        ? !Avx2.IsSupported
+        : OpenBlasEngine.CoreName is "Sandybridge" or "Nehalem" or "Bulldozer" or "Piledriver" or "Steamroller";
+
+    /// <summary>Order of <c>np.argsort(np.zeros(count))[::-1]</c> on the splitting front.</summary>
+    /// <param name="count">Number of tied members on the splitting front.</param>
+    /// <param name="scalar">Whether NumPy orders ties with its scalar quicksort.</param>
+    /// <returns>Front indices in descending tie order.</returns>
+    internal static int[] TiedFrontOrder(int count, bool scalar)
+    {
+        int[] order = Enumerable.Range(0, count).ToArray();
+        if (scalar)
+            PartitionTies(order);
+        Array.Reverse(order);
+        return order;
+    }
+
+    // NumPy's scalar aquicksort with every comparison equal. Median-of-three
+    // and insertion sort leave ties alone. Only the pivot and inward swaps
+    // of partitions longer than 16 elements move any indices.
+    /// <summary>Reproduces the swaps made by NumPy's scalar quicksort on equal scores.</summary>
+    /// <param name="indices">The current partition of indices, reordered in place.</param>
+    private static void PartitionTies(Span<int> indices)
+    {
+        if (indices.Length <= 16)
+            return;
+
+        int middle = (indices.Length - 1) / 2;
+        (indices[middle], indices[^2]) = (indices[^2], indices[middle]);
+        int left = 0, right = indices.Length - 2;
+        while (++left < --right)
+            (indices[left], indices[right]) = (indices[right], indices[left]);
+        (indices[left], indices[^2]) = (indices[^2], indices[left]);
+        PartitionTies(indices[..left]);
+        PartitionTies(indices[(left + 1)..]);
+    }
+
+    /// <summary>Order a scored first front by descending crowding distance.</summary>
     /// <param name="x">Input numerical coordinates or observation rows.</param>
     /// <returns>Indices ordered from largest to smallest value.</returns>
     private static int[] ArgsortDescending(double[] x)
     {
-        // np.argsort ascending (stable on ties by index), then reversed.
         var asc = Enumerable.Range(0, x.Length)
             .OrderBy(i => x[i])
             .ThenBy(i => i)

@@ -15,12 +15,14 @@ For a run that stays on one machine, pair the SQLite [`RDBStorage`](rdb.md) with
 remember its id on the trial so you can find it later:
 
 ```csharp
+using System.IO;
 using OptunaSharp;
 using OptunaSharp.Artifacts;
 using OptunaSharp.Storages;
 
 using var storage = new RDBStorage("sqlite:///example.db");
-var artifactStore = new FileSystemArtifactStore("./artifacts");   // any directory
+Directory.CreateDirectory("./artifacts");
+var artifactStore = new FileSystemArtifactStore("./artifacts");   // any directory that exists
 
 var study = Optuna.CreateStudy(storage: storage, studyName: "test_study", loadIfExists: true);
 
@@ -48,6 +50,7 @@ the `ArtifactMeta` (id, filename, MIME type) recorded on each upload. A `FrozenT
 storage passed in:
 
 ```csharp
+Directory.CreateDirectory("./restored");
 foreach (ArtifactMeta meta in ArtifactFunctions.GetAllArtifactMeta(study.BestTrial, storage))
     ArtifactFunctions.DownloadArtifact(artifactStore, $"./restored/{meta.Filename}", meta.ArtifactId);
 ```

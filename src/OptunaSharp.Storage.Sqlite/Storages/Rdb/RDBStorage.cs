@@ -1,8 +1,11 @@
 using System;
 using System.Collections.Generic;
 using System.Globalization;
+using System.IO;
 using System.Linq;
+using System.Runtime.CompilerServices;
 using System.Text;
+using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Data.Sqlite;
 using NumSharp;
@@ -38,7 +41,7 @@ namespace OptunaSharp.Storages;
 ///     study.Optimize(t => Math.Pow(t.SuggestFloat("x", -100, 100), 2), nTrials: 10);
 ///     </code>
 /// </example>
-public sealed partial class RDBStorage : BaseStorage, ICachedStorageBackend, IDisposable, IAsyncDisposable
+public sealed partial class RDBStorage : BaseStorage, ICachedStorageBackend, IVersionedCacheBackend, IDisposable, IAsyncDisposable
 {
     private static readonly Logger _logger = OptunaLogging.GetLogger("optuna.storages._rdb.storage");
 
@@ -46,6 +49,7 @@ public sealed partial class RDBStorage : BaseStorage, ICachedStorageBackend, IDi
 
     private SqliteConnection _conn = null!;
     private bool _ownsConnection;
+    private long? _originalSynchronous;
     private int? _heartbeatInterval;
     private int? _gracePeriod;
     private Action<Study, FrozenTrial>? _heartbeatStaleTrialCallback;
@@ -59,6 +63,68 @@ public sealed partial class RDBStorage : BaseStorage, ICachedStorageBackend, IDi
     ///     the storage uses. Not part of the public API.
     /// </summary>
     internal SqliteConnection Connection => _conn;
+
+    private string? _coordinationKey;
+    private long _lastDataVersion;
+    private long _cacheVersion;
+
+    /// <inheritdoc />
+    long IVersionedCacheBackend.CacheVersion
+    {
+        get
+        {
+            lock (_lock)
+                return ReadCacheVersion();
+        }
+    }
+
+    /// <summary>Tracks commits from other connections and deletions on this connection under its lock.</summary>
+    /// <returns>A monotone revision local to this backend and its caches.</returns>
+    private long ReadCacheVersion()
+    {
+        // SQLite can reuse both a study id and a trial id. PRAGMA data_version changes
+        // for other connections' commits, including writers outside this process.
+        long dataVersion = ScalarLong("PRAGMA data_version", null);
+        if (dataVersion != _lastDataVersion)
+        {
+            _lastDataVersion = dataVersion;
+            _cacheVersion++;
+        }
+        return _cacheVersion;
+    }
+
+    private string? _databaseFile;
+
+    /// <inheritdoc />
+    internal override string? CoordinationKey => _coordinationKey;
+
+    /// <inheritdoc />
+    internal override IStorageOperation? AcquireOperation(string operation, int id, System.Threading.CancellationToken stop)
+        => _coordinationKey is null ? null :
+            FileStudyOperation.Acquire(_databaseFile ?? _coordinationKey, operation, id, stop, memory: _databaseFile is null);
+
+    /// <summary>Identifies named in-memory databases shared between connections in this process.</summary>
+    /// <param name="connectionString">The opened connection's settings.</param>
+    /// <returns>The process-local identity, or null for a private connection.</returns>
+    private static string? SharedMemoryKey(string connectionString)
+    {
+        var settings = new SqliteConnectionStringBuilder(connectionString);
+        string name = settings.DataSource;
+        bool shared = settings.Cache == SqliteCacheMode.Shared;
+        if (name.StartsWith("file:", StringComparison.Ordinal))
+        {
+            string[] parts = name[5..].Split('#', 2)[0].Split('?', 2);
+            name = Uri.UnescapeDataString(parts[0]);
+            if (parts.Length == 2)
+                foreach (string option in parts[1].Split('&'))
+                    if (Uri.UnescapeDataString(option) == "cache=shared")
+                        shared = true;
+        }
+        if (!shared || name.Length == 0)
+            return null;
+        return StudyOperationScope.Key("sqlite-memory",
+            string.Create(CultureInfo.InvariantCulture, $"{Environment.ProcessId}-{name}"));
+    }
 
     /// <summary>
     ///     Create an RDB storage from a SQLAlchemy-style SQLite URL — the Optuna-faithful constructor
@@ -228,22 +294,55 @@ public sealed partial class RDBStorage : BaseStorage, ICachedStorageBackend, IDi
         _conn = connection;
         _ownsConnection = ownsConnection;
 
-        if (_conn.State != System.Data.ConnectionState.Open)
-            _conn.Open();
-
         // connect_args beat the URL query in SQLAlchemy; here an explicitly assigned BusyTimeoutMs beats ?timeout=.
         int? busyTimeoutMs = urlBusyTimeoutMs is not null && !options.BusyTimeoutMsSpecified
             ? urlBusyTimeoutMs
             : options.BusyTimeoutMs;
-        ApplyPragmas(options, busyTimeoutMs);
+        try
+        {
+            OutageWatch.DispatchStop.ThrowIfCancellationRequested();
+            if (_conn.State != System.Data.ConnectionState.Open)
+            {
+                // SQLite already owns busy waits after open. Do not multiply a command's
+                // timeout or repeat a transaction whose commit may have taken effect.
+                if (busyTimeoutMs == 0)
+                    _conn.Open();
+                else
+                    RetryWindow.Poll(() => { _conn.Open(); return true; },
+                        e => e is SqliteException { SqliteErrorCode: 5 or 6 } &&
+                             _conn.State == System.Data.ConnectionState.Closed);
+            }
 
-        if (!options.SkipTableCreation)
-            CreateSchema();
+            // Ask SQLite for the opened file, including URI and relative paths. Temporary
+            // and in-memory databases have no on-disk name.
+            string? file = SQLitePCL.raw.sqlite3_db_filename(_conn.Handle!, "main").utf8_to_string();
+            _databaseFile = string.IsNullOrEmpty(file) ? null : file;
+            _coordinationKey = string.IsNullOrEmpty(file)
+                ? SharedMemoryKey(_conn.ConnectionString)
+                : StudyOperationScope.FileKey(file);
 
-        InitVersionInfo(options.SkipTableCreation);
-        InitAlembic();
-        if (!options.SkipCompatibilityCheck)
-            CheckTableSchemaCompatibility();
+            // Microsoft.Data.Sqlite retains connection-local pragmas across pooled leases.
+            // Caller-owned connections keep their requested configuration.
+            if (ownsConnection && (options.Synchronous is not null || options.AdditionalPragmas is not null
+                || options.ConfigureConnection is not null))
+                _originalSynchronous = ScalarLong("PRAGMA synchronous", null);
+            ApplyPragmas(options, busyTimeoutMs);
+            if (ScalarString("PRAGMA journal_mode", null) == "wal")
+                WatchTheLog();
+
+            if (!options.SkipTableCreation)
+                CreateSchema();
+
+            InitVersionInfo(options.SkipTableCreation);
+            InitAlembic();
+            if (!options.SkipCompatibilityCheck)
+                CheckTableSchemaCompatibility();
+        }
+        catch
+        {
+            Dispose();
+            throw;
+        }
     }
 
     // Port of the heartbeat validation + warnings block of `RDBStorage.__init__`
@@ -413,7 +512,7 @@ public sealed partial class RDBStorage : BaseStorage, ICachedStorageBackend, IDi
     // Every one of Optuna's upgrade-test databases has version_info, so upgrades are unaffected.
     /// <summary>Creates the informational schema/library version record if it is absent.</summary>
     /// <param name="skipTableCreation">Whether the storage was opened with <c>skip_table_creation</c>: the table is then only read, never created.</param>
-    /// <exception cref="StorageInternalError">A database error other than a constraint violation, such as no version_info table under <paramref name="skipTableCreation" />.</exception>
+    /// <exception cref="StorageInternalError">A database error, such as no version_info table under <paramref name="skipTableCreation" />.</exception>
     private void InitVersionInfo(bool skipTableCreation)
     {
         try
@@ -424,23 +523,17 @@ public sealed partial class RDBStorage : BaseStorage, ICachedStorageBackend, IDi
             if (count > 0)
                 return;
             Exec(
-                "INSERT INTO version_info (version_info_id, schema_version, library_version) VALUES (1, $p0, $p1)",
+                "INSERT INTO version_info (version_info_id, schema_version, library_version) VALUES (1, $p0, $p1) " +
+                "ON CONFLICT(version_info_id) DO NOTHING",
                 null,
                 RdbModels.SchemaVersion,
                 RdbModels.LibraryVersion);
-        }
-        catch (SqliteException e) when (e.SqliteErrorCode == SqliteConstraintError)
-        {
-            // ignore_integrity_error=True: another process inserted the row between the read and the insert.
         }
         catch (SqliteException e)
         {
             throw new StorageInternalError(CommitErrorMessage, e);
         }
     }
-
-    /// <summary>SQLite's <c>SQLITE_CONSTRAINT</c> result code: the errors SQLAlchemy reports as <c>IntegrityError</c>.</summary>
-    private const int SqliteConstraintError = 19;
 
     /// <summary>
     ///     The message of the <see cref="StorageInternalError" /> Optuna's <c>_create_scoped_session</c> raises for any
@@ -464,7 +557,10 @@ public sealed partial class RDBStorage : BaseStorage, ICachedStorageBackend, IDi
         if (count > 0)
             return;
         string revision = IsAlembicSupported() ? RdbModels.HeadVersion : RdbMigrations.BaseVersion;
-        Exec("INSERT INTO alembic_version (version_num) VALUES ($p0)", null, revision);
+        // Another opener can stamp this database after the count above. Check again
+        // in the write statement, including when an upgrade stamped a different revision.
+        Exec("INSERT INTO alembic_version (version_num) SELECT $p0 WHERE NOT EXISTS " +
+            "(SELECT 1 FROM alembic_version)", null, revision);
     }
 
     // Port of `_VersionManager._is_alembic_supported`: `version_info` is guaranteed to exist by the
@@ -506,25 +602,20 @@ public sealed partial class RDBStorage : BaseStorage, ICachedStorageBackend, IDi
         {
             studyName ??= CreateUniqueStudyName();
 
-            using var tx = _conn.BeginTransaction();
-            long studyId;
-            try
-            {
-                Exec("INSERT INTO studies (study_name) VALUES ($p0)", tx, studyName);
-                studyId = ScalarLong("SELECT last_insert_rowid()", tx);
-                for (int objective = 0; objective < directions.Count; objective++)
-                {
-                    Exec(
-                        "INSERT INTO study_directions (direction, study_id, objective) VALUES ($p0, $p1, $p2)",
-                        tx, RdbModels.DirectionToDb(directions[objective]), studyId, objective);
-                }
-                tx.Commit();
-            }
-            catch (SqliteException e) when (IsUniqueViolation(e))
-            {
-                tx.Rollback();
+            using var tx = BeginWrite();
+            using var insert = NewCommand(
+                "INSERT INTO studies (study_name) VALUES ($p0) ON CONFLICT(study_name) DO NOTHING", tx, studyName);
+            if (insert.ExecuteNonQuery() == 0)
                 throw new DuplicatedStudyError();
+
+            long studyId = ScalarLong("SELECT last_insert_rowid()", tx);
+            for (int objective = 0; objective < directions.Count; objective++)
+            {
+                Exec(
+                    "INSERT INTO study_directions (direction, study_id, objective) VALUES ($p0, $p1, $p2)",
+                    tx, RdbModels.DirectionToDb(directions[objective]), studyId, objective);
             }
+            tx.Commit();
 
             _logger.Info($"A new study created in RDB with name: {studyName}");
             return (int)studyId;
@@ -549,7 +640,7 @@ public sealed partial class RDBStorage : BaseStorage, ICachedStorageBackend, IDi
     {
         lock (_lock)
         {
-            using var tx = _conn.BeginTransaction();
+            using var tx = BeginWrite();
             EnsureStudyExists(studyId, tx);
 
             // Foreign keys are not enforced (Optuna leaves PRAGMA foreign_keys off and cascades in the
@@ -567,6 +658,7 @@ public sealed partial class RDBStorage : BaseStorage, ICachedStorageBackend, IDi
             Exec("DELETE FROM study_system_attributes WHERE study_id = $p0", tx, studyId);
             Exec("DELETE FROM studies WHERE study_id = $p0", tx, studyId);
             tx.Commit();
+            _cacheVersion++; // data_version excludes our own commits. Sibling caches need this one.
         }
     }
 
@@ -587,7 +679,7 @@ public sealed partial class RDBStorage : BaseStorage, ICachedStorageBackend, IDi
     {
         lock (_lock)
         {
-            using var tx = _conn.BeginTransaction();
+            using var tx = BeginWrite();
             EnsureStudyExists(studyId, tx);
             Exec(
                 $"INSERT INTO {table} (study_id, \"key\", value_json) VALUES ($p0, $p1, $p2) " +
@@ -625,7 +717,7 @@ public sealed partial class RDBStorage : BaseStorage, ICachedStorageBackend, IDi
         lock (_lock)
         {
             // Disposed without Commit on any exception, which rolls every upsert of the batch back.
-            using var tx = _conn.BeginTransaction();
+            using var tx = BeginWrite();
             EnsureStudyExists(studyId, tx);
             foreach (var (key, value) in attrs)
             {
@@ -664,18 +756,30 @@ public sealed partial class RDBStorage : BaseStorage, ICachedStorageBackend, IDi
         }
     }
 
+    /// <summary>Starts one deferred read transaction for a multi-statement result.</summary>
+    /// <returns>The transaction to finish here, or null when a caller already owns the snapshot.</returns>
+    /// <remarks>
+    ///     CreateCommand enlists in the current transaction. Both nested reads and an injected
+    ///     connection's existing transaction must remain under the original owner's control.
+    /// </remarks>
+    private SqliteTransaction? BeginReadSnapshot()
+        => _conn.Handle is { } db && SQLitePCL.raw.sqlite3_get_autocommit(db) == 0
+            ? null : _conn.BeginTransaction(deferred: true);
+
     /// <inheritdoc />
     public override List<StudyDirection> GetStudyDirections(int studyId)
     {
         lock (_lock)
         {
-            EnsureStudyExists(studyId, null);
+            using var snapshot = BeginReadSnapshot();
+            EnsureStudyExists(studyId, snapshot);
             var directions = new List<StudyDirection>();
             Query(
                 "SELECT direction FROM study_directions WHERE study_id = $p0 ORDER BY objective",
                 null,
                 r => directions.Add(RdbModels.DirectionFromDb(r.GetString(0))),
                 studyId);
+            snapshot?.Commit();
             return directions;
         }
     }
@@ -704,13 +808,15 @@ public sealed partial class RDBStorage : BaseStorage, ICachedStorageBackend, IDi
     {
         lock (_lock)
         {
-            EnsureStudyExists(studyId, null);
+            using var snapshot = BeginReadSnapshot();
+            EnsureStudyExists(studyId, snapshot);
             var attrs = new OrderedDict<string, object?>();
             Query(
                 $"SELECT \"key\", value_json FROM {table} WHERE study_id = $p0 ORDER BY \"key\"",
                 null,
                 r => attrs[r.GetString(0)] = PyJson.Loads(r.GetString(1)),
                 studyId);
+            snapshot?.Commit();
             return attrs;
         }
     }
@@ -720,6 +826,7 @@ public sealed partial class RDBStorage : BaseStorage, ICachedStorageBackend, IDi
     {
         lock (_lock)
         {
+            using var snapshot = BeginReadSnapshot();
             var studyRows = new List<(int Id, string Name)>();
             Query(
                 "SELECT study_id, study_name FROM studies ORDER BY study_id",
@@ -740,6 +847,7 @@ public sealed partial class RDBStorage : BaseStorage, ICachedStorageBackend, IDi
 
             var userAttrs = LoadAllStudyAttrs("study_user_attributes", "study_user_attribute_id");
             var systemAttrs = LoadAllStudyAttrs("study_system_attributes", "study_system_attribute_id");
+            snapshot?.Commit();
 
             var result = new List<FrozenStudy>(studyRows.Count);
             foreach (var (id, name) in studyRows)
@@ -790,7 +898,7 @@ public sealed partial class RDBStorage : BaseStorage, ICachedStorageBackend, IDi
     {
         lock (_lock)
         {
-            using var tx = _conn.BeginTransaction();
+            using var tx = BeginWrite();
             EnsureStudyExists(studyId, tx);
 
             long trialId;
@@ -895,10 +1003,28 @@ public sealed partial class RDBStorage : BaseStorage, ICachedStorageBackend, IDi
         double paramValueInternal,
         BaseDistribution distribution,
         BaseDistribution? cachedDistribution)
+        => WriteTrialParam(trialId, paramName, paramValueInternal, distribution, cachedDistribution, null);
+
+    /// <inheritdoc />
+    void IVersionedCacheBackend.SetTrialParamAtVersion(int trialId, string paramName, double value,
+        BaseDistribution distribution, BaseDistribution cached, long version)
+        => WriteTrialParam(trialId, paramName, value, distribution, cached, version);
+
+    /// <summary>Validates a cache shortcut only after SQLite has acquired the write transaction.</summary>
+    /// <param name="trialId">Trial to update.</param>
+    /// <param name="paramName">Parameter to store.</param>
+    /// <param name="paramValueInternal">Internal numeric representation.</param>
+    /// <param name="distribution">Distribution of the new value.</param>
+    /// <param name="cachedDistribution">Previously validated distribution, if available.</param>
+    /// <param name="version">Cache revision to check when called through a versioned cache.</param>
+    private void WriteTrialParam(int trialId, string paramName, double paramValueInternal,
+        BaseDistribution distribution, BaseDistribution? cachedDistribution, long? version)
     {
         lock (_lock)
         {
-            using var tx = _conn.BeginTransaction();
+            using var tx = BeginWrite();
+            if (version.HasValue && version.Value != ReadCacheVersion())
+                cachedDistribution = null;
             SetTrialParamNoCommit(tx, trialId, paramName, paramValueInternal, distribution, cachedDistribution);
             tx.Commit();
         }
@@ -937,19 +1063,11 @@ public sealed partial class RDBStorage : BaseStorage, ICachedStorageBackend, IDi
         if (previousDistribution is not null)
             Distribution.CheckDistributionCompatibility(previousDistribution, distribution);
 
-        // Optuna inserts (not upserts) under `ignore_integrity_error=True`: a duplicate
-        // (trial_id, param_name) is silently ignored, so the first write for a parameter wins.
-        try
-        {
-            Exec(
-                "INSERT INTO trial_params (trial_id, param_name, param_value, distribution_json) " +
-                "VALUES ($p0, $p1, $p2, $p3)",
-                tx, trialId, paramName, paramValueInternal, Distribution.ToJson(distribution));
-        }
-        catch (SqliteException e) when (IsUniqueViolation(e))
-        {
-            // Timing race among threads/processes — another writer committed the same key first.
-        }
+        // Only the first write to a particular trial parameter wins. Other constraint failures propagate.
+        Exec(
+            "INSERT INTO trial_params (trial_id, param_name, param_value, distribution_json) " +
+            "VALUES ($p0, $p1, $p2, $p3) ON CONFLICT(trial_id, param_name) DO NOTHING",
+            tx, trialId, paramName, paramValueInternal, Distribution.ToJson(distribution));
     }
 
     /// <inheritdoc />
@@ -975,39 +1093,31 @@ public sealed partial class RDBStorage : BaseStorage, ICachedStorageBackend, IDi
     {
         lock (_lock)
         {
-            using var tx = _conn.BeginTransaction();
-            try
+            using var tx = BeginWrite();
+            var trial = FindTrialOrRaise(trialId, tx);
+            CheckTrialIsUpdatableOrRaise(trial);
+
+            if (values is not null)
             {
-                var trial = FindTrialOrRaise(trialId, tx);
-                CheckTrialIsUpdatableOrRaise(trial);
-
-                if (values is not null)
-                {
-                    for (int objective = 0; objective < values.Count; objective++)
-                        SetTrialValueNoCommit(tx, trialId, objective, values[objective]);
-                }
-
-                if (state == TrialState.Running && trial.State != TrialState.Waiting)
-                {
-                    tx.Rollback();
-                    return false;
-                }
-
-                Exec("UPDATE trials SET state = $p0 WHERE trial_id = $p1", tx, RdbModels.StateToDb(state), trialId);
-                if (state == TrialState.Running)
-                    Exec("UPDATE trials SET datetime_start = $p0 WHERE trial_id = $p1",
-                        tx, RdbModels.FormatDatetime(DateTime.Now), trialId);
-                if (state.IsFinished())
-                    Exec("UPDATE trials SET datetime_complete = $p0 WHERE trial_id = $p1",
-                        tx, RdbModels.FormatDatetime(DateTime.Now), trialId);
-
-                tx.Commit();
+                for (int objective = 0; objective < values.Count; objective++)
+                    SetTrialValueNoCommit(tx, trialId, objective, values[objective]);
             }
-            catch (SqliteException e) when (IsUniqueViolation(e))
+
+            if (state == TrialState.Running && trial.State != TrialState.Waiting)
             {
                 tx.Rollback();
                 return false;
             }
+
+            Exec("UPDATE trials SET state = $p0 WHERE trial_id = $p1", tx, RdbModels.StateToDb(state), trialId);
+            if (state == TrialState.Running)
+                Exec("UPDATE trials SET datetime_start = $p0 WHERE trial_id = $p1",
+                    tx, RdbModels.FormatDatetime(DateTime.Now), trialId);
+            if (state.IsFinished())
+                Exec("UPDATE trials SET datetime_complete = $p0 WHERE trial_id = $p1",
+                    tx, RdbModels.FormatDatetime(DateTime.Now), trialId);
+
+            tx.Commit();
             return true;
         }
     }
@@ -1031,7 +1141,7 @@ public sealed partial class RDBStorage : BaseStorage, ICachedStorageBackend, IDi
     {
         lock (_lock)
         {
-            using var tx = _conn.BeginTransaction();
+            using var tx = BeginWrite();
             SetTrialIntermediateValueNoCommit(tx, trialId, step, intermediateValue);
             tx.Commit();
         }
@@ -1073,7 +1183,7 @@ public sealed partial class RDBStorage : BaseStorage, ICachedStorageBackend, IDi
     {
         lock (_lock)
         {
-            using var tx = _conn.BeginTransaction();
+            using var tx = BeginWrite();
             SetTrialAttrNoCommit(tx, table, trialId, key, value);
             tx.Commit();
         }
@@ -1108,7 +1218,7 @@ public sealed partial class RDBStorage : BaseStorage, ICachedStorageBackend, IDi
         lock (_lock)
         {
             // Disposed without Commit on any exception, which rolls every upsert of the batch back.
-            using var tx = _conn.BeginTransaction();
+            using var tx = BeginWrite();
             var trial = FindTrialOrRaise(trialId, tx);
             CheckTrialIsUpdatableOrRaise(trial);
             foreach (var (key, value) in attrs)
@@ -1160,7 +1270,6 @@ public sealed partial class RDBStorage : BaseStorage, ICachedStorageBackend, IDi
     {
         lock (_lock)
         {
-            EnsureTrialExists(trialId, null);
             var trials = GetTrialsInternal(
                 studyId: null, singleTrialId: trialId, states: null, includedTrialIds: null, trialIdGreaterThan: -1);
             return trials[0];
@@ -1173,7 +1282,6 @@ public sealed partial class RDBStorage : BaseStorage, ICachedStorageBackend, IDi
     {
         lock (_lock)
         {
-            EnsureStudyExists(studyId, null);
             // Every trial is reconstructed fresh from the database, so it is already an independent
             // copy — the `deepcopy` flag has no separate effect (matching Optuna's RDB read path).
             return GetTrialsInternal(studyId, singleTrialId: null, states, includedTrialIds: null, trialIdGreaterThan: -1);
@@ -1194,7 +1302,6 @@ public sealed partial class RDBStorage : BaseStorage, ICachedStorageBackend, IDi
     {
         lock (_lock)
         {
-            EnsureStudyExists(studyId, null);
             return GetTrialsInternal(studyId, singleTrialId: null, states, includedTrialIds, trialIdGreaterThan);
         }
     }
@@ -1249,7 +1356,10 @@ public sealed partial class RDBStorage : BaseStorage, ICachedStorageBackend, IDi
                 }
                 sql.Append(')');
                 if (i == 0)
+                {
+                    EnsureStudyExists(studyId.Value, null);
                     return new List<FrozenTrial>();
+                }
             }
 
             // Python's `query`, before the incremental conditions: the fallback below reads it whole.
@@ -1287,6 +1397,14 @@ public sealed partial class RDBStorage : BaseStorage, ICachedStorageBackend, IDi
         }
 
         sql.Append(" ORDER BY trial_id");
+
+        // The state row and every child table must describe one database snapshot.
+        // Finish enumerating the caller's filters before taking the read lock.
+        using var snapshot = BeginReadSnapshot();
+        if (singleTrialId is int id)
+            EnsureTrialExists(id, snapshot);
+        else
+            EnsureStudyExists(studyId!.Value, snapshot);
 
         var trialRows = new List<(int TrialId, int Number, TrialState State, string? Start, string? Complete)>();
         Action<SqliteDataReader> readTrialRow = r => trialRows.Add((
@@ -1327,6 +1445,7 @@ public sealed partial class RDBStorage : BaseStorage, ICachedStorageBackend, IDi
         var intermediateByTrial = LoadTrialIntermediateValues(trialIds);
         var userByTrial = LoadTrialAttrs("trial_user_attributes", trialIds);
         var systemByTrial = LoadTrialAttrs("trial_system_attributes", trialIds);
+        snapshot?.Commit(); // release readers before parsing JSON and constructing the records
 
         // One parse per distinct distribution text for this load (plan 13, item S9 as measured): a 40-parameter study
         // repeats 40 texts, and parsing every parameter row was 40 % of a 10,000-trial cold load, where the attribute
@@ -1520,11 +1639,17 @@ public sealed partial class RDBStorage : BaseStorage, ICachedStorageBackend, IDi
     /// <exception cref="NumSharp.RuntimeError">The study has more than one objective.</exception>
     public override FrozenTrial GetBestTrial(int studyId)
     {
-        var directions = GetStudyDirections(studyId);
-        if (directions.Count > 1)
-            throw new RuntimeError("Best trial can be obtained only for single-objective optimization.");
-        int trialId = GetBestTrialId(studyId, directions[0]);
-        return GetTrial(trialId);
+        lock (_lock)
+        {
+            using var snapshot = BeginReadSnapshot();
+            var directions = GetStudyDirections(studyId);
+            if (directions.Count > 1)
+                throw new RuntimeError("Best trial can be obtained only for single-objective optimization.");
+            int trialId = GetBestTrialId(studyId, directions[0]);
+            var trial = GetTrial(trialId);
+            snapshot?.Commit();
+            return trial;
+        }
     }
 
     /// <summary>Finds the completed trial with the best first-objective value for the requested direction.</summary>
@@ -1562,6 +1687,7 @@ public sealed partial class RDBStorage : BaseStorage, ICachedStorageBackend, IDi
     {
         lock (_lock)
         {
+            OutageWatch.DispatchStop.ThrowIfCancellationRequested();
             Exec(
                 "INSERT INTO trial_heartbeats (trial_id, heartbeat) VALUES ($p0, CURRENT_TIMESTAMP) " +
                 "ON CONFLICT(trial_id) DO UPDATE SET heartbeat = CURRENT_TIMESTAMP",
@@ -1576,6 +1702,7 @@ public sealed partial class RDBStorage : BaseStorage, ICachedStorageBackend, IDi
     {
         lock (_lock)
         {
+            OutageWatch.DispatchStop.ThrowIfCancellationRequested();
             int gracePeriod = _gracePeriod ?? 2 * _heartbeatInterval!.Value;
             string? nowStr = ScalarString("SELECT CURRENT_TIMESTAMP", null);
             var now = DateTime.SpecifyKind(
@@ -1678,12 +1805,6 @@ public sealed partial class RDBStorage : BaseStorage, ICachedStorageBackend, IDi
     private static bool IsOperationalError(SqliteException e)
         => (e.SqliteErrorCode & 0xFF) is 1 or 3 or 4 or 5 or 6 or 8 or 9 or 10 or 13 or 14 or 15 or 16 or 17;
 
-    /// <summary>Recognizes provider-specific uniqueness failures so duplicate studies can be translated consistently.</summary>
-    /// <param name="e">The provider exception to classify or translate.</param>
-    /// <returns>Whether the exception denotes a uniqueness-constraint violation.</returns>
-    private static bool IsUniqueViolation(SqliteException e)
-        // SQLITE_CONSTRAINT (19) — includes the UNIQUE-constraint sub-code 2067.
-        => e.SqliteErrorCode == 19;
 
     /// <summary>Reads trial child rows in bounded identifier batches to respect SQLite parameter limits.</summary>
     /// <param name="columns">The trusted projection columns selected from the schema.</param>
@@ -1713,6 +1834,14 @@ public sealed partial class RDBStorage : BaseStorage, ICachedStorageBackend, IDi
                 sql.Append(" ORDER BY ").Append(orderBy);
             Query(sql.ToString(), null, onRow, args);
         }
+    }
+
+    /// <summary>Checks cancellation before requesting the writer lock. The driver owns busy polling.</summary>
+    /// <returns>A single write transaction. The caller commits it at most once.</returns>
+    private SqliteTransaction BeginWrite()
+    {
+        OutageWatch.DispatchStop.ThrowIfCancellationRequested();
+        return _conn.BeginTransaction();
     }
 
     /// <summary>Creates a parameterized SQLite command associated with the selected transaction.</summary>
@@ -1801,15 +1930,124 @@ public sealed partial class RDBStorage : BaseStorage, ICachedStorageBackend, IDi
         return value is null or DBNull ? null : Convert.ToString(value, CultureInfo.InvariantCulture);
     }
 
+    // The storages with a write-ahead log whose process may end before they are disposed. Weak, so that the list keeps none alive.
+    private static readonly ConditionalWeakTable<RDBStorage, object> _withLog = new();
+    private static int _exitWatched;
+
     /// <summary>
-    ///     Disposes the underlying <see cref="SqliteConnection" /> — unless it was injected with
-    ///     <c>ownsConnection: false</c>, in which case the caller retains ownership and it is left open.
+    ///     Takes care of a write-ahead log's two traps: warns about a file on a network, where the log does not work, and makes
+    ///     sure that the log is merged into the database file when the process ends without disposing the storage.
+    /// </summary>
+    /// <remarks>
+    ///     Python closes its connections when the interpreter ends, and SQLite merges the log with the last of them. .NET runs no
+    ///     finalizers at exit, so a program that never disposes its storage left every trial in the <c>-wal</c> file, and
+    ///     the database file alone was empty.
+    /// </remarks>
+    private void WatchTheLog()
+    {
+        if (IsOnNetwork(_conn.DataSource))
+            _logger.Warning(
+                $"{_conn.DataSource} uses SQLite's write-ahead log on a network file system. The log only works when all of its " +
+                "users are on one machine: from several machines, workers fail with 'disk I/O error' and finished trials can be " +
+                "lost. Use the default journal mode there, or PostgreSQL or MySQL.");
+        if (!_ownsConnection)
+            return; // whoever opened the connection closes it
+        _withLog.AddOrUpdate(this, this);
+        if (Interlocked.Exchange(ref _exitWatched, 1) == 0)
+            AppDomain.CurrentDomain.ProcessExit += (_, _) =>
+            {
+                foreach (var (storage, _) in _withLog)
+                    storage.MergeLog();
+            };
+    }
+
+    /// <summary>
+    ///     Copies the write-ahead log into the database file, as far as no other process holds it back. Never throws: it runs
+    ///     while the process ends, when nobody could do anything about a failure.
+    /// </summary>
+    /// <remarks>
+    ///     Copies instead of closing the connection, because background threads may still be running trials on it: one of them
+    ///     failing on a closed connection could turn a normal exit into a crash.
+    /// </remarks>
+    internal void MergeLog()
+    {
+        if (!Monitor.TryEnter(_lock, TimeSpan.FromSeconds(1)))
+            return; // a statement that takes this long at the very end is not worth waiting for
+        try
+        {
+            if (_conn.State == System.Data.ConnectionState.Open)
+                Exec("PRAGMA wal_checkpoint(PASSIVE)", null); // passive: does not wait for other processes
+        }
+        catch (Exception e) when (e is SqliteException or InvalidOperationException)
+        {
+            // The log stays where it is, and the next one to open the database reads it.
+        }
+        finally
+        {
+            Monitor.Exit(_lock);
+        }
+    }
+
+    /// <summary>Whether a database file is on a volume that other machines can share.</summary>
+    /// <param name="dataSource">The connection's data source: a path, a <c>file:</c> URI, or an in-memory name.</param>
+    /// <returns><c>false</c> also when it cannot be told, since a wrong warning would be worse than none.</returns>
+    internal static bool IsOnNetwork(string dataSource)
+    {
+        try
+        {
+            if (dataSource.Length == 0 || dataSource.StartsWith("file:", StringComparison.OrdinalIgnoreCase)
+                                       || dataSource.StartsWith(':'))
+                return false;
+            string full = Path.GetFullPath(dataSource);
+            if (OperatingSystem.IsWindows())
+                return full.StartsWith(@"\\", StringComparison.Ordinal)
+                       || new DriveInfo(Path.GetPathRoot(full)!).DriveType == DriveType.Network;
+            // On Unix a DriveInfo takes any folder and reports the kind of the file system it lies on.
+            return new DriveInfo(Path.GetDirectoryName(full) ?? "/").DriveType == DriveType.Network;
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
+        {
+            return false;
+        }
+    }
+
+    /// <summary>
+    ///     Disposes the underlying <see cref="SqliteConnection" /> and closes the database file — unless the connection was
+    ///     injected with <c>ownsConnection: false</c>, in which case the caller retains ownership and it is left open.
+    ///     Afterwards the file is complete, can be copied, and on Windows can be deleted, unless another storage has it open.
     /// </summary>
     public void Dispose()
     {
-        if (_ownsConnection)
+        if (!_ownsConnection)
+            return;
+        try
+        {
+            if (_originalSynchronous is long mode && _conn.State == System.Data.ConnectionState.Open)
+            {
+                _originalSynchronous = null;
+                ExecPragma(string.Create(CultureInfo.InvariantCulture, $"synchronous={mode}"));
+            }
+        }
+        catch
+        {
+            // A connection that could not be reset must never return to the pool.
+            SqliteConnection.ClearPool(_conn);
+            throw;
+        }
+        finally
+        {
             _conn.Dispose();
+            CloseFile();
+        }
     }
+
+    /// <summary>
+    ///     Takes the disposed connection out of Microsoft.Data.Sqlite's pool, which would keep the file open for minutes. SQLite
+    ///     merges a write-ahead log into the database file when the last connection closes, so a copy made before that has
+    ///     none of the study's trials, and nothing says so.
+    /// </summary>
+    /// <remarks>Another storage on the same file keeps working; its connection leaves the pool when that storage is disposed.</remarks>
+    private void CloseFile() => SqliteConnection.ClearPool(_conn);
 
     /// <summary>
     ///     The asynchronous form of <see cref="Dispose" />: disposes the underlying <see cref="SqliteConnection" />
@@ -1823,5 +2061,9 @@ public sealed partial class RDBStorage : BaseStorage, ICachedStorageBackend, IDi
     ///     exists so every OptunaSharp storage that owns a resource supports both <c>using</c> and <c>await using</c>.
     ///     A second disposal, by either method, does nothing: <see cref="SqliteConnection" /> ignores it.
     /// </remarks>
-    public ValueTask DisposeAsync() => _ownsConnection ? _conn.DisposeAsync() : default;
+    public ValueTask DisposeAsync()
+    {
+        Dispose();
+        return default;
+    }
 }

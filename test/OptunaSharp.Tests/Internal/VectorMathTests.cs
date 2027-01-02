@@ -1,120 +1,151 @@
 using System;
 using System.Numerics;
-using AwesomeAssertions;
 using OptunaSharp.Internal;
 
 namespace OptunaSharp.Tests.Internal;
 
-/// <summary>
-///     <see cref="VectorMath" />'s exponential, the engine of the opt-in <see cref="OptunaSharp.FastMath" /> (2026-12-08
-///     perf pass): within one ulp of <see cref="Math.Exp" />, and deterministic, a vector lane, a span's tail element and the
-///     scalar twin giving the same bits for the same input, so a fast-math study does not depend on the vector width.
-/// </summary>
 [TestClass]
 public class VectorMathTests
 {
-    /// <summary>Distance between two finite doubles of the same sign, in units in the last place.</summary>
-    /// <param name="a">The first value.</param>
-    /// <param name="b">The second value.</param>
-    /// <returns>How many representable doubles lie between them (0 when equal, including +0.0 and -0.0).</returns>
-    private static long Ulps(double a, double b)
-    {
-        if (a == b)
-            return 0;
-        long ia = BitConverter.DoubleToInt64Bits(a), ib = BitConverter.DoubleToInt64Bits(b);
-        return (ia < 0) != (ib < 0) ? long.MaxValue : Math.Abs(ia - ib);
-    }
-
-    /// <summary>
-    ///     A million inputs over the whole finite range (small, moderate, deep subnormal results, near overflow): never
-    ///     more than one ulp from <see cref="Math.Exp" />, fdlibm's bound.
-    /// </summary>
     [TestMethod]
-    public void Exp_RandomInputs_AreWithinOneUlpOfMathExp()
+    public void ExpOfNegatedLanes_MatchesScalarMathExpInEveryLane()
     {
-        var rng = new Random(20261208);
-        var xs = new double[1_000_000];
-        for (int i = 0; i < xs.Length; i++)
+        double[] values = { -0.0, 0.0, -1.7, 0.13, -710, 709.5, 745, 746, double.PositiveInfinity,
+            double.NegativeInfinity, BitConverter.Int64BitsToDouble(0x7ff8000000001234L) };
+        var input = new double[Vector<double>.Count];
+        for (int start = 0; start < values.Length; start++)
         {
-            xs[i] = (i % 4) switch
-            {
-                0 => (rng.NextDouble() * 2 - 1) * 1.0,
-                1 => (rng.NextDouble() * 2 - 1) * 40.0,
-                2 => -rng.NextDouble() * 745.1,
-                _ => rng.NextDouble() * 709.7,
-            };
+            for (int i = 0; i < input.Length; i++) input[i] = values[(start + i) % values.Length];
+            var actual = VectorMath.ExpOfNegatedLanes(new Vector<double>(input));
+            for (int i = 0; i < input.Length; i++)
+                Assert.AreEqual(BitConverter.DoubleToInt64Bits(Math.Exp(-input[i])),
+                    BitConverter.DoubleToInt64Bits(actual[i]), $"start {start}, lane {i}");
         }
-        var fast = new double[xs.Length];
-        VectorMath.Exp(xs, fast);
-        for (int i = 0; i < xs.Length; i++)
-            Ulps(fast[i], Math.Exp(xs[i])).Should().BeLessThanOrEqualTo(1, $"x = {xs[i]:R}");
     }
 
-    /// <summary>
-    ///     Every lane of the vector form, every element of a span (whole vectors and the tail after them, at every length
-    ///     up to 37 and several offsets) and the scalar twin agree bit for bit, special values included.
-    /// </summary>
     [TestMethod]
-    public void Exp_VectorLanesSpanTailsAndScalarTwin_AgreeBitForBit()
+    public void LargeArrayErf_MatchesSingleElementFormulaInPlaceAndOutOfPlace()
     {
-        double[] specials =
+        double[] values = { -0.0, 0.0, double.Epsilon, -Math.BitDecrement(Erf.TinyBound), Erf.TinyBound,
+            -0.5, Math.BitDecrement(0.84375), -0.84375, 1.0, Math.BitDecrement(1.25), -1.25,
+            1.75, -Math.BitDecrement(1 / 0.35), 1 / 0.35, -Math.BitDecrement(6), 6, -7,
+            double.NegativeInfinity, double.PositiveInfinity, BitConverter.Int64BitsToDouble(0x7ff8000000001234L) };
+        foreach (int n in new[] { 0, 1, 4, 15, 16, 17, 18, 19, 20, 21, 1999, 2000, 2001, 2002, 2003 })
         {
-            0.0, -0.0, 1e-320, -1e-320, 1.0, -1.0, 0.34657359027997264, -0.34657359027997264, 709.782712893384,
-            709.79, -708.4, -720.0, -745.13, -745.14, double.PositiveInfinity, double.NegativeInfinity, double.NaN,
-            BitConverter.Int64BitsToDouble(unchecked((long)0xFFF4000000000001)), double.MaxValue, double.MinValue,
-        };
-        var rng = new Random(7);
-        var pool = new double[200];
-        for (int i = 0; i < pool.Length; i++)
-            pool[i] = i < specials.Length ? specials[i] : (rng.NextDouble() * 2 - 1) * Math.Pow(10, rng.Next(-6, 4));
-
-        for (int offset = 0; offset < 6; offset++)
-            for (int n = 0; n <= 37; n++)
+            var input = new double[n + 2];
+            var output = new double[n + 2];
+            var expected = new double[n + 2];
+            input[0] = output[0] = expected[0] = 42;
+            input[^1] = output[^1] = expected[^1] = -42;
+            for (int i = 1; i <= n; i++)
             {
-                ReadOnlySpan<double> x = pool.AsSpan(offset * 17, n);
-                var viaSpan = new double[n];
-                VectorMath.Exp(x, viaSpan);
+                input[i] = values[(i + n) % values.Length];
+                // One element selects the scalar loop with the same large-array formula.
+                Erf.ComputeLargeArray(input.AsSpan(i, 1), expected.AsSpan(i, 1));
+            }
+            var slice = input.AsSpan(1, n);
+            Erf.ComputeLargeArray(slice, output.AsSpan(1, n));
+            Erf.ComputeLargeArray(slice, slice);
+            for (int i = 0; i < expected.Length; i++)
+            {
+                long bits = BitConverter.DoubleToInt64Bits(expected[i]);
+                Assert.AreEqual(bits, BitConverter.DoubleToInt64Bits(output[i]), $"out of place, n={n}, i={i}");
+                Assert.AreEqual(bits, BitConverter.DoubleToInt64Bits(input[i]), $"in place, n={n}, i={i}");
+            }
+        }
+    }
+
+    [TestMethod]
+    public void ScreeningBound_SumsInScalarOrderForEveryVectorWidth()
+    {
+        var rng = new Random(136);
+        for (int n = 32; n <= 512; n++)
+        {
+            var row = new double[n];
+            double max = double.NegativeInfinity;
+            for (int i = 0; i < n; i++)
+            {
+                row[i] = rng.NextDouble() - 0.5;
+                max = Math.Max(max, row[i]);
+            }
+            double sum = 0;
+            foreach (double value in row)
+            {
+                double term = Math.Max(0, 1 + (value - max) / 64);
+                for (int power = 0; power < 6; power++) term *= term;
+                sum += term;
+            }
+            double expected = max + Math.Log(Math.Max(1, sum * (1 - 1.0 / 65536)));
+            Assert.AreEqual(BitConverter.DoubleToInt64Bits(expected),
+                BitConverter.DoubleToInt64Bits(VectorMath.LowerLogDensity(row, max)), $"length {n}");
+        }
+    }
+
+    [TestMethod]
+    public void ScreeningBound_NeverExceedsDefaultLogDensity()
+    {
+        var rng = new Random(7721);
+        foreach (int n in new[] { 1, 3, 7, 8, 31, 32, 33, 127, 128, 129, 1001, 99991 })
+        {
+            var row = new double[n];
+            var terms = new double[n];
+            var scratch = new double[2 * n];
+            for (int trial = 0; trial < 60; trial++)
+            {
+                double max = trial % 3 == 0 ? 0 : rng.NextDouble() * 2000 - 1000;
+                double scale = Math.Pow(10, trial % 20 - 15);
                 for (int i = 0; i < n; i++)
-                    BitConverter.DoubleToInt64Bits(viaSpan[i]).Should().Be(
-                        BitConverter.DoubleToInt64Bits(VectorMath.Exp(x[i])), $"x = {x[i]:R}, n {n}, offset {offset}");
+                    row[i] = i % 13 == 0 ? double.NegativeInfinity : max - rng.NextDouble() * scale;
+                row[rng.Next(n)] = max;
+                for (int i = 0; i < n; i++)
+                    terms[i] = Math.Exp(row[i] - max);
+                double expected = Math.Log(MathUtil.PairwiseSum(terms)) + max;
+                Assert.AreEqual(BitConverter.DoubleToInt64Bits(expected),
+                    BitConverter.DoubleToInt64Bits(VectorMath.LogSumExp(row, max, scratch)));
+                Assert.IsTrue(VectorMath.LowerLogDensity(row, max) <= expected, $"n={n}, trial={trial}");
             }
-
-        int lanes = Vector<double>.Count;
-        var buffer = new double[lanes];
-        foreach (double special in specials)
-            for (int position = 0; position < lanes; position++)
-            {
-                for (int lane = 0; lane < lanes; lane++)
-                    buffer[lane] = 0.5 - lane;
-                buffer[position] = special;
-                Vector<double> result = VectorMath.Exp(new Vector<double>(buffer));
-                for (int lane = 0; lane < lanes; lane++)
-                    BitConverter.DoubleToInt64Bits(result[lane]).Should().Be(
-                        BitConverter.DoubleToInt64Bits(VectorMath.Exp(buffer[lane])), $"x = {buffer[lane]:R}, lane {lane}");
-            }
+        }
     }
 
-    /// <summary>The edges: exact 1 at zero, infinity above the overflow threshold, zero below the underflow threshold, NaN kept.</summary>
     [TestMethod]
-    public void Exp_EdgeValues_FollowFdlibm()
+    public void LogSumExp_UsesMathExpBitsIncludingSubnormalsAndVectorRemainders()
     {
-        VectorMath.Exp(0.0).Should().Be(1.0);
-        VectorMath.Exp(-0.0).Should().Be(1.0);
-        VectorMath.Exp(double.PositiveInfinity).Should().Be(double.PositiveInfinity);
-        VectorMath.Exp(709.79).Should().Be(double.PositiveInfinity);
-        VectorMath.Exp(double.NegativeInfinity).Should().Be(0.0);
-        VectorMath.Exp(-745.14).Should().Be(0.0);
-        VectorMath.Exp(-745.13).Should().Be(double.Epsilon);
-        double.IsFinite(VectorMath.Exp(709.78)).Should().BeTrue();
-        var nan = BitConverter.Int64BitsToDouble(0x7FF8000000000123);
-        BitConverter.DoubleToInt64Bits(VectorMath.Exp(nan)).Should().Be(0x7FF8000000000123, "NaN returns the input itself");
+        var rng = new Random(812);
+        var inputs = new[] { -0.0, 0.0, -double.Epsilon, -64, -745.0, -745.1332191019411,
+            Math.BitDecrement(-746.0), -746.0, double.NegativeInfinity };
+        for (int n = 1; n <= 256; n++)
+        {
+            var row = new double[n];
+            var scratch = new double[2 * n];
+            for (int i = 0; i < n; i++)
+                row[i] = i % 3 == 0 ? inputs[rng.Next(inputs.Length)] : -rng.NextDouble() * 800;
+            row[n - 1] = 0.0;
+            VectorMath.LogSumExp(row, 0, scratch);
+            for (int i = 0; i < n; i++)
+                Assert.AreEqual(BitConverter.DoubleToInt64Bits(Math.Exp(row[i])),
+                    BitConverter.DoubleToInt64Bits(scratch[n + i]));
+        }
     }
 
-    /// <summary>A span shorter than its input is refused before anything is written.</summary>
     [TestMethod]
-    public void Exp_ShortResult_Throws()
+    public void LogSumExp_InfiniteAndNaNMaximaFollowDefaultSemantics()
     {
-        var act = () => VectorMath.Exp(new double[4], new double[3]);
-        act.Should().Throw<ArgumentException>();
+        var scratch = new double[8];
+        foreach (double max in new[] { double.NegativeInfinity, double.PositiveInfinity, double.NaN })
+        {
+            var row = new[] { max, max, max, max };
+            double value = VectorMath.LogSumExp(row, max, scratch);
+            if (double.IsNegativeInfinity(max))
+                Assert.AreEqual(double.NegativeInfinity, value);
+            else
+                Assert.IsTrue(double.IsNaN(value));
+        }
+    }
+
+    [TestMethod]
+    public void LogSumExp_ShortScratchFailsBeforeVectorStores()
+    {
+        var row = new double[99];
+        Assert.ThrowsExactly<ArgumentOutOfRangeException>(() => VectorMath.LogSumExp(row, 0.0, new double[197]));
     }
 }

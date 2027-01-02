@@ -98,7 +98,7 @@ public class NsgaiiiCptChildGenerationStrategy
 
         // We choose a child based on the specified crossover method.
         OrderedDict<string, object?> childParams;
-        if ((double)_rng.Rng.rand() < _crossoverProb)
+        if (NumPyDraws.Rand(_rng.Rng) < _crossoverProb)
         {
             childParams = _conditionalParams is null
                 ? NsgaiiCrossover.PerformCrossover(
@@ -110,18 +110,18 @@ public class NsgaiiiCptChildGenerationStrategy
         else
         {
             int parentPopulationSize = parentPopulation.Count;
-            var parentParams = parentPopulation[(int)_rng.Rng.randint(0, parentPopulationSize)].Params;
-            childParams = new OrderedDict<string, object?>();
+            var parentParams = parentPopulation[(int)NumPyDraws.RandInt(_rng.Rng, 0, parentPopulationSize)].Params;
+            childParams = new OrderedDict<string, object?>(searchSpace.Count);
             if (_conditionalParams is null)
             {
-                foreach (var name in searchSpace.Keys)
+                foreach (var (name, _) in searchSpace)
                     childParams[name] = parentParams[name];
             }
             else
             {
                 // The parent lacks exactly the conditional parameters that were inactive for it; copy what
                 // it carries, then prune in case the declared rules and the parent's own branches disagree.
-                foreach (var name in searchSpace.Keys)
+                foreach (var (name, _) in searchSpace)
                 {
                     if (parentParams.TryGetValue(name, out var value))
                         childParams[name] = value;
@@ -133,21 +133,6 @@ public class NsgaiiiCptChildGenerationStrategy
         int nParams = childParams.Count;
         double mutationProb = _mutationProb ?? 1.0 / Math.Max(1.0, nParams);
 
-        var @params = new OrderedDict<string, object?>();
-        foreach (var paramName in childParams.Keys)
-        {
-            if ((double)_rng.Rng.rand() >= mutationProb)
-            {
-                @params[paramName] = childParams[paramName];
-            }
-            else if (_mutation is not null)
-            {
-                var mutationValue = NsgaiiMutation.PerformMutation(
-                    _mutation, _rng.Rng, study, searchSpace[paramName], childParams[paramName]);
-                if (mutationValue is not null)
-                    @params[paramName] = mutationValue;
-            }
-        }
-        return @params;
+        return NsgaiiMutation.Apply(childParams, searchSpace, _mutation, mutationProb, _rng.Rng, study);
     }
 }

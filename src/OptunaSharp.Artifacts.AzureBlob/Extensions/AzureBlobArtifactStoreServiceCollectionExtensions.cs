@@ -2,6 +2,7 @@ using System;
 using Azure.Core;
 using Azure.Storage.Blobs;
 using Microsoft.Extensions.DependencyInjection;
+using OptunaSharp.Extensions;
 
 namespace OptunaSharp.Artifacts.Extensions;
 
@@ -135,8 +136,7 @@ public static class AzureBlobArtifactStoreServiceCollectionExtensions
         Func<IServiceProvider, AzureBlobArtifactStore> factory,
         ServiceLifetime lifetime)
     {
-        services.Add(new ServiceDescriptor(typeof(AzureBlobArtifactStore), factory, lifetime));
-        services.Add(new ServiceDescriptor(typeof(IArtifactStore), sp => sp.GetRequiredService<AzureBlobArtifactStore>(), lifetime));
+        services.AddShared(factory, lifetime, typeof(IArtifactStore));
         return services;
     }
 }

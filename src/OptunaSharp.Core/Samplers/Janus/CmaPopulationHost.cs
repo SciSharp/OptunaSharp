@@ -38,17 +38,14 @@ internal sealed class CmaPopulationHost : IPopulationHost
     /// <summary>Creates the CMA-ES host and transformed box used by JANUS injection.</summary>
     internal CmaPopulationHost(SearchSpaceTransform trans, double? sigma0, int? popsize, int seed)
     {
-        double[] boundsFlat = trans.Bounds.ToArray<double>();
-        int d = boundsFlat.Length / 2;
-        var boundsArr = new double[d, 2];
+        double[,] boundsArr = trans.BoundsValues();
+        int d = boundsArr.GetLength(0);
         var mean = new double[d];
         double sig = double.PositiveInfinity;
         for (int i = 0; i < d; i++)
         {
-            double lo = boundsFlat[i * 2];
-            double hi = boundsFlat[i * 2 + 1];
-            boundsArr[i, 0] = lo;
-            boundsArr[i, 1] = hi;
+            double lo = boundsArr[i, 0];
+            double hi = boundsArr[i, 1];
             mean[i] = lo + (hi - lo) / 2.0;
             sig = Math.Min(sig, (hi - lo) / 6.0);
         }

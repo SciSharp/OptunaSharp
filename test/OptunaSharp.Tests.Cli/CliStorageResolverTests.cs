@@ -150,13 +150,27 @@ public class CliStorageResolverTests
     }
 
     /// <summary>
-    ///     A PostgreSQL URL picks the EF Core package, which the tool does not ship, and fails with Optuna's
-    ///     <c>ImportError</c> text, as Python's CLI does without a PostgreSQL driver.
+    ///     PostgreSQL and MySQL are part of the tool: such a URL is opened, and here nobody listens. What the tool does with a server that is there is
+    ///     tried in <c>OptunaSharp.Tests.Storage</c>, which has one.
     /// </summary>
+    /// <param name="url">The URL.</param>
+    /// <param name="answer">What the driver says about a server that is not there.</param>
     [TestMethod]
-    public void ServerUrl_WithoutItsPackage_RaisesOptunasImportError()
+    [DataRow("postgresql://u:p@127.0.0.1:1/optuna", "Failed to connect to 127.0.0.1:1")]
+    [DataRow("mysql+pymysql://u:p@127.0.0.1:1/optuna", "Unable to connect to any of the specified MySQL hosts.")]
+    public void ServerUrl_IsOpened(string url, string answer)
     {
-        Action act = () => StorageResolver.GetStorage("postgresql://u:p@127.0.0.1:1/optuna", storageClass: null, Log);
+        Action act = () => StorageResolver.GetStorage(url, storageClass: null, Log);
+        Exception error = act.Should().Throw<Exception>().Which;
+        error.Should().NotBeOfType<NotSupportedException>().And.NotBeOfType<CLIUsageError>();
+        error.Message.Should().Contain(answer);
+    }
+
+    /// <summary>A database that no package serves fails with Optuna's <c>ImportError</c> text, as Python's CLI does without the driver.</summary>
+    [TestMethod]
+    public void UnservedDialect_RaisesOptunasImportError()
+    {
+        Action act = () => StorageResolver.GetStorage("oracle://u:p@127.0.0.1:1/optuna", storageClass: null, Log);
         act.Should().Throw<NotSupportedException>()
             .WithMessage("Failed to import DB access module for the specified storage URL. Please install appropriate one.*");
     }

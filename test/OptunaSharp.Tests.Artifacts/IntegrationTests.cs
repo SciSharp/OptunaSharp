@@ -1,5 +1,7 @@
 using System;
 using System.IO;
+using System.Threading;
+using System.Threading.Tasks;
 using AwesomeAssertions;
 using Google;
 using OptunaSharp;
@@ -23,6 +25,58 @@ internal static class ArtifactStoreContract
         Overwrite(store);
         NestedPathId(store);
         UnknownIdNotFound(store);
+    }
+
+    public static void TwoDownloads(Func<IArtifactStore> create)
+    {
+        var a = create();
+        var b = create();
+        string idA = NewId(), idB = NewId();
+        byte[] one = RandomBytes(127), two = RandomBytes(8193);
+        var dir = Directory.CreateTempSubdirectory();
+        string path = Path.Combine(dir.FullName, "winner");
+        using var ready = new Barrier(2);
+        try
+        {
+            a.Write(idA, new MemoryStream(one));
+            b.Write(idB, new MemoryStream(two));
+            Task<bool> Get(IArtifactStore store, string id) => Task.Factory.StartNew(() =>
+            {
+                try
+                {
+                    ArtifactFunctions.DownloadArtifact(new Together(store, ready), path, id);
+                    return true;
+                }
+                catch (NumSharp.FileExistsError) { return false; }
+            }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+
+            var first = Get(a, idA);
+            var second = Get(b, idB);
+            Task.WhenAll(first, second).GetAwaiter().GetResult();
+            Assert.AreNotEqual(first.Result, second.Result, "Only one download can publish the file.");
+            CollectionAssert.AreEqual(first.Result ? one : two, File.ReadAllBytes(path));
+            Assert.AreEqual(1, dir.GetFiles().Length);
+        }
+        finally
+        {
+            dir.Delete(recursive: true);
+            a.Remove(idA);
+            b.Remove(idB);
+        }
+    }
+
+    // Hold both downloads past their initial path checks so they must contend at publication.
+    private sealed class Together(IArtifactStore inner, Barrier ready) : IArtifactStore
+    {
+        public Stream OpenReader(string artifactId)
+        {
+            if (!ready.SignalAndWait(TimeSpan.FromSeconds(15)))
+                throw new TimeoutException("The peer download did not start.");
+            return inner.OpenReader(artifactId);
+        }
+
+        public void Write(string artifactId, Stream contentBody) => throw new NotSupportedException();
+        public void Remove(string artifactId) => throw new NotSupportedException();
     }
 
     public static void RoundTrip(IArtifactStore store, int size)
@@ -94,6 +148,13 @@ public class S3IntegrationTests
     public void Contract() { Skip(); ArtifactStoreContract.RunAll(ArtifactEmulators.NewS3Store("s3-it")); }
 
     [TestMethod, TestCategory("Integration")]
+    public void TwoIndependentClients_DownloadingToOneDestination()
+    {
+        Skip();
+        ArtifactStoreContract.TwoDownloads(() => ArtifactEmulators.NewS3Store("s3-it"));
+    }
+
+    [TestMethod, TestCategory("Integration")]
     public void RemoveMissing_IsIdempotent()
     {
         Skip();
@@ -155,6 +216,13 @@ public class R2IntegrationTests
     public void Contract() { Skip(); ArtifactStoreContract.RunAll(ArtifactEmulators.NewR2Store("r2-it")); }
 
     [TestMethod, TestCategory("Integration")]
+    public void TwoIndependentClients_DownloadingToOneDestination()
+    {
+        Skip();
+        ArtifactStoreContract.TwoDownloads(() => ArtifactEmulators.NewR2Store("r2-it"));
+    }
+
+    [TestMethod, TestCategory("Integration")]
     public void RemoveMissing_IsIdempotent()
     {
         Skip();
@@ -183,6 +251,13 @@ public class GcsIntegrationTests
     public void Contract() { Skip(); ArtifactStoreContract.RunAll(ArtifactEmulators.NewGcsStore("gcs-it")); }
 
     [TestMethod, TestCategory("Integration")]
+    public void TwoIndependentClients_DownloadingToOneDestination()
+    {
+        Skip();
+        ArtifactStoreContract.TwoDownloads(() => ArtifactEmulators.NewGcsStore("gcs-it"));
+    }
+
+    [TestMethod, TestCategory("Integration")]
     public void RemoveMissing_ThrowsGoogleApiException()
     {
         Skip();
@@ -207,6 +282,13 @@ public class AzureBlobIntegrationTests
 
     [TestMethod, TestCategory("Integration")]
     public void Contract() { Skip(); ArtifactStoreContract.RunAll(ArtifactEmulators.NewAzureStore("azure-it")); }
+
+    [TestMethod, TestCategory("Integration")]
+    public void TwoIndependentClients_DownloadingToOneDestination()
+    {
+        Skip();
+        ArtifactStoreContract.TwoDownloads(() => ArtifactEmulators.NewAzureStore("azure-it"));
+    }
 
     [TestMethod, TestCategory("Integration")]
     public void RemoveMissing_ThrowsArtifactNotFound()

@@ -98,6 +98,11 @@ internal static class PyJson
     /// <exception cref="NumSharp.RuntimeError">Containers nest deeper than <see cref="MaxDepth" />.</exception>
     internal static string DumpsCompact(object? value) => Dumps(value, compact: true);
 
+    // TPE publishes a parameter object on every draw and the journal encodes
+    // each operation separately. Limit retained scratch to small documents.
+    [ThreadStatic]
+    private static StringBuilder? _writer;
+
     /// <summary>Returns the Python-compatible JSON representation of the value.</summary>
     /// <param name="value">The value to convert, format, or compare using the operation's stated convention.</param>
     /// <param name="compact">Whether separators omit the spaces used by Python's default JSON formatting.</param>
@@ -106,9 +111,51 @@ internal static class PyJson
     /// <exception cref="NumSharp.RuntimeError">Containers nest deeper than <see cref="MaxDepth" />.</exception>
     private static string Dumps(object? value, bool compact)
     {
-        var sb = new StringBuilder();
+        var sb = TakeWriter();
         WriteValue(sb, value, compact, depth: 0);
-        return sb.ToString();
+        string result = sb.ToString();
+        ReturnWriter(sb);
+        return result;
+    }
+
+    /// <summary>Writes one compact journal record, including the trailing line feed.</summary>
+    /// <param name="value">Journal record to serialize using compact JSON separators.</param>
+    /// <returns>ASCII-compatible JSON bytes followed by a single line feed.</returns>
+    /// <exception cref="NumSharp.TypeError">The record contains an unsupported value.</exception>
+    /// <exception cref="NumSharp.RuntimeError">The record exceeds the supported nesting depth.</exception>
+    internal static byte[] DumpCompactLine(object? value)
+    {
+        var sb = TakeWriter();
+        WriteValue(sb, value, compact: true, depth: 0);
+
+        // WriteString escapes every non-ASCII code unit. Each chunk therefore
+        // has exactly one UTF-8 byte per character, even at a chunk boundary.
+        var line = new byte[checked(sb.Length + 1)];
+        int offset = 0;
+        foreach (var chunk in sb.GetChunks())
+            offset += System.Text.Encoding.UTF8.GetBytes(chunk.Span, line.AsSpan(offset, chunk.Length));
+        line[offset] = (byte)'\n';
+        ReturnWriter(sb);
+        return line;
+    }
+
+    /// <summary>Detaches the cached builder so a nested serialization cannot overwrite an active record.</summary>
+    /// <returns>An empty builder for exclusive use until the caller returns it.</returns>
+    private static StringBuilder TakeWriter()
+    {
+        var sb = _writer ?? new StringBuilder();
+        // Enumerating a user collection can itself invoke Dumps. An active
+        // builder must never be visible to that nested call.
+        _writer = null;
+        return sb;
+    }
+
+    /// <summary>Clears and caches a builder only if its capacity is small enough for reuse.</summary>
+    /// <param name="sb">Builder whose serialized output the caller has finished reading.</param>
+    private static void ReturnWriter(StringBuilder sb)
+    {
+        if (sb.Capacity <= 8192)
+            _writer = sb.Clear();
     }
 
     /// <summary>
@@ -284,7 +331,11 @@ internal static class PyJson
         else if (double.IsNegativeInfinity(d))
             sb.Append("-Infinity");
         else
-            sb.Append(PythonRepr.FloatRepr(d));
+        {
+            Span<char> text = stackalloc char[PythonRepr.FloatBufferLength];
+            int length = PythonRepr.FormatFinite(d, text);
+            sb.Append(text[..length]);
+        }
     }
 
     /// <summary>Appends a quoted JSON string with the required control-character and Unicode escapes.</summary>
@@ -294,8 +345,16 @@ internal static class PyJson
     {
         // Python default: ensure_ascii=True — non-ASCII escapes to \uXXXX.
         sb.Append('"');
-        foreach (char c in s)
+        // Journal keys and worker ids normally need no escapes. Append each
+        // printable run together, keeping escapes per UTF-16 code unit.
+        int start = 0;
+        for (int i = 0; i < s.Length; i++)
         {
+            char c = s[i];
+            if (c is >= ' ' and <= '~' and not '"' and not '\\')
+                continue;
+            sb.Append(s, start, i - start);
+            start = i + 1;
             switch (c)
             {
                 case '"':
@@ -320,14 +379,11 @@ internal static class PyJson
                     sb.Append("\\f");
                     break;
                 default:
-                    if (c < 0x20 || c > 0x7e)
-                        sb.Append("\\u").Append(((int)c).ToString("x4", CultureInfo.InvariantCulture));
-                    else
-                        sb.Append(c);
+                    sb.Append("\\u").Append(((int)c).ToString("x4", CultureInfo.InvariantCulture));
                     break;
             }
         }
-        sb.Append('"');
+        sb.Append(s, start, s.Length - start).Append('"');
     }
 
     /// <summary>Appends an insertion-ordered JSON mapping with the requested separator spacing.</summary>
@@ -342,6 +398,22 @@ internal static class PyJson
         EnterContainer(depth, Encoding);
         sb.Append('{');
         bool first = true;
+        if (dict is OrderedDict<string, object?> fields)
+        {
+            // Use the ordered struct enumerator. String keys already have
+            // their JSON spelling before escaping.
+            foreach (var (key, value) in fields)
+            {
+                if (!first)
+                    sb.Append(compact ? "," : ", ");
+                WriteString(sb, key);
+                sb.Append(compact ? ":" : ": ");
+                WriteValue(sb, value, compact, depth);
+                first = false;
+            }
+            sb.Append('}');
+            return;
+        }
         foreach (DictionaryEntry entry in dict)
         {
             if (!first)

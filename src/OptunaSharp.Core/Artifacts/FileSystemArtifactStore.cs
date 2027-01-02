@@ -1,6 +1,7 @@
 using System;
 using System.IO;
 using NumSharp;
+using OptunaSharp.Internal;
 
 namespace OptunaSharp.Artifacts;
 
@@ -17,7 +18,7 @@ namespace OptunaSharp.Artifacts;
 ///     ArtifactFunctions.UploadArtifact(artifactStore, filePath, trial);
 ///     </code>
 /// </example>
-public class FileSystemArtifactStore : IArtifactStore
+public class FileSystemArtifactStore : IArtifactStore, IArtifactRetryOwner
 {
     private readonly string _basePath;
 
@@ -64,7 +65,7 @@ public class FileSystemArtifactStore : IArtifactStore
         string filepath = GetFilepath(artifactId);
         try
         {
-            return new FileStream(filepath, FileMode.Open, FileAccess.Read);
+            return RetryWindow.OpenFile(filepath, FileMode.Open, FileAccess.Read, FileShare.Read);
         }
         catch (FileNotFoundException e)
         {
@@ -86,8 +87,7 @@ public class FileSystemArtifactStore : IArtifactStore
     public void Write(string artifactId, Stream contentBody)
     {
         string filepath = GetFilepath(artifactId);
-        using var f = new FileStream(filepath, FileMode.Create, FileAccess.Write);
-        contentBody.CopyTo(f);
+        DurableFile.Publish(filepath, contentBody.CopyTo, overwrite: true);
     }
 
     /// <param name="artifactId">Identifier of the artifact within the configured store.</param>

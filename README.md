@@ -344,19 +344,23 @@ The matching NumSharp source is vendored **reference-only** as a pinned git subm
 # Build everything
 dotnet build SciSharp.OptunaSharp.sln -c Release
 
-# Unit tests (both TFMs), excluding known-failing/heavy/slow categories as per-push CI does
-# (drop `&TestCategory!=Slow` for the full run)
-dotnet test test/OptunaSharp.Tests/OptunaSharp.Tests.csproj -c Release \
-  --filter "TestCategory!=OpenBugs&TestCategory!=HighMemory&TestCategory!=RequiresPython&TestCategory!=Slow"
+# Run the standard Core tests on both frameworks, once per SIMD mode
+bash test/run-both.sh
 
 # Live-Optuna interop: needs a discoverable Python with the vendored Optuna installed, which is what
 # the parity is measured against (`git submodule update --init refs/optuna`, then
 # `pip install -e refs/optuna`)
-dotnet test test/OptunaSharp.Tests.Interop/OptunaSharp.Tests.Interop.csproj -c Release
+bash test/run-both.sh test/OptunaSharp.Tests.Interop/OptunaSharp.Tests.Interop.csproj -c Release
 
 # Pack the OptunaSharp package
 dotnet pack src/OptunaSharp.Core/OptunaSharp.Core.csproj -c Release -o packages
 ```
+
+CI runs each selected suite in separate test hosts with .NET hardware intrinsics enabled and disabled.
+`bash test/run-both.sh` does the same locally and reports failure if either run fails. With no arguments
+it uses the regular Core CI filter. Pass a project and any `dotnet test` options to select other tests.
+Use `dotnet test` directly for one run. The setting affects managed .NET code. Native libraries such as
+OpenBLAS select their own CPU kernels.
 
 Test categories (`OpenBugs`, `Misaligned`, `RequiresPython`, `HighMemory`, `WindowsOnly`, `Slow`) are typed
 attributes in `test/OptunaSharp.Tests/TestCategory.cs`, so CI filter strings stay stable as the

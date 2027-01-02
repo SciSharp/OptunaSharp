@@ -367,19 +367,18 @@ internal sealed class NoUTurnSampler
     private (double[] Theta, double[] R, double[] Grad, double Logp) Leapfrog(
         double[] theta, double[] r, double[] grad, double signedEps)
     {
-        var rHalf = new double[_dim];
+        var rNew = new double[_dim];
         for (int d = 0; d < _dim; d++)
-            rHalf[d] = r[d] + 0.5 * signedEps * grad[d];
+            rNew[d] = r[d] + 0.5 * signedEps * grad[d];
 
         var thetaNew = new double[_dim];
         for (int d = 0; d < _dim; d++)
-            thetaNew[d] = theta[d] + signedEps * _invMetric[d] * rHalf[d];   // drift by ε·M⁻¹r
+            thetaNew[d] = theta[d] + signedEps * _invMetric[d] * rNew[d];   // drift by ε·M⁻¹r
 
         (double logpNew, double[] gradNew) = _target(thetaNew);
 
-        var rNew = new double[_dim];
         for (int d = 0; d < _dim; d++)
-            rNew[d] = rHalf[d] + 0.5 * signedEps * gradNew[d];
+            rNew[d] += 0.5 * signedEps * gradNew[d];
 
         return (thetaNew, rNew, gradNew, logpNew);
     }
@@ -443,10 +442,9 @@ internal sealed class NoUTurnSampler
     /// <returns>A momentum vector with the metric's marginal variances.</returns>
     private double[] SampleMomentum(NumPyRandom rng)
     {
-        double[] z = NumPyDraws.Randn(rng, _dim);
-        var r = new double[_dim];
+        double[] r = NumPyDraws.Randn(rng, _dim);
         for (int d = 0; d < _dim; d++)
-            r[d] = z[d] * _momentumStd[d];
+            r[d] *= _momentumStd[d];
         return r;
     }
 
@@ -474,7 +472,7 @@ internal sealed class NoUTurnSampler
     /// <summary>Draws one scalar uniform in <c>[0, 1)</c> — the NumSharp <c>rand()</c> returns a scalar NDArray that casts to double.</summary>
     /// <param name="rng">The MT19937 stream.</param>
     /// <returns>A uniform sample in <c>[0, 1)</c>.</returns>
-    private static double Uniform(NumPyRandom rng) => (double)rng.rand();
+    private static double Uniform(NumPyRandom rng) => NumPyDraws.Rand(rng);
 
     /// <summary>Whether a value is finite (neither NaN nor infinite) — used to treat divergent leaps as rejections.</summary>
     /// <param name="x">The value to test.</param>

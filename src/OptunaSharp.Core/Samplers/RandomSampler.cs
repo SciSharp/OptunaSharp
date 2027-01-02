@@ -85,20 +85,34 @@ public class RandomSampler : BaseSampler
     public override object? SampleIndependent(
         Study study, FrozenTrial trial, string paramName, BaseDistribution paramDistribution)
     {
+        if (paramDistribution is FloatDistribution { Log: false, Step: null } continuous)
+        {
+            // This transform is the identity apart from the open upper endpoint.
+            // Direct callers can pass a singleton, which still consumes a draw.
+            double value = NumPyDraws.Uniform(_rng.Rng, continuous.Low, continuous.High);
+            // A representable value below high is already at most its predecessor.
+            return continuous.Single() || value < continuous.High ? value
+                : Math.Min(value, MathUtil.NextAfter(continuous.High, continuous.High - 1));
+        }
+
         if (paramDistribution is CategoricalDistribution categorical)
         {
             // One [0, 1] row per choice, drawn in order (Uniform(0, 1) is NumPy's 0 + (1 - 0) * U), then np.argmax: a later
             // row replaces the best only when strictly greater, so the first maximum wins.
             int nChoices = categorical.Choices.Count;
             int argmax = 0;
-            double best = NumPyDraws.Uniform(_rng.Rng, 0.0, 1.0);
-            for (int i = 1; i < nChoices; i++)
+            var generator = _rng.Rng.get_bit_generator();
+            lock (generator.@lock)
             {
-                double v = NumPyDraws.Uniform(_rng.Rng, 0.0, 1.0);
-                if (v > best)
+                double best = generator.NextDouble();
+                for (int i = 1; i < nChoices; i++)
                 {
-                    best = v;
-                    argmax = i;
+                    double v = generator.NextDouble();
+                    if (v > best)
+                    {
+                        best = v;
+                        argmax = i;
+                    }
                 }
             }
             return categorical.ToExternalRepr(argmax);

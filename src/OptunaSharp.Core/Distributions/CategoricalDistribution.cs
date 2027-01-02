@@ -77,15 +77,22 @@ public class CategoricalDistribution : BaseDistribution
         // O(1) fast path replacing the reference O(n) scan bit-for-bit (see _indexByChoice): a GA genome
         // suggests every gene of every trial through here, so with hundreds of choices this scan was a
         // dominant per-trial cost.
+        // Small choice sets are often converted only once. Use the scan below
+        // directly unless a map already exists or two distinct large integers
+        // could compare equal to the same double. In that case preserve the
+        // existing dictionary's duplicate and lookup behavior exactly.
         Dictionary<CategoricalChoice, int>? map = _indexByChoice;
-        if (map is null)
+        const long exactLimit = 1L << 53;
+        if (map is null && (Choices.Count > 8
+            || value.Value is long integer && (integer <= -exactLimit || integer >= exactLimit)
+            || value.Value is double number && Math.Abs(number) >= exactLimit))
         {
             map = new Dictionary<CategoricalChoice, int>(Choices.Count);
             for (int i = 0; i < Choices.Count; i++)
                 map.TryAdd(Choices[i], i);   // first occurrence wins, like the scan
             _indexByChoice = map;
         }
-        if (map.TryGetValue(value, out int found))
+        if (map is not null && map.TryGetValue(value, out int found))
             return found;
         for (int index = 0; index < Choices.Count; index++)
         {

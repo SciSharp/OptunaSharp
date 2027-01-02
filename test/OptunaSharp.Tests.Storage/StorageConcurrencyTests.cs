@@ -1,15 +1,18 @@
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Data.Common;
 using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Net;
 using System.Net.Sockets;
 using System.Threading;
+using System.Threading.Tasks;
 using AwesomeAssertions;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.Data.Sqlite;
+using Microsoft.EntityFrameworkCore.Diagnostics;
 using OptunaSharp;
 using OptunaSharp.Collections;
 using OptunaSharp.Samplers;
@@ -326,6 +329,69 @@ public sealed class MySqlStorageConcurrencyTests : StorageConcurrencyTestsBase
     /// <returns>A new EF Core storage the caller disposes.</returns>
     protected override BaseStorage OpenStorage()
         => new EFCoreRdbStorage(RdbProvider.MySql, EFCoreDbSession.ConnectionString(RdbProvider.MySql));
+
+    [TestMethod]
+    public void ConcurrentSchemaCreation_RechecksAfterTheFirstWriterFinishes()
+    {
+        using var writing = new ManualResetEventSlim();
+        using var resume = new ManualResetEventSlim();
+        using var probed = new ManualResetEventSlim();
+        using var duplicate = new ManualResetEventSlim();
+        var observer = new SchemaObserver(writing, resume, probed, duplicate);
+        var options = new EFCoreRdbOptions { ConfigureDbContext = builder => builder.AddInterceptors(observer) };
+        Task Open() => Task.Factory.StartNew(() =>
+        {
+            using var db = new EFCoreRdbStorage(RdbProvider.MySql,
+                EFCoreDbSession.ConnectionString(RdbProvider.MySql), options);
+            Assert.AreEqual(0, db.GetAllStudies().Count);
+        }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+
+        var limit = TimeSpan.FromSeconds(20);
+        var first = Open();
+        Task? second = null;
+        try
+        {
+            Assert.IsTrue(writing.Wait(limit));
+            second = Open();
+            Assert.IsTrue(probed.Wait(limit));
+            Assert.IsFalse(duplicate.Wait(TimeSpan.FromMilliseconds(500)),
+                "Both connections issued DDL for the parent table while it was missing.");
+        }
+        finally
+        {
+            resume.Set();
+            Task.WhenAll(first, second ?? Task.CompletedTask).WaitAsync(limit).GetAwaiter().GetResult();
+        }
+        Assert.IsFalse(duplicate.IsSet, "The waiter used its stale list of missing tables.");
+    }
+
+    private sealed class SchemaObserver(ManualResetEventSlim writing, ManualResetEventSlim resume,
+        ManualResetEventSlim probed, ManualResetEventSlim duplicate) : DbCommandInterceptor
+    {
+        public override InterceptionResult<DbDataReader> ReaderExecuting(
+            DbCommand command, CommandEventData eventData, InterceptionResult<DbDataReader> result)
+        {
+            if (writing.IsSet && command.CommandText.Contains("information_schema.TABLES", StringComparison.OrdinalIgnoreCase))
+                probed.Set();
+            return result;
+        }
+
+        public override InterceptionResult<int> NonQueryExecuting(
+            DbCommand command, CommandEventData eventData, InterceptionResult<int> result)
+        {
+            if (command.CommandText.StartsWith("CREATE TABLE IF NOT EXISTS studies", StringComparison.OrdinalIgnoreCase))
+            {
+                if (writing.IsSet)
+                    duplicate.Set();
+                else
+                {
+                    writing.Set();
+                    Assert.IsTrue(resume.Wait(TimeSpan.FromSeconds(20)));
+                }
+            }
+            return result;
+        }
+    }
 }
 
 /// <summary>

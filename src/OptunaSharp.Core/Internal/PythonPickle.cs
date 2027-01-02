@@ -5,6 +5,7 @@ using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Numerics;
+using System.Runtime.InteropServices;
 using System.Text;
 using NumSharp;
 
@@ -736,13 +737,34 @@ internal static class PythonPickle
         /// <param name="shape">The shape.</param>
         private void SaveShape(int[] shape)
         {
-            var elements = new Action[shape.Length];
-            for (int i = 0; i < shape.Length; i++)
+            // SaveTuple's opcodes and memo position, without capturing a
+            // delegate for each dimension.
+            Boundary();
+            if (shape.Length == 0)
             {
-                int dim = shape[i];
-                elements[i] = () => SaveLong(dim);
+                Write(EmptyTuple);
+                return;
             }
-            SaveTuple(elements);
+            if (shape.Length > 3) Write(Mark);
+            foreach (int dimension in shape) SaveLong(dimension);
+            Write(shape.Length switch { 1 => Tuple1, 2 => Tuple2, 3 => Tuple3, _ => Tuple });
+            MemoPut();
+        }
+
+        // The scalar's two-element tuple is emitted synchronously, so the
+        // eight-byte payload can stay in the caller's stack frame.
+        /// <summary>
+        ///     Emits the dtype and raw value bytes as the two arguments to the NumPy scalar constructor.
+        /// </summary>
+        /// <param name="dtype">NumPy data type describing the scalar.</param>
+        /// <param name="bytes">Scalar representation in the byte order declared by the dtype.</param>
+        private void SaveScalarTuple(NpDtype dtype, ReadOnlySpan<byte> bytes)
+        {
+            Boundary();
+            SaveDtype(dtype);
+            SaveBytes(bytes);
+            Write(Tuple2);
+            MemoPut();
         }
 
         /// <summary>
@@ -783,9 +805,9 @@ internal static class PythonPickle
                 return;
             }
             SaveGlobal(NumpyMultiarray, "scalar");
-            var raw = new byte[8];
+            Span<byte> raw = stackalloc byte[8];
             BinaryPrimitives.WriteInt64LittleEndian(raw, scalar.Value);
-            SaveTuple(() => SaveDtype(scalar.Dtype), () => SaveBytes(raw));
+            SaveScalarTuple(scalar.Dtype, raw);
             Write(Reduce);
             _memoByRef[scalar] = MemoPut();
         }
@@ -920,9 +942,9 @@ internal static class PythonPickle
                 return;
             }
             SaveGlobal(NumpyMultiarray, "scalar");
-            var raw = new byte[8];
+            Span<byte> raw = stackalloc byte[8];
             BinaryPrimitives.WriteDoubleLittleEndian(raw, scalar.Value);
-            SaveTuple(() => SaveDtype(scalar.Dtype), () => SaveBytes(raw));
+            SaveScalarTuple(scalar.Dtype, raw);
             Write(Reduce);
             _memoByRef[scalar] = MemoPut();
         }
@@ -942,12 +964,29 @@ internal static class PythonPickle
                 return;
             }
             SaveGlobal(NumpyMultiarray, "_reconstruct");
-            SaveTuple(() => SaveGlobal("numpy", "ndarray"), () => SaveTuple(() => SaveLong(0)), () => SaveBytes("b"u8));
+            // Arguments to _reconstruct. Keep both tuple boundaries and memo
+            // slots in the same order as SaveTuple, without per-array closures.
+            Boundary();
+            SaveGlobal("numpy", "ndarray");
+            Boundary();
+            SaveLong(0);
+            Write(Tuple1);
+            MemoPut();
+            SaveBytes("b"u8);
+            Write(Tuple3);
+            MemoPut();
             Write(Reduce);
             _memoByRef[array] = MemoPut();
-            SaveTuple(
-                () => SaveLong(1), () => SaveShape(array.Shape), () => SaveDtype(array.Dtype), () => SaveBool(false),
-                () => SaveBytes(RawBytes(array)));
+            // The five-element state tuple uses MARK, TUPLE and a memo slot.
+            Boundary();
+            Write(Mark);
+            SaveLong(1);
+            SaveShape(array.Shape);
+            SaveDtype(array.Dtype);
+            SaveBool(false);
+            SaveArrayBytes(array);
+            Write(Tuple);
+            MemoPut();
             Write(Build);
         }
 
@@ -1006,6 +1045,32 @@ internal static class PythonPickle
                 start += batch;
                 Write(SetItems);
             } while (batch == 1000);
+        }
+
+        /// <summary>
+        ///     Writes the array payload in pickle byte order, using the backing span directly when its layout
+        ///     matches.
+        /// </summary>
+        /// <param name="array">Array whose numeric storage supplies the serialized bytes.</param>
+        private void SaveArrayBytes(NpArray array)
+        {
+            // SaveBytes copies into the pickle frame immediately. Native
+            // little-endian numerical arrays already have the required bytes.
+            if (BitConverter.IsLittleEndian && array.Doubles is { } doubles)
+                SaveBytes(MemoryMarshal.AsBytes(doubles.AsSpan()));
+            else if (BitConverter.IsLittleEndian && array.UInts is { } uints)
+                SaveBytes(MemoryMarshal.AsBytes(uints.AsSpan()));
+            else if (BitConverter.IsLittleEndian && array.Longs is { } longs)
+                SaveBytes(MemoryMarshal.AsBytes(longs.AsSpan()));
+            else if (array.Bools is { Length: <= 256 } flags)
+            {
+                Span<byte> bytes = stackalloc byte[flags.Length];
+                for (int i = 0; i < flags.Length; i++)
+                    bytes[i] = flags[i] ? (byte)1 : (byte)0;
+                SaveBytes(bytes);
+            }
+            else
+                SaveBytes(RawBytes(array));
         }
 
         /// <summary>The array's elements as raw little-endian bytes, the payload numpy's <c>tobytes()</c> gives.</summary>

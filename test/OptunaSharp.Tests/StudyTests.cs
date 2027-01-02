@@ -293,6 +293,22 @@ public class StudyTests
             .WithMessage("The number of the values 1 did not match the number of the objectives 2");
     }
 
+    [TestMethod]
+    [DataRow(true)]
+    [DataRow(false)]
+    public void Tell_ReportsEveryNaNBeforeTheObjectiveCountMismatch(bool useArray)
+    {
+        var study = NewStudy();
+        var trial = study.Ask();
+        double[] entries = { double.NaN, double.PositiveInfinity, -0.0, double.NaN };
+        IReadOnlyList<double> values = useArray ? entries : entries.ToList();
+
+        var error = Assert.ThrowsExactly<ValueError>(() => study.Tell(trial, values, TrialState.Complete));
+        Assert.AreEqual("The value nan is not acceptable; The value nan is not acceptable", error.Message);
+        Assert.AreEqual(TrialState.Running, study.Trials[0].State);
+        Assert.AreEqual(TrialState.Complete, study.Tell(trial, 1.0).State);
+    }
+
     // ------------------------------------------------------------------ enqueue / add_trial
 
     [TestMethod]

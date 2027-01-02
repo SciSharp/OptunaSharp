@@ -2,9 +2,12 @@ using System;
 using System.Collections.Generic;
 using System.CommandLine;
 using System.CommandLine.Help;
+using System.CommandLine.Invocation;
+using System.CommandLine.Parsing;
 using System.Globalization;
 using System.IO;
 using System.Linq;
+using System.Numerics;
 using Microsoft.Data.Sqlite;
 using OptunaSharp;
 using OptunaSharp.Collections;
@@ -92,14 +95,43 @@ public static class CliProgram
 
     /// <summary>Programmatic entry point (the process <c>Main</c> forwards here); returns the exit code.</summary>
     /// <param name="args">Command-line arguments excluding the executable name.</param>
-    /// <returns>The process exit code: zero on success and nonzero on parser or command failure.</returns>
+    /// <returns>
+    ///     The process exit code, as Python's: zero on success, 1 when the command has failed, and 2 when it was called wrongly, so
+    ///     that a script can tell the two apart.
+    /// </returns>
     public static int Run(string[] args)
     {
         Command root = BuildRoot();
         ParseResult parseResult = root.Parse(args);
+        if (parseResult.Action is ParseErrorAction)
+            return UsageError(parseResult);
         SetVerbosity(parseResult);
-        SetLogFile(parseResult);
+        try
+        {
+            SetLogFile(parseResult);
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
+        {
+            // Outside of the command's own error handling, where an exception would end the process like a crash.
+            Log.Error(parseResult.GetValue(DebugOpt) ? e.ToString() : "The log file cannot be opened: " + e.Message);
+            return 1;
+        }
         return parseResult.Invoke();
+    }
+
+    /// <summary>Tells on stderr what is wrong with a command line, as argparse does.</summary>
+    /// <param name="pr">The command line.</param>
+    /// <returns>The exit code 2.</returns>
+    private static int UsageError(ParseResult pr)
+    {
+        var names = new Stack<string>();
+        for (SymbolResult? at = pr.CommandResult; at is CommandResult command; at = command.Parent)
+            names.Push(command.Command.Name);
+        string called = string.Join(' ', names);
+        foreach (ParseError error in pr.Errors)
+            Console.Error.WriteLine($"{called}: error: {error.Message}");
+        Console.Error.WriteLine($"Run '{called} --help' for what it takes.");
+        return 2;
     }
 
     // ---- Optuna's _set_verbosity / _set_log_file -----------------------------------------------
@@ -136,7 +168,7 @@ public static class CliProgram
             return;
 
         // Opened for append and closed at once: the file exists afterwards, as Optuna's leaves it, and stays as it was.
-        using (new FileStream(logFile, FileMode.Append, FileAccess.Write, FileShare.ReadWrite))
+        using (RetryWindow.OpenFile(logFile, FileMode.Append, FileAccess.Write, FileShare.ReadWrite))
         {
         }
     }
@@ -446,6 +478,8 @@ public static class CliProgram
             RDBStorage storage;
             try
             {
+                if (StorageUrlResolver.RdbBackendType(url) != typeof(RDBStorage))
+                    return CheckServerSchema(url);
                 storage = new RDBStorage(url, skipCompatibilityCheck: true, skipTableCreation: true);
             }
             catch (Exception e) when (e is SqliteException or ArgumentException)
@@ -482,6 +516,31 @@ public static class CliProgram
         storage.Add(upgrade);
         storage.SetAction(pr => storage.Parse(new[] { "--help" }).Invoke());
         return storage;
+    }
+
+    /// <summary>
+    ///     <c>storage upgrade</c> for a PostgreSQL or MySQL database: says whether its schema is the present one. OptunaSharp has Optuna's migrations for
+    ///     SQLite only, so for an older schema it names the command that can do it.
+    /// </summary>
+    /// <param name="url">The database's URL.</param>
+    /// <returns>0 when there is nothing to upgrade, otherwise 1.</returns>
+    /// <exception cref="Exception">The database cannot be opened.</exception>
+    private static int CheckServerSchema(string url)
+    {
+        try
+        {
+            using (new Storages.EFCore.RDBStorage(url, skipTableCreation: true))
+                Log.Info("This storage is up-to-date.");
+            return 0;
+        }
+        catch (NumSharp.RuntimeError e) // the schema is of another version; the message says which
+        {
+            Log.Error(e.Message);
+            Log.Error(
+                "optunasharp upgrades SQLite databases only. Python's Optuna 5 upgrades a PostgreSQL or MySQL database with the same command, `optuna "
+                + "storage upgrade`, and OptunaSharp can use it afterwards.");
+            return 1;
+        }
     }
 
     // ---- ask -----------------------------------------------------------------------------------
@@ -587,13 +646,29 @@ public static class CliProgram
     /// <returns>The configured command; its action runs only when invoked by the parser.</returns>
     private static Command BuildTell()
     {
+        // Numbers are read as argparse reads them, with Python's int() and float(). The library's own conversion follows the machine's locale: on a German
+        // one it took 0.25 for 25 and stored that, and on a French one it refused the value (review pass 2B of 2026-10-27, B-1; QA-35).
         var studyName = new Option<string?>("--study-name") { Description = "Name of study." };
-        var trialNumber = new Option<int?>("--trial-number") { Description = "Trial number." };
+        var trialNumber = new Option<int?>("--trial-number")
+        {
+            Description = "Trial number.",
+            CustomParser = result => PyNumbers.TryParseInt(result.Tokens[0].Value, out BigInteger number) && number >= int.MinValue && number <= int.MaxValue
+                ? (int)number
+                : Refuse<int?>(result, "--trial-number", "int", result.Tokens[0].Value),
+        };
         var values = new Option<double[]?>("--values")
         {
             AllowMultipleArgumentsPerToken = true,
             Arity = ArgumentArity.OneOrMore,
             Description = "Objective values.",
+            CustomParser = result =>
+            {
+                var numbers = new double[result.Tokens.Count];
+                for (int i = 0; i < numbers.Length; i++)
+                    if (!PyNumbers.TryParseFloat(result.Tokens[i].Value, out numbers[i]))
+                        return Refuse<double[]?>(result, "--values", "float", result.Tokens[i].Value);
+                return numbers;
+            },
         };
         var state = new Option<string?>("--state") { Description = "Trial state." };
         state.AcceptOnlyFromAmong("complete", "pruned", "fail");
@@ -634,9 +709,22 @@ public static class CliProgram
 
     // ---- shared helpers ------------------------------------------------------------------------
 
+    /// <summary>Refuses an option's value in argparse's words.</summary>
+    /// <typeparam name="T">The option's type.</typeparam>
+    /// <param name="result">Where the error is noted.</param>
+    /// <param name="option">The option.</param>
+    /// <param name="type">What the value should have been, as Python calls it.</param>
+    /// <param name="text">The value.</param>
+    /// <returns>Nothing to use: the command does not run.</returns>
+    private static T? Refuse<T>(ArgumentResult result, string option, string type, string text)
+    {
+        result.AddError($"argument {option}: invalid {type} value: {PythonRepr.StringRepr(text)}");
+        return default;
+    }
+
     /// <summary>Resolves the storage backend selected by the CLI options and environment fallback.</summary>
     /// <param name="pr">The parsed command-line options for the current invocation.</param>
-    /// <returns>The resolved SQLite or journal storage backend.</returns>
+    /// <returns>The resolved database or journal storage.</returns>
     /// <exception cref="CLIUsageError">The storage configuration is absent, unsupported, or cannot be inferred.</exception>
     private static BaseStorage GetStorage(ParseResult pr)
         => StorageResolver.GetStorage(pr.GetValue(StorageOpt), pr.GetValue(StorageClassOpt), Log);
@@ -741,5 +829,32 @@ public static class CliProgram
             command.Parse(new[] { "--help" }).Invoke();
             return 1;
         }
+        catch (Exception e) when (MissingLibrary(e) is { } missing)
+        {
+            // .NET's message has a line for every name it has tried, and most of them only say that there is no such file.
+            string[] lines = missing.Message.Split('\n', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries);
+            string why = string.Join(" ", lines.Skip(1).Where(line => !line.EndsWith("No such file or directory", StringComparison.Ordinal)));
+            Log.Error(pr.GetValue(DebugOpt) ? e.ToString() : $"{lines[0].Split(". ")[0]}. {why}".TrimEnd());
+            // The .NET tool has its assembly next to it. An old C library, which the loader names, is no matter of folders either.
+            if (!File.Exists(Path.Combine(AppContext.BaseDirectory, "OptunaSharp.Cli.dll")) && !why.Contains("GLIBC_", StringComparison.Ordinal))
+            {
+                string folder = (AppContext.GetData("NATIVE_DLL_SEARCH_DIRECTORIES") as string ?? "").Split(Path.PathSeparator)[0];
+                Log.Error(
+                    $"The portable binary unpacks its native libraries at its first start, here to '{folder}'. That folder has to be on a file system that may "
+                    + "run programs. Docker's `--tmpfs /tmp` is not; use `--tmpfs /tmp:exec`, or name another folder in DOTNET_BUNDLE_EXTRACT_BASE_DIR.");
+            }
+            return 1;
+        }
+    }
+
+    /// <summary>Finds out whether a command has failed because a native library, such as SQLite's, could not be loaded.</summary>
+    /// <param name="failure">What the command has thrown.</param>
+    /// <returns>The loader's own exception; null when it was something else.</returns>
+    private static DllNotFoundException? MissingLibrary(Exception failure)
+    {
+        for (Exception? e = failure; e is not null; e = e.InnerException)
+            if (e is DllNotFoundException missing)
+                return missing;
+        return null;
     }
 }

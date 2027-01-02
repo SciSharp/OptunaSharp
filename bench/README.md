@@ -5,6 +5,9 @@ OptunaSharp (this checkout's `src/`), Python Optuna and Rustuna, a runner that s
 parser that turns the output into the numbers, their confidence intervals and the checks that they are valid. Rustuna is
 measured as a reference: the parser's report prints it, the README does not.
 
+To compare two Core builds across all sampler families, use the separate
+[seeded sampler sweep](probes/sweep/README.md). It runs locally and leaves the published benchmark tables alone.
+
 ## What it measures
 
 Steady-state speed: how fast each library runs a workload once its process is warm. Not start-up. Each process first

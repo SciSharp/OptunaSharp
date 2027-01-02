@@ -16,6 +16,29 @@ namespace OptunaSharp.Tests;
 [TestClass]
 public class HypervolumeTests
 {
+    [TestMethod]
+    [DataRow(2)]
+    [DataRow(3)]
+    public void LeaveOneOut_MatchesStandaloneVolumesBitForBit(int dimensions)
+    {
+        foreach (int n in new[] { 1, 2, 3, 8, 17, 33, 65 })
+        {
+            var reference = Enumerable.Repeat(1.1, dimensions).ToArray();
+            // Increasing x and decreasing z keep a 3-D Pareto front even with
+            // y ties. Odd and even lengths exercise different BLAS tails.
+            var rows = Enumerable.Range(0, n).Select(i => dimensions == 2
+                ? new[] { (double)i / n, (double)(n - i) / n }
+                : new[] { (double)i / n, i % 4 == 0 ? -0.0 : (i % 3) / 3.0, (double)(n - i) / n }).ToArray();
+            var volumes = Hypervolume.LeaveOneOut(rows, reference);
+            for (int skip = 0; skip < n; skip++)
+            {
+                var subset = rows.Where((_, i) => i != skip).ToArray();
+                double expected = Hypervolume.ComputeHypervolume(subset, reference);
+                BitConverter.DoubleToInt64Bits(volumes[skip]).Should().Be(
+                    BitConverter.DoubleToInt64Bits(expected), $"n={n}, skip={skip}");
+            }
+        }
+    }
     // ---- compute_hypervolume: structured exact values (port of test_wfg_2d / test_wfg_3d) -------
 
     [DataTestMethod]

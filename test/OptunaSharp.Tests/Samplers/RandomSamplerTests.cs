@@ -18,6 +18,22 @@ namespace OptunaSharp.Tests.Samplers;
 [TestClass]
 public class RandomSamplerTests
 {
+    [TestMethod]
+    public void EmptyRelativeMaps_AreOwnedByTheTrialThatReadsThem()
+    {
+        var study = Optuna.CreateStudy(sampler: new RandomSampler(seed: 13));
+        var first = study.Ask();
+        var second = study.Ask();
+        Assert.IsNull(first.RelativeSearchSpace);
+        first.SuggestFloat("x", 0, 1);
+        second.SuggestFloat("x", 0, 1);
+        first.RelativeSearchSpace!["y"] = new FloatDistribution(0, 1);
+        first.RelativeParams["y"] = 0.25;
+        Assert.AreEqual(0, second.RelativeSearchSpace!.Count);
+        Assert.AreEqual(0, second.RelativeParams.Count);
+        Assert.AreEqual(0.25, first.SuggestFloat("y", 0, 1));
+    }
+
     private static Study RunMixedStudy(int nTrials)
     {
         var study = Optuna.CreateStudy(sampler: new RandomSampler(seed: 123));

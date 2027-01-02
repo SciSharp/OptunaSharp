@@ -7,8 +7,10 @@ namespace OptunaSharp.Internal;
 ///     How OptunaSharp enters the monitors that come before the Python GIL in its lock order: the storage's tell monitor
 ///     (<c>BaseStorage.TellLockFor</c>), each <c>Trial</c>'s own monitor, and a sampler's or pruner's <c>SyncRoot</c>.
 ///     Without a hook it is <c>Monitor.Enter</c>. An embedding runtime with a global interpreter lock installs
-///     <see cref="Hook" />, and the hook releases that lock while the thread waits for a monitor. Storage locks come
-///     after the GIL and stay plain <c>lock</c>s: their holders never wait for it.
+///     <see cref="Hook" />, and the hook releases that lock while the thread waits for a monitor. The storage locks that are
+///     held while a server answers (<c>CachedStorage</c>, <c>JournalStorage</c>, the gRPC client's cache) are entered here, too:
+///     their holder gives the GIL up while it waits out an outage (<see cref="OutageWatch" />) and needs it back before it lets go
+///     of the lock. The other storage locks stay plain <c>lock</c>s: their holders never wait for the GIL.
 /// </summary>
 /// <remarks>
 ///     <para>Why (review item P3-1, a regression of <c>3a75811</c>): Python-bridged samplers and pruners (OptunaHub,
@@ -108,10 +110,31 @@ internal static class MonitorGate
     /// </remarks>
     internal static MonitorScope Scope(object monitor)
     {
+        var hook = Hook;
+        if (hook is not null)
+            return EnterWithHook(monitor, hook);
+        Monitor.Enter(monitor);
+        return new MonitorScope(monitor);
+    }
+
+    // A bridge may throw after acquiring the monitor. Keep the recovery
+    // handler off the ordinary Monitor.Enter path.
+    /// <summary>
+    ///     Acquires the monitor through the installed hook and releases it if acquisition throws after taking the
+    ///     lock.
+    /// </summary>
+    /// <param name="monitor">Object whose monitor guards the operation.</param>
+    /// <param name="hook">Acquisition callback that records whether it took the monitor.</param>
+    /// <returns>A scope that releases the monitor on disposal.</returns>
+    /// <exception cref="System.Exception">
+    ///     The hook's exception propagates after any acquired lock is released.
+    /// </exception>
+    private static MonitorScope EnterWithHook(object monitor, EnterHook hook)
+    {
         bool taken = false;
         try
         {
-            Enter(monitor, ref taken);
+            hook(monitor, ref taken);
         }
         catch
         {

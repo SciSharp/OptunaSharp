@@ -48,7 +48,7 @@ internal static class MoeadDecomposition
     /// <returns>The decomposition-specific scalar loss for the weight vector.</returns>
     /// <exception cref="System.ArgumentOutOfRangeException">The scalarization enum value is unsupported.</exception>
     internal static double Scalarize(
-        MoeadScalarization scalarization, double[] f, double[] weight, double[] ideal)
+        MoeadScalarization scalarization, ReadOnlySpan<double> f, double[] weight, double[] ideal)
     {
         int m = f.Length;
         switch (scalarization)

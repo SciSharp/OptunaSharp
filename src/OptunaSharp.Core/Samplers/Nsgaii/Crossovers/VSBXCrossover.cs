@@ -47,13 +47,14 @@ public class VSBXCrossover : BaseCrossover
         double eta = _eta ?? (study.IsMultiObjective() ? 20.0 : 2.0);
 
         const double eps = 1e-10;
-        var us = NumPyDraws.Rand(rng, n);
-        var beta1 = new double[n];
-        var beta2 = new double[n];
+        Span<double> beta1 = n <= 128 ? stackalloc double[n] : new double[n];
+        Span<double> beta2 = n <= 128 ? stackalloc double[n] : new double[n];
+        NumPyDraws.RandomSample(rng, beta1);
         for (int j = 0; j < n; j++)
         {
-            beta1[j] = Math.Pow(1 / Math.Max(2 * us[j], eps), 1 / (eta + 1));
-            beta2[j] = Math.Pow(1 / Math.Max(2 * (1 - us[j]), eps), 1 / (eta + 1));
+            double u = beta1[j];
+            beta1[j] = Math.Pow(1 / Math.Max(2 * u, eps), 1 / (eta + 1));
+            beta2[j] = Math.Pow(1 / Math.Max(2 * (1 - u), eps), 1 / (eta + 1));
         }
 
         var p0 = parentsParams[0];

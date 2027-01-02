@@ -21,6 +21,65 @@ namespace OptunaSharp.Tests.Interop;
 [TestClass]
 public class OptunaHubBridgeParityTests
 {
+    [TestMethod, DoNotParallelize, TestCategory("RequiresPython")]
+    [DataRow("transport")]
+    [DataRow("permanent")]
+    [DataRow("module")]
+    public void TransientRegistry_OnlyAnUnfinishedFetchCanRepeat(string phase)
+    {
+        RequireOptunaHubOrInconclusive();
+        var root = Directory.CreateTempSubdirectory();
+        try
+        {
+            PythonRuntime.Run(() =>
+            {
+                using var scope = Py.CreateScope();
+                scope.Set("root", root.FullName);
+                scope.Set("phase", phase);
+                scope.Exec("""
+                    import os, optunahub.hub as hub
+                    old_git, old_api = hub._download_via_git, hub._download_via_github_api
+                    old_home = hub._conf.cache_home
+                    hub._conf.cache_home = lambda: root
+                    calls = 0
+                    def download(**args):
+                        global calls
+                        calls += 1
+                        if phase == "permanent":
+                            raise PermissionError("access denied")
+                        if phase == "transport" and calls == 1:
+                            raise TimeoutError("lost connection before publication")
+                        path = os.path.join(args['cache_dir_prefix'], args['dir_path'])
+                        os.makedirs(path, exist_ok=True)
+                        with open(os.path.join(path, '__init__.py'), 'w') as f:
+                            f.write("raise TimeoutError('module already ran')" if phase == "module" else "loaded = True")
+                    hub._download_via_git = hub._download_via_github_api = download
+                    """);
+                try
+                {
+                    void Load()
+                    {
+                        using var module = OptunaHub.LoadModule("samplers/retry_fixture", gitRef: new string('a', 40), forceReload: true);
+                    }
+
+                    if (phase == "transport")
+                        Load();
+                    else
+                        Assert.ThrowsExactly<OptunaHubInteropException>(Load);
+                    Assert.AreEqual(phase == "transport" ? 2 : 1, scope.Get<int>("calls"));
+                }
+                finally
+                {
+                    scope.Exec("""
+                        hub._download_via_git, hub._download_via_github_api = old_git, old_api
+                        hub._conf.cache_home = old_home
+                        """);
+                }
+            });
+        }
+        finally { root.Delete(recursive: true); }
+    }
+
     [TestMethod]
     [TestCategory("RequiresPython")]
     public void BenchmarkBridge_ToyProblem_ExposesSpaceAndOptimizes()

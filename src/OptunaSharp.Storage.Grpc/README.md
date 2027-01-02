@@ -45,6 +45,14 @@ study.Optimize(t =>
 other storage. It keeps a **client-side trial cache** (exactly like Optuna's): each `GetAllTrials` fetches
 only the trials that are new or still unfinished, so a growing study stays cheap to re-read.
 
+**Recovery.** A worker retries transient failures for up to five minutes by default. Set
+`OutageTolerance` on the proxy to change that interval. Initial contact also uses
+`StorageOutage.StartupTolerance`, one second by default. A zero tolerance disables retries.
+
+If a trial allocation, claim or setter loses its reply, the proxy requests the original
+answer. A server that has lost its record or lacks this feature may return `Aborted`.
+Reload the study before deciding whether to issue another write.
+
 ## Server — `GrpcProxyServer`
 
 Run a server fronting any storage. Wrap an RDB backend in `StorageFunctions.GetStorage` (as Optuna's
@@ -54,7 +62,7 @@ docstring advises) so the server keeps an in-process cache:
 using OptunaSharp.Storages;
 using OptunaSharp.Storages.Grpc;
 
-// var backend = new RDBStorage("sqlite:////path/to/optuna.db");   // OptunaSharp.Storage.Sqlite
+using var backend = new RDBStorage("sqlite:///optuna.db");   // from the package OptunaSharp.Storage.Sqlite
 var storage = StorageFunctions.GetStorage(backend);
 GrpcProxyServer.RunGrpcProxyServer(storage, host: "localhost", port: 13000); // blocks
 ```
@@ -63,10 +71,18 @@ Need a non-blocking server (tests, embedding)? `GrpcProxyServer.MakeServer(...)`
 `WebApplication`:
 
 ```csharp
-var app = GrpcProxyServer.MakeServer(storage, "localhost", 13000);
+using OptunaSharp.Storages;
+using OptunaSharp.Storages.Grpc;
+
+await using var app = GrpcProxyServer.MakeServer(new InMemoryStorage(), "localhost", 13000);
 await app.StartAsync();
-// ... app.StopAsync() when done ...
+// ... work ...
+await app.StopAsync();
 ```
+
+Several servers over one database can stand behind one address, and each can be replaced at any time. The
+[server page](https://scisharp.github.io/OptunaSharp/integrations/storage/grpc/server.html#in-production) has
+what matters in production: ingress, threads, probes, logs.
 
 ## Configuring the connection (full Grpc.Net.Client / Grpc.AspNetCore surface)
 
@@ -77,35 +93,72 @@ you connect.
 **Client** — four constructors, from "just host/port" to "here is the channel I already built":
 
 ```csharp
-new GrpcStorageProxy("localhost", 13000);                       // 1. Optuna-identical (insecure h2c)
-new GrpcStorageProxy("localhost", 13000, o => o.MaxSendMessageSize = null);  // 2. tweak the derived options
-new GrpcStorageProxy("https://host:443", new GrpcChannelOptions // 3. any address + full options (TLS, ...)
+using Grpc.Core;
+using Grpc.Net.Client;
+using OptunaSharp.Storages.Grpc;
+
+// 1. Optuna-identical: cleartext HTTP/2
+using var plain = new GrpcStorageProxy("localhost", 13000);
+
+// 2. the same, with a change to the options
+using var changed = new GrpcStorageProxy("localhost", 13000, o => o.MaxSendMessageSize = 64 * 1024 * 1024);
+
+// 3. any address and options: TLS, credentials
+using var secure = new GrpcStorageProxy("https://storage.example.com", new GrpcChannelOptions
 {
-    Credentials = new SslCredentials(),
-    ServiceConfig = new ServiceConfig { /* retry policy */ },
+    Credentials = ChannelCredentials.SecureSsl,
 });
-var channel = GrpcChannel.ForAddress("http://host:13000");      // 4. inject a channel you own
-new GrpcStorageProxy(channel);                                   //    (the proxy never disposes it)
+
+// 4. a channel you own; the proxy never disposes it
+using var channel = GrpcChannel.ForAddress("http://localhost:13000",
+    new GrpcChannelOptions { MaxReceiveMessageSize = null }); // or a study's trials soon exceed the limit of 4 MB
+using var shared = new GrpcStorageProxy(channel);
 ```
 
-**Server** — `MakeServer` / `RunGrpcProxyServer` take optional `configureGrpc` (the
-`GrpcServiceOptions`: interceptors, `EnableDetailedErrors`, compression, message sizes) and
-`configureBuilder` (full `WebApplicationBuilder` access: TLS endpoints, authentication, your own
-services and logging):
+The first three also get replies of any size, a ping every 20 seconds while a call is under way (so that a
+server whose machine has died is noticed), and short waits between attempts to connect, wherever you have
+not set something else.
+
+**Server** — `MakeServer` / `RunGrpcProxyServer` also take a `GrpcProxyServerOptions`: TLS on the server's
+own port, the number of storage operations at once (`MaxWorkers`, 10 as in Python), the
+`GrpcServiceOptions` (interceptors, compression, message sizes) and the whole `WebApplicationBuilder`:
 
 ```csharp
-GrpcProxyServer.RunGrpcProxyServer(storage, "0.0.0.0", 13000,
-    configureGrpc: o => o.Interceptors.Add<MyInterceptor>(),
-    configureBuilder: b => b.WebHost.ConfigureKestrel(k => { /* add a TLS endpoint */ }));
+using Microsoft.AspNetCore.Hosting;
+using OptunaSharp.Storages;
+using OptunaSharp.Storages.Grpc;
+
+GrpcProxyServer.RunGrpcProxyServer(new InMemoryStorage(), new GrpcProxyServerOptions
+{
+    Host = "0.0.0.0",
+    MaxWorkers = 20,
+    ConfigureListener = listen => listen.UseHttps("server.pfx", Environment.GetEnvironmentVariable("PFX_PASSWORD")),
+    ConfigureGrpc = grpc => grpc.ResponseCompressionAlgorithm = "gzip",
+});
 ```
+
+An endpoint that `ConfigureBuilder` adds to Kestrel does not replace this listener: without
+`ConfigureListener` the port stays open in cleartext beside it.
 
 **Bring your own host** — already run an ASP.NET Core app? Register the proxy into it instead of the
-self-contained host, and it inherits your Kestrel, TLS, authentication, interceptors, and other
-endpoints:
+self-contained host, and it inherits your TLS, authentication, interceptors, and other endpoints. gRPC
+needs HTTP/2, which a port without TLS does not speak by itself, so give it a port of its own:
 
 ```csharp
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Server.Kestrel.Core;
+using OptunaSharp.Storages;
+using OptunaSharp.Storages.Grpc;
+
 var builder = WebApplication.CreateBuilder(args);
-builder.Services.AddOptunaStorageProxy(StorageFunctions.GetStorage(myBackend));
+builder.WebHost.ConfigureKestrel(kestrel =>
+{
+    kestrel.AllowAlternateSchemes = true;   // for an ingress that ends TLS
+    kestrel.ListenAnyIP(8080);              // the application's own endpoints
+    kestrel.ListenAnyIP(13000, endpoint => endpoint.Protocols = HttpProtocols.Http2);
+});
+builder.Services.AddOptunaStorageProxy(new InMemoryStorage());   // or StorageFunctions.GetStorage(myBackend)
 var app = builder.Build();
 app.MapOptunaStorageProxy();       // chain .RequireAuthorization(), etc.
 app.Run();

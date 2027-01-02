@@ -7,7 +7,6 @@
 
 using System;
 using System.Collections.Generic;
-using System.Linq;
 using NumSharp;
 using OptunaSharp.Collections;
 using OptunaSharp.Distributions;
@@ -48,37 +47,9 @@ internal static class MoeadOffspring
     {
         var parents = SelectParents(matingPool, crossover.NParents, rng);
 
-        // Each part sized for its entries, and the child for every parameter (2026-12-07 perf pass: all three grew from
-        // empty on every trial). Same entries, same order.
-        int numericalCount = 0;
-        foreach (var (_, value) in searchSpace)
-        {
-            if (value is FloatDistribution or IntDistribution)
-                numericalCount++;
-        }
-        var numericalSearchSpace = new OrderedDict<string, BaseDistribution>(numericalCount);
-        var categoricalSearchSpace = new OrderedDict<string, BaseDistribution>(searchSpace.Count - numericalCount);
-        foreach (var (key, value) in searchSpace)
-        {
-            if (value is FloatDistribution or IntDistribution)
-                numericalSearchSpace[key] = value;
-            else
-                categoricalSearchSpace[key] = value;
-        }
-
+        var (numericalSearchSpace, categoricalKeys) = NsgaiiCrossover.SplitSearchSpace(searchSpace);
         var childParams = new OrderedDict<string, object?>(searchSpace.Count);
-
-        // Categorical: uniform crossover between the first and last selected parent (same rule the
-        // NSGA-II crossover dispatcher uses for categorical parameters).
-        if (categoricalSearchSpace.Count > 0)
-        {
-            var catKeys = categoricalSearchSpace.Keys.ToList();
-            var parent0Cat = catKeys.Select(p => parents[0].Params[p]).ToArray();
-            var parentLastCat = catKeys.Select(p => parents[^1].Params[p]).ToArray();
-            var r = rng.rand(catKeys.Count).ToArray<double>();
-            for (int j = 0; j < catKeys.Count; j++)
-                childParams[catKeys[j]] = r[j] >= swappingProb ? parentLastCat[j] : parent0Cat[j];
-        }
+        NsgaiiCrossover.InheritCategoricals(parents, categoricalKeys, rng, swappingProb, childParams);
 
         // Numerical: transform each parent into the numerical search space, run the crossover operator
         // (bounded SBX by default → child stays in range), and untransform.
@@ -99,16 +70,14 @@ internal static class MoeadOffspring
             var childNumericalArray = crossover.Crossover(parentsNumerical, rng, study, transform.RawBounds);
             // The crossover child read as it is: Untransform(NDArray) copies its float64 values out and untransforms
             // them with UntransformValues, so the values go there directly, without a NumSharp array around them.
-            var childNumericalParams = transform.UntransformValues(childNumericalArray);
-            foreach (var (k, v) in childNumericalParams)
-                childParams[k] = v;
+            transform.UntransformInto(childNumericalArray, childParams);
         }
 
         // Mutation: polynomial mutation on the numerical parameters (categoricals were set by uniform
         // crossover). Default per-parameter probability is 1 / len(params), as in the NSGA-II family.
         int nParams = childParams.Count;
         double prob = mutationProb ?? 1.0 / Math.Max(1.0, nParams);
-        foreach (var key in numericalSearchSpace.Keys)
+        foreach (var (key, _) in numericalSearchSpace)
         {
             if (NumPyDraws.Rand(rng) >= prob)
                 continue;

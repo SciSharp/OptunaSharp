@@ -32,7 +32,9 @@ public enum TrialExecutorKind
     ///         <c>nJobs</c> trials run at once. StackExchange.Redis and gRPC calls, which complete on the pool, then
     ///         stall or time out, and the host's own work waits behind queued trials. Measured on 32 cores: Redis
     ///         journals timed out from about 40 workers, a gRPC study took 54.5 s instead of 0.6 s at 96, and at most
-    ///         34 trials ran at once (THREADING.md §3.6, §7.2). OptunaSharp does not guard against this.
+    ///         34 trials ran at once (THREADING.md §3.6, §7.2). If the pool's remaining capacity at
+    ///         scheduling time is smaller than the number of trials this call can run at once, this call
+    ///         uses dedicated workers. This leaves the process-wide thread limits unchanged.
     ///     </para>
     ///     <para>
     ///         <b>If you hit thread-pool starvation</b>, use <see cref="DedicatedThreads" />, which reuses OptunaSharp's

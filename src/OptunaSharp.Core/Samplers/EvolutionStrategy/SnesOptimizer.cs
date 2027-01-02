@@ -2,7 +2,7 @@
 //
 // Reference:
 //   Daan Wierstra, Tom Schaul, Tobias Glasmachers, Yi Sun, Jan Peters, Jürgen Schmidhuber.
-//     "Natural Evolution Strategies." JMLR 15 (2014) 949–980. §5.1 Algorithm 7 (Separable NES) + Table 1
+//     "Natural Evolution Strategies." JMLR 15 (2014) 949–980. §3.5 Algorithm 6 (Separable NES) + Table 1 in §5.1
 //     (default learning rates and utility function as functions of the dimension d).
 //
 // SNES restricts the NES search distribution to a Gaussian with DIAGONAL covariance — one mean and one
@@ -15,13 +15,14 @@
 using System;
 using System.Collections.Generic;
 using System.Globalization;
-using System.Linq;
+using System.Numerics;
+using OptunaSharp.Internal;
 using NumSharp;
 
 namespace OptunaSharp.Samplers.EvolutionStrategy;
 
 /// <summary>
-///     A Separable-NES optimizer (Wierstra 2014, Algorithm 7) with the per-generation ask/tell interface
+///     A Separable-NES optimizer (Wierstra 2014, §3.5, Algorithm 6) with the per-generation ask/tell interface
 ///     the shared <see cref="EvolutionStrategySampler" /> drives. The search distribution is a diagonal
 ///     Gaussian: per-coordinate mean <c>μ</c> and scale <c>σ</c>. Each <see cref="Ask" /> proposes
 ///     <c>μ + σ ⊙ s</c> for <c>s ~ N(0, I)</c>; <see cref="Tell" /> sorts the population, forms the rank
@@ -98,11 +99,9 @@ internal sealed class SnesOptimizer : IEvolutionStrategyOptimizer
         // any trial can reproduce any row. An extra candidate (index >= popsize) draws the stream further; the
         // members' rows are its prefix, so they are unchanged.
         _rng.seed(EsSampling.Combine(_seed, _generation));
-        double[][] s = EsSampling.StandardNormalMatrix(_rng, Math.Max(_popsize, index + 1), _nDim);
-        double[] si = s[index];
-        var x = new double[_nDim];
+        double[] x = EsSampling.StandardNormalRow(_rng, Math.Max(_popsize, index + 1), _nDim, index);
         for (int j = 0; j < _nDim; j++)
-            x[j] = _mean[j] + _sigma[j] * si[j];   // candidate = μ + σ ⊙ s
+            x[j] = _mean[j] + _sigma[j] * x[j];   // candidate = μ + σ ⊙ s
         return x;
     }
 
@@ -114,34 +113,42 @@ internal sealed class SnesOptimizer : IEvolutionStrategyOptimizer
             throw new ArgumentException(string.Create(CultureInfo.InvariantCulture,
                 $"Must tell exactly {_popsize} solutions for one generation."), nameof(solutions));
 
-        // Reconstruct each standardized perturbation s = (x − μ)/σ from the actually-evaluated candidate.
-        var s = new double[_popsize][];
-        for (int i = 0; i < _popsize; i++)
-        {
-            var row = new double[_nDim];
-            for (int j = 0; j < _nDim; j++)
-                row[j] = (solutions[i].X[j] - _mean[j]) / _sigma[j];
-            s[i] = row;
-        }
-
         // Rank ascending by objective (best = lowest); NaN sinks to the worst rank. Utilities are then
         // aligned by rank so the best individual carries the largest weight.
-        int[] order = Enumerable.Range(0, _popsize)
-            .OrderBy(i => double.IsNaN(solutions[i].Value) ? double.PositiveInfinity : solutions[i].Value)
-            .ToArray();
+        Span<(double Value, int Index)> order = _popsize <= 64
+            ? stackalloc (double, int)[_popsize]
+            : new (double, int)[_popsize];
+        MathUtil.OrderByFitness(solutions, order, nanLast: true);
         double[] utilities = EsFitnessShaping.NesUtilities(_popsize);
 
         // Natural-gradient accumulators: ∇_μ = Σ u_k s_k, ∇_σ = Σ u_k (s_k² − 1), element-wise.
-        var gradMu = new double[_nDim];
-        var gradSigma = new double[_nDim];
+        Span<double> gradMu = _nDim <= 128 ? stackalloc double[_nDim] : new double[_nDim];
+        Span<double> gradSigma = _nDim <= 128 ? stackalloc double[_nDim] : new double[_nDim];
+        gradMu.Clear();
+        gradSigma.Clear();
         for (int r = 0; r < _popsize; r++)
         {
             double u = utilities[r];
-            double[] sr = s[order[r]];
-            for (int j = 0; j < _nDim; j++)
+            // The mean and scale stay fixed until every ranked row has contributed.
+            var candidate = solutions[order[r].Index].X;
+            int j = 0;
+            if (Vector.IsHardwareAccelerated && Vector<double>.Count >= 4 && _nDim >= Vector<double>.Count)
             {
-                gradMu[j] += u * sr[j];
-                gradSigma[j] += u * (sr[j] * sr[j] - 1.0);
+                var weight = new Vector<double>(u);
+                for (; j <= _nDim - Vector<double>.Count; j += Vector<double>.Count)
+                {
+                    var value = (new Vector<double>(candidate, j) - new Vector<double>(_mean, j))
+                        / new Vector<double>(_sigma, j);
+                    var scale = value * value - Vector<double>.One;
+                    (new Vector<double>(gradMu[j..]) + weight * value).CopyTo(gradMu[j..]);
+                    (new Vector<double>(gradSigma[j..]) + weight * scale).CopyTo(gradSigma[j..]);
+                }
+            }
+            for (; j < _nDim; j++)
+            {
+                double value = (candidate[j] - _mean[j]) / _sigma[j];
+                gradMu[j] += u * value;
+                gradSigma[j] += u * (value * value - 1.0);
             }
         }
 

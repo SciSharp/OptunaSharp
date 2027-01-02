@@ -19,6 +19,11 @@ namespace OptunaSharp.Storages;
 ///     number of the original trial. To get a full list including the numbers of the retried
 ///     trials as well as their original trial, call <see cref="RetryHistory" />.
 /// </summary>
+/// <remarks>
+///     <b>Pass it to the storage</b> (<c>heartbeatStaleTrialCallback</c>, together with a heartbeat interval), <b>never to
+///     <c>Study.Optimize</c></b>. The two take the same kind of delegate, so the mistake compiles; <c>Optimize</c> would call
+///     it after every trial, and it would queue each finished one again until <c>maxRetry</c> is used up.
+/// </remarks>
 public class RetryHeartbeatStaleTrialCallback
 {
     private readonly int? _maxRetry;
@@ -69,11 +74,14 @@ public class RetryHeartbeatStaleTrialCallback
             intermediateValues: _inheritIntermediateValues ? trial.IntermediateValues.ShallowClone() : null));
     }
 
-    /// <summary>Allows passing the callback where an <see cref="Action{Study, FrozenTrial}" /> is expected.</summary>
-    /// <param name="callback">Callback instance to expose as a delegate.</param>
-    /// <returns>A delegate bound to Invoke on this callback.</returns>
+    /// <summary>
+    ///     Allows passing the callback where an <see cref="Action{Study, FrozenTrial}" /> is expected, also when a setting decides whether
+    ///     there is one: <c>heartbeatStaleTrialCallback: maxRetry > 0 ? new RetryHeartbeatStaleTrialCallback(maxRetry) : null</c>.
+    /// </summary>
+    /// <param name="callback">Callback instance to expose as a delegate; <c>null</c> for none.</param>
+    /// <returns>A delegate bound to Invoke on this callback, or <c>null</c> for <c>null</c>.</returns>
     public static implicit operator Action<Study, FrozenTrial>(RetryHeartbeatStaleTrialCallback callback)
-        => callback.Invoke;
+        => callback is null ? null : callback.Invoke;
 
     /// <summary>
     ///     Return the number of the original trial being retried, or <c>null</c> if the trial is

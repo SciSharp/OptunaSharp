@@ -96,28 +96,13 @@ public class NSGAIIChildGenerationStrategy
             int parentPopulationSize = parentPopulation.Count;
             var parentParams = parentPopulation[(int)NumPyDraws.RandInt(_rng.Rng, 0, parentPopulationSize)].Params;
             childParams = new OrderedDict<string, object?>(searchSpace.Count);
-            foreach (var name in searchSpace.Keys)
+            foreach (var (name, _) in searchSpace)
                 childParams[name] = parentParams[name];
         }
 
         int nParams = childParams.Count;
         double mutationProb = _mutationProb ?? 1.0 / Math.Max(1.0, nParams);
 
-        var @params = new OrderedDict<string, object?>(childParams.Count);
-        foreach (var paramName in childParams.Keys)
-        {
-            if (NumPyDraws.Rand(_rng.Rng) >= mutationProb)
-            {
-                @params[paramName] = childParams[paramName];
-            }
-            else if (_mutation is not null)
-            {
-                var mutationValue = NsgaiiMutation.PerformMutation(
-                    _mutation, _rng.Rng, study, searchSpace[paramName], childParams[paramName]);
-                if (mutationValue is not null)
-                    @params[paramName] = mutationValue;
-            }
-        }
-        return @params;
+        return NsgaiiMutation.Apply(childParams, searchSpace, _mutation, mutationProb, _rng.Rng, study);
     }
 }

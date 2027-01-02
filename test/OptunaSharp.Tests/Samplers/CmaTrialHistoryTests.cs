@@ -4,6 +4,7 @@ using System.Linq;
 using AwesomeAssertions;
 using OptunaSharp.Collections;
 using OptunaSharp.Distributions;
+using OptunaSharp.Internal;
 using OptunaSharp.Samplers.CmaEs;
 using OptunaSharp.Storages;
 
@@ -22,7 +23,130 @@ public class CmaTrialHistoryTests
     private const string GenerationKey = "cma:generation";
     private const string OptimizerPrefix = "cma:optimizer";
 
-    /// <summary>The sampler's completed-trial filter, as <c>CmaEsSampler.AsSamplerTrial</c> applies it.</summary>
+    [TestMethod]
+    public void PersistedOptimizer_ReusesOnlyAnExactOrderedMatchAndRejectsNaNPayloads()
+    {
+        var storage = new InMemoryStorage();
+        var study = Optuna.CreateStudy(storage: storage);
+        int id = storage.CreateNewTrial(study.StudyId);
+        string text = new string('a', 2045 * 12) + "tail";
+        OptimizerStateJson.WriteChunks(storage, id, OptimizerPrefix, text);
+        var holder = storage.GetTrial(id);
+        holder.SystemAttrs.Count.Should().Be(13);
+        holder.SystemAttrs[OptimizerPrefix + ":12"].Should().Be("tail");
+
+        object optimizer = new();
+        var cache = OptimizerSnapshot<object>.FromPersisted(text, optimizer);
+        var hit = OptimizerSnapshot<object>.Take(ref cache, holder, OptimizerPrefix,
+            static _ => throw new InvalidOperationException());
+        hit!.Optimizer.Should().BeSameAs(optimizer);
+        cache.Should().BeNull();
+
+        cache = hit;
+        storage.SetTrialSystemAttr(id, OptimizerPrefix + ":12", "tall");
+        var miss = OptimizerSnapshot<object>.Take(ref cache, storage.GetTrial(id), OptimizerPrefix, s => s);
+        miss!.Optimizer.Should().Be(text[..^4] + "tall");
+        OptimizerSnapshot<object>.FromPersisted("tag\n[\"NaN\"]", optimizer).Should().BeNull();
+    }
+
+    [TestMethod]
+    public void FirstFreeTarget_SeesNewStampsAndCompletionsAcrossTheSnapshotBoundary()
+    {
+        var storage = new InMemoryStorage();
+        var study = Optuna.CreateStudy(storage: storage);
+        int Create(int slot, int generation = 1)
+        {
+            int id = storage.CreateNewTrial(study.StudyId);
+            storage.SetTrialSystemAttr(id, GenerationKey, generation);
+            storage.SetTrialSystemAttr(id, "index", slot);
+            return id;
+        }
+        void Finish(int id) => storage.SetTrialStateValues(id, TrialState.Complete, new[] { 1.0 });
+
+        Finish(Create(0));
+        int gap = Create(1);
+        Finish(Create(2));
+        var current = storage.GetTrial(Create(4));
+        var history = new CmaTrialHistory(GenerationKey, OptimizerPrefix);
+        history.RefreshFromCache(study);
+        Assert.AreEqual(1, history.FinishedPrefixLength);
+        var initial = history.SolutionTrials(1, "index");
+
+        int? Next() => ConcurrentAsks.FirstFreeTarget(study, current, 1, 5, initial,
+            history.FinishedPrefixLength, GenerationKey, "index");
+        Assert.AreEqual(3, Next());
+        Finish(gap);
+        Create(3, generation: 0);
+        Create(-1);
+        Create(123456);
+        Create(2);
+        Assert.AreEqual(3, Next());
+        int late = Create(3);
+        Assert.AreEqual(4, Next());
+        Finish(late);
+        Create(4);
+        Assert.IsNull(Next());
+    }
+
+    [TestMethod]
+    public void SolutionTrials_TargetOrderIsStableAcrossAnUnfinishedGapAndPruning()
+    {
+        var storage = new InMemoryStorage();
+        var history = new CmaTrialHistory(GenerationKey, OptimizerPrefix, considerPrunedTrials: true);
+        var trials = new[]
+        {
+            Make(0, 0, TrialState.Complete, 2, true),
+            Make(1, 1, TrialState.Running, null, false),
+            Make(2, 2, TrialState.Pruned, 2, true, new OrderedDict<long, double> { [20] = -1.0, [4] = 4.0 }),
+            Make(3, 3, TrialState.Complete, 2, false)
+        };
+        trials[0].SystemAttrsDict["index"] = 2;
+        trials[2].SystemAttrsDict["index"] = 1;
+        trials[3].SystemAttrsDict["index"] = 1;
+        history.Refresh(trials, storage, 0);
+        history.SolutionTrials(2, "index").Select(t => t.Number).Should().Equal(2, 3, 0);
+        history.LatestStateHolder!.Value.Should().Be(-1.0);
+        trials[2].Value.Should().BeNull();
+
+        trials[1] = Make(1, 1, TrialState.Complete, 2, true);
+        history.Refresh(trials, storage, 0);
+        history.SolutionTrials(2, "index").Select(t => t.Number).Should().Equal(1, 2, 3, 0);
+        history.LatestStateHolder!.Number.Should().Be(2);
+    }
+
+    [TestMethod]
+    public void OptimizerSnapshot_ChecksEveryChunkBeforeReusingAnUnmodifiedOptimizer()
+    {
+        var holder = Make(0, 0, TrialState.Complete, 0, false);
+        var attrs = holder.SystemAttrsDict;
+        attrs[OptimizerPrefix + ":1"] = "b";
+        attrs[OptimizerPrefix + ":0"] = "a";
+        OptimizerSnapshot<List<char>>? cache = null;
+        OptimizerSnapshot<List<char>> Read() => OptimizerSnapshot<List<char>>.Take(
+            ref cache, holder, OptimizerPrefix, static s => s.ToList())!;
+
+        var first = Read();
+        first.Optimizer.Should().Equal('a', 'b');
+        cache = first;
+        Read().Should().BeSameAs(first);
+        cache.Should().BeNull();
+        // A Tell may now mutate the taken optimizer. A second reader must restore from storage.
+        first.Optimizer.Clear();
+        var independent = Read();
+        independent.Optimizer.Should().Equal('a', 'b');
+        cache = independent;
+        attrs[OptimizerPrefix + ":1"] = "c";
+        Read().Optimizer.Should().Equal('a', 'c');
+        attrs.Remove(OptimizerPrefix + ":1");
+        Read().Optimizer.Should().Equal('a');
+        attrs[OptimizerPrefix + ":2"] = "d";
+        Action missing = () => Read();
+        missing.Should().Throw<KeyNotFoundException>();
+        attrs[OptimizerPrefix + ":2"] = 1;
+        missing.Should().Throw<InvalidCastException>();
+    }
+
+    /// <summary>The sampler's completed-trial filter applied independently to each snapshot.</summary>
     /// <param name="considerPruned">Whether pruned trials with reported values count.</param>
     /// <returns>The filter: the trial, a value-rewritten copy of a pruned trial, or null.</returns>
     private static Func<FrozenTrial, FrozenTrial?> Filter(bool considerPruned) => t =>
@@ -240,6 +364,14 @@ public class CmaTrialHistoryTests
         history.Refresh(other, storageA, 7);
         history.WasReset.Should().BeTrue("the last folded trial's id changed");
         AssertMatchesNaive(history, other, filter, step: 0);
+
+        // SQLite may reuse both the study id and the trial id after a deletion.
+        var replacement = Make(4, 504, TrialState.Complete, 2, true);
+        replacement.SetDatetimeStart(other[4].DatetimeStart!.Value.AddMinutes(1));
+        other[4] = replacement;
+        history.Refresh(other, storageA, 7);
+        history.WasReset.Should().BeTrue("the last folded trial's start time changed");
+        AssertMatchesNaive(history, other, filter, step: 1);
 
         // A shorter history than the fold (the study was replaced by a smaller one) also starts over.
         history.Refresh(other.Take(2).ToList(), storageA, 7);

@@ -79,6 +79,30 @@ public class SearchSpaceTransformTests
     }
 
     [TestMethod]
+    public void InterleavedColumns_UntransformAndBothMaps_MatchOptuna()
+    {
+        var space = new OrderedDict<string, BaseDistribution>
+        {
+            ["a"] = new CategoricalDistribution(new CategoricalChoice[] { "a1", "a2", "a3" }),
+            ["b"] = new IntDistribution(2, 6, step: 2),
+            ["c"] = new CategoricalDistribution(new CategoricalChoice[] { "c1", "c2" }),
+            ["d"] = new FloatDistribution(-2, 2),
+        };
+        var trans = new SearchSpaceTransform(space, transform01: true);
+        var result = trans.UntransformValues(new[] { 0.1, 0.8, 0.8, 0.5, 0.2, 0.9, 0.25 });
+        result.Keys.Should().Equal("a", "b", "c", "d");
+        result.Values.Should().Equal("a2", 4L, "c2", -1.0);
+
+        // The layout is a snapshot. Neither lazily requested map should depend on later changes.
+        space.Clear();
+        trans.EncodedColumnToColumn.Should().Equal(0L, 0L, 0L, 1L, 2L, 2L, 3L);
+        trans.ColumnToEncodedColumns[0].Should().Equal(0L, 1L, 2L);
+        trans.ColumnToEncodedColumns[1].Should().Equal(3L);
+        trans.ColumnToEncodedColumns[2].Should().Equal(4L, 5L);
+        trans.ColumnToEncodedColumns[3].Should().Equal(6L);
+    }
+
+    [TestMethod]
     public void ColumnMappings_Cover_OneHot_Choices()
     {
         var trans = new SearchSpaceTransform(MixedSpace());
@@ -193,6 +217,10 @@ public class SearchSpaceTransformTests
             using NumSharp.NDArray expected = trans.Transform(config);
             double[] want = expected.ToArray<double>();
             double[] actual = trans.TransformValues(config);
+            var overwritten = new double[want.Length];
+            Array.Fill(overwritten, double.NaN);
+            trans.TransformInto(config, overwritten);
+            overwritten.Should().Equal(want);
             actual.Should().HaveCount(want.Length);
             for (int i = 0; i < want.Length; i++)
                 BitConverter.DoubleToInt64Bits(actual[i]).Should().Be(BitConverter.DoubleToInt64Bits(want[i]), $"column {i}, round {round}");

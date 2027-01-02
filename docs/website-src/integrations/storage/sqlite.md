@@ -52,20 +52,41 @@ using OptunaSharp.Storages;
 
 using var storage = new RDBStorage("sqlite:///study.db", new SqliteRdbOptions
 {
-    JournalMode = SqliteJournalMode.Wal,
     BusyTimeoutMs = 30_000,
     DefaultTimeoutSeconds = 30,
     ForeignKeys = true,
     CacheSize = -8192,
-    ConfigureConnectionString = builder => builder.Pooling = true,
+    ConfigureConnectionString = builder => builder.RecursiveTriggers = true,
 });
 ```
 
-`BusyTimeoutMs` defaults to 30,000. `ForeignKeys` defaults to `false` to match the upstream storage behavior; application code performs study deletion's cascade explicitly. The other nullable settings normally leave provider defaults in place. WAL is opt-in and does not make SQLite a row-locking server database.
+`BusyTimeoutMs` defaults to 30,000. `ForeignKeys` defaults to `false` to match the upstream storage behavior; application code performs study deletion's cascade explicitly. The other nullable settings normally leave provider defaults in place.
 
 The options also expose `Mode`, `Cache`, `Password`, `RecursiveTriggers`, `Synchronous`, `PageSize`, `MmapSize`, `TempStore`, `AutoVacuum`, and `SecureDelete`. A password needs an encryption-capable SQLite provider; setting the property alone does not supply encryption. Page-size and auto-vacuum configuration belong on a fresh database.
 
 `AdditionalPragmas` runs after the typed PRAGMAs. `ConfigureConnection` runs on the open connection after PRAGMAs and before schema initialization, allowing custom functions, collations, or setup SQL.
+
+### Write-ahead log
+
+`JournalMode = SqliteJournalMode.Wal` lets readers work while a worker writes, for example a dashboard on a running study. It is opt-in, it is a property of the file that stays with it, and it does not make SQLite a row-locking server database. Know its two limits first:
+
+- **Only on a local disk.** On a network volume (NFS, Amazon EFS, Google Filestore, SMB, Azure Files) several machines cannot share the log: workers fail with `disk I/O error`, and now and then finished trials are gone. The storage logs a warning when it finds such a file. The default journal mode works there; for more than a few workers use [PostgreSQL or MySQL](ef-core.md).
+- **The newest trials are in `study.db-wal`** until the last connection to the file is closed. Dispose the storage before you copy or upload `study.db`.
+
+### Copying the file
+
+A job that uploads its study as the last step has to dispose the storage first. After that the file is complete in every journal mode, and nothing holds it open:
+
+```csharp
+using (var storage = new RDBStorage("sqlite:///study.db"))
+{
+    var study = Optuna.CreateStudy(storage: storage, studyName: "nightly", loadIfExists: true);
+    study.Optimize(Objective, nTrials: 100);
+}
+File.Copy("study.db", "/mnt/results/study.db", overwrite: true);
+```
+
+To copy a database that is in use, let SQLite do it: `sqlite3 study.db ".backup copy.db"`, or `SqliteConnection.BackupDatabase`.
 
 ## Connection ownership and concurrency
 
@@ -82,11 +103,15 @@ using var storage = new RDBStorage(connection, new SqliteRdbOptions
 });
 ```
 
-An injected connection is opened if necessary and remains caller-owned unless `ownsConnection: true` is passed. Its existing connection string is used as-is: typed connection-string options and `ConfigureConnectionString` do not rewrite it. PRAGMAs and `ConfigureConnection` still run. URL and builder constructors create a connection that the storage disposes.
+An injected connection is opened if necessary and remains caller-owned unless `ownsConnection: true` is passed. Its existing connection string is used as-is: typed connection-string options and `ConfigureConnectionString` do not rewrite it. PRAGMAs and `ConfigureConnection` still run. URL and builder constructors create a connection that the storage disposes, and the file is closed with it.
 
 The storage is `IDisposable` and `IAsyncDisposable`, so both `using` and `await using` work, and DI scopes can dispose it either way. Microsoft.Data.Sqlite closes a connection synchronously even through `DisposeAsync()`, so the async form frees no thread here. It exists so that every OptunaSharp storage can be disposed the same way.
 
 One connection remains open for the storage's lifetime, and all operations through that instance are serialized by a lock. That lock does not coordinate other processes or other storage instances. SQLite's own locking still governs access to the file. For many competing workers, consider [PostgreSQL / MySQL](ef-core.md) or a [Redis journal](redis/index.md). A gRPC server in front of SQLite retains SQLite's write constraints.
+
+OptunaSharp restores the previous `synchronous` setting before returning a connection it owns
+to the pool. A caller-owned connection keeps its configured settings. A duplicate parameter
+write keeps the first value for that trial and parameter. Other constraint violations propagate.
 
 ## Schema compatibility and upgrades
 
@@ -105,7 +130,10 @@ storage.Upgrade();
 Console.WriteLine(storage.GetCurrentVersion());
 ```
 
-Back up the file and stop its writers before applying migrations. DDL is not one atomic transaction; the revision is advanced after each completed migration. An unrecognized revision is rejected. `SkipCompatibilityCheck` bypasses a check, not a migration.
+Stop writers and back up the database before upgrading. The schema changes, data copies and version
+updates share one transaction. A failure rolls back the upgrade. If a previous build left a recovery
+table named `_optunasharp_new_*`, the upgrade refuses to replace it. Preserve the database and any
+sidecar files, then inspect the recovery table on a copy. An unrecognized revision is rejected.
 
 ## Heartbeats and Python interoperability
 

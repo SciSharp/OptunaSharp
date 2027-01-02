@@ -168,7 +168,7 @@ public sealed class JanusSampler : BaseSampler
         _sigma0 = sigma0;
         // A missing seed is drawn from NumSharp's MT19937 (never System.Random — the project's RNG
         // discipline); the reference draws it from Python's random.randint for the same purpose.
-        _seed = seed ?? (int)new LazyRandomState().Rng.randint(1, int.MaxValue);
+        _seed = seed ?? (int)NumPyDraws.RandInt(new LazyRandomState().Rng, 1, int.MaxValue);
         _popsize = popsize;
         _nStartupTrials = nStartupTrials;
         _independentSampler = independentSampler ?? new RandomSampler(seed);
@@ -205,26 +205,7 @@ public sealed class JanusSampler : BaseSampler
 
     /// <inheritdoc />
     public override OrderedDict<string, BaseDistribution> InferRelativeSearchSpace(Study study, FrozenTrial trial)
-    {
-        var calculated = _searchSpace.Calculate(study);
-        // Calculate returns a sorted dictionary of its own on every call. When every distribution is a numerical one with
-        // more than one value (the usual case) it already is the result, entry for entry, and is handed out instead of
-        // copied (2026-12-08 perf pass; nothing else holds it, see RelativeSearchSpaceFilter). Otherwise the copy is sized
-        // for the whole calculated space instead of growing from empty on every trial.
-        if (RelativeSearchSpaceFilter.IsAllNumericMultiValued(calculated))
-            return calculated;
-
-        var searchSpace = new OrderedDict<string, BaseDistribution>(calculated.Count);
-        foreach (var (name, distribution) in calculated)
-        {
-            // A single-valued distribution is sampled inside Trial; categoricals are handled
-            // independently (the CMA-ES host works on Float/Int in the transformed box).
-            if (distribution.Single()) continue;
-            if (distribution is not FloatDistribution && distribution is not IntDistribution) continue;
-            searchSpace[name] = distribution;
-        }
-        return searchSpace;
-    }
+        => RelativeSearchSpaceFilter.MultiValued(_searchSpace.Calculate(study), numericOnly: true);
 
     /// <inheritdoc />
     /// <exception cref="NumSharp.ValueError">The study has multiple objectives, but this sampler requires a scalar objective.</exception>
@@ -318,16 +299,8 @@ public sealed class JanusSampler : BaseSampler
     /// <summary>Collects historical trials eligible for this sampler, applying its completed/pruned-trial policy.</summary>
     /// <param name="study">Study supplying trial history, objective directions, and storage.</param>
     /// <returns>Trial snapshots eligible for the sampler history.</returns>
-    private List<FrozenTrial> GetTrials(Study study)
-    {
-        List<FrozenTrial> all = study.GetTrialsInternal(deepcopy: false, states: null, useCache: true);
-        // Sized for the whole history (plan 15): nearly every trial is complete, so the list never regrows on an ask.
-        var result = new List<FrozenTrial>(all.Count);
-        foreach (var t in all)
-            if (t.State == TrialState.Complete)
-                result.Add(t);
-        return result;
-    }
+    private static IReadOnlyList<FrozenTrial> GetTrials(Study study)
+        => study.GetTrialsCachedReadOnly(new[] { TrialState.Complete });
 
     /// <summary>Number of encoded (transformed) dimensions — Float/Int each encode to one column.</summary>
     /// <param name="searchSpace">Ordered parameter distributions defining the coordinates used by this operation.</param>

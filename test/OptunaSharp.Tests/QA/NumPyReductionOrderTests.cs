@@ -1,11 +1,11 @@
 using System;
-using System.Collections.Generic;
 using System.Reflection;
 using AwesomeAssertions;
 using OptunaSharp.Samplers;
 using OptunaSharp.Samplers.AgeMoea;
 using OptunaSharp.Samplers.Janus;
 using OptunaSharp.Samplers.Nsgaiii;
+using OptunaSharp.Samplers.Tpe;
 
 namespace OptunaSharp.Tests.QA;
 
@@ -20,6 +20,8 @@ namespace OptunaSharp.Tests.QA;
 [TestClass]
 public class NumPyReductionOrderTests
 {
+    private delegate int SpanArgMax(ReadOnlySpan<double> values);
+
     /// <summary>Asserts two doubles are the same bits, with a readable message naming both values.</summary>
     /// <param name="actual">The value OptunaSharp computed.</param>
     /// <param name="expectedBits">NumPy's result as its IEEE-754 bit pattern.</param>
@@ -136,10 +138,15 @@ public class NumPyReductionOrderTests
         int Call(Type type, string name, params object[] arguments)
             => (int)type.GetMethod(name, PrivateStatic)!.Invoke(null, arguments)!;
 
-        Call(typeof(TPESampler), "ArgMax", values).Should().Be(expected, "TPESampler._compare's np.argmax");
+        // A single category with probability one gives log g(x) = 0 for every candidate.
+        var above = new MixtureOfProductDistribution(new[] { 1.0 },
+            new BatchedDistributions[] { new BatchedCategoricalDistributions(new double[,] { { 1.0 } }) });
+        above.BestCandidate(new double[values.Length, 1], values).Should().Be(expected, "TPE uses np.argmax");
         Call(typeof(GPSampler), "ArgMax", values).Should().Be(expected, "GPSampler's np.argmax(y_with_neginf)");
-        Call(typeof(OptunaSharp.Internal.Hypervolume), "ArgMax", (IReadOnlyList<double>)values)
-            .Should().Be(expected, "hssp's np.argmax(contribs)");
+        // MethodInfo.Invoke boxes arguments, which cannot represent a span.
+        var argMax = typeof(OptunaSharp.Internal.Hypervolume).GetMethod("ArgMax", PrivateStatic)!
+            .CreateDelegate<SpanArgMax>();
+        argMax(values).Should().Be(expected, "hssp's np.argmax(contribs)");
         Call(typeof(OptunaSharp.Gp.OptimMixed), "Argmax", values).Should().Be(expected, "optim_mixed's np.argmax");
         Call(typeof(OptunaSharp.Terminator.EMMREvaluator), "ArgMax", values, values.Length)
             .Should().Be(expected, "EMMREvaluator's np.argmax(standarized_score_vals)");

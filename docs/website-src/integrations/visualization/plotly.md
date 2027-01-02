@@ -13,7 +13,7 @@ using System.IO;
 using OptunaSharp;
 using OptunaSharp.Samplers;
 using OptunaSharp.Visualization.Plotly;
-using Plotly.NET.CSharp;
+using Plotly.NET;
 
 var study = Optuna.CreateStudy(sampler: new RandomSampler(0));
 study.Optimize(trial =>
@@ -23,16 +23,28 @@ study.Optimize(trial =>
     return (x - 2) * (x - 2) + (y + 3) * (y + 3);
 }, nTrials: 50);
 
-Plotly.NET.GenericChart chart = PlotlyVisualization.PlotOptimizationHistory(study);
-chart.SaveHtml("history.html");
-File.WriteAllText("history.json", Plotly.NET.GenericChart.toJson(chart));
+GenericChart chart = PlotlyVisualization.PlotOptimizationHistory(study);
+chart.WriteHtml("history.html");
+File.WriteAllText("history.json", GenericChart.toJson(chart));
 // Optional for an interactive local session:
 chart.Show();
 ```
 
-`SaveHtml` and `Show` are Plotly.NET.CSharp extensions; `Show` opens a browser. The example imports `Plotly.NET.CSharp` alone and writes `Plotly.NET.GenericChart` in full: `Plotly.NET` defines its own `SaveHtml` and `Show` extensions on `GenericChart`, so a file that imports both namespaces cannot call them without error CS0121 ("the call is ambiguous"). `GenericChart.toJson` exports the figure representation, useful for inspection or integration with a Plotly frontend. Generating the chart or writing its JSON does not launch a browser. `IsAvailable` is always `true` because Plotly.NET is a required package dependency; it is not a browser or display-environment probe. [Public facade](https://github.com/SciSharp/OptunaSharp/blob/main/src/OptunaSharp.Visualization.Plotly/PlotlyVisualization.cs), [JSON inspection tests](https://github.com/SciSharp/OptunaSharp/blob/main/test/OptunaSharp.Tests/Visualization/Plotly/PlotlyChartCustomizationTests.cs).
+`WriteHtml` writes a complete page, as `figure.write_html` does in Python, and `ToHtml` returns it as a string. `Show` is Plotly.NET's and opens a browser. (`Plotly.NET` and `Plotly.NET.CSharp` both define `Show` and a `SaveHtml` of their own, so a file that imports both namespaces cannot call those without error CS0121, "the call is ambiguous".) `GenericChart.toJson` exports the figure representation, useful for inspection or integration with a Plotly frontend. Generating the chart or writing its JSON does not launch a browser. `IsAvailable` is always `true` because Plotly.NET is a required package dependency; it is not a browser or display-environment probe. [Public facade](https://github.com/SciSharp/OptunaSharp/blob/main/src/OptunaSharp.Visualization.Plotly/PlotlyVisualization.cs), [JSON inspection tests](https://github.com/SciSharp/OptunaSharp/blob/main/test/OptunaSharp.Tests/Visualization/Plotly/PlotlyChartCustomizationTests.cs).
 
-HTML output still needs a working plotly.js loading configuration in the browser. This package exposes Plotly.NET's chart and HTML configuration rather than implementing its own hosting or image-export service. It does not add a server-side PNG, SVG, or PDF export API or image-renderer dependency. The `staticPlot` configuration flag disables chart interaction; it does not convert the figure to a bitmap. [Package dependencies](https://github.com/SciSharp/OptunaSharp/blob/main/src/OptunaSharp.Visualization.Plotly/OptunaSharp.Visualization.Plotly.csproj), [configuration surface](https://github.com/SciSharp/OptunaSharp/blob/main/src/OptunaSharp.Visualization.Plotly/PlotlyChartCustomization.cs).
+A page loads plotly.js from Plotly's content delivery network when somebody opens it. For readers without access to it, write the library into the page: `chart.WriteHtml("history.html", includePlotlyJs: true)`, which adds about 4 MB. The package does not add a server-side PNG, SVG, or PDF export API or image-renderer dependency. The `staticPlot` configuration flag disables chart interaction; it does not convert the figure to a bitmap. [Package dependencies](https://github.com/SciSharp/OptunaSharp/blob/main/src/OptunaSharp.Visualization.Plotly/OptunaSharp.Visualization.Plotly.csproj), [configuration surface](https://github.com/SciSharp/OptunaSharp/blob/main/src/OptunaSharp.Visualization.Plotly/PlotlyChartCustomization.cs).
+
+### Pages that others open
+
+A chart shows names from the study: its own, those of parameters and categories, and user attributes. They stay text whatever they contain, in every page of a chart from this package, also through Plotly.NET's own `SaveHtml` or `GenericChart.toEmbeddedHTML`. (Until OptunaSharp 1.2.0 they did not: a name with `</script><script>…` ran as a script in the reader's browser. Pages written by those versions stay as they are; write them again if other people could name things in the study.) Text that you add to a chart yourself, such as `.WithTitle(study.StudyName)`, is protected by `ToHtml` and `WriteHtml` only, so prefer them for pages you serve:
+
+```csharp
+using OptunaSharp.Storages;   // BaseStorage, from the container
+
+app.MapGet("/studies/{name}/history", (string name, BaseStorage storage) => Results.Content(
+    PlotlyVisualization.PlotOptimizationHistory(Optuna.LoadStudy(name, storage)).ToHtml(),
+    "text/html; charset=utf-8"));
+```
 
 ## All supported charts
 
@@ -60,7 +72,7 @@ using OptunaSharp.Importance;
 
 PlotlyVisualization.PlotParamImportances(
     study, evaluator: new FanovaImportanceEvaluator(seed: 0))
-    .SaveHtml("importances.html");
+    .WriteHtml("importances.html");
 ```
 
 The estimator determines which parameters and trials contribute; rendering does not train a different estimator behind that API. [Importance default](https://github.com/SciSharp/OptunaSharp/blob/main/src/OptunaSharp.Core/Importance/ImportanceFunctions.cs), [plot data construction](https://github.com/SciSharp/OptunaSharp/blob/main/src/OptunaSharp.Core/Visualization/ParamImportances.cs).
@@ -76,7 +88,7 @@ PlotlyVisualization.PlotSlice(
     @params: new[] { "learning_rate", "depth" },
     target: trial => trial.Values![0],
     targetName: "Validation loss")
-    .SaveHtml("loss-slice.html");
+    .WriteHtml("loss-slice.html");
 ```
 
 Without that target, the scalar data builders reject a multi-objective study. Parameter selections must name parameters present in the study's relevant completed trials. Missing or nonfinite values are handled by each data builder, so a chart is not a promise to display every stored trial. Parallel-coordinate plots have a dedicated multi-objective path and place missing parameter values on a labeled `None` position. Their renderer uses ordinary scatter-line traces and axis annotations, rather than Plotly's `parcoords` trace. Infeasible lines are dotted. [Argument validation](https://github.com/SciSharp/OptunaSharp/blob/main/src/OptunaSharp.Core/Visualization/VisualizationUtils.cs), [parallel-coordinate data](https://github.com/SciSharp/OptunaSharp/blob/main/src/OptunaSharp.Core/Visualization/ParallelCoordinate.cs), [renderer](https://github.com/SciSharp/OptunaSharp/blob/main/src/OptunaSharp.Visualization.Plotly/Renderers/ParallelCoordinatePlot.cs).
@@ -93,7 +105,7 @@ For hypervolume, pass the reference point in the study's original objective unit
 
 ## Customize the figure and HTML
 
-Use `Plotly.NET` for native fluent methods such as `WithConfig`, `WithLayout`, `WithSize`, and `WithTitle`. OptunaSharp adds `WithDisplayOptions` and `WithCustomization`, plus overloads accepting the same customization bundle:
+Use `Plotly.NET` for native fluent methods such as `WithConfig`, `WithLayout`, `WithSize`, and `WithTitle`. OptunaSharp adds `ToHtml`, `WriteHtml`, `WithDisplayOptions` and `WithCustomization`, plus overloads accepting the same customization bundle:
 
 ```csharp
 var config = new Config();
@@ -108,14 +120,14 @@ var customization = new PlotlyChartCustomization
 {
     Config = config,
     Layout = layout,
-    DisplayOptions = new DisplayOptions()
+    DisplayOptions = DisplayOptions.setDocumentTitle("Search progress").Invoke(new DisplayOptions())
 };
 
 PlotlyVisualization.PlotOptimizationHistory(study, customization)
-    .SaveHtml("custom-history.html");
+    .WriteHtml("custom-history.html");
 ```
 
-The bundle applies layout first, then configuration, then HTML display options. Layout merges with the generated layout: unmodified axes/title keys survive, and caller values win on conflicts. A null bundle member is skipped. `DisplayOptions` is attached to the HTML representation and is not included in figure JSON. These customizations leave the data traces unchanged. Plotly.NET's layout merge can mutate a chart in place; render separate charts or capture the canonical JSON before customizing when comparing variants. [Extensions](https://github.com/SciSharp/OptunaSharp/blob/main/src/OptunaSharp.Visualization.Plotly/PlotlyChartExtensions.cs), [customization and mutation tests](https://github.com/SciSharp/OptunaSharp/blob/main/test/OptunaSharp.Tests/Visualization/Plotly/PlotlyChartCustomizationAllPlotsTests.cs).
+The bundle applies layout first, then configuration, then HTML display options. Layout merges with the generated layout: unmodified axes/title keys survive, and caller values win on conflicts. Display options merge in the same way: what you leave out, such as the reference to plotly.js, keeps its default. A null bundle member is skipped. `DisplayOptions` is attached to the HTML representation and is not included in figure JSON. These customizations leave the data traces unchanged. Plotly.NET's layout merge can mutate a chart in place; render separate charts or capture the canonical JSON before customizing when comparing variants. [Extensions](https://github.com/SciSharp/OptunaSharp/blob/main/src/OptunaSharp.Visualization.Plotly/PlotlyChartExtensions.cs), [customization and mutation tests](https://github.com/SciSharp/OptunaSharp/blob/main/test/OptunaSharp.Tests/Visualization/Plotly/PlotlyChartCustomizationAllPlotsTests.cs).
 
 ## Data-only use and verification
 

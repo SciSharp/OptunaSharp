@@ -32,6 +32,7 @@ services:
         OPTUNASHARP_VERSION: ${OPTUNASHARP_VERSION:-0.1.0}
     environment:
       OPTUNASHARP_VERSION: ${OPTUNASHARP_VERSION:-0.1.0}
+      DOTNET_EnableHWIntrinsic: "${DOTNET_EnableHWIntrinsic:-1}"
       PACKAGE_PARITY_ORACLE_DIR: /work/oracle
       PACKAGE_PARITY_REQUIRE: "1"
       # Reach the composed Redis by service name. PackagedRedisJournalParityTests uses this — and because

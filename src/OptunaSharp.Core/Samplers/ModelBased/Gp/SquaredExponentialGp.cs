@@ -140,20 +140,20 @@ internal sealed class SquaredExponentialGp
         NumSharp.LinAlgError? lastError = null;
         foreach (double jitter in JitterLevels)
         {
-            var c = (double[,])r.Clone();
-            for (int i = 0; i < n; i++) c[i, i] += jitter;
+            // The diagonal is exactly one. Reset it on each retry so jitter never accumulates.
+            for (int i = 0; i < n; i++) r[i, i] = 1.0 + jitter;
             try
             {
-                double[,] l = LinAlg.Cholesky(c);           // c = L·Lᵀ
-                double[] invLy = LinAlg.SolveTriangular(l, y, upper: false);       // L⁻¹y
-                double[] alpha = LinAlg.SolveTriangular(Transpose(l), invLy, upper: true);  // L⁻ᵀL⁻¹y = R⁻¹y
+                double[,] l = LinAlg.Cholesky(r);
+                double[] invLy = LinAlg.SolveTriangular(l, y, upper: false);
 
                 // Profiled amplitude s² = yᵀR⁻¹y / n = ‖L⁻¹y‖² / n (Rasmussen & Williams, concentrated MLE).
                 double quad = 0.0;
                 for (int i = 0; i < n; i++) quad += invLy[i] * invLy[i];
                 double signalVar = quad / n;
 
-                return new SquaredExponentialGp(x, isCategorical, lengthScale, categoricalScale, l, alpha, signalVar);
+                LinAlg.SolveTriangularInPlace(l, invLy, upper: false, transposeA: true); // R⁻¹y
+                return new SquaredExponentialGp(x, isCategorical, lengthScale, categoricalScale, l, invLy, signalVar);
             }
             catch (NumSharp.LinAlgError e)
             {
@@ -192,11 +192,10 @@ internal sealed class SquaredExponentialGp
 
         foreach (double jitter in JitterLevels)
         {
-            var c = (double[,])r.Clone();
-            for (int i = 0; i < n; i++) c[i, i] += jitter;
+            for (int i = 0; i < n; i++) r[i, i] = 1.0 + jitter;
             try
             {
-                double[,] l = LinAlg.Cholesky(c);
+                double[,] l = LinAlg.Cholesky(r);
                 double[] invLy = LinAlg.SolveTriangular(l, y, upper: false);
                 double quad = 0.0;
                 for (int i = 0; i < n; i++) quad += invLy[i] * invLy[i];
@@ -232,7 +231,7 @@ internal sealed class SquaredExponentialGp
             throw new ArgumentException(string.Create(CultureInfo.InvariantCulture,
                 $"Query point must have length {_dim}."), nameof(xStar));
 
-        var r = new double[_n];
+        Span<double> r = _n <= 128 ? stackalloc double[_n] : new double[_n];
         for (int j = 0; j < _n; j++)
             r[j] = CorrelationTo(xStar, j);
 
@@ -241,9 +240,9 @@ internal sealed class SquaredExponentialGp
             mean += r[j] * _alpha[j];
 
         // rᵀR⁻¹r = ‖L⁻¹r‖².
-        double[] invLr = LinAlg.SolveTriangular(_cholL, r, upper: false);
+        LinAlg.SolveTriangularInPlace(_cholL, r, upper: false);
         double rRinvR = 0.0;
-        for (int j = 0; j < _n; j++) rRinvR += invLr[j] * invLr[j];
+        for (int j = 0; j < _n; j++) rRinvR += r[j] * r[j];
 
         double var = _signalVar * Math.Max(0.0, 1.0 - rRinvR);
         return (mean, var);
@@ -323,18 +322,5 @@ internal sealed class SquaredExponentialGp
             }
         }
         return r;
-    }
-
-    /// <summary>Returns a new matrix with rows and columns exchanged (for the <c>L⁻ᵀ</c> triangular solve).</summary>
-    /// <param name="a">The matrix to transpose.</param>
-    /// <returns>The transposed matrix.</returns>
-    private static double[,] Transpose(double[,] a)
-    {
-        int rows = a.GetLength(0), cols = a.GetLength(1);
-        var t = new double[cols, rows];
-        for (int i = 0; i < rows; i++)
-            for (int j = 0; j < cols; j++)
-                t[j, i] = a[i, j];
-        return t;
     }
 }

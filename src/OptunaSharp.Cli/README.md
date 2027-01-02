@@ -4,8 +4,8 @@ The **`optunasharp` command-line tool** — a faithful port of the [Optuna](http
 CLI (`optuna/cli.py`) for [OptunaSharp](https://github.com/SciSharp/OptunaSharp), built on
 [System.CommandLine](https://learn.microsoft.com/dotnet/standard/commandline/).
 
-Create and inspect studies and drive ask/tell trials from the shell, against **journal-file**,
-**SQLite** (`RDBStorage`) and **Redis** storages — with **byte-identical `value`/`json`/`table`/`yaml`
+Create and inspect studies and drive ask/tell trials from the shell, against **SQLite**, **PostgreSQL**,
+**MySQL**, **Redis** and **journal-file** storages — with **byte-identical `value`/`json`/`table`/`yaml`
 output** to the `optuna` command (verified live against Optuna 5.0.0; `yaml` is a port of PyYAML's `safe_dump`,
 pinned by a 763-case corpus).
 
@@ -21,8 +21,8 @@ The tool comes in two forms. Both have the same commands and print the same outp
 | .NET tool | the .NET SDK, 8 or 10 | `dotnet tool install --global OptunaSharp.Cli` |
 
 Either way the command is `optunasharp` (the name `optuna` belongs to the Python package; this is the
-drop-in .NET port). It bundles the SQLite and StackExchange.Redis storage backends, so `sqlite:///`
-and `redis://` URLs work out of the box; journal-file storage is built in.
+drop-in .NET port). `sqlite:///`, `postgresql://`, `mysql://` and `redis://` URLs work out of the box, and so
+does a journal file.
 
 ### Portable binary
 
@@ -69,7 +69,7 @@ CMA-ES study in a SQLite file.
 
 What to know about it:
 
-- **Size.** About 57 to 67 MB to download and 152 to 178 MB on disk, depending on the platform. The archive is the compressed form; the
+- **Size.** About 72 to 83 MB to download and 189 to 220 MB on disk, depending on the platform. The archive is the compressed form; the
   executable itself is not compressed, because a compressed one is unpacked into memory on every start.
 - **Start-up.** The binary is compiled ahead of time (ReadyToRun), which matters for a tool that starts a
   process per command: an `ask` and a `tell` on a SQLite study driven by TPE took 0.78 s, against 1.06 s
@@ -78,10 +78,12 @@ What to know about it:
   (22 MB on Windows x64, 28 MB on Linux x64) to `~/.net/optunasharp/` on Linux and macOS, or `%TEMP%\.net\optunasharp\` on Windows.
   Set `DOTNET_BUNDLE_EXTRACT_BASE_DIR` to put them elsewhere, for example when the home folder is
   read-only. Each version writes a folder of its own; the folders of older versions can be deleted.
-- **Linux: glibc.** The `linux-x64` and `linux-arm64` binaries need glibc 2.34 or newer, which the bundled
-  SQLite library requires: Ubuntu 22.04, Debian 12, RHEL 9 and their successors. On glibc 2.28 (RHEL 8)
-  the tool starts, and any `sqlite:///` storage fails to load. The .NET tool ships the same library and
-  has the same limit.
+  The folder's file system must allow programs. Docker's `--tmpfs /tmp` does not; write `--tmpfs /tmp:exec`.
+- **Linux: glibc.** The `linux-x64` and `linux-arm64` binaries need glibc 2.28 or newer: RHEL 8, Debian 10,
+  Ubuntu 20.04 and their successors.
+- **Linux: OpenSSL.** .NET takes its random numbers from it, so `ask` needs it, and so do PostgreSQL, MySQL and Redis
+  storages. Servers have it. Debian 12's container images do not (`apt-get install libssl3`), and the tool then stops with
+  "No usable version of libssl was found".
 - **Linux: ICU.** .NET looks for the ICU libraries at start. Desktop and server installations have them;
   minimal container images do not, and the tool then stops with "Couldn't find a valid ICU package".
   Install ICU (`libicu` on RHEL, a versioned package such as `libicu76` on Debian and Ubuntu, `icu-libs`
@@ -118,11 +120,14 @@ The `--storage` URL is resolved exactly as Optuna resolves it: a `redis…` URL 
 backend; an existing file → a journal-file backend; otherwise → `RDBStorage`, where only SQLAlchemy's
 `ArgumentError` (a string that is not a URL, an unknown dialect) becomes Optuna's
 `Failed to guess storage class from storage_url` usage error and every other error propagates.
-The URL's dialect picks the RDB package: SQLite is bundled; a PostgreSQL or MySQL URL needs the
-`OptunaSharp.Storage.EFCore` package, which the tool does not ship, and fails with Optuna's
-`ImportError` text. `--storage-class` forces the class (`RDBStorage`, `JournalFileBackend`,
-`JournalRedisBackend`, and the deprecated `JournalFileStorage` / `JournalRedisStorage` aliases). The
-`OPTUNA_STORAGE` environment variable is honored as a fallback, like Optuna's.
+The URL's dialect picks the database: SQLite, PostgreSQL (`postgresql://`) or MySQL and MariaDB (`mysql://`,
+`mariadb://`); `oracle://` and `mssql://` fail with Optuna's `ImportError` text. `--storage-class` forces the
+class (`RDBStorage`, `JournalFileBackend`, `JournalRedisBackend`, and the deprecated `JournalFileStorage` /
+`JournalRedisStorage` aliases). The `OPTUNA_STORAGE` environment variable is honored as a fallback, like
+Optuna's; use it for a URL with a password, which other users of the machine can read from a command line.
+
+The exit status is Optuna's: 0 for success, 1 when the command has failed, 2 when it was called wrongly.
+Numbers are read as Python reads them, whatever the machine's locale: `0.25`, `1e-3`, `inf`.
 
 ## Examples
 
@@ -160,8 +165,8 @@ its implicit resolver would reinterpret); YAML byte-parity is not a goal.
 
 - **`storage upgrade`** replays Optuna's alembic migration chain to migrate an older SQLite database
   to the head schema — the same behavior as Python's `optuna storage upgrade`, producing a
-  byte-for-byte identical file. (SQLite backend; the EF Core PostgreSQL/MySQL backend is still
-  head-only.)
+  byte-for-byte identical file. For PostgreSQL and MySQL it only checks: an older schema has to be upgraded
+  with Python's `optuna storage upgrade` once, and the command says so and exits with 1.
 - **Redis** is wired to the `StackExchange.Redis` backend (the SciSharp-canonical .NET Redis client).
 - Help text and validation-error wording are System.CommandLine's, not argparse's; command **output**
   (stdout) is what matches Optuna.

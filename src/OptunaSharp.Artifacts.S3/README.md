@@ -24,7 +24,12 @@ ArtifactFunctions.UploadArtifact(artifactStore, filePath, trial);
 ```
 
 Pass your own `IAmazonS3` client to control credentials, region, or endpoint — including any
-S3-compatible store. (For Cloudflare R2 specifically, see `OptunaSharp.Artifacts.R2`.)
+S3-compatible store. (For Cloudflare R2 specifically, see `OptunaSharp.Artifacts.R2`.) If such a server
+refuses uploads with an error that names `STREAMING-…-PAYLOAD`, set `UnsignedPayload = true` on the store.
+
+Artifacts of any size are streamed, from 16 MB on in parts. A transfer that stands still for 60 seconds
+(`Timeout`) is tried again, three times in all, and a download goes on where it broke. IAM roles for service
+accounts on EKS work without another package.
 
 ## License
 

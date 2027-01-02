@@ -85,9 +85,7 @@ space, crossover, child-generation strategy, and the `ConditionalParams` rule ty
 
 ## See also
 
-The full design write-up (motivation, the activation algebra, the three integration seams, the
-math-neutrality property, and the dynamic dormant-memory mode) lives in
-[`docs/NSGA-III-DCPARA.md`](../../../NSGA-III-DCPARA.md). The user-facing guide, with the rule syntax and
-the null-control guarantees, is in [Samplers § Conditional parameters](../samplers.md). Also:
+The user-facing guide, with the rule syntax and the null-control guarantees, is in
+[Samplers § Conditional parameters](../samplers.md). Also:
 [NSGA-III (2014)](../methods/nsga-iii.md) · [Search Spaces](../search-spaces.md) ·
 [Multi-objective Optimization](../multi-objective.md) · the [API reference](../../api/index.md).

@@ -89,6 +89,26 @@ public class GridSamplerTests
     }
 
     [TestMethod]
+    public void RunningRepeat_OfFinishedPoint_DoesNotKeepGridOpen()
+    {
+        // Optuna 5.0.0, seed 3. The fourth ask repeats grid id 1 while all three are running.
+        // Once id 1 finishes, only id 2 is eligible, even with another id 1 still running.
+        var sampler = new GridSampler(
+            new Dictionary<string, IReadOnlyList<CategoricalChoice>> { ["x"] = new CategoricalChoice[] { 0, 1, 2 } },
+            seed: 3);
+        var study = Optuna.CreateStudy(sampler: sampler);
+        var trials = Enumerable.Range(0, 4).Select(_ => study.Ask()).ToArray();
+        trials.Select(t => t.SuggestInt("x", 0, 2)).Should().Equal(1L, 0L, 2L, 0L);
+        sampler.IsExhausted(study).Should().BeFalse();
+        study.Tell(trials[0], 0.0);
+        study.Tell(trials[1], 0.0);
+        sampler.IsExhausted(study).Should().BeFalse();
+        Action last = () => study.Tell(trials[2], 0.0);
+        last.Should().Throw<NumSharp.RuntimeError>("the final tell calls Study.Stop outside Optimize");
+        sampler.IsExhausted(study).Should().BeTrue();
+    }
+
+    [TestMethod]
     public void IsExhausted_Reports_Grid_Completion()
     {
         var sampler = new GridSampler(

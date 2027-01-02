@@ -1,9 +1,12 @@
 using System;
+using System.IO;
 using AwesomeAssertions;
 using MySqlConnector;
 using Npgsql;
 using NumSharp;
 using OptunaSharp.Storages.EFCore;
+// Both the SQLite and EF Core packages expose an `RDBStorage`; this suite means the EF Core one.
+using RDBStorage = OptunaSharp.Storages.EFCore.RDBStorage;
 
 namespace OptunaSharp.Tests.Storage;
 
@@ -126,6 +129,82 @@ public class EFCoreRdbUrlTests
     {
         var b = Pg("postgresql://u:p@localhost/db?sslmode=require");
         b.SslMode.Should().Be(SslMode.Require);
+    }
+
+    /// <summary>
+    ///     A root certificate turns <c>sslmode=require</c> into a check of the server, as in libpq: from the URL, from
+    ///     <c>PGSSLROOTCERT</c>, and from the user's own <c>root.crt</c>. Npgsql's <c>Require</c> ignored the certificate, so a
+    ///     worker sent its password to any server that answered.
+    /// </summary>
+    /// <remarks>
+    ///     libpq looks whether the file exists and goes on without a check when it does not; weaker modes than
+    ///     <c>require</c> keep their meaning. Both are Python's behavior and are pinned here too.
+    /// </remarks>
+    [TestMethod]
+    public void SslModeRequire_WithARootCertificate_ChecksTheServer()
+    {
+        string folder = Path.Combine(Path.GetTempPath(), "optunasharp-" + Guid.NewGuid().ToString("N"));
+        // The user's own certificate folder, which libpq reads on every platform: an empty one unless the test fills it.
+        string homeVariable = OperatingSystem.IsWindows() ? "APPDATA" : "HOME";
+        string own = OperatingSystem.IsWindows() ? Path.Combine(folder, "postgresql", "root.crt") : Path.Combine(folder, ".postgresql", "root.crt");
+        string? home = Environment.GetEnvironmentVariable(homeVariable), variable = Environment.GetEnvironmentVariable("PGSSLROOTCERT");
+        Directory.CreateDirectory(Path.GetDirectoryName(own)!);
+        string named = Path.Combine(folder, "ca.pem");
+        File.WriteAllText(named, "a certificate");
+        try
+        {
+            Environment.SetEnvironmentVariable("PGSSLROOTCERT", null);
+            Environment.SetEnvironmentVariable(homeVariable, folder);
+            string file = Uri.EscapeDataString(named);
+
+            var given = Pg($"postgresql://u:p@localhost/db?sslmode=require&sslrootcert={file}");
+            given.SslMode.Should().Be(SslMode.VerifyCA);
+            given.RootCertificate.Should().Be(named);
+
+            Pg("postgresql://u:p@localhost/db?sslmode=require").SslMode.Should().Be(SslMode.Require, "no certificate is in reach");
+            Pg($"postgresql://u:p@localhost/db?sslmode=require&sslrootcert={file}-missing").SslMode.Should().Be(SslMode.Require);
+            Pg($"postgresql://u:p@localhost/db?sslmode=prefer&sslrootcert={file}").SslMode.Should().Be(SslMode.Prefer);
+            Pg($"postgresql://u:p@localhost/db?sslmode=verify-full&sslrootcert={file}").SslMode.Should().Be(SslMode.VerifyFull);
+
+            Environment.SetEnvironmentVariable("PGSSLROOTCERT", named);
+            Pg("postgresql://u:p@localhost/db?sslmode=require").SslMode.Should().Be(SslMode.VerifyCA);
+            Environment.SetEnvironmentVariable("PGSSLROOTCERT", null);
+
+            // .NET reads %APPDATA% from the profile, not from the variable, so the user's own file can only be moved on Unix.
+            if (!OperatingSystem.IsWindows())
+            {
+                File.WriteAllText(own, "a certificate");
+                var fromHome = Pg("postgresql://u:p@localhost/db?sslmode=require");
+                fromHome.SslMode.Should().Be(SslMode.VerifyCA);
+                fromHome.RootCertificate.Should().Be(own);
+            }
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable(homeVariable, home);
+            Environment.SetEnvironmentVariable("PGSSLROOTCERT", variable);
+            Directory.Delete(folder, recursive: true);
+        }
+    }
+
+    /// <summary>
+    ///     A URL that names several hosts, or the kind of server it wants, gives a data source. Npgsql refused both forms
+    ///     (<c>TargetSessionAttributes cannot be specified</c> for several hosts, <c>only supported with multiple hosts</c> for
+    ///     one), so a cluster without a virtual address could not be opened from the URL that Python workers use.
+    /// </summary>
+    /// <param name="url">The URL, as a team writes it.</param>
+    [TestMethod]
+    [DataRow("postgresql://u:p@/db?host=h1:5432&host=h2:5432&target_session_attrs=read-write")]
+    [DataRow("postgresql://u:p@/db?host=h1&host=h2&target_session_attrs=prefer-standby")]
+    [DataRow("postgresql://u:p@h1/db?target_session_attrs=primary")]
+    [DataRow("postgresql://u:p@/db?host=/var/run/postgresql&target_session_attrs=read-only")]
+    [DataRow("postgresql://u:p@[::1]:5433/db?target_session_attrs=standby")]
+    [DataRow("postgresql://u:p@h1/db?target_session_attrs=any")]
+    [DataRow("postgresql://u:p@/db?host=h1&host=h2")]
+    public void TargetSessionAttributes_AndSeveralHosts_BuildADataSource(string url)
+    {
+        using NpgsqlDataSource source = RdbDataSources.BuildPostgres(Pg(url).ConnectionString, null, default);
+        source.Should().NotBeNull();
     }
 
     /// <summary>

@@ -15,11 +15,76 @@ namespace OptunaSharp.Tests.Artifacts;
 ///     Unit tests for the S3 backend (<see cref="Boto3ArtifactStore" />), driven by a mocked
 ///     <see cref="IAmazonS3" /> — no live bucket. Every public ctor and method plus every branch
 ///     (not-found mapping, error propagation, both <c>avoidBufCopy</c> modes) is exercised. Live
-///     round-trips are in <see cref="S3IntegrationTests" /> (against the S3-compatible emulator).
+///     round-trips are in <see cref="S3IntegrationTests" /> (against the S3-compatible emulator);
+///     parts, limits, silent servers and broken downloads are in <see cref="S3TransferTests" />.
 /// </summary>
 [TestClass]
 public class Boto3ArtifactStoreTests
 {
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public void TransientObject_LostUploadReplyCannotReplaceAnotherWriter(bool r2)
+    {
+        var client = new Mock<IAmazonS3>();
+        int calls = 0;
+        client.Setup(c => c.PutObjectAsync(It.IsAny<PutObjectRequest>(), It.IsAny<CancellationToken>()))
+            .Returns((PutObjectRequest request, CancellationToken _) =>
+            {
+                Assert.AreEqual(42, request.InputStream.ReadByte());
+                if (++calls == 1)
+                    throw S3Error("SlowDown", HttpStatusCode.ServiceUnavailable);
+                Assert.AreEqual("*", request.IfNoneMatch);
+                return System.Threading.Tasks.Task.FromResult(new PutObjectResponse());
+            });
+        IArtifactStore store = r2 ? new R2ArtifactStore(client.Object, "bucket") : new Boto3ArtifactStore("bucket", client.Object);
+        store.Write("item", new MemoryStream([0, 42]) { Position = 1 });
+        Assert.AreEqual(2, calls);
+    }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public void TransientObject_LostDeleteReplyOnlyChecksForAbsence(bool replaced)
+    {
+        var client = new Mock<IAmazonS3>();
+        client.Setup(c => c.DeleteObjectAsync(It.IsAny<DeleteObjectRequest>(), It.IsAny<CancellationToken>()))
+            .ThrowsAsync(S3Error("Unavailable", HttpStatusCode.ServiceUnavailable));
+        client.Setup(c => c.GetObjectMetadataAsync(It.IsAny<GetObjectMetadataRequest>(), It.IsAny<CancellationToken>()))
+            .Returns(() => replaced ? System.Threading.Tasks.Task.FromResult(new GetObjectMetadataResponse())
+                : throw S3Error("NoSuchKey", HttpStatusCode.NotFound));
+        var store = new Boto3ArtifactStore("bucket", client.Object);
+        if (replaced)
+            Assert.ThrowsExactly<InvalidOperationException>(() => store.Remove("item"));
+        else
+            store.Remove("item");
+        client.Verify(c => c.DeleteObjectAsync(It.IsAny<DeleteObjectRequest>(), It.IsAny<CancellationToken>()), Times.Once);
+        client.Verify(c => c.GetObjectMetadataAsync(It.Is<GetObjectMetadataRequest>(r => r.Key == "item"),
+            It.IsAny<CancellationToken>()), Times.Once);
+    }
+
+    [TestMethod]
+    public void TransientObject_BackoffCannotRestartACompletedRetrySequence()
+    {
+        var client = new Mock<IAmazonS3>();
+        client.Setup(c => c.PutObjectAsync(It.IsAny<PutObjectRequest>(), It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new TimeoutException("unknown write outcome"));
+        var store = new Backoff(new Boto3ArtifactStore("bucket", client.Object), maxRetries: 2, minDelay: 0.001);
+        Assert.ThrowsExactly<TimeoutException>(() => store.Write("item", new MemoryStream([1])));
+        client.Verify(c => c.PutObjectAsync(It.IsAny<PutObjectRequest>(), It.IsAny<CancellationToken>()), Times.Exactly(3));
+    }
+
+    [TestMethod]
+    public void TransientObject_RefusesChangedBytesEvenIfRangeWasAccepted()
+    {
+        var client = new Mock<IAmazonS3>();
+        client.SetupSequence(c => c.GetObjectAsync(It.IsAny<GetObjectRequest>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new GetObjectResponse { ResponseStream = new MemoryStream([1]), ContentLength = 2, ETag = "v1" })
+            .ReturnsAsync(new GetObjectResponse { ResponseStream = new MemoryStream([2]), ContentLength = 1, ETag = "v2" });
+        using var reader = new Boto3ArtifactStore("bucket", client.Object).OpenReader("item");
+        Assert.ThrowsExactly<InvalidOperationException>(() => reader.CopyTo(Stream.Null));
+    }
+
     private static AmazonS3Exception S3Error(string code, HttpStatusCode status)
         => new("err", ErrorType.Sender, code, "req-id", status);
 
@@ -106,37 +171,29 @@ public class Boto3ArtifactStoreTests
 
     // ---- Write ----
 
+    /// <summary>
+    ///     The caller's stream is read directly, whatever <c>avoidBufCopy</c> says: the copy that its default made until 1.2.0 took
+    ///     two to three times the artifact's size in memory (CLOUD-2). It is never closed.
+    /// </summary>
+    /// <param name="avoidBufCopy">Optuna's parameter, which has no effect any more.</param>
     [TestMethod]
-    public void Write_AvoidBufCopyFalse_CopiesToBuffer_AndUploadsContent()
+    [DataRow(false)]
+    [DataRow(true)]
+    public void Write_UploadsTheCallersStream_WithoutACopy(bool avoidBufCopy)
     {
         byte[] data = { 9, 8, 7 };
         var source = new MemoryStream(data);
         var (client, captured, uploaded) = CapturingPutClient();
-        var store = new Boto3ArtifactStore("bucket", client.Object); // avoidBufCopy defaults to false
+        var store = new Boto3ArtifactStore("bucket", client.Object, avoidBufCopy);
 
         store.Write("art-2", source);
 
         captured.Value!.BucketName.Should().Be("bucket");
         captured.Value.Key.Should().Be("art-2");
         captured.Value.AutoCloseStream.Should().BeFalse("the SDK must never close the caller's stream");
-        captured.Value.InputStream.Should().NotBeSameAs(source, "avoidBufCopy=false uploads a buffered copy");
         uploaded.Value.Should().Equal(data);
+        source.Position.Should().Be(3, "the bytes were read from the source itself");
         source.CanRead.Should().BeTrue("Write must not dispose the caller's stream");
-    }
-
-    [TestMethod]
-    public void Write_AvoidBufCopyTrue_UploadsCallerStreamDirectly()
-    {
-        byte[] data = { 4, 4, 2 };
-        var source = new MemoryStream(data);
-        var (client, captured, uploaded) = CapturingPutClient();
-        var store = new Boto3ArtifactStore("bucket", client.Object, avoidBufCopy: true);
-
-        store.Write("art-3", source);
-
-        captured.Value!.AutoCloseStream.Should().BeFalse();
-        captured.Value.InputStream.Should().BeSameAs(source, "avoidBufCopy=true uploads the source stream directly");
-        uploaded.Value.Should().Equal(data);
     }
 
     [TestMethod]

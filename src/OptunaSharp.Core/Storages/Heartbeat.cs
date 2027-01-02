@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.Threading;
 using OptunaSharp.Internal;
+using OptunaSharp.Logging;
 
 namespace OptunaSharp.Storages;
 
@@ -84,21 +85,28 @@ public sealed class NullHeartbeatThread : BaseHeartbeatThread
 
 /// <summary>Background thread that records liveness until the owning optimization scope ends.</summary>
 /// <remarks>
-///     <para><b>A failed heartbeat write ends only this thread.</b> Python's <c>_record_heartbeat</c> runs on a
-///     <c>threading.Thread</c>; when <c>record_heartbeat</c> raises (a dropped database connection, a busy
-///     SQLite file), the thread dies, <c>threading.excepthook</c> prints the error to stderr, and the trial keeps
-///     running without heartbeats. .NET instead terminates the whole process on an unhandled thread exception,
-///     so this port catches every exception the loop raises, reports it in the excepthook layout
-///     (<c>Exception in thread &lt;name&gt;:</c> followed by the exception) on the current standard error, and
-///     lets the thread end.</para>
-///     <para>Consequence, as in Optuna: once the heartbeat stops, the trial's heartbeat ages, and any worker's
-///     <see cref="HeartbeatHelpers.FailStaleTrials" /> may fail it as stale while its objective is still running.
-///     The thread does not retry, because Optuna does not.</para>
+///     <para>
+///         <b>A failed heartbeat write is repeated</b> every five seconds (or once per interval, if that is shorter) until it
+///         succeeds, so that a trial shows itself as alive again as soon as its database is back. The first failure of a row is
+///         logged, unless the storage has already said that its server is away.
+///     </para>
+///     <para>
+///         [Misaligned] In Python the heartbeat thread ends at its first failed write: after one restart of the database, or one
+///         busy moment of an SQLite file, the trial counts as dead although it runs on. Another worker then fails it and runs it
+///         again, and its result is refused, perhaps hours later. While waiting for outages is switched off
+///         (<see cref="StorageOutage.DefaultTolerance" />, or the storage's own setting, is zero) that is the behavior here,
+///         too: the exception is reported in the layout of Python's <c>threading.excepthook</c>
+///         (<c>Exception in thread &lt;name&gt;:</c>) on standard error, and the thread ends. It is never left unhandled,
+///         because .NET would end the process.
+///     </para>
 /// </remarks>
 public sealed class HeartbeatThread : BaseHeartbeatThread
 {
+    private static readonly Logger _logger = OptunaLogging.GetLogger("optuna.storages._heartbeat");
+
     private readonly int _trialId;
     private readonly IBaseHeartbeat _heartbeat;
+    private readonly object _lifecycle = new();
     private Thread? _thread;
     private ManualResetEventSlim? _stopEvent;
 
@@ -116,30 +124,75 @@ public sealed class HeartbeatThread : BaseHeartbeatThread
     ///     <see cref="Join" />. It is a background thread, so it never keeps the process alive on its own.
     /// </summary>
     /// <exception cref="System.OutOfMemoryException">There is not enough memory to start the thread.</exception>
+    /// <exception cref="InvalidOperationException">A previous start has not been joined.</exception>
     public override void Start()
     {
-        _stopEvent = new ManualResetEventSlim(false);
-        var stopEvent = _stopEvent;
-        // The name is what a failure report and a debugger show; it identifies the trial the thread served.
-        string name = string.Create(CultureInfo.InvariantCulture, $"OptunaSharp heartbeat (trial_id={_trialId})");
-        _thread = new Thread(() => RecordHeartbeat(_trialId, _heartbeat, stopEvent, name))
+        lock (_lifecycle)
         {
-            IsBackground = true,
-            Name = name,
-        };
-        _thread.Start();
+            if (_thread is not null)
+                throw new InvalidOperationException("Join the active heartbeat before starting another one.");
+
+            var stop = new ManualResetEventSlim(false);
+            try
+            {
+                string name = string.Create(CultureInfo.InvariantCulture, $"OptunaSharp heartbeat (trial_id={_trialId})");
+                var thread = new Thread(() => RecordHeartbeat(_trialId, _heartbeat, stop, name))
+                {
+                    IsBackground = true,
+                    Name = name,
+                };
+                thread.Start();
+                _stopEvent = stop;
+                _thread = thread;
+            }
+            catch
+            {
+                stop.Dispose();
+                throw;
+            }
+        }
     }
 
-    /// <summary>Stops a started worker and blocks until its thread exits.</summary>
-    /// <exception cref="System.NullReferenceException">Start has not initialized the worker.</exception>
+    /// <summary>
+    ///     Stops the current heartbeat. External callers wait for its last write to finish.
+    ///     A call by the heartbeat itself only requests the stop. Safe before Start and after Join.
+    /// </summary>
     /// <exception cref="System.Threading.ThreadInterruptedException">The calling thread is interrupted while joining.</exception>
     public override void Join()
     {
-        System.Diagnostics.Debug.Assert(_stopEvent is not null);
-        System.Diagnostics.Debug.Assert(_thread is not null);
-        _stopEvent!.Set();
-        _thread!.Join();
+        Thread thread;
+        lock (_lifecycle)
+        {
+            if (_thread is null)
+                return;
+            thread = _thread;
+            _stopEvent!.Set();
+        }
+        if (thread == Thread.CurrentThread)
+            return;
+
+        // Do not hold the lifecycle gate while the callback runs. An older joiner
+        // must never dispose the signal belonging to a subsequent start.
+        MonitorGate.Wait(thread.Join);
+        lock (_lifecycle)
+        {
+            if (_thread == thread)
+            {
+                _stopEvent!.Dispose();
+                _stopEvent = null;
+                _thread = null;
+            }
+        }
     }
+
+    /// <summary>
+    ///     How long to wait before a failed heartbeat is written again: long enough not to press a database that is just coming
+    ///     back, short enough that a live trial shows itself before another worker looks for it a second time.
+    /// </summary>
+    /// <param name="interval">The configured heartbeat interval.</param>
+    /// <returns>Five seconds, or the interval if that is shorter.</returns>
+    internal static TimeSpan RetryPause(TimeSpan interval)
+        => interval < TimeSpan.FromSeconds(5) ? interval : TimeSpan.FromSeconds(5);
 
     /// <summary>
     ///     Records liveness repeatedly, using an interruptible wait so shutdown need not wait a full interval.
@@ -157,17 +210,35 @@ public sealed class HeartbeatThread : BaseHeartbeatThread
         {
             int? heartbeatInterval = heartbeat.GetHeartbeatInterval();
             System.Diagnostics.Debug.Assert(heartbeatInterval is not null);
+            TimeSpan interval = TimeSpan.FromSeconds(heartbeatInterval!.Value);
+            OutageWatch? watch = (heartbeat as IOutageAware)?.Outages;
+            bool failing = false;
             while (true)
             {
-                heartbeat.RecordHeartbeat(trialId);
-                if (stopEvent.Wait(TimeSpan.FromSeconds(heartbeatInterval!.Value)))
+                try
+                {
+                    heartbeat.RecordHeartbeat(trialId);
+                    failing = false;
+                }
+                catch (Exception e) when ((watch?.Tolerance ?? StorageOutage.DefaultTolerance) > TimeSpan.Zero &&
+                    e is not OperationCanceledException && (watch?.HeartbeatFailure is { } classify
+                        ? classify(e) != StorageFailure.Permanent
+                        : RetryWindow.Transport(e) || RetryWindow.FileBusy(e)))
+                {
+                    // Once per row of failures, and not after the storage has said that its server is away.
+                    if (!failing && watch is not { IsAway: true })
+                        _logger.Warning(string.Create(CultureInfo.InvariantCulture,
+                            $"A heartbeat of the running trial with trial_id={trialId} could not be recorded ({e.Message}). The trial goes on, and the heartbeat is tried again."));
+                    failing = true;
+                }
+                if (stopEvent.Wait(failing ? RetryPause(interval) : interval))
                     return;
             }
         }
         catch (Exception e)
         {
-            // Python: the exception ends the heartbeat thread and threading.excepthook reports it; the trial
-            // and the process keep running. Catching here is what keeps .NET from killing the process.
+            // Waiting for outages is switched off, or the interval could not be read. As in Python the exception ends the
+            // heartbeat thread, while the trial and the process go on; without this catch .NET would end the process.
             ReportUnhandledException(threadName, e);
         }
     }
@@ -201,16 +272,23 @@ public sealed class HeartbeatThread : BaseHeartbeatThread
 /// <summary>Module-level functions of <c>optuna/storages/_heartbeat.py</c>.</summary>
 public static class HeartbeatHelpers
 {
+    /// <summary>The logger of Python's module, so its level and handlers cover these messages, too.</summary>
+    private static readonly Logger _logger = OptunaLogging.GetLogger("optuna.storages._heartbeat");
+
     /// <summary>Python <c>get_heartbeat_thread(trial_id, storage)</c>.</summary>
     /// <param name="trialId">Storage identifier of the trial; distinct from its per-study trial number.</param>
     /// <param name="storage">Storage backend holding study and trial records.</param>
     /// <returns>An unstarted real or no-op worker; call Start before disposing the returned scope.</returns>
     public static BaseHeartbeatThread GetHeartbeatThread(int trialId, BaseStorage storage)
-    {
-        if (IsHeartbeatEnabled(storage))
-            return new HeartbeatThread(trialId, (IBaseHeartbeat)storage);
-        return new NullHeartbeatThread();
-    }
+        => CreateActiveHeartbeatThread(trialId, storage) ?? new NullHeartbeatThread();
+
+    // Optimize can skip the placeholder. Public callers always receive a worker.
+    /// <summary>Creates a heartbeat worker only for storage that has heartbeat reporting enabled.</summary>
+    /// <param name="trialId">Storage identifier of the trial whose heartbeat will be recorded.</param>
+    /// <param name="storage">Backend to inspect for heartbeat support and a configured interval.</param>
+    /// <returns>An unstarted worker, or null if heartbeat reporting is disabled.</returns>
+    internal static BaseHeartbeatThread? CreateActiveHeartbeatThread(int trialId, BaseStorage storage)
+        => IsHeartbeatEnabled(storage) ? new HeartbeatThread(trialId, (IBaseHeartbeat)storage) : null;
 
     /// <summary>
     ///     Fail stale trials and run their failure callbacks (Python <c>fail_stale_trials</c>,
@@ -219,6 +297,13 @@ public static class HeartbeatHelpers
     ///     The running trials whose heartbeat has not been updated for a long time will be
     ///     failed, that is, those states will be changed to <see cref="TrialState.Fail" />.
     /// </summary>
+    /// <remarks>
+    ///     [Misaligned] A trial is failed only when its heartbeat is still missing one beat later, so a call that finds stale
+    ///     trials takes up to six seconds. After an outage every heartbeat is old: the first worker to notice that the database
+    ///     is back would declare the live trials of all others dead before they had a chance to beat again, and so would a
+    ///     worker that has just started and knows nothing of the outage. Python fails them at once, and so does this method
+    ///     while waiting for outages is switched off (<see cref="StorageOutage" />).
+    /// </remarks>
     /// <param name="study">Study whose history and storage are used by the operation.</param>
     /// <exception cref="System.Exception">The storage or stale-trial callback fails; already-finished races are ignored.</exception>
     public static void FailStaleTrials(Study study)
@@ -231,8 +316,19 @@ public static class HeartbeatHelpers
         if (!IsHeartbeatEnabled(storage))
             return;
 
+        List<int> staleTrialIds = heartbeat.GetStaleTrialIds(study.StudyId);
+        if (staleTrialIds.Count > 0 && WaitsForOutages(storage))
+        {
+            // One second more than a live trial needs at most to repeat a heartbeat that failed.
+            TimeSpan interval = TimeSpan.FromSeconds(heartbeat.GetHeartbeatInterval()!.Value);
+            TimeSpan pause = HeartbeatThread.RetryPause(interval) + TimeSpan.FromSeconds(1);
+            RetryWindow.Pause(pause);
+            var stillStale = new HashSet<int>(heartbeat.GetStaleTrialIds(study.StudyId));
+            staleTrialIds.RemoveAll(id => !stillStale.Contains(id));
+        }
+
         var failedTrialIds = new List<int>();
-        foreach (int trialId in heartbeat.GetStaleTrialIds(study.StudyId))
+        foreach (int trialId in staleTrialIds)
         {
             try
             {
@@ -255,6 +351,48 @@ public static class HeartbeatHelpers
             }
         }
     }
+
+    /// <summary>
+    ///     Gives a trial that its own worker has broken off, because the run was told to stop, to the storage's callback for stale
+    ///     trials, as if the worker had been killed. With <see cref="RetryHeartbeatStaleTrialCallback" /> the trial is queued
+    ///     again, and another worker runs its parameters.
+    /// </summary>
+    /// <remarks>
+    ///     [Misaligned] In Python Optuna the trial of a killed worker is run again, because its heartbeats stop, and the trial of a
+    ///     worker that ends in an orderly way is not: <c>KeyboardInterrupt</c> stores it as failed, and a finished trial is never
+    ///     stale. So a service that breaks its work off when it is updated or scaled down would lose exactly the trials that the
+    ///     storage was asked to save. Without a callback nothing happens, and neither while waiting for outages is switched off
+    ///     (<see cref="StorageOutage" />). A callback that fails is logged and not thrown, because the caller expects the run's
+    ///     <see cref="OperationCanceledException" />.
+    /// </remarks>
+    /// <param name="study">The study of the trial.</param>
+    /// <param name="trialId">Storage identifier of the trial. It has to be stored as failed already: the callback gets a copy.</param>
+    internal static void HandBack(Study study, int trialId)
+    {
+        BaseStorage storage = study.Storage;
+        if (!IsHeartbeatEnabled(storage) || !WaitsForOutages(storage)
+            || ((IBaseHeartbeat)storage).GetHeartbeatStaleTrialCallback() is not { } callback)
+            return;
+        try
+        {
+            callback(study, storage.GetTrial(trialId).DeepCopy());
+        }
+        catch (Exception e)
+        {
+            _logger.Warning(string.Create(CultureInfo.InvariantCulture,
+                $"The trial with trial_id={trialId} was broken off because the run was told to stop, and the storage's callback for stale trials failed, so nobody may run it again: {e.Message}"), e);
+        }
+    }
+
+    /// <summary>
+    ///     Whether a storage waits for its server to come back. The same setting decides whether failed heartbeats are repeated,
+    ///     whether stale trials are looked at twice, whether a worker goes on after another one has given up its trial, and whether
+    ///     a trial that is broken off is handed back: with waiting switched off, all of these are as in Python Optuna.
+    /// </summary>
+    /// <param name="storage">The storage; one without a setting of its own follows <see cref="StorageOutage.DefaultTolerance" />.</param>
+    /// <returns><c>true</c> unless the waiting time is zero.</returns>
+    internal static bool WaitsForOutages(BaseStorage storage)
+        => ((storage as IOutageAware)?.Outages?.Tolerance ?? StorageOutage.DefaultTolerance) > TimeSpan.Zero;
 
     /// <summary>
     ///     Check whether the storage enables the heartbeat: the storage implements

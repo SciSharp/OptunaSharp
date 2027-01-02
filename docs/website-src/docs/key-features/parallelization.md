@@ -160,7 +160,8 @@ outside, pass a `CancellationToken` as `ct`:
   throws `OperationCanceledException` carrying the token. An already cancelled token runs no trial.
 - Every trial sees the token as `trial.CancellationToken`, so a long objective can stop early. A trial whose
   objective throws for the token is stored as `FAIL`, whatever `catch` holds, as Python stores the trial its
-  `KeyboardInterrupt` lands in. An objective that ignores the token runs to its end.
+  `KeyboardInterrupt` lands in. A storage with a stale-trial callback then queues it again
+  ([In production](../production.md#stopping)). An objective that ignores the token runs to its end.
 
 ```csharp
 using var signals = StopSignals.Listen();   // the first Ctrl+C or SIGTERM cancels signals.Token
@@ -304,6 +305,8 @@ study.Optimize(Objective, nTrials: 100);
 ```
 
 A [journal on Redis](../../integrations/storage/redis/index.md) works the same way, without a database.
+[In production](../production.md) describes what the workers do when the server restarts, fails over or loses data, and
+how to stop them without losing a trial.
 
 ### A gRPC proxy for thousands of workers
 
@@ -337,7 +340,9 @@ study.Optimize(Objective, nTrials: 50);
 ```
 
 The proxy uses cleartext HTTP/2 by default; the [server page](../../integrations/storage/grpc/server.md) shows how
-to add TLS. Each client refreshes its trial cache by fetching every trial that is new or not finished yet, as
+to add TLS, and what matters [in production](../../integrations/storage/grpc/server.md#in-production). Several
+proxies over one database can share one address, and workers outlast the replacement of any of them. Each client
+refreshes its trial cache by fetching every trial that is new or not finished yet, as
 Optuna's client does, so a call costs more the more trials run at once.
 
 ## Relationship to Optuna

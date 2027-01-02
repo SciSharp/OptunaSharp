@@ -22,6 +22,242 @@ public class InMemoryStorageInPlaceWritesTests
 {
     private static readonly StudyDirection[] Minimize = { StudyDirection.Minimize };
 
+    [TestMethod]
+    public void Ask_InterleavedStudiesKeepTheirOwnWaitingQueueBestTrialAndRandomStream()
+    {
+        var storage = new InMemoryStorage();
+        var a = Optuna.CreateStudy(storage: storage, sampler: new RandomSampler(seed: 31));
+        var b = Optuna.CreateStudy(storage: storage, sampler: new RandomSampler(seed: 31));
+        a.EnqueueTrial(new OrderedDict<string, object?> { ["x"] = 0.25 });
+        b.EnqueueTrial(new OrderedDict<string, object?> { ["x"] = 0.75 });
+        a.EnqueueTrial(new OrderedDict<string, object?> { ["x"] = 0.5 });
+
+        var first = a.Ask();
+        var other = b.Ask();
+        var second = a.Ask();
+        Assert.AreEqual(0.25, first.SuggestFloat("x", 0, 1));
+        Assert.AreEqual(0.75, other.SuggestFloat("x", 0, 1));
+        Assert.AreEqual(0.5, second.SuggestFloat("x", 0, 1));
+        a.Tell(second, -1.0);
+        b.Tell(other, 1.0);
+        a.Tell(first, 0.0);
+
+        var freshA = a.Ask();
+        var freshB = b.Ask();
+        Assert.AreEqual(2, freshA.Number);
+        Assert.AreEqual(1, freshB.Number);
+        Assert.AreEqual(BitConverter.DoubleToInt64Bits(freshA.SuggestFloat("x", 0, 1)),
+            BitConverter.DoubleToInt64Bits(freshB.SuggestFloat("x", 0, 1)));
+        a.Tell(freshA, -1.0);
+        b.Tell(freshB, 0.0);
+        Assert.AreEqual(second.TrialId, storage.GetBestTrial(a.StudyId).TrialId);
+        Assert.AreEqual(freshB.TrialId, storage.GetBestTrial(b.StudyId).TrialId);
+    }
+
+    [TestMethod]
+    [DataRow(true)]
+    [DataRow(false)]
+    public void RandomSearch_WideSuccessorReservesEachMapFromItsOwnPreviousCount(bool addMetadata)
+    {
+        var storage = new InMemoryStorage();
+        var study = Optuna.CreateStudy(storage: storage, sampler: new RandomSampler(92));
+        var trial = study.Ask();
+        for (int i = 0; i < 64; i++)
+            trial.SuggestFloat($"x{i}", -1, 1);
+        if (addMetadata)
+        {
+            trial.SetUserAttr("run", 1);
+            storage.SetTrialSystemAttr(trial.TrialId, "id", 2);
+            trial.Report(0.5, 1);
+        }
+        study.Tell(trial, 0.0);
+        var previous = storage.GetTrial(trial.TrialId);
+        if (!addMetadata)
+            previous.DistributionsDict.Clear();
+
+        var next = storage.GetTrial(study.Ask().TrialId);
+        Assert.AreEqual(new OrderedDict<string, object?>(64).Capacity, next.ParamsDict.Capacity);
+        Assert.AreEqual(new OrderedDict<string, BaseDistribution>(previous.Distributions.Count).Capacity,
+            next.DistributionsDict.Capacity);
+        int metadataCount = addMetadata ? 1 : 0;
+        Assert.AreEqual(new OrderedDict<string, object?>(metadataCount).Capacity, next.UserAttrsDict.Capacity);
+        Assert.AreEqual(new OrderedDict<string, object?>(metadataCount).Capacity, next.SystemAttrsDict.Capacity);
+        Assert.AreEqual(new OrderedDict<long, double>(metadataCount).Capacity, next.IntermediateValues.Capacity);
+        Assert.AreEqual(0, next.Params.Count + next.Distributions.Count + next.UserAttrs.Count
+            + next.SystemAttrs.Count + next.IntermediateValues.Count);
+    }
+
+    [TestMethod]
+    [DataRow(63)]
+    [DataRow(64)]
+    [DataRow(1000)]
+    public void RandomSearch_WideLayoutPreservesEarlierValuesAndFallsBackOnReordering(int width)
+    {
+        var storage = new InMemoryStorage();
+        var study = Optuna.CreateStudy(storage: storage, sampler: new RandomSampler(seed: 71));
+        var names = Enumerable.Range(0, width).Select(i => $"x{i}").ToArray();
+        var prior = study.Ask();
+        foreach (string name in names)
+            prior.SuggestFloat(name, -2, 2);
+        study.Tell(prior, 0.0);
+
+        var trial = study.Ask();
+        foreach (string name in names)
+            trial.SuggestFloat(name, -2, 2);
+        var running = storage.GetTrial(trial.TrialId);
+        Assert.AreEqual(width >= 64, running.HasDeferredFields);
+        Assert.IsTrue(storage.SetTrialStateValues(trial.TrialId, TrialState.Complete, new[] { 1.0 }));
+
+        var next = study.Ask();
+        double first = next.SuggestFloat(names[0], -2, 2);
+        string reordered = new string(names[^1].ToCharArray());
+        next.SuggestFloat(reordered, -2, 3);
+        Assert.AreEqual(BitConverter.DoubleToInt64Bits(first),
+            BitConverter.DoubleToInt64Bits(next.SuggestFloat(names[0], -2, 2)));
+        var stored = storage.GetTrial(next.TrialId);
+        CollectionAssert.AreEqual(new[] { names[0], names[^1] }, stored.Params.Keys.ToArray());
+        Assert.AreSame(names[^1], stored.Params.Keys.Last());
+        Assert.AreSame(reordered, next.CachedFrozenTrial.Params.Keys.Last());
+        Assert.AreSame(stored.Params[reordered], next.CachedFrozenTrial.Params[reordered]);
+        Assert.AreEqual(3.0, ((FloatDistribution)stored.Distributions[reordered]).High);
+        Assert.AreEqual(2.0, ((FloatDistribution)running.Distributions[reordered]).High);
+        CollectionAssert.AreEqual(names, running.Params.Keys.ToArray());
+        var original = running.Params[names[0]];
+        trial.CachedFrozenTrial.ParamsDict[names[0]] = 123.0;
+        Assert.AreSame(original, storage.GetTrial(trial.TrialId).Params[names[0]]);
+    }
+
+    [TestMethod]
+    public void RandomSearch_RepeatedKeysInSharedLayoutConsumeNoExtraDraws()
+    {
+        var actual = Optuna.CreateStudy(sampler: new RandomSampler(seed: 5));
+        var reference = Optuna.CreateStudy(sampler: new RandomSampler(seed: 5));
+        actual.Optimize(trial =>
+        {
+            var expected = reference.Ask();
+            if (trial.Number > 0)
+                Assert.IsTrue(trial.CachedFrozenTrial.HasDeferredFields);
+            foreach (var name in new[] { "x", "y", "z", "w" })
+            {
+                long bits = BitConverter.DoubleToInt64Bits(expected.SuggestFloat(name, -1.0, 1.0));
+                Assert.AreEqual(bits, BitConverter.DoubleToInt64Bits(trial.SuggestFloat(name, -1.0, 1.0)));
+                Assert.AreEqual(bits, BitConverter.DoubleToInt64Bits(trial.SuggestFloat(new string(name[0], 1), -1.0, 1.0)));
+            }
+            reference.Tell(expected, 0.0);
+            return 0.0;
+        }, nTrials: 6);
+    }
+
+    [TestMethod]
+    public void RandomSearch_LayoutChangesPreserveKeyIdentityOrderAndPriorValues()
+    {
+        var storage = new InMemoryStorage();
+        var study = Optuna.CreateStudy(storage: storage, sampler: new RandomSampler(seed: 91));
+        string x = new string('x', 1);
+        study.Optimize(t => t.SuggestFloat(x, -1, 1) + t.SuggestFloat("y", -1, 1), nTrials: 4);
+        var previous = study.GetTrials(deepcopy: false)[3];
+        var next = study.Ask();
+        string otherX = new string('x', 1);
+        next.SuggestFloat(otherX, -1, 1);
+        next.SuggestFloat("z", -2, 2);
+        study.Tell(next, 0.0);
+        var latest = storage.GetTrial(next.TrialId);
+        CollectionAssert.AreEqual(new[] { "x", "y" }, previous.Params.Keys.ToArray());
+        CollectionAssert.AreEqual(new[] { "x", "z" }, latest.Params.Keys.ToArray());
+        Assert.AreSame(x, latest.Params.Keys.First());
+        Assert.AreSame(otherX, next.CachedFrozenTrial.Params.Keys.First());
+        Assert.AreSame(previous.Distributions["x"], latest.Distributions["x"]);
+        Assert.AreNotSame(previous.Params, latest.Params);
+        Assert.AreEqual(2.0, ((FloatDistribution)latest.Distributions["z"]).High);
+    }
+
+    [TestMethod]
+    public void RandomSearch_StoredAndPrivateRecordsPreserveSnapshotsAndBoxIdentity()
+    {
+        var storage = new InMemoryStorage();
+        var study = Optuna.CreateStudy(storage: storage, sampler: new RandomSampler(seed: 21));
+        study.Optimize(t => t.SuggestFloat("x", -1, 1) + t.SuggestFloat("y", -1, 1), nTrials: 1);
+        var trial = study.Ask();
+        double first = trial.SuggestFloat("x", -1, 1);
+        var snapshot = storage.GetTrial(trial.TrialId);
+        Assert.IsTrue(snapshot.HasDeferredFields);
+        Assert.AreEqual(BitConverter.DoubleToInt64Bits(first),
+            BitConverter.DoubleToInt64Bits(trial.SuggestFloat("x", -1, 1)));
+        Assert.AreSame(snapshot.Params["x"], trial.CachedFrozenTrial.Params["x"]);
+        trial.SuggestFloat("y", -1, 1);
+        trial.SuggestInt("z", 0, 9);
+        trial.SetUserAttr("note", "later");
+        trial.Report(0.25, 4);
+        study.Tell(trial, first);
+        Assert.AreEqual(1, snapshot.Params.Count);
+        Assert.AreEqual(0, snapshot.UserAttrs.Count);
+        Assert.AreEqual(0, snapshot.IntermediateValues.Count);
+        var finished = storage.GetTrial(trial.TrialId);
+        CollectionAssert.AreEqual(new[] { "x", "y", "z" }, finished.Params.Keys.ToArray());
+        Assert.AreEqual("later", finished.UserAttrs["note"]);
+        Assert.AreEqual(0.25, finished.IntermediateValues[4]);
+        Assert.AreNotSame(snapshot.Params, finished.Params);
+        Assert.AreNotSame(trial.CachedFrozenTrial.Params, finished.Params);
+    }
+
+    [TestMethod]
+    public void RandomSearch_ConcurrentFieldReadsShareTheSameMutableDictionariesAcrossTell()
+    {
+        var storage = new InMemoryStorage();
+        var study = Optuna.CreateStudy(storage: storage, sampler: new RandomSampler(seed: 34));
+        study.Optimize(t => t.SuggestFloat("x", -1, 1), nTrials: 1);
+        var trial = study.Ask();
+        double x = trial.SuggestFloat("x", -1, 1);
+        var running = storage.GetTrial(trial.TrialId);
+        Assert.IsTrue(running.HasDeferredFields);
+        storage.SetTrialStateValues(trial.TrialId, TrialState.Complete, new[] { x });
+        var finished = storage.GetTrial(trial.TrialId);
+        Assert.IsTrue(finished.HasDeferredFields);
+        var maps = new object[64];
+        System.Threading.Tasks.Parallel.For(0, maps.Length, i =>
+        {
+            var version = i % 2 == 0 ? finished : running;
+            if (i % 3 == 0)
+                Assert.IsTrue(version.Distributions.ContainsKey("x"));
+            maps[i] = i % 5 == 0 ? version.ParamsDict : version.Params;
+        });
+        foreach (var map in maps)
+            Assert.AreSame(finished.ParamsDict, map);
+        Assert.AreSame(running.DistributionsDict, finished.DistributionsDict);
+        Assert.AreSame(running.UserAttrsDict, finished.UserAttrsDict);
+        Assert.AreSame(running.SystemAttrsDict, finished.SystemAttrsDict);
+        Assert.AreSame(running.IntermediateValues, finished.IntermediateValues);
+        Assert.AreEqual(TrialState.Running, running.State);
+        Assert.AreEqual(TrialState.Complete, finished.State);
+        finished.ParamsDict["x"] = -0.0;
+        Assert.AreEqual(long.MinValue, BitConverter.DoubleToInt64Bits((double)running.Params["x"]!));
+        Assert.AreEqual(x, trial.SuggestFloat("x", -1, 1));
+    }
+
+    [TestMethod]
+    public void StampReads_PreserveOldStudySnapshotsAndInvalidateDeletedLocations()
+    {
+        var storage = new InMemoryStorage();
+        var study = Optuna.CreateStudy(storage: storage);
+        int studyId = study.StudyId;
+        storage.SetStudySystemAttr(studyId, "counter", 1);
+        var snapshot = storage.GetStudySystemAttrs(studyId);
+        storage.ReadStudySystemAttr(studyId, "counter").Should().Be(1);
+        storage.SetStudySystemAttr(studyId, "counter", 2);
+        storage.SetStudySystemAttr(studyId, "other", 3);
+        snapshot.Count.Should().Be(1);
+        snapshot["counter"].Should().Be(1);
+        storage.ReadStudySystemAttr(studyId, "counter").Should().Be(2);
+
+        int trialId = storage.CreateNewTrial(studyId);
+        storage.SetTrialSystemAttr(trialId, "grid_id", 17);
+        storage.TryReadTrialSystemAttr(trialId, "grid_id", out object? stamp).Should().BeTrue();
+        stamp.Should().Be(17);
+        storage.DeleteStudy(studyId);
+        Action read = () => storage.GetTrial(trialId);
+        read.Should().Throw<KeyError>();
+    }
+
     // ------------------------------------------------------------------ S4: snapshots never change
 
     /// <summary>

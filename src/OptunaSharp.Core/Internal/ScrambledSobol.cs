@@ -1,5 +1,6 @@
 using System;
 using System.Globalization;
+using System.Numerics;
 using NumSharp;
 
 namespace OptunaSharp.Internal;
@@ -85,7 +86,7 @@ internal static class ScrambledSobol
     {
         private readonly int _bits;
         private readonly uint[] _shift;
-        private readonly uint[][] _sv;
+        private readonly uint[][] _byBit;
         private readonly double _scale;
 
         /// <summary>Wraps a finished scramble; the arrays are owned by the engine from here on.</summary>
@@ -98,7 +99,13 @@ internal static class ScrambledSobol
             Dim = dim;
             _bits = bits;
             _shift = shift;
-            _sv = sv;
+            _byBit = new uint[bits][];
+            for (int bit = 0; bit < bits; bit++)
+            {
+                var row = new uint[dim];
+                for (int j = 0; j < dim; j++) row[j] = sv[j][bit];
+                _byBit[bit] = row;
+            }
             _scale = 1.0 / Math.Pow(2.0, bits);
         }
 
@@ -120,10 +127,21 @@ internal static class ScrambledSobol
                 sample[0, j] = quasi[j] * _scale;
             for (int k = 1; k < n; k++)
             {
-                int l = LowZeroBit((uint)(k - 1));
-                for (int j = 0; j < d; j++)
+                var directions = _byBit[LowZeroBit((uint)(k - 1)) - 1];
+                int j = 0;
+                if (Vector.IsHardwareAccelerated && d >= 8)
                 {
-                    quasi[j] ^= _sv[j][l - 1];
+                    var row = VectorMath.Row(sample, k);
+                    for (; j <= d - Vector<uint>.Count; j += Vector<uint>.Count)
+                    {
+                        var bits = new Vector<uint>(quasi, j) ^ new Vector<uint>(directions, j);
+                        bits.CopyTo(quasi, j);
+                        QuasiMonteCarlo.StoreCoordinates(bits, _scale, row[j..]);
+                    }
+                }
+                for (; j < d; j++)
+                {
+                    quasi[j] ^= directions[j];
                     sample[k, j] = quasi[j] * _scale;
                 }
             }
@@ -140,24 +158,29 @@ internal static class ScrambledSobol
         /// <exception cref="NumSharp.ValueError">The index is past the last point of a <c>bits</c>-bit sequence.</exception>
         internal double[] Point(ulong index)
         {
+            var point = new double[Dim];
+            FillPoint(index, point);
+            return point;
+        }
+
+        /// <summary>
+        ///     Writes the indexed Sobol point with this engine's scrambled directions and digital shift.
+        /// </summary>
+        /// <param name="index">Zero-based position in the finite sequence.</param>
+        /// <param name="point">Destination with at least one slot per configured dimension.</param>
+        /// <exception cref="NumSharp.ValueError">
+        ///     The index reaches or exceeds the number of points available at this bit depth.
+        /// </exception>
+        /// <exception cref="System.ArgumentOutOfRangeException">
+        ///     The destination is shorter than the dimension count.
+        /// </exception>
+        internal void FillPoint(ulong index, Span<double> point)
+        {
             // The stepping form would index past the direction numbers here; scipy refuses to draw past 2^bits too.
             if (index >= 1UL << _bits)
                 throw new ValueError(string.Create(CultureInfo.InvariantCulture,
                     $"The Sobol' sequence has only 2**{_bits} points; index {index} is past its end."));
-            ulong gray = index ^ (index >> 1);
-            int d = Dim;
-            var point = new double[d];
-            for (int j = 0; j < d; j++)
-            {
-                uint quasi = _shift[j];
-                uint[] svj = _sv[j];
-                // XOR is associative and commutative, so the order of the set bits does not matter.
-                for (ulong g = gray, b = 0; g != 0; g >>= 1, b++)
-                    if ((g & 1UL) != 0)
-                        quasi ^= svj[b];
-                point[j] = quasi * _scale;
-            }
-            return point;
+            QuasiMonteCarlo.FillFromDirections(point[..Dim], index, _byBit, _shift, _scale);
         }
     }
 

@@ -336,9 +336,10 @@ dotnet run --project test/OptunaSharp.Benchmark/OptunaSharp.Benchmark.csproj -c 
     (`%TEMP%\.net\optunasharp\<id>\` on Windows) on the first run.
   - The file is renamed to `optunasharp` AFTER publishing. `AssemblyName` must stay `OptunaSharp.Cli`:
     Core's `InternalsVisibleTo` names it.
-  - Limits measured in bare containers: glibc 2.34+ (the bundled SQLite library; RHEL 8 fails on
-    `sqlite:///`), ICU or `DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1` on Linux, `libstdc++` + `libgcc` on
-    Alpine. `src/OptunaSharp.Cli/README.md` ("Portable binary") is the user-facing list.
+  - Limits measured in bare containers: glibc 2.28+ (the bundled SQLite library; RHEL 8 works since 1.2.0's
+    SQLite update), OpenSSL (NumSharp seeds its global generator from .NET's cryptography; Debian 12's images have
+    none, and the process is aborted), ICU or `DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1` on Linux, `libstdc++` +
+    `libgcc` on Alpine. `src/OptunaSharp.Cli/README.md` ("Portable binary") is the user-facing list.
 
 ---
 
@@ -354,6 +355,9 @@ The site source is `docs/website-src/`, built with **DocFX** and deployed to Git
   sitemap, and the `ExtractSearchIndex` postprocessor.
 - Conceptual pages: `docs/website-src/docs/{intro,getting-started,roadmap}.md` (+ `toc.yml`), landing
   `index.md`, `api/index.md`, `filterConfig.yml`.
+- The Methods and Our Methods pages are **paper pages** and follow [`docs/METHOD_PAGES.md`](../docs/METHOD_PAGES.md)
+  (the `method-pages` skill): the whole paper is read first, the code behind every number on a page is kept in
+  `examples/methods/<slug>/`, and paper-vs-code findings go to `docs/qa/PAPER_AUDIT.md` for the owner.
 - `scripts/generate-llms-txt.sh` emits an [llms.txt](https://llmstxt.org/) index of the built site.
 
 Build it locally. The metadata step compiles Core, which restores NumSharp + NumSharp.Interop.OpenBLAS
@@ -448,8 +452,8 @@ Rules every workflow follows:
     folder and an empty home: its version, then nine CMA-ES `ask` + `tell` pairs on a `sqlite:///`
     study, one process per command. A framework-dependent build, a missing OpenBLAS and a missing
     SQLite each fail it (checked as negative controls).
-  - It runs on the runner, and for Linux also in a bare container: `almalinux:9` with nothing installed
-    and invariant globalization (glibc 2.34, the bundled SQLite's floor), `alpine:3.22` with
+  - It runs on the runner, and for Linux also in a bare container: `almalinux:8` with nothing installed
+    and invariant globalization (glibc 2.28, the bundled SQLite's floor), `alpine:3.22` with
     `libstdc++ libgcc icu-libs` for the musl binaries, which the glibc runner cannot run itself.
   - Uploads `cli-binary-<rid>`, only after the binary ran.
   - First run on real runners: dispatch 43288596371 (2026-11-12, a CI-only branch off `main`), all eight

@@ -197,7 +197,7 @@ public sealed class SaasboSampler : BaseSampler
         // A fixed base seed makes each per-trial stream a pure function of (base, trial number). Derived
         // through LazyRandomState so a null seed draws from OS entropy without touching System.Random.
         var seedRng = new LazyRandomState(seed);
-        _baseSeed = (uint)seedRng.Rng.randint(0, int.MaxValue);
+        _baseSeed = (uint)NumPyDraws.RandInt(seedRng.Rng, 0, int.MaxValue);
     }
 
     /// <inheritdoc />
@@ -205,18 +205,7 @@ public sealed class SaasboSampler : BaseSampler
 
     /// <inheritdoc />
     public override OrderedDict<string, BaseDistribution> InferRelativeSearchSpace(Study study, FrozenTrial trial)
-    {
-        var searchSpace = new OrderedDict<string, BaseDistribution>();
-        foreach (var (name, distribution) in _searchSpace.Calculate(study))
-        {
-            // Single-valued distributions are sampled inside Trial; the SAAS GP box is continuous, so
-            // categorical parameters are delegated to the independent sampler (as TurboSampler/CmaEsSampler).
-            if (distribution.Single()) continue;
-            if (distribution is not FloatDistribution && distribution is not IntDistribution) continue;
-            searchSpace[name] = distribution;
-        }
-        return searchSpace;
-    }
+        => RelativeSearchSpaceFilter.MultiValued(_searchSpace.Calculate(study), numericOnly: true);
 
     /// <inheritdoc />
     /// <exception cref="NumSharp.ValueError">The study has multiple objectives, but SAASBO requires a scalar objective.</exception>

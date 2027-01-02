@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using NumSharp;
+using OptunaSharp.Internal;
 
 namespace OptunaSharp.Samplers.AgeMoea;
 
@@ -248,22 +249,8 @@ internal sealed class SimulatedBinaryCrossover
             q0[m][j] = c1[k];
             q1[m][j] = c2[k];
         }
-        RepairClamp(q0, xl, xu);
-        RepairClamp(q1, xl, xu);
+        VectorMath.ClampRows(q0, xl, xu);
+        VectorMath.ClampRows(q1, xl, xu);
         return (q0, q1);
-    }
-
-    /// <summary><c>repair_clamp</c>: clamp each element into <c>[xl, xu]</c>.</summary>
-    /// <param name="x">Input numerical coordinates or observation rows.</param>
-    /// <param name="xl">Lower decision bounds in coordinate order.</param>
-    /// <param name="xu">Upper decision bounds in coordinate order.</param>
-    private static void RepairClamp(double[][] x, double[] xl, double[] xu)
-    {
-        for (int i = 0; i < x.Length; i++)
-            for (int j = 0; j < xl.Length; j++)
-            {
-                if (x[i][j] < xl[j]) x[i][j] = xl[j];
-                if (x[i][j] > xu[j]) x[i][j] = xu[j];
-            }
     }
 }

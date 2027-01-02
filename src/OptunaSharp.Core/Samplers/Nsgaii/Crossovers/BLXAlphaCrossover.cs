@@ -30,7 +30,8 @@ public class BLXAlphaCrossover : BaseCrossover
         double[][] parentsParams, NumPyRandom rng, Study study, double[,] searchSpaceBounds)
     {
         int n = searchSpaceBounds.GetLength(0);
-        var r = NumPyDraws.Rand(rng, n);
+        Span<double> r = n <= 128 ? stackalloc double[n] : new double[n];
+        NumPyDraws.RandomSample(rng, r);
         var child = new double[n];
         for (int j = 0; j < n; j++)
         {

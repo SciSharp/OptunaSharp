@@ -15,9 +15,10 @@ namespace OptunaSharp.Visualization.Plotly;
 ///     <see cref="GenericChart" /> — a plotly figure whose spec matches live Optuna's
 ///     <c>figure.to_dict()</c>.
 ///     <para>
-///     Render it with the Plotly.NET fluent extensions: <c>chart.Show()</c> (opens a browser) or
-///     <c>chart.SaveHtml("path.html")</c> — the analogs of Optuna's <c>figure.show()</c> /
-///     <c>figure.write_html(...)</c>.
+///     Render it with <c>chart.WriteHtml("path.html")</c> or <c>chart.ToHtml()</c>
+///     (<see cref="PlotlyChartExtensions" />), the analogs of Optuna's <c>figure.write_html(...)</c> and
+///     <c>figure.to_html()</c>, or with Plotly.NET's <c>chart.Show()</c>, which opens a browser. Names
+///     from the study stay text in the page, whatever they contain.
 ///     </para>
 /// </summary>
 /// <seealso href="https://optuna.readthedocs.io/en/stable/reference/visualization/index.html">Official Optuna visualization API.</seealso>

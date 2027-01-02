@@ -16,9 +16,92 @@ namespace OptunaSharp.Tests;
 [TestClass]
 public class LinAlgTests
 {
+    [TestMethod]
+    public void DiagonalProducts_MatchDenseBlasIncludingExceptionalEntries()
+    {
+        var rng = new Random(195);
+        foreach (int n in new[] { 2, 3, 4, 6, 9, 17, 40 })
+        {
+            var left = new double[n, n];
+            var right = new double[n, n];
+            var scales = new double[n];
+            var diagonal = new double[n, n];
+            for (int i = 0; i < n; i++)
+            {
+                scales[i] = diagonal[i, i] = rng.NextDouble() + 0.01;
+                for (int j = 0; j < n; j++)
+                    left[i, j] = right[j, i] = rng.NextDouble() - 0.5;
+            }
+            foreach (double value in new[] { scales[^1], 0.0, -0.0, double.Epsilon, double.PositiveInfinity, double.NaN })
+            {
+                scales[^1] = diagonal[n - 1, n - 1] = value;
+                AssertSameBits(LinAlg.DotDiagonal(left, scales), LinAlg.Dot(left, diagonal), $"diagonal, n={n}");
+                AssertSameBits(LinAlg.DotDiagonal(left, scales, right),
+                    LinAlg.DotChain(left, diagonal, right), $"chain, n={n}");
+            }
+        }
+    }
+    [TestMethod]
+    [DataRow(1, 1, 0)]
+    [DataRow(7, 17, 3)]
+    [DataRow(32, 32, 17)]
+    [DataRow(9, 67, 131)]
+    public void RowProductSubtraction_MatchesEverySequentialSum(int rows, int columns, int n)
+    {
+        var rng = new Random(231);
+        double[,] Matrix(int r, int c)
+        {
+            var m = new double[r, c];
+            for (int i = 0; i < r; i++)
+                for (int j = 0; j < c; j++)
+                    m[i, j] = (rng.NextDouble() - 0.5) * Math.ScaleB(1, rng.Next(-20, 21));
+            return m;
+        }
+        double[,] left = Matrix(rows, n), right = Matrix(columns, n), actual = Matrix(rows, columns);
+        var expected = (double[,])actual.Clone();
+        LinAlg.SubtractRowProducts(actual, left, right);
+        for (int i = 0; i < rows; i++)
+            for (int j = 0; j < columns; j++)
+            {
+                double dot = 0;
+                for (int k = 0; k < n; k++)
+                    dot += left[i, k] * right[j, k];
+                Assert.AreEqual(BitConverter.DoubleToInt64Bits(expected[i, j] - dot),
+                    BitConverter.DoubleToInt64Bits(actual[i, j]), $"row {i}, column {j}");
+            }
+    }
+
     private const double Eps = 1e-12;
 
     // ---- Cholesky -----------------------------------------------------------------------------
+
+    [TestMethod]
+    [DataRow(1)]
+    [DataRow(7)]
+    [DataRow(33)]
+    [DataRow(129)]
+    public void CholeskyMultiply_PreservesTheTwoSeparateBlasCalls(int n)
+    {
+        var rng = new Random(81);
+        var a = new double[n, n];
+        var z = new double[n];
+        for (int i = 0; i < n; i++)
+        {
+            a[i, i] = n;
+            z[i] = rng.NextDouble() - 0.5;
+            for (int j = 0; j < i; j++)
+                a[i, j] = a[j, i] = rng.NextDouble() - 0.5;
+        }
+        var original = (double[,])a.Clone();
+        double[] expected = LinAlg.Dot(LinAlg.Cholesky(a), z);
+        double[] actual = LinAlg.CholeskyMultiply(a, z);
+        for (int i = 0; i < n; i++)
+        {
+            Assert.AreEqual(BitConverter.DoubleToInt64Bits(expected[i]), BitConverter.DoubleToInt64Bits(actual[i]));
+            for (int j = 0; j < n; j++)
+                Assert.AreEqual(original[i, j], a[i, j]);
+        }
+    }
 
     [TestMethod]
     public void Cholesky_KnownMatrix()
@@ -177,9 +260,14 @@ public class LinAlgTests
 
                     double[] actual = LinAlg.SolveTriangular(a, b, upper, transposeA: transpose);
                     double[] expected = ScalarSubstitution(a, b, upper, transpose);
+                    LinAlg.SolveTriangularInPlace(a, b, upper, transposeA: transpose);
                     for (int i = 0; i < n; i++)
+                    {
                         BitConverter.DoubleToInt64Bits(actual[i]).Should().Be(
                             BitConverter.DoubleToInt64Bits(expected[i]), $"n={n} upper={upper} transpose={transpose} x[{i}]");
+                        BitConverter.DoubleToInt64Bits(b[i]).Should().Be(
+                            BitConverter.DoubleToInt64Bits(expected[i]), $"in place n={n} upper={upper} transpose={transpose} x[{i}]");
+                    }
                 }
             }
         }

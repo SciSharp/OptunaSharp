@@ -55,8 +55,9 @@ public class RedisJournalCostAndThreadsTests
 
     /// <summary>
     ///     A trial with two parameters (ask, two suggests, tell) on a warm standalone journal costs 12 client commands,
-    ///     every one a script call: 8 syncs through the read script and 4 appends through the append script. Before
-    ///     item 2.2 the same trial cost 20: 12 <c>GET</c>s, 4 <c>SETNX</c>es and 4 appends (measured 2026-11-07).
+    ///     all script calls. The eight history checks include the grant and release of the tell lock. The four
+    ///     appends include the ownership check on the final write. A changed history or long sampler can require
+    ///     extra calls to catch up or renew the lock.
     ///     Counted with StackExchange.Redis's profiler, that is client calls, not the server's command statistics, which
     ///     also count the commands a script runs.
     /// </summary>
@@ -140,8 +141,8 @@ public class RedisJournalCostAndThreadsTests
 
         backend.LoadSnapshot().Should().BeNull("Python's pickle is not OptunaSharp's snapshot");
 
-        session.FinishProfiling().Select(c => c.Command).Should().Equal(new[] { "GET", "GETRANGE" },
-            "the own key is read, then only the first byte of Python's");
+        session.FinishProfiling().Select(c => c.Command).Should().Equal(new[] { "GETRANGE", "GETRANGE" },
+            "the own key is read, from its beginning, then only the first byte of Python's");
     }
 
     // ------------------------------------------------------------------ DedicatedThreads (item 2.3)

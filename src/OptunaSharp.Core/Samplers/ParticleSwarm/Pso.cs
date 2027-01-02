@@ -20,7 +20,9 @@
 using System;
 using System.Collections.Generic;
 using System.Globalization;
+using System.Numerics;
 using NumSharp;
+using OptunaSharp.Internal;
 
 namespace OptunaSharp.Samplers.ParticleSwarm;
 
@@ -151,14 +153,36 @@ internal sealed class Pso
         if (target < 0 || target >= _popsize) throw new ArgumentOutOfRangeException(nameof(target));
 
         double w = InertiaWeight(_t);
-        double[] r1 = _rng.uniform(0.0, 1.0, new Shape(_nDim)).ToArray<double>();
-        double[] r2 = _rng.uniform(0.0, 1.0, new Shape(_nDim)).ToArray<double>();
+        Span<double> r1 = _nDim <= 128 ? stackalloc double[_nDim] : new double[_nDim];
+        Span<double> r2 = _nDim <= 128 ? stackalloc double[_nDim] : new double[_nDim];
+        NumPyDraws.RandomSample(_rng, r1);
+        NumPyDraws.RandomSample(_rng, r2);
 
         double[] x = _pos[target];
         double[] v = _vel[target];
         double[] pbest = _pbestPos[target];
         var candidate = new double[_nDim];
-        for (int i = 0; i < _nDim; i++)
+        int i = 0;
+        if (Vector.IsHardwareAccelerated && Vector<double>.Count >= 4 && _nDim >= Vector<double>.Count)
+        {
+            var inertia = new Vector<double>(w);
+            var cognitive = new Vector<double>(_c1);
+            var social = new Vector<double>(_c2);
+            var upper = new Vector<double>(_vMax);
+            var lower = new Vector<double>(-_vMax);
+            for (; i <= _nDim - Vector<double>.Count; i += Vector<double>.Count)
+            {
+                var position = new Vector<double>(x, i);
+                var speed = inertia * new Vector<double>(v, i)
+                    + cognitive * new Vector<double>(r1[i..]) * (new Vector<double>(pbest, i) - position)
+                    + social * new Vector<double>(r2[i..]) * (new Vector<double>(_gbestPos, i) - position);
+                // Keep strict comparisons, including the original treatment of NaNs and signed zeros.
+                speed = Vector.ConditionalSelect(Vector.GreaterThan(speed, upper), upper,
+                    Vector.ConditionalSelect(Vector.LessThan(speed, lower), lower, speed));
+                (position + speed).CopyTo(candidate, i);
+            }
+        }
+        for (; i < _nDim; i++)
         {
             double vp = w * v[i] + _c1 * r1[i] * (pbest[i] - x[i]) + _c2 * r2[i] * (_gbestPos[i] - x[i]);
             if (vp > _vMax) vp = _vMax;

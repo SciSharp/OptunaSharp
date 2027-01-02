@@ -1,9 +1,9 @@
 using System;
-using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
+using System.Runtime.Intrinsics;
+using System.Runtime.Intrinsics.X86;
 using NumSharp;
-using OptunaSharp.Collections;
 using OptunaSharp.Distributions;
 using OptunaSharp.Internal;
 using OptunaSharp.Samplers;
@@ -65,32 +65,31 @@ internal sealed class ParzenEstimator
 {
     private const double Eps = 1e-12;
 
-    private readonly OrderedDict<string, BaseDistribution> _searchSpace;
-    private readonly MixtureOfProductDistribution _mixtureDistribution;
+    /// <summary>The mixture in the same coordinate order as the observation columns.</summary>
+    internal MixtureOfProductDistribution MixtureDistribution { get; }
 
     /// <summary>Builds a weighted mixture of product kernels from encoded historical observations.</summary>
-    /// <param name="observations">Encoded historical values indexed by parameter name, with aligned observation rows.</param>
-    /// <param name="searchSpace">Ordered parameter distributions defining the coordinates used by this operation.</param>
+    /// <param name="observations">
+    ///     One owned column per parameter, each with a final slot reserved for the prior. Numerical
+    ///     columns become the kernel centers, so the caller must not reuse these arrays.
+    /// </param>
+    /// <param name="searchSpace">Distributions in column order.</param>
     /// <param name="parameters">Kernel construction and observation-weight configuration.</param>
     /// <param name="predeterminedWeights">Optional precomputed observation weights replacing the configured callback.</param>
+    /// <param name="observationCount">Valid prefix before the prior when the columns have spare capacity.</param>
+    /// <param name="widths">Optional numerical bandwidth buffers with the same lifetime as the centers.</param>
     /// <exception cref="NumSharp.ValueError">The prior weight is negative, or the configured weight callback returns negative, non-finite, or all-zero weights.</exception>
     internal ParzenEstimator(
-        IReadOnlyDictionary<string, double[]> observations,
-        OrderedDict<string, BaseDistribution> searchSpace,
+        double[][] observations, BaseDistribution[] searchSpace,
         ParzenEstimatorParameters parameters,
-        double[]? predeterminedWeights = null)
+        double[]? predeterminedWeights = null, int? observationCount = null, double[][]? widths = null)
     {
         if (parameters.PriorWeight < 0)
             throw new ValueError(
                 "A non-negative value must be specified for prior_weight, " +
                 $"but got {PythonRepr.FloatRepr(parameters.PriorWeight)}.");
 
-        _searchSpace = searchSpace;
-
-        // transformed_observations = np.array([observations[p] for p in search_space]).T — its row
-        // count is the number of contributing trials (identical across params by construction).
-        int nObs = searchSpace.Count == 0 ? 0 : observations[searchSpace.Keys.First()].Length;
-
+        int nObs = observations.Length == 0 ? 0 : observationCount ?? (observations[0].Length - 1);
         System.Diagnostics.Debug.Assert(predeterminedWeights is null || nObs == predeterminedWeights.Length);
         double[] weights = predeterminedWeights ?? CallWeightsFunc(parameters.Weights, nObs);
 
@@ -109,85 +108,15 @@ internal sealed class ParzenEstimator
         for (int i = 0; i < weights.Length; i++)
             weights[i] /= sum;
 
-        var dists = new List<BatchedDistributions>(searchSpace.Count);
-        foreach (var (param, dist) in searchSpace)
-            dists.Add(CalculateDistributions(observations[param], dist, parameters));
-
-        _mixtureDistribution = new MixtureOfProductDistribution(weights, dists);
-    }
-
-    /// <summary>Exposed for differential tests (mirrors Optuna asserting on <c>_mixture_distribution</c>).</summary>
-    internal MixtureOfProductDistribution MixtureDistribution => _mixtureDistribution;
-
-    /// <summary>Python <c>_ParzenEstimator.sample(rng, size)</c>.</summary>
-    /// <param name="rng">Random stream whose draw order is shared with the reference algorithm.</param>
-    /// <param name="size">Number of candidate samples to draw.</param>
-    /// <returns>Sample arrays keyed by parameter name, with aligned candidate indices and original internal distribution scales.</returns>
-    internal OrderedDict<string, double[]> Sample(LazyRandomState rng, int size)
-    {
-        var sampled = _mixtureDistribution.Sample(rng, size);
-        return Untransform(sampled);
-    }
-
-    /// <summary>Python <c>_ParzenEstimator.log_pdf(samples_dict)</c>.</summary>
-    /// <param name="samplesDict">Candidate values indexed by parameter name, with aligned sample rows.</param>
-    /// <returns>One mixture log probability density per sample row.</returns>
-    internal double[] LogPdf(IReadOnlyDictionary<string, double[]> samplesDict)
-    {
-        var transformed = Transform(samplesDict);
-        return _mixtureDistribution.LogPdf(transformed);
-    }
-
-    /// <summary>Python <c>_transform</c>: stack each param's column into a <c>(n_samples, n_params)</c> array.</summary>
-    /// <param name="samplesDict">Candidate values indexed by parameter name, with aligned sample rows.</param>
-    /// <returns>A sample-by-parameter matrix with logarithms applied to log-scaled coordinates.</returns>
-    private double[,] Transform(IReadOnlyDictionary<string, double[]> samplesDict)
-    {
-        int nParams = _searchSpace.Count;
-        int nSamples = nParams == 0 ? 0 : samplesDict[_searchSpace.Keys.First()].Length;
-        var result = new double[nSamples, nParams];
-        int col = 0;
-        foreach (var param in _searchSpace.Keys)
+        var dists = new BatchedDistributions[searchSpace.Length];
+        for (int i = 0; i < dists.Length; i++)
         {
-            var arr = samplesDict[param];
-            for (int s = 0; s < nSamples; s++)
-                result[s, col] = arr[s];
-            col++;
+            System.Diagnostics.Debug.Assert(observations[i].Length >= nObs + 1);
+            dists[i] = searchSpace[i] is CategoricalDistribution cat
+                ? CalculateCategoricalDistributions(observations[i].AsSpan(0, nObs), cat, parameters)
+                : CalculateNumericalDistributions(observations[i], searchSpace[i], parameters, nObs, widths?[i]);
         }
-        return result;
-    }
-
-    /// <summary>Python <c>_untransform</c>: split a <c>(n_samples, n_params)</c> array back into a dict.</summary>
-    /// <param name="samplesArray">Candidate matrix with one sample per row and one parameter per column.</param>
-    /// <returns>Candidate coordinates restored from kernel space and keyed by parameter name.</returns>
-    private OrderedDict<string, double[]> Untransform(double[,] samplesArray)
-    {
-        int nSamples = samplesArray.GetLength(0);
-        var result = new OrderedDict<string, double[]>(_searchSpace.Count);
-        int col = 0;
-        foreach (var param in _searchSpace.Keys)
-        {
-            var arr = new double[nSamples];
-            for (int s = 0; s < nSamples; s++)
-                arr[s] = samplesArray[s, col];
-            result[param] = arr;
-            col++;
-        }
-        return result;
-    }
-
-    /// <summary>Python <c>_calculate_distributions</c>.</summary>
-    /// <param name="observations">Historical internal values for this single parameter.</param>
-    /// <param name="searchSpace">Distribution selecting the categorical or numerical kernel family.</param>
-    /// <param name="parameters">Kernel construction and observation-weight configuration.</param>
-    /// <returns>The batched kernel family appropriate to the parameter distribution.</returns>
-    /// <exception cref="System.ArgumentException">The distribution is neither categorical nor a supported float/integer distribution.</exception>
-    private static BatchedDistributions CalculateDistributions(
-        double[] observations, BaseDistribution searchSpace, ParzenEstimatorParameters parameters)
-    {
-        if (searchSpace is CategoricalDistribution cat)
-            return CalculateCategoricalDistributions(observations, cat, parameters);
-        return CalculateNumericalDistributions(observations, searchSpace, parameters);
+        MixtureDistribution = new MixtureOfProductDistribution(weights, dists, nObs + 1);
     }
 
     /// <summary>Python <c>_calculate_categorical_distributions</c>.</summary>
@@ -196,7 +125,7 @@ internal sealed class ParzenEstimator
     /// <param name="parameters">Kernel construction and observation-weight configuration.</param>
     /// <returns>Categorical kernel probability rows for observed choices plus the prior.</returns>
     private static BatchedDistributions CalculateCategoricalDistributions(
-        double[] observations, CategoricalDistribution searchSpace, ParzenEstimatorParameters parameters)
+        ReadOnlySpan<double> observations, CategoricalDistribution searchSpace, ParzenEstimatorParameters parameters)
     {
         int nChoices = searchSpace.Choices.Count;
         if (observations.Length == 0)
@@ -209,23 +138,34 @@ internal sealed class ParzenEstimator
 
         int nKernels = observations.Length + 1;  // +1 for prior.
         var weights = new double[nKernels, nChoices];
+        // Identical choices yield identical rows. The location of the +1
+        // matters for pairwise rounding, so normalize once per choice, not
+        // once for the entire matrix. The final prior has no increment.
+        Span<int> first = nChoices <= 256 ? stackalloc int[nChoices] : new int[nChoices];
+        first.Fill(-1);
+        Span<double> row = nChoices <= 128 ? stackalloc double[nChoices] : new double[nChoices];
+        double prior = parameters.PriorWeight / nKernels;
         for (int k = 0; k < nKernels; k++)
         {
-            for (int c = 0; c < nChoices; c++)
-                weights[k, c] = parameters.PriorWeight / nKernels;
-        }
-        for (int j = 0; j < observations.Length; j++)
-            weights[j, (int)observations[j]] += 1;
-
-        var row = new double[nChoices];
-        for (int k = 0; k < nKernels; k++)
-        {
-            for (int c = 0; c < nChoices; c++)
-                row[c] = weights[k, c];
+            if (k < observations.Length)
+            {
+                int choice = (int)observations[k];
+                int source = first[choice];
+                if (source >= 0)
+                {
+                    Array.Copy(weights, source * nChoices, weights, k * nChoices, nChoices);
+                    continue;
+                }
+                first[choice] = k;
+                row.Fill(prior);
+                row[choice] += 1;
+            }
+            else
+                row.Fill(prior);
             double rowSum = MathUtil.PairwiseSum(row);
             double denom = rowSum == 0 ? 1 : rowSum;
             for (int c = 0; c < nChoices; c++)
-                weights[k, c] /= denom;
+                weights[k, c] = row[c] / denom;
         }
         return new BatchedCategoricalDistributions(weights);
     }
@@ -234,10 +174,12 @@ internal sealed class ParzenEstimator
     /// <param name="observations">Historical numeric values before any logarithmic transformation.</param>
     /// <param name="searchSpace">Float or integer distribution defining bounds, logarithmic scale, and quantization.</param>
     /// <param name="parameters">Kernel construction and observation-weight configuration.</param>
+    /// <param name="n">Number of observations excluding the prior.</param>
+    /// <param name="widths">Optional bandwidth buffer with room for the prior.</param>
     /// <returns>Numerical kernels with centers, bandwidths, and truncation bounds.</returns>
     /// <exception cref="System.ArgumentException">The supplied distribution is not a supported float or integer distribution.</exception>
     private static BatchedDistributions CalculateNumericalDistributions(
-        double[] observations, BaseDistribution searchSpace, ParzenEstimatorParameters parameters)
+        double[] observations, BaseDistribution searchSpace, ParzenEstimatorParameters parameters, int n, double[]? widths)
     {
         double low, high;
         bool log;
@@ -266,30 +208,23 @@ internal sealed class ParzenEstimator
             high += step.Value / 2.0;
         }
 
-        // mus = observations (or their logs), then np.append(mus, [0.5 * (low + high)]) and
-        // np.append(sigmas, [high - low]). Plan 15: the centers and the widths are written straight into the arrays that
-        // carry the prior's slot, instead of into arrays of their own copied over afterwards: the same values, two
-        // arrays per parameter fewer per estimator (three on the log kinds).
-        int n = observations.Length;
-        var musWithPrior = new double[n + 1];
+        // The observation cache already has its own copy of each untransformed value. Use
+        // the estimator's column in place, excluding the reserved prior from the width fit.
+        var musWithPrior = observations;
         if (log)
         {
             for (int i = 0; i < n; i++)
-                musWithPrior[i] = Math.Log(observations[i]);
+                musWithPrior[i] = Math.Log(musWithPrior[i]);
             low = Math.Log(low);
             high = Math.Log(high);
         }
-        else
-        {
-            Array.Copy(observations, musWithPrior, n);
-        }
         ReadOnlySpan<double> mus = musWithPrior.AsSpan(0, n);
 
-        var sigmasWithPrior = new double[n + 1];
+        var sigmasWithPrior = widths ?? new double[n + 1];
         ComputeSigmas(mus, low, high, n, parameters, sigmasWithPrior.AsSpan(0, n));
 
-        musWithPrior[^1] = 0.5 * (low + high);
-        sigmasWithPrior[^1] = high - low;
+        musWithPrior[n] = 0.5 * (low + high);
+        sigmasWithPrior[n] = high - low;
 
         // The original (pre-log, pre-step-widen) low/high/step drive the batched kind.
         double origLow = searchSpace is IntDistribution il ? il.Low : ((FloatDistribution)searchSpace).Low;
@@ -359,11 +294,13 @@ internal sealed class ParzenEstimator
             minsigma = Eps;
         }
 
-        // The binned path writes the widths only when it succeeds; otherwise the sort writes them.
-        if (!(parameters.ConsiderMagicClip
-              && BinnedRawSigmas(mus, low, high, minsigma, nBins, parameters.ConsiderEndpoints, sigmas)))
-            SortedRawSigmas(mus, low, high, parameters.ConsiderEndpoints, sigmas);
-
+        // A successful binning starts every width at minsigma and only raises
+        // it to a gap between two values in [low, high]. Those widths are already
+        // clipped, so only the sort fallback needs a separate clipping pass.
+        if (parameters.ConsiderMagicClip
+            && BinnedRawSigmas(mus, low, high, minsigma, nBins, parameters.ConsiderEndpoints, sigmas))
+            return;
+        SortedRawSigmas(mus, low, high, parameters.ConsiderEndpoints, sigmas);
         for (int t = 0; t < n; t++)
             sigmas[t] = MathUtil.Clip(sigmas[t], minsigma, maxsigma);
     }
@@ -406,26 +343,23 @@ internal sealed class ParzenEstimator
         var sortedIndices = StableArgsort(mus);
 
         // sorted_mus_with_endpoints = [low, *sorted_mus, high].
-        var swe = new double[n + 2];
+        Span<double> swe = n <= 128 ? stackalloc double[n + 2] : new double[n + 2];
         swe[0] = low;
         for (int t = 0; t < n; t++)
             swe[t + 1] = mus[sortedIndices[t]];
         swe[^1] = high;
 
         // sorted_sigmas = maximum(swe[1:-1] - swe[0:-2], swe[2:] - swe[1:-1]).
-        var sortedSigmas = new double[n];
+        // All centers are in swe, so write directly into the inverse
+        // permutation without allocating another vector of widths.
         for (int t = 0; t < n; t++)
-            sortedSigmas[t] = Math.Max(swe[t + 1] - swe[t], swe[t + 2] - swe[t + 1]);
-
-        if (!considerEndpoints && swe.Length >= 4)
         {
-            sortedSigmas[0] = swe[2] - swe[1];
-            sortedSigmas[^1] = swe[^2] - swe[^3];
+            double left = swe[t + 1] - swe[t];
+            double right = swe[t + 2] - swe[t + 1];
+            sigmas[sortedIndices[t]] = !considerEndpoints && n > 1 && t == 0 ? right
+                : !considerEndpoints && n > 1 && t == n - 1 ? left
+                : Math.Max(left, right);
         }
-
-        // sigmas = sorted_sigmas[np.argsort(sorted_indices)] — invert the (distinct) permutation.
-        for (int t = 0; t < n; t++)
-            sigmas[sortedIndices[t]] = sortedSigmas[t];
     }
 
     /// <summary>
@@ -482,13 +416,8 @@ internal sealed class ParzenEstimator
     /// <remarks>
     ///     <para>Every check that can refuse runs before the first write, so a refusal leaves the buffer as it was.</para>
     ///     <para>
-    ///         <b>Vectorized and branch-free since the 2026-12-08 perf pass</b>, with the same bins, extremes and widths: where
-    ///         the hardware has vectors, the domain test and each center's bin are taken a whole vector of centers at a time
-    ///         (the same IEEE subtraction, division, floor, minimum and exact conversion per lane), and every center then
-    ///         updates its bin's extremes through <see cref="AddToBin" />, which selects by masks instead of branching. The
-    ///         branches mispredicted about half the time on scattered centers: on the i9 the loop took about 20 ns per
-    ///         center, about a tenth of a 1,000-trial, 40-parameter TPE study, and that study runs 2 % faster on worker2's
-    ///         Xeon without them.
+    ///         Whole blocks classify centers together. Short inputs and remaining centers use
+    ///         scalar classification. Both update extrema in input order with <see cref="AddToBin" />.
     ///     </para>
     /// </remarks>
     internal static bool BinnedRawSigmas(
@@ -499,17 +428,24 @@ internal sealed class ParzenEstimator
         if (n < 2 || nBins < 1 || nBins > 100 || !(high > low) || !(minsigma > 0) || !double.IsFinite(minsigma))
             return false;
 
-        // Per bin: the smallest center and its first index, the largest and its last index (stable-sort positions).
-        Span<double> binMin = stackalloc double[nBins];
-        Span<double> binMax = stackalloc double[nBins];
-        Span<int> binMinIndex = stackalloc int[nBins];
-        Span<int> binMaxIndex = stackalloc int[nBins];
-        binMin.Fill(double.PositiveInfinity);
-        binMax.Fill(double.NegativeInfinity);
-        binMinIndex.Fill(-1);
-        binMaxIndex.Fill(-1);
+        // Keep each pair of extrema beside its two stable-sort positions.
+        Span<Bin> extrema = stackalloc Bin[nBins];
+        extrema.Fill(new Bin
+        {
+            Bounds = Vector128.Create(double.PositiveInfinity, double.NegativeInfinity),
+            Positions = Vector128.Create(-1L)
+        });
         int center = 0;
-        if (System.Numerics.Vector.IsHardwareAccelerated && n >= System.Numerics.Vector<double>.Count)
+        // Two-wide classification needs a longer row on .NET 8. AVX
+        // without AVX2 can also process four centers per instruction.
+#if NET10_0_OR_GREATER
+        const int minCenters = 8;
+        const int minAvxCenters = 16;
+#else
+        int minCenters = System.Numerics.Vector<double>.Count == 2 ? 32 : 8;
+        const int minAvxCenters = 1024;
+#endif
+        if (System.Numerics.Vector.IsHardwareAccelerated && n >= minCenters)
         {
             // Vector path: the domain test and the bins of a whole vector of centers at once. Each lane's bin is the
             // scalar expression's: one IEEE subtraction, one division by the positive bin width, floor, the same minimum
@@ -523,16 +459,53 @@ internal sealed class ParzenEstimator
             var binWidth = new System.Numerics.Vector<double>(minsigma);
             var highestBin = new System.Numerics.Vector<double>(nBins - 1);
             ref double source = ref System.Runtime.InteropServices.MemoryMarshal.GetReference(mus);
+            if (width == 2 && Avx.IsSupported && n >= minAvxCenters && double.IsFinite(low) && double.IsFinite(high))
+            {
+                var lo = Vector256.Create(low);
+                var hi = Vector256.Create(high);
+                var step = Vector256.Create(minsigma);
+                var last = Vector256.Create((double)(nBins - 1));
+                for (; center <= n - 4; center += 4)
+                {
+                    var values = Vector256.LoadUnsafe(ref source, (nuint)center);
+                    var inRange = Avx.And(Avx.CompareGreaterThanOrEqual(values, lo), Avx.CompareLessThanOrEqual(values, hi));
+                    if (Avx.MoveMask(inRange) != 0b1111)
+                        return false;
+                    var bins = Avx.Min(Avx.Divide(Avx.Subtract(values, lo), step), last);
+                    var indices = Avx.ConvertToVector128Int32WithTruncation(bins);
+                    AddToBin(values.GetElement(0), indices.GetElement(0), center, extrema);
+                    AddToBin(values.GetElement(1), indices.GetElement(1), center + 1, extrema);
+                    AddToBin(values.GetElement(2), indices.GetElement(2), center + 2, extrema);
+                    AddToBin(values.GetElement(3), indices.GetElement(3), center + 3, extrema);
+                }
+            }
             for (; center <= n - width; center += width)
             {
                 System.Numerics.Vector<double> v = System.Numerics.Vector.LoadUnsafe(ref source, (nuint)center);
                 if (!(System.Numerics.Vector.GreaterThanOrEqualAll(v, lowVector)
                       && System.Numerics.Vector.LessThanOrEqualAll(v, highVector)))
                     return false;
-                System.Numerics.Vector<long> bins = System.Numerics.Vector.ConvertToInt64(
-                    System.Numerics.Vector.Min(System.Numerics.Vector.Floor((v - lowVector) / binWidth), highestBin));
+                // Quotients are nonnegative and bin indices fit in int32.
+                // Truncation is floor here. Avoid emulated int64 conversions
+                // and update the extrema in input order, including tied centers.
+                var bounded = System.Numerics.Vector.Min((v - lowVector) / binWidth, highestBin);
+                if ((width == 4 && Avx.IsSupported) || (width == 2 && Sse2.IsSupported))
+                {
+                    var indices = width == 4
+                        ? Avx.ConvertToVector128Int32WithTruncation(bounded.AsVector256())
+                        : Sse2.ConvertToVector128Int32WithTruncation(bounded.AsVector128());
+                    AddToBin(v[0], indices.GetElement(0), center, extrema);
+                    AddToBin(v[1], indices.GetElement(1), center + 1, extrema);
+                    if (width == 4)
+                    {
+                        AddToBin(v[2], indices.GetElement(2), center + 2, extrema);
+                        AddToBin(v[3], indices.GetElement(3), center + 3, extrema);
+                    }
+                    continue;
+                }
+                System.Numerics.Vector<long> bins = System.Numerics.Vector.ConvertToInt64(System.Numerics.Vector.Floor(bounded));
                 for (int lane = 0; lane < width; lane++)
-                    AddToBin(v[lane], (int)bins[lane], center + lane, binMin, binMinIndex, binMax, binMaxIndex);
+                    AddToBin(v[lane], (int)bins[lane], center + lane, extrema);
             }
         }
         // Scalar path: the centers after the last whole vector, or every center.
@@ -543,90 +516,114 @@ internal sealed class ParzenEstimator
             if (!(v >= low && v <= high))
                 return false;
             int bin = (int)Math.Min(Math.Floor((v - low) / minsigma), nBins - 1);
-            AddToBin(v, bin, center, binMin, binMinIndex, binMax, binMaxIndex);
+            AddToBin(v, bin, center, extrema);
         }
 
         // The proof's condition: every in-bin neighbor distance is at most minsigma, which holds when each bin's span is.
-        for (int b = 0; b < nBins; b++)
+        // Empty bins have span -infinity from their sentinel bounds. They pass
+        // this check without a separate, hard-to-predict occupancy branch.
+        bool dense = n > 3 * nBins;
+        if (n >= 16 && n < 2 * nBins)
         {
-            if (binMinIndex[b] >= 0 && !(binMax[b] - binMin[b] <= minsigma))
-                return false;
+            // With few centers per bin the occupancy branch is unpredictable.
+            // Pack occupied bins in order as we check them. The destination
+            // never overtakes the source, and stable center indices stay intact.
+            int occupied = 0;
+            for (int b = 0; b < nBins; b++)
+            {
+                var bin = extrema[b];
+                if (!(bin.Max - bin.Min <= minsigma))
+                    return false;
+                extrema[occupied] = bin;
+                occupied += bin.First >= 0 ? 1 : 0;
+            }
+            nBins = occupied;
+        }
+        else
+        {
+            for (int b = 0; b < nBins; b++)
+                if (!(extrema[b].Max - extrema[b].Min <= minsigma))
+                    return false;
         }
 
         // Every center not at its bin's extremes clips to minsigma; start everyone there and raise the extremes.
         sigmas.Slice(0, n).Fill(minsigma);
 
-        // Each bin's smallest center: its sorted predecessor is the previous non-empty bin's largest (or `low`).
-        bool firstBin = true;
-        double previousMax = 0.0;
+        // A gap between consecutive nonempty bins is shared by the previous
+        // bin's last maximum and this bin's first minimum. Apply it to both ends
+        // in one pass, keeping the same stable indices for duplicate centers.
+        int previousIndex = -1;
+        double previousMax = low;
         for (int b = 0; b < nBins; b++)
         {
-            int i = binMinIndex[b];
+            int i = extrema[b].First;
             if (i < 0)
                 continue;
-            if (!firstBin)
-                sigmas[i] = Math.Max(sigmas[i], binMin[b] - previousMax);
-            else if (considerEndpoints)
-                sigmas[i] = Math.Max(sigmas[i], binMin[b] - low);
-            firstBin = false;
-            previousMax = binMax[b];
+            double gap = extrema[b].Min - previousMax;
+            // In dense histories most gaps cannot raise either width. Both
+            // destinations already hold at least minsigma after the fill.
+            if (!dense || !(gap <= minsigma))
+            {
+                if (previousIndex >= 0)
+                    sigmas[previousIndex] = Math.Max(sigmas[previousIndex], gap);
+                if (previousIndex >= 0 || considerEndpoints)
+                    sigmas[i] = Math.Max(sigmas[i], gap);
+            }
+            previousIndex = extrema[b].Last;
+            previousMax = extrema[b].Max;
         }
-
-        // Each bin's largest center: its sorted successor is the next non-empty bin's smallest (or `high`).
-        bool lastBin = true;
-        double nextMin = 0.0;
-        for (int b = nBins - 1; b >= 0; b--)
-        {
-            int i = binMaxIndex[b];
-            if (i < 0)
-                continue;
-            if (!lastBin)
-                sigmas[i] = Math.Max(sigmas[i], nextMin - binMax[b]);
-            else if (considerEndpoints)
-                sigmas[i] = Math.Max(sigmas[i], high - binMax[b]);
-            lastBin = false;
-            nextMin = binMin[b];
-        }
+        if (considerEndpoints && previousIndex >= 0)
+            sigmas[previousIndex] = Math.Max(sigmas[previousIndex], high - previousMax);
         return true;
     }
 
-    /// <summary>
-    ///     Records center <paramref name="index" /> with value <paramref name="v" /> in bin <paramref name="bin" />: a
-    ///     strictly smaller value becomes the bin's smallest center (so among equal values the first index stays), and an
-    ///     equal or larger value becomes its largest (so among equal values the last index wins), the positions a stable
-    ///     sort gives equal values.
-    /// </summary>
-    /// <param name="v">The center's value, inside the domain (not NaN).</param>
-    /// <param name="bin">The center's bin, a valid index of every bin span.</param>
-    /// <param name="index">The center's position among the centers.</param>
-    /// <param name="binMin">Each bin's smallest center so far (+infinity while empty).</param>
-    /// <param name="binMinIndex">The position of each bin's smallest center (-1 while empty).</param>
-    /// <param name="binMax">Each bin's largest center so far (-infinity while empty).</param>
-    /// <param name="binMaxIndex">The position of each bin's largest center (-1 while empty).</param>
-    /// <exception cref="IndexOutOfRangeException"><paramref name="bin" /> is outside a bin span.</exception>
-    /// <remarks>
-    ///     Branch-free (2026-12-08 perf pass): for scattered centers whether a center replaces an extreme is close to a coin
-    ///     toss, so the two branches of the former loop mispredicted about half the time and were most of its cost. Each
-    ///     comparison (the same IEEE <c>&lt;</c> and <c>&gt;=</c> as before) becomes a mask of all ones or all zeros that
-    ///     selects, bit for bit, between the new value and index and the old ones, so every bin ends with the same values,
-    ///     bit patterns included, and the same indices.
-    /// </remarks>
-    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
-    private static void AddToBin(
-        double v, int bin, int index, Span<double> binMin, Span<int> binMinIndex, Span<double> binMax, Span<int> binMaxIndex)
+    private struct Bin
     {
-        long valueBits = BitConverter.DoubleToInt64Bits(v);
-        ref double minSlot = ref binMin[bin];
-        ref int minIndexSlot = ref binMinIndex[bin];
-        // -1 (every bit set) when the center replaces the smallest, 0 when it does not.
-        long takeMin = -(long)System.Runtime.CompilerServices.Unsafe.BitCast<bool, byte>(v < minSlot);
-        minSlot = BitConverter.Int64BitsToDouble((valueBits & takeMin) | (BitConverter.DoubleToInt64Bits(minSlot) & ~takeMin));
-        minIndexSlot = (index & (int)takeMin) | (minIndexSlot & ~(int)takeMin);
-        ref double maxSlot = ref binMax[bin];
-        ref int maxIndexSlot = ref binMaxIndex[bin];
-        long takeMax = -(long)System.Runtime.CompilerServices.Unsafe.BitCast<bool, byte>(v >= maxSlot);
-        maxSlot = BitConverter.Int64BitsToDouble((valueBits & takeMax) | (BitConverter.DoubleToInt64Bits(maxSlot) & ~takeMax));
-        maxIndexSlot = (index & (int)takeMax) | (maxIndexSlot & ~(int)takeMax);
+        /// <summary>Smallest and largest observation in the bin, stored in lanes zero and one.</summary>
+        internal Vector128<double> Bounds;
+        /// <summary>Original observation indices associated with the minimum and maximum lanes.</summary>
+        internal Vector128<long> Positions;
+        /// <summary>Smallest value accumulated in this bin.</summary>
+        internal readonly double Min => Bounds.GetElement(0);
+        /// <summary>Largest value accumulated in this bin.</summary>
+        internal readonly double Max => Bounds.GetElement(1);
+        /// <summary>Index of the first occurrence of the minimum in observation order.</summary>
+        internal readonly int First => (int)Positions.GetElement(0);
+        /// <summary>Index of the last occurrence of the maximum in observation order.</summary>
+        internal readonly int Last => (int)Positions.GetElement(1);
+    }
+
+    // The minimum keeps the first equal center and the maximum takes the last.
+    // The input range check has excluded NaNs, so !(v < max) equals v >= max.
+    // Apply the same mask to values and positions, preserving signed zeros.
+    /// <summary>Updates a bin's extrema, retaining the first minimum and the last maximum when values tie.</summary>
+    /// <param name="v">Observation to insert.</param>
+    /// <param name="bin">Index of the bin receiving the observation.</param>
+    /// <param name="index">Position in the original observation sequence.</param>
+    /// <param name="extrema">Per-bin bounds and positions to update in place.</param>
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
+    private static void AddToBin(double v, int bin, int index, Span<Bin> extrema)
+    {
+        ref Bin slot = ref extrema[bin];
+        if (Vector128.IsHardwareAccelerated)
+        {
+            var values = Vector128.Create(v);
+            var take = Vector128.LessThan(values, slot.Bounds).AsInt64() ^ Vector128.Create(0L, -1L);
+            slot.Bounds = Vector128.ConditionalSelect(take.AsDouble(), values, slot.Bounds);
+            slot.Positions = Vector128.ConditionalSelect(take, Vector128.Create((long)index), slot.Positions);
+            return;
+        }
+
+        if (v < slot.Min)
+        {
+            slot.Bounds = slot.Bounds.WithElement(0, v);
+            slot.Positions = slot.Positions.WithElement(0, index);
+        }
+        if (v >= slot.Max)
+        {
+            slot.Bounds = slot.Bounds.WithElement(1, v);
+            slot.Positions = slot.Positions.WithElement(1, index);
+        }
     }
 
     /// <summary>

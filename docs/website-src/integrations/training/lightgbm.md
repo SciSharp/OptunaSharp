@@ -9,13 +9,19 @@ required; the package targets .NET 8 and .NET 10 and references `Microsoft.ML.Li
 dotnet add package OptunaSharp.Integration.LightGbm
 ```
 
+LightGBM is a native library that needs others from the operating system, so a container image needs
+one more line: see [Containers](#containers).
+
 ## Tune against a validation set
 
 `Dataset` holds a rectangular feature matrix (`float[][]` or `double[,]`) and optional `double[]`
 labels. The rectangular-double overload copies features into floats. `LightGBMTuner` evaluates
 candidates on its validation sets and accumulates all tuning stages in one `Study`.
 
-Supply labels explicitly: an unlabeled dataset becomes zero targets in the default trainer.
+Supply labels explicitly: an unlabeled dataset becomes zero targets in the default trainer. For the
+`binary` objective a label above 0 is the positive class and any other the negative one, so 0/1 and
+-1/+1 are the same data, and 1/2 is a single class. A data set with one class only gives a perfect
+error of 0 and a useless model; a warning says so.
 When several validation sets are supplied, all are scored, but **the last validation set** drives
 optimization. Keep `validNames` aligned with `validSets`.
 
@@ -75,9 +81,11 @@ the best booster. It is a full tuning operation, not a single model fit.
 public. Their trial budgets account for already complete or pruned trials belonging to that stage,
 so resuming a study does not blindly repeat the whole budget. Each stage replaces `Study.Sampler`.
 
-`optunaSeed` seeds the stage samplers. `timeBudget` limits total tuning time in seconds, checked
+`optunaSeed` seeds the stage samplers, and the LightGBM parameter `seed` the training. A fit repeats
+itself without a `seed` as well, as in LightGBM. `timeBudget` limits total tuning time in seconds, checked
 between trials; it cannot interrupt an ML.NET fit already running. `numBoostRound` defaults to
-1,000 per trial, so choose it deliberately. `sampleSize` keeps the **last** N training rows, rather
+1,000 per trial, so choose it deliberately or stop early (see [Parameters](#parameters)). `sampleSize`
+keeps the **last** N training rows, rather
 than taking a random subsample. Avoid `sampleSize` with grouped ranking data: the current reduced
 dataset path drops group information. `feature_pre_filter` is forced to `false` for leaf-size tuning.
 
@@ -102,13 +110,63 @@ to recover boosters across tuner instances or processes. The default trainer wri
 files plus JSON score metadata. These files are not Python pickle files and are separate from the
 study database. All participating workers need access to the same model directory.
 
-Use a separate directory for each study: persisted model names are based on trial numbers alone.
-Sharing one directory between different studies can overwrite their models.
+Use a separate directory for each study. The trainer writes uniquely named model files before
+publishing the trial's JSON manifest. The manifest distinguishes a score-only model or fold from
+a missing file. A missing required model fails the load. Older metadata still uses the original
+file naming convention.
+
+When moving a saved study, copy the entire model directory. Repeated saves can leave older
+generations in place for readers. Only remove unreferenced files after all readers have stopped.
 
 `GetBestBooster` first returns the current in-memory winner. If the best stored trial belongs to a
 different run, it needs a persisted model; without `modelDir` or the corresponding files it throws.
 `BestScore` is an infinity sentinel before completed trials exist, and `BestParams` then contains
 defaults overlaid with supplied parameters. Do not treat those values as a completed tuning result.
+
+## Parameters
+
+The default trainer runs LightGBM 4.6 through ML.NET, whose trainers offer a part of LightGBM's
+[parameters](https://lightgbm.readthedocs.io/en/v4.6.0/Parameters.html). These have the same effect as in
+Python, under any of LightGBM's names for them (`eta`, `random_state`, `n_jobs`, `reg_lambda`, ...):
+
+| Subject | Parameters |
+|---|---|
+| Model | `objective`, `num_class`, `boosting` (`gbdt`, `dart`, `goss`), `data_sample_strategy`, `num_iterations`, `early_stopping_round` |
+| Trees | `learning_rate`, `num_leaves`, `max_depth`, `min_data_in_leaf`, `min_sum_hessian_in_leaf`, `min_gain_to_split`, `lambda_l1`, `lambda_l2` |
+| Sampling | `bagging_fraction`, `bagging_freq`, `feature_fraction`, `top_rate`, `other_rate`, `drop_rate`, `max_drop`, `skip_drop`, `uniform_drop`, `xgboost_dart_mode` |
+| Bins | `max_bin`, `use_missing`, `zero_as_missing` |
+| Classes and grades | `is_unbalance`, `scale_pos_weight` (binary only), `sigmoid`, `label_gain` |
+| Running | `num_threads`, `seed`, `deterministic`, `force_col_wise`, `force_row_wise` |
+
+- **What you leave out has LightGBM's default**, not ML.NET's: a `learning_rate` of 0.1, 31 leaves, no L2
+  term. The one exception is `num_threads`: 1, because LightGBM would start a thread for each processor of
+  the machine, also in a container that may use two of them. Set it to the number you have.
+- **Any other parameter has no effect**, because ML.NET has no option for it: `monotone_constraints`,
+  `extra_trees`, `max_delta_step`, `path_smooth`, `categorical_feature`, `interaction_constraints` and so
+  on. Each is named in one warning, and so is a misspelled one. It still appears in `BestParams`. When you need it, implement `ILightGbmTrainer`.
+- **`early_stopping_round`** ends a fit when the metric has not improved on the last validation set for that
+  many rounds, and keeps the rounds up to the best one. That saves most of the time when `numBoostRound` is
+  large. It works for `l2`, `rmse`, `l1`, `binary_logloss`, `binary_error`, `auc`, `multi_logloss`, `multi_error`, and for
+  `ndcg` and `map`, where ML.NET watches position 5 whatever `eval_at` says. It does not work with `dart` nor in
+  `LightGBMTunerCV`, which trains each fold on its own; a warning says so. A fit that reaches its last round
+  keeps all of them, where LightGBM would go back to the best one.
+
+## Containers
+
+The native library is built for x64 Linux with glibc, Windows and macOS. In a Linux image it needs the
+OpenMP runtime, which none of the .NET images has. Without it the first trial fails with a
+`DllNotFoundException` that says what to install.
+
+| Image or machine | What to add |
+|---|---|
+| `aspnet:10.0`, `runtime:10.0` (Ubuntu), and their Debian versions | `RUN apt-get update && apt-get install -y --no-install-recommends libgomp1 && rm -rf /var/lib/apt/lists/*` |
+| `aspnet:10.0-alpine`, `runtime:10.0-alpine` | `RUN apk add --no-cache libgomp gcompat libstdc++` |
+| `*-chiseled` | Nothing can be installed in them. Use the full image. |
+| Any image for `linux/arm64` | There is no LightGBM library for it. Build and run for `linux/amd64`. |
+| Windows, also in a container | The [Microsoft Visual C++ Redistributable](https://learn.microsoft.com/cpp/windows/latest-supported-vc-redist) for x64. Most PCs have it from other programs; a new server does not. |
+| macOS on an Intel processor | `brew install libomp` |
+
+A read-only file system, a user without rights and no network are fine.
 
 ## What the default trainer implements
 
@@ -117,15 +175,15 @@ current behavior is narrower than the complete Python LightGBM API:
 
 | Capability | Current adapter behavior |
 |---|---|
-| Regression | Fits L2 regression; other regression objectives and unknown objective names fall back to that task |
+| Regression | Fits L2 regression; other regression objectives and unknown objective names fall back to that task, with a warning |
 | Binary classification | Binary LightGBM trainer; computes binary error, log loss, and AUC metrics |
 | Multiclass | Handles `multiclass`, `multiclassova`, and their recognized aliases |
 | Ranking | Handles ranking objective aliases through ML.NET ranking; requires positive query-group sizes summing to the dataset row count |
 | Ranking folds | Split whole query groups so a query is not divided between training and validation |
 | Other folds | Row splits, optionally shuffled; the accepted `stratified` flag is not consumed by the default fold builder |
-| Training duration | Fixed boosting-round count; no per-iteration early-stopping callback |
+| Training duration | `numBoostRound`, or less with `early_stopping_round`; no per-iteration callback |
 | CV results | Final fold-mean metric values, not a complete per-iteration curve or standard-deviation series |
-| Dataset weights | Accepted and stored, but not consumed by the default trainer |
+| Dataset weights | Accepted and stored, but not consumed by the default trainer, with a warning |
 | Feature names | Accepted; default training uses positional feature vectors |
 
 Supported score names are `l2`, `l1`, `rmse`, and `mape` for regression; `binary_logloss`,
@@ -195,4 +253,6 @@ define the behavior above. The
 [integration tests](https://github.com/SciSharp/OptunaSharp/tree/main/test/OptunaSharp.Tests.Integration.LightGbm)
 exercise the tuning schedule, real training, multiclass/ranking support, persistence, importance,
 and pruning. Schedule parity uses a deterministic scorer to isolate the search from the training
-engine; it is not evidence that ML.NET and Python LightGBM fit identical models.
+engine. A second set of cases trains the same data in Python's LightGBM 4.6.0 and through ML.NET, with one
+parameter changed at a time: the scores agree to six decimals. Above 65,536 rows ML.NET chooses the rows for the
+bins differently from LightGBM, so models of large data sets are alike but not identical.

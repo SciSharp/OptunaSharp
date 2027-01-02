@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using OptunaSharp.Collections;
+using OptunaSharp.Storages;
 
 namespace OptunaSharp.Internal;
 
@@ -57,6 +58,56 @@ internal static class ConcurrentAsks
             deepcopy: false, states: new[] { TrialState.Complete, TrialState.Running }, useCache: false);
         trials.RemoveAll(t => t.TrialId == current.TrialId);
         return trials;
+    }
+
+    /// <summary>
+    ///     First free DE target or PSO particle. The snapshot holds the generation's
+    ///     completed members. The fresh read includes every trial that could have
+    ///     finished or received a stamp since then, including any newly added trial.
+    /// </summary>
+    /// <param name="study">Study containing the competing trials.</param>
+    /// <param name="current">Trial requesting a slot, excluded from the live read.</param>
+    /// <param name="generation">Generation whose occupied slots are being checked.</param>
+    /// <param name="populationSize">Number of target or particle slots available.</param>
+    /// <param name="finished">Completed members already identified in the generation snapshot.</param>
+    /// <param name="finishedPrefix">Length of the stable finished prefix that in-memory storage may skip.</param>
+    /// <param name="generationKey">System attribute recording the generation number.</param>
+    /// <param name="indexKey">System attribute recording a trial's slot within the generation.</param>
+    /// <returns>The smallest unoccupied zero-based index, or null when every slot is held.</returns>
+    internal static int? FirstFreeTarget(Study study, FrozenTrial current, int generation, int populationSize,
+        List<FrozenTrial> finished, int finishedPrefix, string generationKey, string indexKey)
+    {
+        // Only this storage guarantees that unfiltered offsets are stable and
+        // available without a second full query. Preserve custom storage reads.
+        IReadOnlyList<FrozenTrial> live = study.Storage.GetType() == typeof(InMemoryStorage)
+            ? ((InMemoryStorage)study.Storage).OtherCompleteOrRunningSince(study.StudyId, finishedPrefix, current.TrialId)
+            : OtherCompleteOrRunningTrials(study, current);
+
+        // At most one index per trial can be held. A larger population must
+        // have a free slot among the first finished.Count + live.Count + 1.
+        int length = (int)Math.Min(populationSize, 1L + finished.Count + live.Count);
+        Span<bool> held = length <= 256 ? stackalloc bool[length] : new bool[length];
+        held.Clear();
+        foreach (var t in finished)
+            Mark(held, t, indexKey);
+        for (int i = 0; i < live.Count; i++)
+        {
+            var t = live[i];
+            long stamp = t.SystemAttrs.TryGetValue(generationKey, out var value) ? Convert.ToInt64(value) : -1;
+            if (stamp == generation)
+                Mark(held, t, indexKey);
+        }
+        for (int i = 0; i < held.Length; i++)
+            if (!held[i])
+                return i;
+        return null;
+
+        static void Mark(Span<bool> held, FrozenTrial trial, string key)
+        {
+            long index = trial.SystemAttrs.TryGetValue(key, out var value) ? Convert.ToInt64(value) : -1;
+            if ((ulong)index < (ulong)held.Length)
+                held[(int)index] = true;
+        }
     }
 
     /// <summary>
@@ -122,38 +173,46 @@ internal sealed class HandedOutPoints
     private readonly PerStudyState<Dictionary<int, (int Generation, double[] Point)>> _byStudy = new();
 
     /// <summary>
-    ///     Hands the trial the first of <paramref name="candidate" /> and up to <see cref="MaxRedraws" /> redraws that no
-    ///     other running trial of the generation holds, and records it as the trial's point for the asks made while it
-    ///     runs.
+    ///     Draw one candidate in the unit box. Retry only if another worker already holds
+    ///     that point in this generation. A static draw function takes the optimizer and
+    ///     its slot by value, so a sequential trial allocates no closure or redraw list.
     /// </summary>
-    /// <param name="study">The trial's study, whose running trials are read from the storage.</param>
-    /// <param name="trial">The trial being sampled.</param>
-    /// <param name="generation">The generation the candidate belongs to.</param>
-    /// <param name="candidate">The first draw, already clamped to the box. Recorded without a copy.</param>
-    /// <param name="redraw">
-    ///     Draws another candidate of the same kind, clamped the same way. Called only while the previous draw is held,
-    ///     so a sequential run never calls it and its random stream, and with it every seeded result, is unchanged.
-    /// </param>
-    /// <returns>
-    ///     The point handed to the trial, or <c>null</c> when every draw was held: the caller then samples the trial
-    ///     independently (an overrun) rather than give two running trials one point. Nothing is recorded then.
-    /// </returns>
-    /// <exception cref="NumSharp.KeyError">The study no longer exists in storage.</exception>
-    /// <exception cref="System.Exception">Whatever <paramref name="redraw" /> throws, unchanged.</exception>
-    internal double[]? Claim(Study study, FrozenTrial trial, int generation, double[] candidate, Func<double[]> redraw)
+    /// <param name="study">Study whose workers share the reservations.</param>
+    /// <param name="trial">Trial that will hold the accepted point.</param>
+    /// <param name="generation">Generation within which duplicate points are rejected.</param>
+    /// <param name="state">State passed unchanged to each draw attempt.</param>
+    /// <param name="draw">Callback that draws one candidate from the supplied state.</param>
+    /// <typeparam name="TState">
+    ///     Type carrying the optimizer and any slot information needed by the callback.
+    /// </typeparam>
+    /// <returns>The reserved point, or null if the redraw limit is exhausted.</returns>
+    /// <exception cref="System.Exception">
+    ///     An exception from the draw callback or storage read propagates to the caller.
+    /// </exception>
+    internal double[]? Claim<TState>(Study study, FrozenTrial trial, int generation, TState state, Func<TState, double[]> draw)
     {
-        List<double[]> held = HeldByOtherRunningTrials(study, trial, generation);
-        for (int redraws = 0; IsHeld(held, candidate); redraws++)
+        double[] candidate = Clamp(draw(state));
+        var handedOut = Of(study);
+        if (handedOut.Count != 0)
         {
-            if (redraws == MaxRedraws)
-                return null;
-            candidate = redraw();
+            var held = HeldByOtherRunningTrials(study, trial, generation, handedOut);
+            for (int redraws = 0; IsHeld(held, candidate); redraws++)
+            {
+                if (redraws == MaxRedraws)
+                    return null;
+                candidate = Clamp(draw(state));
+            }
         }
-
-        Record(study, trial.Number, generation, candidate);
+        handedOut[trial.Number] = (generation, candidate);
         return candidate;
-    }
 
+        static double[] Clamp(double[] point)
+        {
+            for (int i = 0; i < point.Length; i++)
+                point[i] = Math.Min(Math.Max(point[i], 0.0), 1.0);
+            return point;
+        }
+    }
     /// <summary>
     ///     The points of <paramref name="generation" /> that other running trials are evaluating. Entries of trials no
     ///     longer running are dropped on the way.
@@ -161,15 +220,14 @@ internal sealed class HandedOutPoints
     /// <param name="study">The study, whose running trials are read from the storage.</param>
     /// <param name="current">The trial being sampled; never its own holder.</param>
     /// <param name="generation">The current generation; points of earlier generations no longer matter.</param>
-    /// <returns>The held points; empty without a storage read when nothing is recorded (a sequential run).</returns>
-    /// <exception cref="NumSharp.KeyError">The study no longer exists in storage.</exception>
-    internal List<double[]> HeldByOtherRunningTrials(Study study, FrozenTrial current, int generation)
+    /// <param name="handedOut">This study's outstanding points, keyed by trial number.</param>
+    /// <returns>
+    ///     Points held by other running trials in the requested generation after stale reservations are removed.
+    /// </returns>
+    private static List<double[]> HeldByOtherRunningTrials(Study study, FrozenTrial current, int generation,
+        Dictionary<int, (int Generation, double[] Point)> handedOut)
     {
         var points = new List<double[]>();
-        Dictionary<int, (int Generation, double[] Point)> handedOut = Of(study);
-        if (handedOut.Count == 0)
-            return points;
-
         var running = new HashSet<int>();
         foreach (FrozenTrial other in ConcurrentAsks.OtherRunningTrials(study, current))
             running.Add(other.Number);
@@ -189,14 +247,6 @@ internal sealed class HandedOutPoints
 
         return points;
     }
-
-    /// <summary>Records the point handed to a trial, for the asks made while it runs.</summary>
-    /// <param name="study">The trial's study.</param>
-    /// <param name="trialNumber">The trial's number.</param>
-    /// <param name="generation">The generation the point belongs to.</param>
-    /// <param name="point">The point, in the optimizer's unit box; not copied, so the caller must not change it.</param>
-    internal void Record(Study study, int trialNumber, int generation, double[] point)
-        => Of(study)[trialNumber] = (generation, point);
 
     /// <summary>Forgets a finished trial's point.</summary>
     /// <param name="study">The trial's study.</param>
@@ -334,7 +384,14 @@ internal sealed class HandedOutParams
             return candidate;
 
         object thisThread = AskingThread.Current;
-        List<OrderedDict<string, object?>> held = HeldByOtherThreadsRunningTrials(study, trial, thisThread);
+        var handedOut = Of(study);
+        if (handedOut.Count == 0)
+        {
+            handedOut[trial.Number] = new HeldChild(candidate, thisThread);
+            return candidate;
+        }
+
+        var held = HeldByOtherThreadsRunningTrials(study, trial, thisThread, handedOut);
         for (int redraws = 0; IsHeld(held, candidate); redraws++)
         {
             if (redraws == HandedOutPoints.MaxRedraws)
@@ -363,17 +420,13 @@ internal sealed class HandedOutParams
     ///     The asking thread's token (<see cref="AskingThread.Current" />). Children claimed on this thread are left out:
     ///     their trials belong to a batch this caller asked one after another, which Optuna does not redraw (QA-57).
     /// </param>
-    /// <returns>
-    ///     The held parameter sets; empty without a storage read when nothing is recorded (a sequential run).
-    /// </returns>
+    /// <param name="handedOut">The nonempty set of claimed children for this study.</param>
+    /// <returns>The parameter sets held by other workers.</returns>
     /// <exception cref="NumSharp.KeyError">The study no longer exists in storage.</exception>
-    private List<OrderedDict<string, object?>> HeldByOtherThreadsRunningTrials(
-        Study study, FrozenTrial current, object thisThread)
+    private static List<OrderedDict<string, object?>> HeldByOtherThreadsRunningTrials(
+        Study study, FrozenTrial current, object thisThread, Dictionary<int, HeldChild> handedOut)
     {
         var sets = new List<OrderedDict<string, object?>>();
-        Dictionary<int, HeldChild> handedOut = Of(study);
-        if (handedOut.Count == 0)
-            return sets;
 
         var running = new HashSet<int>();
         foreach (FrozenTrial other in ConcurrentAsks.OtherRunningTrials(study, current))

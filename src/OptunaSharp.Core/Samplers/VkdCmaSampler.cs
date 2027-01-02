@@ -70,10 +70,6 @@ namespace OptunaSharp.Samplers;
 /// </example>
 public sealed class VkdCmaSampler : BaseSampler
 {
-    // system_attrs values must stay under 2046 characters on RDBStorage (same limit as CmaEsSampler).
-    private const int SystemAttrMaxLength = 2045;
-    private const double Eps = 1e-10;
-
     private static readonly Logger Logger = OptunaLogging.GetLogger("optuna.samplers.vkd_cmaes");
 
     private readonly BaseSampler _independentSampler;
@@ -81,6 +77,7 @@ public sealed class VkdCmaSampler : BaseSampler
     private bool _warnIndependentSampling;
     private readonly LazyRandomState _cmaRng;
     private readonly IntersectionSearchSpace _searchSpace;
+    private readonly CmaTrialHistory _history;
     private readonly bool _considerPrunedTrials;
     private readonly int? _popsize;
     private readonly int? _kInit;
@@ -127,6 +124,7 @@ public sealed class VkdCmaSampler : BaseSampler
         _cmaRng = new LazyRandomState(seed);
         _searchSpace = new IntersectionSearchSpace();
         _considerPrunedTrials = considerPrunedTrials;
+        _history = new CmaTrialHistory(AttrKeyGeneration, AttrKeyOptimizer, _considerPrunedTrials);
         _popsize = popsize;
         _kInit = kInit;
         _kAdapt = kAdapt;
@@ -147,6 +145,7 @@ public sealed class VkdCmaSampler : BaseSampler
         _cmaRng = new LazyRandomState(null);
         _searchSpace = new IntersectionSearchSpace();
         _considerPrunedTrials = prototype._considerPrunedTrials;
+        _history = new CmaTrialHistory(AttrKeyGeneration, AttrKeyOptimizer, _considerPrunedTrials);
         _popsize = prototype._popsize;
         _kInit = prototype._kInit;
         _kAdapt = prototype._kAdapt;
@@ -178,17 +177,7 @@ public sealed class VkdCmaSampler : BaseSampler
 
     /// <inheritdoc />
     public override OrderedDict<string, BaseDistribution> InferRelativeSearchSpace(Study study, FrozenTrial trial)
-    {
-        var searchSpace = new OrderedDict<string, BaseDistribution>();
-        foreach (var (name, distribution) in _searchSpace.Calculate(study))
-        {
-            // A single-valued distribution is sampled inside Trial; a categorical one is unsupported.
-            if (distribution.Single()) continue;
-            if (distribution is not FloatDistribution && distribution is not IntDistribution) continue;
-            searchSpace[name] = distribution;
-        }
-        return searchSpace;
-    }
+        => RelativeSearchSpaceFilter.MultiValued(_searchSpace.Calculate(study), numericOnly: true);
 
     /// <inheritdoc />
     /// <exception cref="NumSharp.ValueError">The study has multiple objectives, but this sampler requires a scalar objective.</exception>
@@ -200,18 +189,14 @@ public sealed class VkdCmaSampler : BaseSampler
         if (searchSpace.Count == 0)
             return new OrderedDict<string, object?>();
 
-        var completedTrials = GetTrials(study);
-        if (completedTrials.Count < _nStartupTrials)
+        _history.RefreshFromCache(study);
+        if (_history.CompletedCount < _nStartupTrials)
             return new OrderedDict<string, object?>();
 
         var trans = new SearchSpaceTransform(searchSpace, transformStep: true, transform01: true);
 
-        // Transformed box bounds — the optimizer works in this space; we clamp to it (VkD-CMA is unconstrained).
-        double[] boundsFlat = trans.Bounds.ToArray<double>();
-        int nDim = boundsFlat.Length / 2;
-        var lower = new double[nDim];
-        var upper = new double[nDim];
-        for (int i = 0; i < nDim; i++) { lower[i] = boundsFlat[i * 2]; upper[i] = boundsFlat[i * 2 + 1]; }
+        // transform01 puts every encoded coordinate in [0, 1].
+        int nDim = trans.RawBounds.GetLength(0);
 
         // VkD-CMA requires n > 1 (a rank-k+diagonal model is meaningless in 1-D) → independent sampling.
         if (nDim < 2)
@@ -226,7 +211,8 @@ public sealed class VkdCmaSampler : BaseSampler
             return new OrderedDict<string, object?>();
         }
 
-        var optimizer = RestoreOptimizer(completedTrials) ?? InitOptimizer(lower, upper);
+        var snapshot = OptimizerSnapshot<VkdCma>.Take(ref _snapshot, _history.LatestStateHolder, AttrKeyOptimizer, DeserializeOptimizer);
+        var optimizer = snapshot?.Optimizer ?? InitOptimizer(nDim);
 
         if (optimizer.Dim != nDim)
         {
@@ -240,16 +226,17 @@ public sealed class VkdCmaSampler : BaseSampler
             return new OrderedDict<string, object?>();
         }
 
-        var solutionTrials = GetSolutionTrials(completedTrials, optimizer.Generation);
+        var solutionTrials = _history.ReadGeneration(optimizer.Generation);
 
         if (solutionTrials.Count >= optimizer.PopulationSize)
         {
-            var solutions = new List<(double[] X, double Value)>();
-            foreach (var t in solutionTrials.Take(optimizer.PopulationSize))
+            var solutions = new List<(double[] X, double Value)>(optimizer.PopulationSize);
+            for (int i = 0; i < optimizer.PopulationSize; i++)
             {
+                var t = solutionTrials[i];
                 // Re-derive x in optimizer space from the stored (clamped) params, so the optimizer learns
                 // from the actually-evaluated points. Flip sign for maximization.
-                double[] x = trans.Transform(t.Params).ToArray<double>();
+                double[] x = trans.TransformValues(t.Params);
                 double y = study.Direction == StudyDirection.Minimize ? t.Value!.Value : -t.Value!.Value;
                 solutions.Add((x, y));
             }
@@ -257,54 +244,30 @@ public sealed class VkdCmaSampler : BaseSampler
             optimizer.Tell(solutions);
 
             string optimizerStr = SerializeOptimizer(optimizer);
-            foreach (var (key, value) in SplitOptimizerStr(optimizerStr))
-                study.Storage.SetTrialSystemAttr(trial.TrialId, key, value);
+            OptimizerStateJson.WriteChunks(study.Storage, trial.TrialId, AttrKeyOptimizer, optimizerStr);
+            snapshot = OptimizerSnapshot<VkdCma>.FromPersisted(optimizerStr, optimizer);
         }
 
         // Each trial reseeds so its single ask is reproducible and differs from its siblings' asks.
-        int seed = (int)_cmaRng.Rng.randint(1, 65536) + trial.Number;
+        int seed = (int)NumPyDraws.RandInt(_cmaRng.Rng, 1, 65536) + trial.Number;
         optimizer.ReseedRng(seed);
 
         // TPA generation: k is this candidate's 1-based position within the current generation.
         int k = solutionTrials.Count + 1;
         double[] cmaParams = optimizer.AskCandidate(k);
         for (int i = 0; i < nDim; i++)
-            cmaParams[i] = Math.Min(Math.Max(cmaParams[i], lower[i]), upper[i]);   // clamp to the box
+            cmaParams[i] = Math.Min(Math.Max(cmaParams[i], 0.0), 1.0);   // clamp to the box
 
         study.Storage.SetTrialSystemAttr(trial.TrialId, AttrKeyGeneration, optimizer.Generation);
 
-        // View the candidate zero-copy; Untransform copies it into a managed dict, so dispose here.
-        using NDArray nd = np.array(cmaParams, copy: false);
-        return trans.Untransform(nd);
+        // A candidate draw only changes the RNG, which is reseeded on the next ask.
+        _snapshot = snapshot;
+        return trans.UntransformValues(cmaParams);
     }
 
     private const string AttrPrefix = "vkdcma:";
     private static string AttrKeyGeneration => AttrPrefix + "generation";
     private static string AttrKeyOptimizer => AttrPrefix + "optimizer";
-
-    /// <summary>Reassembles serialized optimizer chunks in numeric chunk order.</summary>
-    /// <param name="optimizerAttrs">Stored serialized optimizer chunks keyed by chunk identifier.</param>
-    /// <returns>The full serialized optimizer string in chunk-index order.</returns>
-    private static string ConcatOptimizerAttrs(IReadOnlyDictionary<string, string> optimizerAttrs)
-        => string.Concat(Enumerable.Range(0, optimizerAttrs.Count)
-            .Select(i => optimizerAttrs[string.Create(CultureInfo.InvariantCulture, $"{AttrKeyOptimizer}:{i}")]));
-
-    /// <summary>Splits a serialized optimizer into storage-sized system-attribute chunks.</summary>
-    /// <param name="optimizerStr">Tagged serialized optimizer state, after any chunk reassembly.</param>
-    /// <returns>Chunk-indexed system attributes within the storage string-length limit.</returns>
-    private static Dictionary<string, string> SplitOptimizerStr(string optimizerStr)
-    {
-        int optimizerLen = optimizerStr.Length;
-        var attrs = new Dictionary<string, string>();
-        int chunks = (int)Math.Ceiling(optimizerLen / (double)SystemAttrMaxLength);
-        for (int i = 0; i < chunks; i++)
-        {
-            int start = i * SystemAttrMaxLength;
-            int end = Math.Min((i + 1) * SystemAttrMaxLength, optimizerLen);
-            attrs[string.Create(CultureInfo.InvariantCulture, $"{AttrKeyOptimizer}:{i}")] = optimizerStr[start..end];
-        }
-        return attrs;
-    }
 
     /// <summary>Encodes the optimizer type and serializable state for storage on a trial.</summary>
     /// <remarks>
@@ -316,17 +279,7 @@ public sealed class VkdCmaSampler : BaseSampler
     private static string SerializeOptimizer(VkdCma optimizer)
         => "vkdcma\n" + OptimizerStateJson.Serialize(optimizer.ToState());
 
-    /// <summary>
-    ///     The last stored optimizer text this instance parsed, and the state parsed from it (plan 15, as
-    ///     <c>DifferentialEvolutionSampler</c> keeps it): the text changes once per generation, and every ask in between
-    ///     parsed the same JSON again. Guarded by the sampler's monitor, like every hook; a per-worker instance has its
-    ///     own.
-    /// </summary>
-    /// <remarks>
-    ///     Safe to share across asks because FromState never changes the state it reads: the <see cref="VkdCma" /> rebuilt from it clones or copies every array of the state and reads the rest as numbers. A parse that throws
-    ///     stores nothing, so the next ask parses (and throws) again, as before.
-    /// </remarks>
-    private (string Text, VkdCmaState State)? _parsedState;
+    private OptimizerSnapshot<VkdCma>? _snapshot;
 
     /// <summary>Decodes a persisted optimizer tag and reconstructs its matching state type.</summary>
     /// <param name="optimizerStr">Tagged serialized optimizer state, after any chunk reassembly.</param>
@@ -335,61 +288,30 @@ public sealed class VkdCmaSampler : BaseSampler
     /// <exception cref="System.Text.Json.JsonException">The persisted optimizer payload is not valid JSON for its state type, or is the literal null.</exception>
     /// <exception cref="System.ArgumentException">The decoded state contains invalid optimizer constructor settings.</exception>
     /// <exception cref="System.ArgumentOutOfRangeException">The stored text has no <c>&lt;tag&gt;\n</c> line.</exception>
-    /// <remarks>Parses the JSON only when the text differs from the last one parsed (<see cref="_parsedState" />); a new optimizer is built from the state every time.</remarks>
-    private VkdCma DeserializeOptimizer(string optimizerStr)
+    private static VkdCma DeserializeOptimizer(string optimizerStr)
     {
-        // The same stored text as the last parse: the same state, without parsing the JSON again (see _parsedState).
-        // The whole text, tag included, is the key, so a hit has passed the tag check before.
-        if (_parsedState is { } parsed && string.Equals(parsed.Text, optimizerStr, StringComparison.Ordinal))
-            return VkdCma.FromState(parsed.State);
-
         int nl = optimizerStr.IndexOf('\n');
         string tag = optimizerStr[..nl];
         string json = optimizerStr[(nl + 1)..];
         if (tag != "vkdcma")
             throw new NotSupportedException($"Unknown optimizer state tag '{tag}'.");
         VkdCmaState state = OptimizerStateJson.Deserialize<VkdCmaState>(json);
-        _parsedState = (optimizerStr, state);
         return VkdCma.FromState(state);
     }
 
-    /// <summary>Finds the newest stored optimizer snapshot in completed trial history.</summary>
-    /// <param name="completedTrials">Completed trial snapshots used as historical observations.</param>
-    /// <returns>The newest available optimizer, or null when no stored snapshot exists.</returns>
-    /// <exception cref="System.NotSupportedException">The newest stored snapshot carries an unknown optimizer tag.</exception>
-    /// <exception cref="System.Text.Json.JsonException">The newest stored snapshot's payload is not valid JSON for the state type.</exception>
-    /// <exception cref="System.ArgumentException">The decoded state contains invalid optimizer constructor settings.</exception>
-    private VkdCma? RestoreOptimizer(List<FrozenTrial> completedTrials)
-    {
-        for (int idx = completedTrials.Count - 1; idx >= 0; idx--)
-        {
-            var trial = completedTrials[idx];
-            var optimizerAttrs = trial.SystemAttrs
-                .Where(kv => kv.Key.StartsWith(AttrKeyOptimizer, StringComparison.Ordinal))
-                .ToDictionary(kv => kv.Key, kv => (string)kv.Value!);
-            if (optimizerAttrs.Count == 0) continue;
-            return DeserializeOptimizer(ConcatOptimizerAttrs(optimizerAttrs));
-        }
-        return null;
-    }
 
     /// <summary>Creates the initial optimizer in the transformed numerical box.</summary>
-    /// <param name="lower">Lower bound of each transformed numerical coordinate.</param>
-    /// <param name="upper">Upper bound of each transformed numerical coordinate.</param>
+    /// <param name="nDim">Number of coordinates in the transformed unit box.</param>
     /// <returns>The initialized proposal optimizer.</returns>
     /// <remarks>
     ///     A requested initial rank at or above the dimension is lowered to <c>dimension − 1</c> here, with a warning: the
     ///     constructor could not check it, because the dimension is known only now.
     /// </remarks>
-    private VkdCma InitOptimizer(double[] lower, double[] upper)
+    private VkdCma InitOptimizer(int nDim)
     {
-        int nDim = lower.Length;
         var mean = new double[nDim];
-        for (int i = 0; i < nDim; i++) mean[i] = lower[i] + (upper[i] - lower[i]) / 2;   // box midpoint
-
-        double sigma0 = double.PositiveInfinity;                                          // min((hi-lo)/6)
-        for (int i = 0; i < nDim; i++) sigma0 = Math.Min(sigma0, (upper[i] - lower[i]) / 6);
-        sigma0 = Math.Max(sigma0, Eps);
+        Array.Fill(mean, 0.5);
+        const double sigma0 = 1.0 / 6.0;
 
         // The low-rank term holds at most nDim − 1 vectors (k < N, the bound VkD-CMA's own k-adaptation keeps). A larger
         // requested rank used to fail inside a trial: k = N made the low-rank update singular and every candidate NaN, and
@@ -405,7 +327,7 @@ public sealed class VkdCmaSampler : BaseSampler
             kInit = nDim - 1;
         }
 
-        int seed = (int)_cmaRng.Rng.randint(1, 2147483646);
+        int seed = (int)NumPyDraws.RandInt(_cmaRng.Rng, 1, 2147483646);
         return new VkdCma(mean, sigma0, seed: seed, populationSize: _popsize, kInit: kInit, kAdapt: _kAdapt);
     }
 
@@ -418,8 +340,8 @@ public sealed class VkdCmaSampler : BaseSampler
 
         if (_warnIndependentSampling)
         {
-            var completeTrials = GetTrials(study);
-            if (completeTrials.Count >= _nStartupTrials)
+            _history.RefreshFromCache(study);
+            if (_history.CompletedCount >= _nStartupTrials)
                 LogIndependentSampling(trial, paramName);
         }
 
@@ -439,49 +361,6 @@ public sealed class VkdCmaSampler : BaseSampler
             _independentSampler.GetType().Name,
             GetType().Name,
             "dynamic search space and `CategoricalDistribution` are not supported by `VkdCmaSampler`"));
-    }
-
-    /// <summary>Collects historical trials eligible for this sampler, applying its completed/pruned-trial policy.</summary>
-    /// <param name="study">Study supplying trial history, objective directions, and storage.</param>
-    /// <returns>Trial snapshots eligible for the sampler history.</returns>
-    private List<FrozenTrial> GetTrials(Study study)
-    {
-        List<FrozenTrial> all = study.GetTrialsInternal(deepcopy: false, states: null, useCache: true);
-        // Sized for the whole history (plan 15): nearly every trial is complete, so the list never regrows on an ask.
-        var completeTrials = new List<FrozenTrial>(all.Count);
-        foreach (var t in all)
-        {
-            if (t.State == TrialState.Complete)
-            {
-                completeTrials.Add(t);
-            }
-            else if (t.State == TrialState.Pruned
-                     && t.IntermediateValuesForRead.Count > 0
-                     && _considerPrunedTrials)
-            {
-                long maxStep = t.IntermediateValuesForRead.Keys.Max();
-                double value = t.IntermediateValuesForRead[maxStep];
-                var copied = t.DeepCopy();
-                copied.Value = value;
-                completeTrials.Add(copied);
-            }
-        }
-        return completeTrials;
-    }
-
-    /// <summary>Selects trials belonging to one optimizer generation so adaptation uses a coherent population.</summary>
-    /// <param name="trials">Trial history available to the operation, in its existing order.</param>
-    /// <param name="generation">Zero-based generation whose individuals or optimizer state are requested.</param>
-    /// <returns>Trials from the requested optimizer generation.</returns>
-    private static List<FrozenTrial> GetSolutionTrials(List<FrozenTrial> trials, int generation)
-    {
-        var result = new List<FrozenTrial>();
-        foreach (var t in trials)
-        {
-            long g = t.SystemAttrs.TryGetValue(AttrKeyGeneration, out var v) ? Convert.ToInt64(v) : -1;
-            if (generation == g) result.Add(t);
-        }
-        return result;
     }
 
     /// <inheritdoc />

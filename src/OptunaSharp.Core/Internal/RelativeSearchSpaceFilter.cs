@@ -26,21 +26,40 @@ namespace OptunaSharp.Internal;
 internal static class RelativeSearchSpaceFilter
 {
     /// <summary>
-    ///     Whether no distribution of <paramref name="searchSpace" /> is a single value, so a filter that skips single
-    ///     values keeps every entry.
+    ///     Keep all nonconstant parameters, or only the numerical ones for samplers
+    ///     operating on a numerical box. Test each distribution once, copying the
+    ///     retained prefix only if we encounter an entry that needs to be excluded.
     /// </summary>
-    /// <param name="searchSpace">The calculated intersection search space.</param>
-    /// <returns><c>true</c> when the calculated space already is the relative search space.</returns>
-    internal static bool HasNoSingleValue(OrderedDict<string, BaseDistribution> searchSpace)
+    /// <param name="calculated">Calculated search space in parameter order.</param>
+    /// <param name="numericOnly">True to exclude categorical parameters as well as constant distributions.</param>
+    /// <returns>
+    ///     The original dictionary if every entry qualifies, otherwise a filtered copy in the same order.
+    /// </returns>
+    internal static OrderedDict<string, BaseDistribution> MultiValued(
+        OrderedDict<string, BaseDistribution> calculated, bool numericOnly = false)
     {
-        foreach (var entry in searchSpace)
+        OrderedDict<string, BaseDistribution>? filtered = null;
+        for (int i = 0; i < calculated.Count; i++)
         {
-            if (entry.Value.Single())
-                return false;
+            var (name, distribution) = calculated.GetAt(i);
+            if (distribution.Single() || (numericOnly && distribution is not (FloatDistribution or IntDistribution)))
+            {
+                if (filtered is not null)
+                    continue;
+                filtered = new OrderedDict<string, BaseDistribution>(calculated.Count - 1);
+                for (int j = 0; j < i; j++)
+                {
+                    var entry = calculated.GetAt(j);
+                    filtered.Add(entry.Key, entry.Value);
+                }
+            }
+            else
+            {
+                filtered?.Add(name, distribution);
+            }
         }
-        return true;
+        return filtered ?? calculated;
     }
-
     /// <summary>
     ///     Whether every distribution of <paramref name="searchSpace" /> is a <see cref="FloatDistribution" /> or an
     ///     <see cref="IntDistribution" /> with more than one value, so a filter that skips single values and every other
@@ -53,10 +72,7 @@ internal static class RelativeSearchSpaceFilter
         foreach (var entry in searchSpace)
         {
             BaseDistribution distribution = entry.Value;
-            // The same two tests, in the same order, as the samplers' own filters: Single() first, then the type.
-            if (distribution.Single())
-                return false;
-            if (distribution is not FloatDistribution && distribution is not IntDistribution)
+            if (distribution is not (FloatDistribution or IntDistribution) || distribution.Single())
                 return false;
         }
         return true;

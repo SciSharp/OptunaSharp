@@ -1,3 +1,4 @@
+using System;
 using System.Collections.Generic;
 
 namespace OptunaSharp.Integration;
@@ -18,7 +19,15 @@ namespace OptunaSharp.Integration;
 /// <param name="FitTimeSeconds">Seconds spent fitting the estimator on this fold's training split.</param>
 /// <param name="ScoreTimeSeconds">Seconds spent scoring the estimator on this fold's validation split.</param>
 public readonly record struct CrossValidationFoldResult(
-    double TestScore, double? TrainScore, double FitTimeSeconds, double ScoreTimeSeconds);
+    double TestScore, double? TrainScore, double FitTimeSeconds, double ScoreTimeSeconds)
+{
+    /// <summary>
+    ///     What went wrong when this fold could not be fitted or scored and its scores are only the backend's error score;
+    ///     <c>null</c> for a fold that worked. <see cref="OptunaSearchCV" /> logs it: a backend that leaves it out makes a
+    ///     misspelled column name look like a bad set of hyperparameters.
+    /// </summary>
+    public Exception? Error { get; init; }
+}
 
 /// <summary>
 ///     The estimator + cross-validation + scorer seam that <see cref="OptunaSearchCV" /> drives, the

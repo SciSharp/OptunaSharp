@@ -18,6 +18,7 @@
 
 using System;
 using System.Globalization;
+using System.Numerics;
 using OptunaSharp.Internal;
 
 namespace OptunaSharp.Samplers.Janus;
@@ -66,7 +67,7 @@ internal static class JanusMetric
         if (n != f.Length || n < 4 || d <= 0)
             return null;
         // Drop non-finite rows (X or f), mirroring the reference's `finite` mask.
-        var keep = new bool[n];
+        Span<bool> keep = n <= 256 ? stackalloc bool[n] : new bool[n];
         int kept = 0;
         for (int i = 0; i < n; i++)
         {
@@ -158,30 +159,56 @@ internal static class JanusMetric
 
     // ---- standardization -------------------------------------------------------------------------
 
-    /// <summary>Reference <c>_standardize</c>: <c>Z = (X - mean) / (std + 1e-9)</c>, population std (ddof 0).</summary>
-    /// <param name="x">Input numerical coordinates or observation rows.</param>
-    /// <returns>Standardized observations and the column standard deviations used to scale them.</returns>
-    private static (double[,] Z, double[] Sd) Standardize(double[,] x)
+    /// <summary>Column standardization in observation order, with the JANUS or JANUS-MOO scale rule.</summary>
+    /// <param name="x">One observation per row.</param>
+    /// <param name="minimumStd">JANUS-MOO replaces smaller deviations by one. JANUS adds 1e-9 instead.</param>
+    /// <returns>The matrix of centered and scaled observations and the divisor used for each column.</returns>
+    internal static (double[,] Z, double[] Sd) Standardize(double[,] x, double? minimumStd = null)
     {
         int n = x.GetLength(0), d = x.GetLength(1);
-        var mu = new double[d];
+        Span<double> mu = d <= 128 ? stackalloc double[d] : new double[d];
         var sd = new double[d];
-        for (int j = 0; j < d; j++)
+
+        // Keep the row order within every column, including for the second pass.
+        int j = 0;
+        if (Vector.IsHardwareAccelerated && d >= Vector<double>.Count)
         {
-            double s = 0;
-            for (int i = 0; i < n; i++) s += x[i, j];
-            mu[j] = s / n;
+            var count = new Vector<double>(n);
+            for (; j <= d - Vector<double>.Count; j += Vector<double>.Count)
+            {
+                var sum = Vector<double>.Zero;
+                for (int i = 0; i < n; i++)
+                    sum += Vector.LoadUnsafe(ref x[i, j]);
+                var mean = sum / count;
+                mean.CopyTo(mu[j..]);
+                var squares = Vector<double>.Zero;
+                for (int i = 0; i < n; i++)
+                {
+                    var diff = Vector.LoadUnsafe(ref x[i, j]) - mean;
+                    squares += diff * diff;
+                }
+                Vector.SquareRoot(squares / count).CopyTo(sd, j);
+            }
         }
-        for (int j = 0; j < d; j++)
+        for (; j < d; j++)
         {
-            double s = 0;
-            for (int i = 0; i < n; i++) { double diff = x[i, j] - mu[j]; s += diff * diff; }
-            sd[j] = Math.Sqrt(s / n) + 1e-9;
+            double sum = 0;
+            for (int i = 0; i < n; i++) sum += x[i, j];
+            mu[j] = sum / n;
+            double squares = 0;
+            for (int i = 0; i < n; i++)
+            {
+                double diff = x[i, j] - mu[j];
+                squares += diff * diff;
+            }
+            sd[j] = Math.Sqrt(squares / n);
         }
+        for (int c = 0; c < d; c++)
+            sd[c] = minimumStd is double limit ? (sd[c] < limit ? 1.0 : sd[c]) : sd[c] + 1e-9;
+
         var z = new double[n, d];
         for (int i = 0; i < n; i++)
-            for (int j = 0; j < d; j++)
-                z[i, j] = (x[i, j] - mu[j]) / sd[j];
+            VectorMath.Standardize(VectorMath.Row(x, i), mu, sd, VectorMath.Row(z, i));
         return (z, sd);
     }
 

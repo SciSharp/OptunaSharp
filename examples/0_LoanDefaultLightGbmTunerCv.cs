@@ -14,7 +14,7 @@
 // non-linear default mechanism and ~7 % defaults. Each step of the tuner is its own short Optuna study;
 // every trial trains a LightGBM booster with 5-fold stratified CV and is scored by binary log-loss. The
 // tuner's study is returned, so the usual Optuna tooling (best trial, trial count, user attrs) works on it.
-// The LightGBM `seed` is set explicitly — without it the ML.NET adapter is not reproducible (an open bug).
+// Nothing sets LightGBM's `seed`, as in the original: without one its random parts use fixed seeds, so a run repeats itself.
 //
 //   Run:  dotnet run examples/0_LoanDefaultLightGbmTunerCv.cs
 
@@ -35,10 +35,6 @@ var lgbmParams = new Dictionary<string, object?>
     ["metric"] = "binary_logloss",
     ["verbosity"] = -1,
     ["boosting_type"] = "gbdt",
-    // Python's LightGBM is reproducible without a seed (fixed default bagging/feature-fraction seeds); the
-    // ML.NET adapter is not yet — it draws a random seed per fit when none is given (open bug, see
-    // test/OptunaSharp.Tests.Integration.LightGbm/LightGbmRealWorldBugTests.cs). Pin it explicitly.
-    ["seed"] = 0L,
 };
 var sw = Stopwatch.StartNew();
 var tuner = new LightGBMTunerCV(lgbmParams, new Dataset(x, y), numBoostRound: 200, nFold: 5, stratified: true, seed: 0, optunaSeed: 42);

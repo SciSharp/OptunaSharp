@@ -15,3 +15,6 @@
 # docs(repo): correct b0e725d's remotes/branch wording (.claude/CLAUDE.md prose + one workflow
 # comment, no code). Its lines blame to b0e725d, the commit it corrects.
 ba3f1749d7c022688345a10d775e140b75683d37
+
+# Complete Core XML documentation for samplers, numerics and storage (comments only).
+e88ddb6e5e68e072967ac6fa3ce132058d84963e

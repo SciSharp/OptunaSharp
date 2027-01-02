@@ -65,7 +65,10 @@ internal static class RedisSession
         try
         {
             var options = StackExchangeJournalRedisBackend.ToConfiguration(RedisUrl.Parse(Url));
-            options.ConnectTimeout = 1500;
+            // A cold client can take longer than 1.5 s when several test hosts
+            // start together. This one probe is cached for the entire suite.
+            // Keep the quick local check when the service is optional.
+            options.ConnectTimeout = Required() ? 10_000 : 1500;
             options.ConnectRetry = 0;
             options.AbortOnConnectFail = true;
             using var mux = ConnectionMultiplexer.Connect(options);

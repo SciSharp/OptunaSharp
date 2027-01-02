@@ -77,6 +77,38 @@ public class TpeSamplerTests
     // ---- mixture of product distributions (vs Optuna) -----------------------------------------
 
     [TestMethod]
+    public void MixedObservationColumns_ExcludeReservedSlotAndAppendOptunasPrior()
+    {
+        // Optuna 5.0.0 _ParzenEstimator with three observations and uniform weights.
+        // Poison the reserved slots so an extra observation cannot pass unnoticed.
+        double[][] columns =
+        {
+            new[] { 2.0, 1.0, 4.0, double.NaN },
+            new[] { 1.0, 0.0, 1.0, double.NaN },
+            new[] { 0.0, 0.5, 1.0, double.NaN },
+        };
+        BaseDistribution[] space =
+        {
+            new FloatDistribution(1, 4, log: true),
+            new CategoricalDistribution(new CategoricalChoice[] { "a", "b" }),
+            new FloatDistribution(0, 1),
+        };
+        var options = new ParzenEstimatorParameters(1.0, true, false, TpeTrialSplit.DefaultWeights, true);
+        var mixture = new ParzenEstimator(columns, space, options).MixtureDistribution;
+        mixture.Weights.Should().Equal(0.25, 0.25, 0.25, 0.25);
+        var log = (BatchedTruncLogNormDistributions)mixture.Distributions[0];
+        const double ln2 = 0.6931471805599453;
+        log.Mu.Should().Equal(ln2, 0.0, 2 * ln2, ln2);
+        log.Sigma.Should().Equal(ln2, ln2, ln2, 2 * ln2);
+        var categorical = (BatchedCategoricalDistributions)mixture.Distributions[1];
+        categorical.Weights.Cast<double>().Should().Equal(
+            1.0 / 6, 5.0 / 6, 5.0 / 6, 1.0 / 6, 1.0 / 6, 5.0 / 6, 0.5, 0.5);
+        var numeric = (BatchedTruncNormDistributions)mixture.Distributions[2];
+        numeric.Mu.Should().Equal(0.0, 0.5, 1.0, 0.5);
+        numeric.Sigma.Should().Equal(0.5, 0.5, 0.5, 1.0);
+    }
+
+    [TestMethod]
     public void MixtureDiscreteSample_MatchesOptuna()
     {
         var d = new BatchedDiscreteTruncNormDistributions(

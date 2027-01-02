@@ -18,7 +18,34 @@ var study = Optuna.CreateStudy(
 study.Optimize(trial => Math.Pow(trial.SuggestFloat("x", -10, 10), 2), nTrials: 20);
 ```
 
-`WaitServerReady(timeout)` waits for channel connectivity and throws `TimeoutException` if it does not become ready within the limit. With no argument it can wait indefinitely. Channel readiness does not validate a particular study or replace a real storage operation. Storage methods use synchronous generated RPC calls; the public API does not provide a per-operation cancellation-token or deadline argument.
+`WaitServerReady(timeout)` waits until the server has answered a question, and throws `TimeoutException` when it has not within the limit; the inner exception says what was in the way. With no argument it waits as long as it takes. Use it where the server starts together with its workers. The first request retries transient failures within `StorageOutage.StartupTolerance` (one second by default). Set it to zero for a single attempt.
+
+## When the server is away
+
+A server that is replaced, restarted or out of reach for a while does not end a worker. The call that meets it waits, up to five minutes, and is then made again; the running trial is kept, and its result is stored when the server is back. The log says so once:
+
+```text
+[W 2026-12-25 18:41:17,208] Storage server at optuna-proxy:13000 does not answer (Connection refused). Running trials are kept, and their results are stored when it is back; giving up after 5 min.
+[I 2026-12-25 18:41:19,063] Storage server at optuna-proxy:13000 answers again after 2 s.
+```
+
+- **How long.** Set the time for one proxy where you create it, or for all storages of the process with `StorageOutage.DefaultTolerance`. `TimeSpan.Zero` fails at once, as Python Optuna does.
+
+  ```csharp
+  using OptunaSharp.Storages.Grpc;
+
+  using var storage = new GrpcStorageProxy("optuna-proxy", 13000)
+  {
+      OutageTolerance = TimeSpan.FromMinutes(30),
+  };
+  ```
+
+- **A server whose machine has died** sends no sign of it. While a call is under way the client asks every 20 seconds whether the server is still there, and gives the connection up when nothing comes back for another 20.
+- **A database that is away** behind an OptunaSharp server keeps the workers waiting in the same way, and their logs name it: `… does not answer (PostgreSQL at db.example.com does not answer: Connection refused)`. A Python server reports a failure of its database without saying whether it will pass, so there the call fails.
+- **Lost write replies.** The proxy looks up the original outcome of a trial allocation, claim or setter by its call ID. A replacement server or a server without the lookup may lack proof. In that case the proxy reports `Aborted` and leaves the existing data alone. Reload the study before deciding how to proceed.
+- **Told to stop.** A run whose cancellation token is cancelled does not sit out an outage first.
+
+What nothing here replaces is something that starts an ended worker again, such as `restartPolicy: Always`, together with `loadIfExists: true`.
 
 ## Four channel constructors
 
@@ -29,7 +56,36 @@ study.Optimize(trial => Math.Pow(trial.SuggestFloat("x", -10, 10), 2), nTrials: 
 | `GrpcStorageProxy(string address, GrpcChannelOptions channelOptions)` | Explicit address and native options | Proxy owns channel |
 | `GrpcStorageProxy(GrpcChannel channel)` | Existing channel | Caller owns channel |
 
-The host/port paths set insecure credentials and unlimited receive size before applying the optional callback. The address/options path uses exactly the options supplied; it does not apply those convenience defaults.
+The first three give the channel what a worker needs that runs for days, wherever you have not set something else: replies of any size, the pings described above, ten seconds at most to connect, and two at most between attempts to connect. For TLS, use an `https://` address:
+
+```csharp
+using Grpc.Net.Client;
+using OptunaSharp.Storages.Grpc;
+
+using var storage = new GrpcStorageProxy("https://storage.example.com", new GrpcChannelOptions());
+```
+
+This assumes a matching TLS endpoint and a certificate that the machine trusts. Options can also carry a logger factory, a limit of your own for the size of messages, or a token for a [server that asks for one](server.md#settings):
+
+```csharp
+using Grpc.Core;
+using Grpc.Net.Client;
+using OptunaSharp.Storages.Grpc;
+
+var token = CallCredentials.FromInterceptor((_, metadata) =>
+{
+    metadata.Add("authorization", "Bearer " + Environment.GetEnvironmentVariable("OPTUNA_TOKEN"));
+    return Task.CompletedTask;
+});
+using var storage = new GrpcStorageProxy("https://storage.example.com", new GrpcChannelOptions
+{
+    Credentials = ChannelCredentials.Create(ChannelCredentials.SecureSsl, token),
+});
+```
+
+An `HttpHandler` or `HttpClient` of your own replaces OptunaSharp's, with its pings.
+
+A channel that you build yourself is used as it is. Give it these settings for the same behavior:
 
 ```csharp
 using Grpc.Net.Client;
@@ -37,15 +93,31 @@ using OptunaSharp.Storages.Grpc;
 
 using var channel = GrpcChannel.ForAddress("https://storage.example.com", new GrpcChannelOptions
 {
-    MaxReceiveMessageSize = 32 * 1024 * 1024,
-    MaxSendMessageSize = 8 * 1024 * 1024,
+    MaxReceiveMessageSize = null, // or a study can no longer be opened once its trials exceed 4 MB
+    MaxReconnectBackoff = TimeSpan.FromSeconds(2),
+    HttpHandler = new SocketsHttpHandler
+    {
+        EnableMultipleHttp2Connections = true,
+        ConnectTimeout = TimeSpan.FromSeconds(10),
+        KeepAlivePingDelay = TimeSpan.FromSeconds(20),
+        KeepAlivePingTimeout = TimeSpan.FromSeconds(20),
+        KeepAlivePingPolicy = HttpKeepAlivePingPolicy.WithActiveRequests,
+    },
+    DisposeHttpClient = true,
 });
 using var storage = new GrpcStorageProxy(channel);
 ```
 
-This HTTPS example assumes a matching TLS endpoint and a certificate trusted by the client. The channel can also carry a custom HTTP handler, logging factory, or service configuration. Configure both client and server message limits for the expected study size.
+A Python server cuts a call off when the client has pinged it about four times without getting anything back, which can happen while it puts the trials of a very large study together. The first three constructors then go on with one ping in five and a half minutes; a handler of your own needs a longer `KeepAlivePingDelay` for such a server.
 
-Channel retry configuration does not make all storage mutations idempotent. In particular, creating a trial after an ambiguous response needs care: blindly retrying a successful write can create another trial. The proxy does not add an idempotency key or an exactly-once transaction protocol.
+A retry policy in `ServiceConfig` is not needed. One that you set works inside each of the proxy's attempts.
+
+## Containers with http_proxy
+
+Many company networks set `http_proxy` and `https_proxy` in every container.
+
+- **Cleartext** (`http://`): .NET cannot speak gRPC without TLS through a forward proxy, so the host-and-port constructors go straight to the server and ignore `http_proxy`.
+- **TLS** (`https://`): the connection goes through the tunnel of `https_proxy`, as Python's client does. Name the server in `no_proxy` when it is in your own cluster. A short name such as `optuna-proxy` is not covered by the usual `.svc` and `.cluster.local`.
 
 ## Cache behavior
 
@@ -66,7 +138,7 @@ Expected storage errors are translated at the corresponding RPC boundaries:
 | `FAILED_PRECONDITION` | `OptunaSharp.UpdateFinishedTrialError` | Mutation of a finished trial |
 | `INVALID_ARGUMENT` | `NumSharp.ValueError` | Invalid parameter/distribution operation |
 
-These are per-operation mappings, not a conversion of every possible server failure. Unhandled transport failures remain gRPC `RpcException`s. Inspect the status when diagnosing unavailable endpoints or message-size failures.
+Everything else is a gRPC `RpcException`. `UNKNOWN` carries the message of a storage operation that failed on the server, whose log has the whole cause. A connection that broke, `UNAVAILABLE` and `DEADLINE_EXCEEDED` are waited out as described above, and thrown when the time is up. All other statuses, such as `UNAUTHENTICATED` or `RESOURCE_EXHAUSTED`, are thrown at once.
 
 ## Lifetime and limitations
 
@@ -74,6 +146,6 @@ These are per-operation mappings, not a conversion of every possible server fail
 
 The proxy is also `IAsyncDisposable`, so `await using` works and an asynchronously disposed DI scope can release it. A `GrpcChannel` has no asynchronous close, so `DisposeAsync()` closes the channel synchronously, exactly as `Dispose()` does, and returns a completed task.
 
-The proxy does not expose heartbeat operations, execute objective code remotely, or send artifact file contents. It emits an experimental warning at construction. See [cross-language behavior](cross-language.md) before combining runtime versions or transport configurations.
+The proxy does not expose heartbeat operations, execute objective code remotely, or send artifact file contents. Storage methods use synchronous generated RPC calls; they take no cancellation token and no deadline. See [cross-language behavior](cross-language.md) before combining runtime versions or transport configurations.
 
-Implementation: [client and cache](https://github.com/SciSharp/OptunaSharp/blob/main/src/OptunaSharp.Storage.Grpc/Storages/Grpc/GrpcStorageProxy.cs). Tests cover [channel configuration, ownership, cache refresh, and errors](https://github.com/SciSharp/OptunaSharp/blob/main/test/OptunaSharp.Tests.Storage/GrpcStorageProxyTests.cs), and [multiple clients sharing one server](https://github.com/SciSharp/OptunaSharp/blob/main/test/OptunaSharp.Tests.Interop/GrpcLocalhostInteropTests.cs).
+Implementation: [client and cache](https://github.com/SciSharp/OptunaSharp/blob/main/src/OptunaSharp.Storage.Grpc/Storages/Grpc/GrpcStorageProxy.cs), [connection](https://github.com/SciSharp/OptunaSharp/blob/main/src/OptunaSharp.Storage.Grpc/Storages/Grpc/ProxyConnection.cs). Tests cover [channel configuration, ownership, cache refresh, and errors](https://github.com/SciSharp/OptunaSharp/blob/main/test/OptunaSharp.Tests.Storage/GrpcStorageProxyTests.cs), [servers that go away and answers that get lost](https://github.com/SciSharp/OptunaSharp/blob/main/test/OptunaSharp.Tests.Storage/GrpcOutageTests.cs), and [multiple clients sharing one server](https://github.com/SciSharp/OptunaSharp/blob/main/test/OptunaSharp.Tests.Interop/GrpcLocalhostInteropTests.cs).

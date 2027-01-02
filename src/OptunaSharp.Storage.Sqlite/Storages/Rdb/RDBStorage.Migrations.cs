@@ -137,8 +137,8 @@ public sealed partial class RDBStorage
     ///     order, faithfully reproducing what <c>alembic upgrade head</c> does to the SQLite file, then
     ///     <c>version_info</c> is set to the current schema_version / library_version.
     ///
-    ///     <para>Like alembic on SQLite this is non-transactional DDL: <c>alembic_version</c> is bumped
-    ///     after each migration, so a re-run resumes from the last completed one. The storage should be
+    ///     <para>All table rebuilds, data changes and version updates share a SQLite transaction.
+    ///     A failed upgrade rolls back to the starting revision. The storage should be
     ///     opened with <c>skipCompatibilityCheck: true, skipTableCreation: true</c> (as the
     ///     <c>storage upgrade</c> CLI does) so an out-of-date schema opens without raising and without
     ///     the head tables being pre-created underneath the migration.</para>
@@ -148,6 +148,8 @@ public sealed partial class RDBStorage
     {
         lock (_lock)
         {
+            // SqliteConnection.CreateCommand enlists each migration command in the active transaction.
+            using var upgrade = _conn.BeginTransaction();
             string current = GetCurrentVersionNoLock();
             int startIndex = Array.IndexOf(RdbMigrations.RevisionsBaseToHead, current);
             if (startIndex < 0)
@@ -166,6 +168,7 @@ public sealed partial class RDBStorage
             Exec(
                 "UPDATE version_info SET schema_version = $p0, library_version = $p1 WHERE version_info_id = 1",
                 null, RdbModels.SchemaVersion, RdbModels.LibraryVersion);
+            upgrade.Commit();
         }
     }
 
@@ -462,7 +465,12 @@ public sealed partial class RDBStorage
         var foreignKeys = ReflectForeignKeys(table).Where(f => newNames.Contains(f.Column)).ToList();
 
         string tmp = "_optunasharp_new_" + table;
-        Exec($"DROP TABLE IF EXISTS \"{tmp}\"", null);
+        // An interrupted upgrade by an older build may have left its only copy here.
+        if (TableExists(tmp))
+            throw new InvalidOperationException(
+                $"Found a previous SQLite rebuild table '{tmp}'. Preserve the database and recover the table before upgrading.");
+        if (oldColumns.Count == 0)
+            throw new InvalidOperationException($"Cannot rebuild missing SQLite table '{table}'.");
 
         var lines = new List<string>();
         string? primaryKey = null;

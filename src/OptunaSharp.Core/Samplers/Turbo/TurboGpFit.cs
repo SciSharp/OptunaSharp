@@ -1,5 +1,8 @@
-// The TuRBO local-GP fit — the paper's Appendix C bound-constrained marginal-likelihood optimization,
-// driven over the SHARED GPRegressor without modifying it.
+// The TuRBO local-GP fit — the paper's Appendix C hyperparameter box, driven over the SHARED GPRegressor without
+// modifying it. Note what it optimizes inside that box: GPRegressor's own objective (LossAndGrad), the negative
+// marginal likelihood MINUS Optuna's default log-prior, so the fit is a maximum a posteriori estimate inside the §C
+// box, where the paper maximizes the marginal likelihood alone; the regressor's prior mean is also 0 on standardized
+// values where the paper fits a constant mean (paper audit PA-49).
 //
 // Reference:
 //   David Eriksson, Michael Pearce, Jacob Gardner, Ryan D. Turner, Matthias Poloczek.

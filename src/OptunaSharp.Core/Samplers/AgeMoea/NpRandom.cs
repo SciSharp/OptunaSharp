@@ -1,4 +1,5 @@
 using NumSharp;
+using OptunaSharp.Internal;
 
 namespace OptunaSharp.Samplers.AgeMoea;
 
@@ -18,7 +19,7 @@ internal static class NpRandom
     /// <param name="rng">Random stream whose draw order is shared with the reference algorithm.</param>
     /// <param name="n">Number of vector entries to produce.</param>
     /// <returns>Uniform samples from the half-open unit interval in row-major draw order.</returns>
-    public static double[] Random(NumPyRandom rng, int n) => rng.rand(n).ToArray<double>();
+    public static double[] Random(NumPyRandom rng, int n) => NumPyDraws.Rand(rng, n);
 
     /// <summary>
     ///     <c>np.random.random((rows, cols))</c> as a jagged array, filled C-order (row-major) — the
@@ -30,13 +31,12 @@ internal static class NpRandom
     /// <returns>Uniform samples from the half-open unit interval in row-major draw order.</returns>
     public static double[][] Random(NumPyRandom rng, int rows, int cols)
     {
-        double[] flat = rng.rand(rows, cols).ToArray<double>();
+        double[] flat = NumPyDraws.Rand(rng, checked(rows * cols));
         var result = new double[rows][];
         for (int i = 0; i < rows; i++)
         {
             var row = new double[cols];
-            for (int j = 0; j < cols; j++)
-                row[j] = flat[i * cols + j];
+            System.Array.Copy(flat, i * cols, row, 0, cols);
             result[i] = row;
         }
         return result;
@@ -48,7 +48,8 @@ internal static class NpRandom
     /// <returns>A random permutation of zero-based indices.</returns>
     public static int[] Permutation(NumPyRandom rng, int n)
     {
-        long[] p = rng.permutation(n).ToArray<long>();
+        using var permutation = rng.permutation(n);
+        long[] p = permutation.ToArray<long>();
         var result = new int[p.Length];
         for (int i = 0; i < p.Length; i++)
             result[i] = (int)p[i];
@@ -61,5 +62,5 @@ internal static class NpRandom
     /// <param name="high">Upper endpoint of the numerical domain.</param>
     /// <returns>A uniformly sampled integer in the half-open requested range.</returns>
     public static int RandInt(NumPyRandom rng, int low, int high) =>
-        System.Convert.ToInt32(rng.randint(low, high).GetValue(0));
+        (int)NumPyDraws.RandInt(rng, low, high);
 }

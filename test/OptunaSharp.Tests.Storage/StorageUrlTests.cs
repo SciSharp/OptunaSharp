@@ -122,6 +122,26 @@ public class StorageUrlTests
         Optuna.LoadStudy("di", reopened).Trials.Should().HaveCount(3);
     }
 
+    /// <summary>
+    ///     Two databases registered with the same call are two databases. Both studies used to be in the second one, and the first file was never made
+    ///     (production review 2026-12-25, CLOUD-8).
+    /// </summary>
+    [TestMethod]
+    public void TwoUrls_AreTwoDatabases()
+    {
+        string second = Url.Replace(".db", "-second.db");
+        using (ServiceProvider provider = new ServiceCollection().AddOptunaStorage(Url).AddOptunaStorage(second).BuildServiceProvider())
+        {
+            BaseStorage[] storages = provider.GetServices<BaseStorage>().ToArray();
+            storages.Should().HaveCount(2).And.Equal(provider.GetServices<RDBStorage>());
+            for (int i = 0; i < 2; i++)
+                Optuna.CreateStudy(studyName: "study " + i, storage: storages[i]);
+        }
+        using RDBStorage first = new(Url), other = new(second);
+        first.GetAllStudies().Select(s => s.StudyName).Should().Equal("study 0");
+        other.GetAllStudies().Select(s => s.StudyName).Should().Equal("study 1");
+    }
+
     /// <summary>The file and busy timeout an open SQLite storage is really using, read back from SQLite itself.</summary>
     /// <param name="storage">The open storage.</param>
     /// <returns>The main database's file (empty for an in-memory database) and <c>PRAGMA busy_timeout</c>.</returns>
@@ -234,8 +254,8 @@ public class StorageUrlTests
         // Port 1 on the loopback refuses connections, so the resolution fails without waiting for a timeout.
         var services = new ServiceCollection().AddOptunaStorage("postgresql://user:pw@127.0.0.1:1/optuna");
 
-        services.Select(d => d.ServiceType.FullName).Should().Equal(
-            "OptunaSharp.Storages.EFCore.RDBStorage", typeof(BaseStorage).FullName);
+        services.Where(d => d.ServiceType.IsVisible).Select(d => d.ServiceType.FullName).Should().Equal(
+            ["OptunaSharp.Storages.EFCore.RDBStorage", typeof(BaseStorage).FullName], "that is what an application can ask for");
         using ServiceProvider provider = services.BuildServiceProvider();
         Exception failure = FluentActions.Invoking(() => provider.GetRequiredService<BaseStorage>())
             .Should().Throw<Exception>().Which;

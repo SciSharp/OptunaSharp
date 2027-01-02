@@ -12,7 +12,8 @@ namespace OptunaSharp.Visualization.Plotly;
 ///     All three are optional and map to the matching Plotly.NET seam:
 ///     <see cref="Config" /> → <c>GenericChart.setConfig</c>, <see cref="Layout" /> →
 ///     <c>GenericChart.addLayout</c> (<b>merged</b> onto Optuna's title/axes, not replacing them),
-///     <see cref="DisplayOptions" /> → <c>GenericChart.setDisplayOptions</c>.
+///     <see cref="DisplayOptions" /> → <see cref="PlotlyChartExtensions.WithDisplayOptions" /> (<b>merged</b>
+///     onto the page's encoding and plotly.js reference).
 ///     </para>
 /// </summary>
 /// <example>
@@ -40,7 +41,8 @@ public sealed record PlotlyChartCustomization
 
     /// <summary>
     ///     HTML <see cref="global::Plotly.NET.DisplayOptions" /> for the rendered page — document title, extra
-    ///     head tags, description, chart-config display, …
+    ///     head tags, description, chart-config display, … What you leave out keeps its default, the reference to
+    ///     plotly.js included.
     /// </summary>
     public DisplayOptions? DisplayOptions { get; init; }
 }

@@ -93,7 +93,7 @@ public class PlotlyChartCustomizationAllPlotsTests
     [TestMethod]
     public void EveryPlotOverload_AppliesGoldenCustomization_PreservingCanonicalFigure()
     {
-        var display = new DisplayOptions();
+        var display = DisplayOptions.setDocumentTitle("golden page").Invoke(new DisplayOptions());
         var cust = Golden(display);
 
         var mp = MultiParam();
@@ -196,7 +196,7 @@ public class PlotlyChartCustomizationAllPlotsTests
     /// <summary>
     ///     The customization contract for one plot: the caller's config/size are applied, every
     ///     canonical <c>data</c> trace and <c>layout</c> key is preserved byte-for-byte, and the
-    ///     DisplayOptions instance is attached.
+    ///     DisplayOptions are merged into the page's own.
     /// </summary>
     private static void AssertGolden(string name, string canonicalJson, GenericChart customized, DisplayOptions display)
     {
@@ -221,7 +221,11 @@ public class PlotlyChartCustomizationAllPlotsTests
         JToken.DeepEquals(cust["data"], canon["data"]).Should()
             .BeTrue($"{name}: the figure's data array must be preserved verbatim");
 
-        // 5. the HTML DisplayOptions (invisible to the figure JSON) is the exact instance we passed.
-        GenericChart.getDisplayOptions(customized).Should().BeSameAs(display, $"{name}: DisplayOptions must be attached");
+        // 5. the HTML DisplayOptions (invisible to the figure JSON) reach the page, and what they leave out keeps
+        //    its default: without plotly.js the page would stay blank (CLOUD-7).
+        string page = GenericChart.toEmbeddedHTML(customized);
+        page.Should().Contain($"<title>{DisplayOptions.getDocumentTitle(display)}</title>", $"{name}: DisplayOptions must be attached")
+            .And.Contain("cdn.plot.ly/plotly-", $"{name}: the page must load plotly.js")
+            .And.Contain("<meta charset=\"utf-8\">", $"{name}: the page must declare its encoding");
     }
 }

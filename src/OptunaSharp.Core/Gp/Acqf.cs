@@ -425,13 +425,12 @@ internal sealed class LogEI : IAcquisitionFunc
     public double[] EvalAcqfNoGrad(double[,] x)
     {
         int b = x.GetLength(0);
-        var result = new double[b];
         if (double.IsNegativeInfinity(_threshold))
-            return result;  // all zeros
+            return new double[b];  // all zeros
         (double[] mean, double[] var) = _gpr.Posterior(x);
         for (int i = 0; i < b; i++)
-            result[i] = Acqf.LogEi(mean[i], var[i] + _stabilizingNoise, _threshold);
-        return result;
+            mean[i] = Acqf.LogEi(mean[i], var[i] + _stabilizingNoise, _threshold);
+        return mean;
     }
 
     /// <summary><c>eval_acqf_no_grad</c> at a single point — the 0-d form used by the discrete searches.</summary>
@@ -464,7 +463,9 @@ internal sealed class LogEI : IAcquisitionFunc
         (double logeiVal, double dlogeiDz) = Acqf.StandardLogEiAndGrad(z);
         double value = logeiVal + Math.Log(sigma);
 
-        var grad = new double[dim];
+        // Each component consumes only its own mean derivative. The posterior
+        // returns a fresh vector, so the acquisition can return it as its gradient.
+        var grad = dMean.Length == dim ? dMean : new double[dim];
         for (int d = 0; d < dim; d++)
         {
             double dSigma = dVar[d] / (2.0 * sigma);
@@ -962,10 +963,12 @@ internal sealed class LogPI : IAcquisitionFunc
     {
         int b = x.GetLength(0);
         (double[] mean, double[] var) = _gpr.Posterior(x);
-        var u = new double[b];
         for (int i = 0; i < b; i++)
-            u[i] = (mean[i] - _threshold) / Math.Sqrt(var[i] + _stabilizingNoise);
-        return TruncNorm.LogNdtr(u);
+        {
+            double u = (mean[i] - _threshold) / Math.Sqrt(var[i] + _stabilizingNoise);
+            mean[i] = TruncNorm.LogNdtrSingle(u);
+        }
+        return mean;
     }
 
     /// <summary><c>eval_acqf_no_grad</c> at a single point — the discrete searches.</summary>
@@ -994,10 +997,10 @@ internal sealed class LogPI : IAcquisitionFunc
         (double mean, double var, double[] dMean, double[] dVar, bool _) = _gpr.PosteriorWithGrad(x);
         double sigma = Math.Sqrt(var + _stabilizingNoise);
         double u = (mean - _threshold) / sigma;
-        double value = TruncNorm.LogNdtr(new[] { u })[0];
+        double value = TruncNorm.LogNdtrSingle(u);
         double dLogNdtr = Math.Exp(TruncNorm.NormLogPdf(u) - value);   // φ(u)/Φ(u)
 
-        var grad = new double[dim];
+        var grad = dMean.Length == dim ? dMean : new double[dim];
         for (int d = 0; d < dim; d++)
         {
             double dSigma = dVar[d] / (2.0 * sigma);

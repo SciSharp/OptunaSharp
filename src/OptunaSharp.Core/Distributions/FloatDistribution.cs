@@ -312,20 +312,31 @@ internal static class PyFloat
     /// <param name="value">Candidate scalar to convert using Python-compatible float rules.</param>
     /// <param name="result">Converted scalar on success; otherwise the value produced by the failed conversion.</param>
     /// <returns>True when conversion succeeds, including NaN and infinity.</returns>
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
     internal static bool TryConvert(object? value, out double result)
+    {
+        if (value is double d) { result = d; return true; }
+        if (value is long integer) { result = integer; return true; }
+        return TryConvertOther(value, out result);
+    }
+
+    /// <summary>Converts scalar types outside the double and signed 64-bit integer fast paths.</summary>
+    /// <param name="value">A numeric value, Boolean, string or wrapped categorical choice.</param>
+    /// <param name="result">The converted value on success. Ignore this output on failure.</param>
+    /// <returns>
+    ///     True if Python-compatible float conversion succeeds, including for supported non-finite values.
+    /// </returns>
+    private static bool TryConvertOther(object? value, out double result)
     {
         switch (value)
         {
             case bool b:
                 result = b ? 1.0 : 0.0;
                 return true;
-            case double d:
-                result = d;
-                return true;
             case float f:
                 result = f;
                 return true;
-            case sbyte or byte or short or ushort or int or uint or long:
+            case sbyte or byte or short or ushort or int or uint:
                 result = Convert.ToDouble(value, CultureInfo.InvariantCulture);
                 return true;
             case ulong ul:

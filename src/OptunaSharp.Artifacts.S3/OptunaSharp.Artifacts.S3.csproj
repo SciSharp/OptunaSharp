@@ -36,6 +36,10 @@
 
   <ItemGroup>
     <PackageReference Include="AWSSDK.S3" Version="4.1.100" />
+    <!-- The AWS client loads this one by name when its credentials come from a role: IAM roles for service accounts on EKS
+         (AWS_ROLE_ARN + AWS_WEB_IDENTITY_TOKEN_FILE) and profiles with a role_arn. Without it the first request fails with
+         "Assembly AWSSDK.SecurityToken could not be found or loaded", in the cluster only; boto3 has it built in. -->
+    <PackageReference Include="AWSSDK.SecurityToken" Version="4.1.100" />
   </ItemGroup>
 
   <!-- Optional Microsoft.Extensions.DependencyInjection wire-up (OptunaSharp.Artifacts.Extensions).

@@ -116,8 +116,8 @@ public class JournalConcurrencyTests
 
     /// <summary>
     ///     How a failed acquire is classified, the port of Python's <c>err.errno == errno.EEXIST</c>: the two Windows
-    ///     "already exists" codes count as contention on every OS (the symlink lock's fast path throws one of them
-    ///     itself), and EEXIST counts off Windows. Anything else, such as a missing directory, a denied path or a
+    ///     "already exists" codes count as contention on every OS, and EEXIST counts off Windows.
+    ///     Anything else, such as a missing directory, a denied path or a
     ///     generic I/O error, is a real failure and must propagate.
     /// </summary>
     [TestMethod]
@@ -425,6 +425,26 @@ public class JournalConcurrencyTests
             waiter.Release();
             File.Exists(_path + ".lock").Should().BeFalse();
         }
+    }
+
+    /// <summary>Resolving the lock location must not rewrite the journal name stored in the link.</summary>
+    [TestMethod]
+    public void SymlinkLock_RelativeJournalPath_PreservesLinkTarget()
+    {
+        RequireSymlinks();
+        File.WriteAllText(_path, "");
+        string journal = Path.GetRelativePath(Environment.CurrentDirectory, _path);
+        var fileLock = new JournalFileSymlinkLock(journal);
+        fileLock.Acquire().Should().BeTrue();
+        try
+        {
+            new FileInfo(_path + ".lock").LinkTarget.Should().Be(journal);
+        }
+        finally
+        {
+            fileLock.Release();
+        }
+        Path.Exists(_path + ".lock").Should().BeFalse();
     }
 
     /// <summary>

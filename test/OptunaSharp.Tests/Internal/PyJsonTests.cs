@@ -14,6 +14,20 @@ namespace OptunaSharp.Tests.Internal;
 public class PyJsonTests
 {
     [TestMethod]
+    public void NestedDumps_DoesNotOverwriteTheOuterWriter()
+    {
+        static IEnumerable<object?> Nested()
+        {
+            yield return -0.0;
+            yield return PyJson.DumpsCompact(new OrderedDict<string, object?> { ["k"] = 0.0001 });
+            yield return 0.00001;
+        }
+
+        for (int i = 0; i < 3; i++)
+            Assert.AreEqual("[-0.0, \"{\\\"k\\\":0.0001}\", 1e-05]", PyJson.Dumps(Nested()));
+    }
+
+    [TestMethod]
     public void Dumps_Uses_Python_Default_Separators_And_FloatRepr()
     {
         var payload = new OrderedDict<string, object?>
@@ -54,6 +68,15 @@ public class PyJsonTests
         PyJson.Loads("Infinity").Should().Be(double.PositiveInfinity);
         PyJson.Loads("-Infinity").Should().Be(double.NegativeInfinity);
         PyJson.Loads("[NaN, -Infinity]").Should().BeOfType<List<object?>>();
+    }
+
+    [TestMethod]
+    public void Dumps_WritesPrintableRunsBetweenEscapesExactly()
+    {
+        string value = "\" !#AZ[\\]az~\u007f\u0000\b\f\n\r\t\ud800tail";
+        string expected = "\"\\\" !#AZ[\\\\]az~\\u007f\\u0000\\b\\f\\n\\r\\t\\ud800tail\"";
+        Assert.AreEqual(expected, PyJson.DumpsCompact(value));
+        Assert.AreEqual(expected, PyJson.Dumps(value));
     }
 
     [TestMethod]

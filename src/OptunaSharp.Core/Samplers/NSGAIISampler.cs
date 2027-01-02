@@ -115,6 +115,7 @@ public class NSGAIISampler : BaseGASampler
 
         _elitePopulationSelectionStrategy = elitePopulationSelectionStrategy
             ?? new NSGAIIElitePopulationSelectionStrategy(populationSize, constraintsFunc).Select;
+        HasCustomChildGeneration = childGenerationStrategy is not null;
         _childGenerationStrategy = childGenerationStrategy
             ?? new NSGAIIChildGenerationStrategy(
                 mutation, mutationProb, crossover, crossoverProb, swappingProb, constraintsFunc, _rng).Generate;
@@ -133,46 +134,13 @@ public class NSGAIISampler : BaseGASampler
 
     /// <inheritdoc />
     public override OrderedDict<string, BaseDistribution> InferRelativeSearchSpace(Study study, FrozenTrial trial)
-    {
-        var calculated = _searchSpace.Calculate(study);
-        // Calculate returns a sorted dictionary of its own on every call. When none of its distributions is a single value
-        // (the usual case) it already is the result, entry for entry, and is handed out instead of copied (2026-12-07 perf
-        // pass); nothing else holds it.
-        if (!HasSingleValueDistribution(calculated))
-            return calculated;
-
-        // Sized for the whole calculated space: this runs on every trial, and growing the result from empty reallocated
-        // it several times for a few dozen parameters (plan 14).
-        var searchSpace = new OrderedDict<string, BaseDistribution>(calculated.Count);
-        foreach (var (name, distribution) in calculated)
-        {
-            // The untransform of _SearchSpaceTransform does not assume a single value, so single
-            // value objects are sampled via sample_independent, not sample_relative.
-            if (distribution.Single())
-                continue;
-            searchSpace[name] = distribution;
-        }
-        return searchSpace;
-    }
-
-    /// <summary>Whether any distribution of <paramref name="searchSpace" /> is a single value, which relative sampling skips.</summary>
-    /// <param name="searchSpace">The calculated intersection search space.</param>
-    /// <returns><c>true</c> when the relative search space must be a filtered copy.</returns>
-    private static bool HasSingleValueDistribution(OrderedDict<string, BaseDistribution> searchSpace)
-    {
-        foreach (var (_, distribution) in searchSpace)
-        {
-            if (distribution.Single())
-                return true;
-        }
-        return false;
-    }
+        => RelativeSearchSpaceFilter.MultiValued(_searchSpace.Calculate(study));
 
     /// <inheritdoc />
     public override List<FrozenTrial> SelectParent(Study study, int generation)
     {
         var combined = GetPopulation(study, generation - 1);
-        combined.AddRange(GetParentPopulation(study, generation - 1));
+        combined.AddRange(ReadParents(study, generation - 1, copy: false));
         return _elitePopulationSelectionStrategy(study, combined);
     }
 
@@ -181,7 +149,7 @@ public class NSGAIISampler : BaseGASampler
         Study study, FrozenTrial trial, OrderedDict<string, BaseDistribution> searchSpace)
     {
         int generation = GetTrialGeneration(study, trial);
-        var parentPopulation = GetParentPopulation(study, generation);
+        var parentPopulation = ReadParents(study, generation, copy: HasCustomChildGeneration);
         if (parentPopulation.Count == 0)
             return new OrderedDict<string, object?>();
         var child = _childGenerationStrategy(study, searchSpace, parentPopulation);

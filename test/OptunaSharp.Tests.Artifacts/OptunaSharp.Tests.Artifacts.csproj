@@ -7,9 +7,16 @@
     <LangVersion>latest</LangVersion>
     <Nullable>enable</Nullable>
     <RootNamespace>OptunaSharp.Tests.Artifacts</RootNamespace>
-    <!-- Strong-naming is set repo-wide in ../../Directory.Build.props. The stores under test are
-         public, so no InternalsVisibleTo is needed and Moq only proxies public SDK types. -->
+    <!-- Strong-naming is set repo-wide in ../../Directory.Build.props. The assembly name is the friend
+         granted in Core's Assembly/Properties.cs, for the streams that the stores share; Moq only
+         proxies public SDK types. -->
+    <AssemblyName>OptunaSharp.Tests.Artifacts</AssemblyName>
   </PropertyGroup>
+
+  <!-- StrictS3Server runs on ASP.NET Core's web server inside the test process. -->
+  <ItemGroup>
+    <FrameworkReference Include="Microsoft.AspNetCore.App" />
+  </ItemGroup>
 
   <ItemGroup>
     <!-- MSTest v3 metapackage: framework + adapter + source-generated discovery. -->

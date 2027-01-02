@@ -19,6 +19,36 @@ namespace OptunaSharp.Tests.Samplers;
 [TestClass]
 public class ZeroCopyHistoryReadTests
 {
+    [TestMethod]
+    public void GroupDecomposition_RevisitsGapsAndPreservesTheFirstDistribution()
+    {
+        var storage = new InMemoryStorage();
+        var study = Optuna.CreateStudy(storage: storage);
+        var groups = new GroupDecomposedSearchSpace(includePruned: true);
+        int Add(params string[] keys)
+        {
+            int id = storage.CreateNewTrial(study.StudyId);
+            foreach (string key in keys)
+                storage.SetTrialParam(id, key, 0.5, new FloatDistribution(0, 1 + id));
+            return id;
+        }
+        string[] Read(bool sorted = false) => groups.Calculate(study, sortKeys: sorted).SearchSpaces
+            .Select(s => string.Join("", s.Keys)).ToArray();
+        int first = Add("z", "a", "b");
+        storage.SetTrialStateValues(first, TrialState.Complete, new[] { 1.0 });
+        int pending = Add("a", "d");
+        int last = Add("z", "a", "c");
+        storage.SetTrialStateValues(last, TrialState.Complete, new[] { 2.0 });
+        Read().Should().Equal("za", "b", "c");
+        Read(sorted: true).Should().Equal("az", "b", "c");
+        groups.Calculate(study).SearchSpaces[0].Clear();
+        Read().Should().Equal("za", "b", "c");
+        storage.SetTrialStateValues(pending, TrialState.Pruned, null);
+        Read().Should().Equal("a", "z", "b", "c", "d");
+        var snapshot = groups.Calculate(study);
+        snapshot.SearchSpaces[0]["a"].Should().BeSameAs(storage.GetTrial(first).Distributions["a"]);
+    }
+
     /// <summary>
     ///     QMC's relative search space is the distributions of the lowest-numbered COMPLETE or PRUNED trial, whatever
     ///     order the trials finished in and whatever states lie before it.

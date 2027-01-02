@@ -160,6 +160,40 @@ public class GPRegressorTests
     }
 
     [TestMethod]
+    [DataRow(1)]
+    [DataRow(8)]
+    [DataRow(17)]
+    [DataRow(32)]
+    [DataRow(67)]
+    public void PosteriorJoint_BothTrianglesMatchSeparateRowSums(int count)
+    {
+        var gp = MakeCaseA();
+        gp.CacheMatrix();
+        var x = new double[count, 1];
+        for (int i = 0; i < count; i++)
+            x[i, 0] = (i % 7) / 7.0;
+
+        // Distinct input arrays force the full cross-kernel. Evaluate both triangles
+        // independently, as the original single-column posterior loop did.
+        double[,] prior = gp.Kernel(x, (double[,])x.Clone());
+        double[,] cross = gp.KernelToTrain(x);
+        double[,] solved = GPRegressor.SolveCholesky(gp.CovYYChol, cross, left: false);
+        double[,] actual = gp.PosteriorJoint(x).Cov;
+        for (int i = 0; i < count; i++)
+            for (int j = 0; j < count; j++)
+            {
+                double sum = 0;
+                for (int k = 0; k < cross.GetLength(1); k++)
+                    sum += solved[i, k] * cross[j, k];
+                double expected = prior[i, j] - sum;
+                if (i == j)
+                    expected = Math.Max(0.0, expected);
+                BitConverter.DoubleToInt64Bits(actual[i, j]).Should().Be(
+                    BitConverter.DoubleToInt64Bits(expected), $"covariance [{i}, {j}]");
+            }
+    }
+
+    [TestMethod]
     public void LossAndGrad_IsReproducible()
     {
         var gpr = MakeCaseA();

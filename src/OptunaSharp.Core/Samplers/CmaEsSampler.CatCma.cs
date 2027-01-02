@@ -201,8 +201,7 @@ public partial class CmaEsSampler
 
             // Store optimizer. A restored optimizer pickles its kept arrays on the dtype objects unpickling made.
             string optimizerStr = CmaPickle.ToHex(optimizer, restored: restored is not null);
-            foreach (var (key, value) in SplitOptimizerStr(optimizerStr, CatAttrKeyOptimizer))
-                study.Storage.SetTrialSystemAttr(trial.TrialId, key, value);
+            OptimizerStateJson.WriteChunks(study.Storage, trial.TrialId, CatAttrKeyOptimizer, optimizerStr);
 
             // The told object equals a restore of what it stored (see the class remarks): it answers for this trial's
             // state from the moment the trial completes. If the trial fails instead, the previous holder is the latest
@@ -241,10 +240,7 @@ public partial class CmaEsSampler
         if (_cachedCatOptimizer is not null && _cachedCatHolderTrialId == holder.TrialId)
             return _cachedCatOptimizer;
 
-        var optimizerAttrs = holder.SystemAttrs
-            .Where(kv => kv.Key.StartsWith(CatAttrKeyOptimizer, StringComparison.Ordinal))
-            .ToDictionary(kv => kv.Key, kv => (string)kv.Value!);
-        CatCmaWm restored = CmaPickle.CatCmaWmFromHex(ConcatOptimizerAttrs(optimizerAttrs, CatAttrKeyOptimizer));
+        CatCmaWm restored = CmaPickle.CatCmaWmFromHex(OptimizerStateJson.ReadChunks(holder, CatAttrKeyOptimizer));
         CatRestoreCount++;
         _cachedCatOptimizer = restored;
         _cachedCatHolderTrialId = holder.TrialId;

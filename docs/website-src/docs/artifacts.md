@@ -47,12 +47,14 @@ name (`.csv` is `application/vnd.ms-excel` on Windows). Pass `mimetype` explicit
 ## Uploading and downloading
 
 ```csharp
+using System.IO;
 using OptunaSharp;
 using OptunaSharp.Artifacts;
 using OptunaSharp.Storages;
 
 var storage = new InMemoryStorage();
 var study = Optuna.CreateStudy(storage: storage);
+Directory.CreateDirectory("./artifacts");
 var artifactStore = new FileSystemArtifactStore("./artifacts");
 
 study.Optimize(trial =>
@@ -67,19 +69,22 @@ study.Optimize(trial =>
 }, nTrials: 20);
 
 // Later: list the best trial's artifacts and fetch them back. A FrozenTrial needs the storage passed in.
+Directory.CreateDirectory("./restored");
 foreach (ArtifactMeta meta in ArtifactFunctions.GetAllArtifactMeta(study.BestTrial, storage))
     ArtifactFunctions.DownloadArtifact(artifactStore, $"./restored/{meta.Filename}", meta.ArtifactId);
 ```
 
 ## Built-in backends (Core)
 
-- **`FileSystemArtifactStore(string basePath)`** — stores artifacts as files under a directory. The
-  simplest persistent option; share `basePath` on a network mount for multi-worker runs.
+- **`FileSystemArtifactStore(string basePath)`** — stores artifacts as files under a directory, which
+  has to exist, as in Optuna. The simplest persistent option; share `basePath` on a network mount for
+  multi-worker runs.
 - **`Backoff`** — middleware that wraps another store and retries transient failures with exponential
-  backoff. Wrap a flaky (e.g. network) backend:
+  backoff. The cloud stores below retry by themselves; wrap a store that does not, such as one on a
+  network drive:
 
   ```csharp
-  var store = new Backoff(new FileSystemArtifactStore("./artifacts"), maxRetries: 10);
+  var store = new Backoff(new FileSystemArtifactStore("/mnt/shared/artifacts"), maxRetries: 10);
   ```
 
 ## Cloud backends (satellite packages)
@@ -133,8 +138,10 @@ R2ArtifactStore(IAmazonS3 client, string bucketName, bool avoidBufCopy = false);
 ```
 
 Each cloud store maps the SDK's "not found" (S3 `NoSuchKey`/404, a GCS/Azure 404) to `ArtifactNotFound`
-on read, matching the protocol. `R2ArtifactStore` simply configures an `AWSSDK.S3` client for the R2
-endpoint and delegates to `Boto3ArtifactStore`, so any S3-compatible endpoint works the same way.
+on read, matching the protocol. `R2ArtifactStore` configures an `AWSSDK.S3` client for the R2 endpoint
+and delegates to `Boto3ArtifactStore`, with uploads in the form that R2 accepts; other S3-compatible
+endpoints that need it too are reached with `Boto3ArtifactStore` and `UnsignedPayload = true`. Large
+artifacts are streamed and never held in memory as a whole.
 
 ## Handling a missing artifact
 

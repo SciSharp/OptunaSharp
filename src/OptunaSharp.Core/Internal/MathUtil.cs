@@ -1,5 +1,7 @@
 using System;
+using System.Collections.Generic;
 using System.Globalization;
+using System.Numerics;
 using System.Runtime.CompilerServices;
 using NumSharp.Utilities;
 
@@ -8,6 +10,26 @@ namespace OptunaSharp.Internal;
 /// <summary>Floating-point and reduction helpers preserving the numerical conventions expected by the Optuna port.</summary>
 internal static class MathUtil
 {
+    /// <summary>Rank a population by score, breaking ties in original trial order.</summary>
+    /// <param name="solutions">Candidate vectors and scores in original trial order.</param>
+    /// <param name="order">
+    ///     Destination for sorted score and index pairs. Its length selects the population prefix to rank.
+    /// </param>
+    /// <param name="nanLast">
+    ///     True to treat NaN as positive infinity before sorting. Otherwise the original scores are compared.
+    /// </param>
+    internal static void OrderByFitness(IReadOnlyList<(double[] X, double Value)> solutions,
+        Span<(double Value, int Index)> order, bool nanLast = false)
+    {
+        // Tuple comparison uses Double.CompareTo, as OrderBy did. NES maps NaN
+        // to +infinity before ranking. CMA retains the original score bits.
+        for (int i = 0; i < order.Length; i++)
+        {
+            double value = solutions[i].Value;
+            order[i] = (nanLast && double.IsNaN(value) ? double.PositiveInfinity : value, i);
+        }
+        order.Sort();
+    }
     /// <summary>
     ///     Python <c>f"{x:.3g}"</c> — 3 significant figures, C-style <c>%g</c>. .NET's <c>"G3"</c>
     ///     reproduces C <c>%g</c> exactly (same fixed/scientific threshold, same rounding, same
@@ -252,7 +274,7 @@ internal static class MathUtil
     {
         int n = values.Length;
         int width = System.Numerics.Vector<double>.Count;
-        if (System.Numerics.Vector.IsHardwareAccelerated && n >= 2 * width)
+        if (System.Numerics.Vector.IsHardwareAccelerated && n >= Math.Max(8, 2 * width))
         {
             // Vector path: per-lane maxima in two accumulators, and a lane mask of every NaN seen.
             ref double v0 = ref System.Runtime.InteropServices.MemoryMarshal.GetReference(values);
@@ -264,13 +286,15 @@ internal static class MathUtil
             {
                 var a = System.Numerics.Vector.LoadUnsafe(ref v0, (nuint)i);
                 var b = System.Numerics.Vector.LoadUnsafe(ref v0, (nuint)(i + width));
-                m0 = System.Numerics.Vector.ConditionalSelect(System.Numerics.Vector.GreaterThan(a, m0), a, m0);
-                m1 = System.Numerics.Vector.ConditionalSelect(System.Numerics.Vector.GreaterThan(b, m1), b, m1);
+                // The scalar pass below resolves NaN payloads and signed zero
+                // whenever they can affect the result.
+                m0 = Vector.Max(a, m0);
+                m1 = Vector.Max(b, m1);
                 // Equals(x, x) is false exactly on NaN lanes; OnesComplement turns that into a mask of them.
                 unordered |= System.Numerics.Vector.OnesComplement(System.Numerics.Vector.Equals(a, a))
                              | System.Numerics.Vector.OnesComplement(System.Numerics.Vector.Equals(b, b));
             }
-            m0 = System.Numerics.Vector.ConditionalSelect(System.Numerics.Vector.GreaterThan(m1, m0), m1, m0);
+            m0 = Vector.Max(m0, m1);
             double max = double.NegativeInfinity;
             bool nan = unordered != System.Numerics.Vector<long>.Zero;
             for (int lane = 0; lane < width; lane++)
@@ -308,6 +332,12 @@ internal static class MathUtil
     /// <returns>The sum using NumPy's contiguous float64 pairwise accumulation order.</returns>
     internal static double PairwiseSum(double[] a) => PairwiseSum(a, 0, a.Length);
 
+    /// <summary>Sums a span in the same pairwise reduction order as the array overload.</summary>
+    /// <param name="values">Values to accumulate in input order.</param>
+    /// <returns>The pairwise sum, or zero for an empty span.</returns>
+    internal static double PairwiseSum(ReadOnlySpan<double> values)
+        => PairwiseSum(values, 0, values.Length);
+
     /// <inheritdoc cref="PairwiseSum(double[])" />
     /// <param name="a">The contiguous values containing the slice to sum.</param>
     /// <param name="offset">The zero-based inclusive start of the slice.</param>
@@ -319,6 +349,15 @@ internal static class MathUtil
     ///     when the hardware has them (2026-12-07 perf pass): lane-wise additions in the scalar order, so the same bits.
     /// </remarks>
     internal static double PairwiseSum(double[] a, int offset, int n)
+        => PairwiseSum(a.AsSpan(), offset, n);
+
+    /// <summary>Reduces a contiguous range using NumPy's block sizes and split points.</summary>
+    /// <param name="a">Span containing the range.</param>
+    /// <param name="offset">Index of the first term.</param>
+    /// <param name="n">Number of terms to sum.</param>
+    /// <returns>The sum with the same grouping of additions as the equivalent array range.</returns>
+    /// <exception cref="IndexOutOfRangeException">The requested terms extend outside the input span.</exception>
+    private static double PairwiseSum(ReadOnlySpan<double> a, int offset, int n)
     {
         if (n < 8)
         {
@@ -330,6 +369,18 @@ internal static class MathUtil
 
         if (n <= 128)
         {
+            if (offset < 0 || n > a.Length - offset)
+                throw new IndexOutOfRangeException("The pairwise-sum slice lies outside the array.");
+            if (n < 16)
+            {
+                // There is only one complete block. Reduce the first eight
+                // terms in NumPy order before adding the remaining values.
+                var x = a.Slice(offset, n);
+                double sum = (x[0] + x[1] + (x[2] + x[3])) + (x[4] + x[5] + (x[6] + x[7]));
+                for (int i = 8; i < n; i++)
+                    sum += x[i];
+                return sum;
+            }
             if (System.Runtime.Intrinsics.Vector256.IsHardwareAccelerated)
             {
                 // Vector path (2026-12-07 perf pass): NumPy's eight accumulators are two four-lane vectors, r0..r3 in the
@@ -337,9 +388,7 @@ internal static class MathUtil
                 // in the same order, with an IEEE lane-wise addition, so every accumulator has the scalar loop's bits; the
                 // combination and the remainder below are the scalar statements. Every read is unchecked, so the slice is
                 // checked first, with the exception the scalar indexing throws.
-                if (offset < 0 || n > a.Length - offset)
-                    throw new IndexOutOfRangeException("The pairwise-sum slice lies outside the array.");
-                ref double first = ref a[offset];
+                ref double first = ref System.Runtime.InteropServices.MemoryMarshal.GetReference(a[offset..]);
                 var low = System.Runtime.Intrinsics.Vector256.LoadUnsafe(ref first);
                 var high = System.Runtime.Intrinsics.Vector256.LoadUnsafe(ref first, 4);
                 int i;
@@ -433,18 +482,33 @@ internal static class MathUtil
     /// </summary>
     /// <param name="a">The observations whose population standard deviation is computed.</param>
     /// <returns>The population standard deviation of the input values.</returns>
-    internal static double Std(double[] a)
+    internal static double Std(double[] a) => Math.Sqrt(Variance(a));
+
+    /// <summary>NumPy's population variance, with the same pairwise order in both reductions.</summary>
+    /// <param name="a">Population whose variance is required.</param>
+    /// <returns>Mean squared deviation from the population mean, or NaN for an empty array.</returns>
+    internal static double Variance(double[] a)
     {
         int n = a.Length;
         if (n == 0)
             return double.NaN;
         double mean = PairwiseSum(a) / n;
         var sq = new double[n];
-        for (int i = 0; i < n; i++)
+        int i = 0;
+        if (Vector.IsHardwareAccelerated && Vector<double>.Count >= 4 && n >= 8)
+        {
+            var center = new Vector<double>(mean);
+            for (; i <= n - Vector<double>.Count; i += Vector<double>.Count)
+            {
+                var residual = new Vector<double>(a, i) - center;
+                (residual * residual).CopyTo(sq, i);
+            }
+        }
+        for (; i < n; i++)
         {
             double d = a[i] - mean;
             sq[i] = d * d;
         }
-        return Math.Sqrt(PairwiseSum(sq) / n);
+        return PairwiseSum(sq) / n;
     }
 }

@@ -52,7 +52,10 @@ public static class ArtifactFunctions
     /// <exception cref="System.IO.IOException">The local input file cannot be read.</exception>
     /// <exception cref="System.UnauthorizedAccessException">Read access to the input file is denied.</exception>
     /// <exception cref="System.Exception">The artifact or metadata backend fails.</exception>
-    /// <remarks>Metadata is stored before the content is uploaded. An upload failure can leave metadata pointing to absent or partial content; the operation is not transactional.</remarks>
+    /// <remarks>
+    ///     Content is saved before metadata. The two stores cannot commit together, so a metadata failure
+    ///     can leave an unreferenced artifact. Inspect the metadata before attempting cleanup.
+    /// </remarks>
     public static string UploadArtifact(
         IArtifactStore artifactStore,
         string filePath,
@@ -83,8 +86,8 @@ public static class ArtifactFunctions
                 : DefaultMimeType,
             Encoding: !string.IsNullOrEmpty(encoding) ? encoding : guessEncoding);
 
-        // Metadata and bytes live in separate stores. Publishing metadata first preserves Optuna's
-        // ordering, including its nontransactional failure case if the following upload fails.
+        // Publish metadata only after the payload is complete. A metadata failure can be
+        // ambiguous (e.g. a lost reply), so deleting a possibly referenced blob is unsafe.
         string attrKey = ArtifactsAttrPrefix + artifactId;
         string metaJson = PyJson.Dumps(new OrderedDict<string, object?>
         {
@@ -93,26 +96,42 @@ public static class ArtifactFunctions
             ["mimetype"] = artifact.Mimetype,
             ["encoding"] = artifact.Encoding,
         });
-        switch (studyOrTrial)
-        {
-            case Trial trial:
-                storage.SetTrialSystemAttr(trial.TrialId, attrKey, metaJson);
-                break;
-            case FrozenTrial frozenTrial:
-                storage.SetTrialSystemAttr(frozenTrial.TrialId, attrKey, metaJson);
-                break;
-            case Study study:
-                storage.SetStudySystemAttr(study.StudyId, attrKey, metaJson);
-                break;
-            default:
-                throw new TypeError(
-                    $"study_or_trial must be a Trial, FrozenTrial or Study, but got {studyOrTrial.GetType().Name}.");
-        }
-
-        using (var f = new FileStream(filePath, FileMode.Open, FileAccess.Read))
-        {
+        if (studyOrTrial is not (Trial or FrozenTrial or Study))
+            throw new TypeError(
+                $"study_or_trial must be a Trial, FrozenTrial or Study, but got {studyOrTrial.GetType().Name}.");
+        using (var f = RetryWindow.OpenFile(filePath, FileMode.Open, FileAccess.Read, FileShare.Read))
             artifactStore.Write(artifactId, f);
-        }
+
+        // The object has already been published. Only the metadata step may be repeated.
+        // Built-in remote stores own their transport budget. A custom store can lose its
+        // reply after applying the assignment, so read back this unique key before replay.
+        int? trialId = studyOrTrial switch
+        {
+            Trial trial => trial.TrialId,
+            FrozenTrial frozen => frozen.TrialId,
+            _ => null
+        };
+        int studyId = studyOrTrial is Study study ? study.StudyId : -1;
+        bool check = false;
+        RetryWindow.Poll(() =>
+        {
+            if (check)
+            {
+                var attrs = trialId is int id ? storage.GetTrialSystemAttrs(id) : storage.GetStudySystemAttrs(studyId);
+                if (attrs.TryGetValue(attrKey, out var value))
+                {
+                    if (!Equals(value, metaJson))
+                        throw new InvalidOperationException("The artifact metadata changed during publication.");
+                    return true;
+                }
+            }
+            check = true;
+            if (trialId is int trialKey)
+                storage.SetTrialSystemAttr(trialKey, attrKey, metaJson);
+            else
+                storage.SetStudySystemAttr(studyId, attrKey, metaJson);
+            return true;
+        }, e => storage is not IOutageAware { Outages: not null } && RetryWindow.Transport(e));
         return artifactId;
     }
 
@@ -126,17 +145,29 @@ public static class ArtifactFunctions
     /// <exception cref="System.IO.IOException">File copying fails.</exception>
     /// <exception cref="OptunaSharp.Artifacts.ArtifactNotFound">The requested artifact does not exist.</exception>
     /// <exception cref="System.UnauthorizedAccessException">The destination cannot be written.</exception>
-    /// <remarks>Both streams are disposed on failure, but a partially written destination file is retained.</remarks>
+    /// <remarks>
+    ///     [Misaligned] The file appears under its name only when it is complete and on the disk; until then it is a temporary file in the
+    ///     same directory. Python writes into the file itself: after a failed download the part that arrived stays, looks like the
+    ///     artifact, and makes the next attempt fail with "File already exists".
+    /// </remarks>
     public static void DownloadArtifact(IArtifactStore artifactStore, string filePath, string artifactId)
     {
         // Python's os.path.exists is true for a directory too; File.Exists alone let a directory through, and opening it
         // as a file then failed with UnauthorizedAccessException instead of Optuna's FileExistsError (QA-78).
-        if (File.Exists(filePath) || Directory.Exists(filePath))
-            throw new FileExistsError($"File already exists: {filePath}");
+        string target = Path.GetFullPath(filePath);
+        FileExistsError AlreadyExists() => new($"File already exists: {filePath}");
+        if (File.Exists(target) || Directory.Exists(target))
+            throw AlreadyExists();
 
+        if (artifactStore is IArtifactDownload direct)
+        {
+            // Straight into the file: what OpenReader returns would have to be complete in memory or on disk first.
+            DurableFile.Publish(target, destination => direct.Download(artifactId, destination), overwrite: false, AlreadyExists);
+            return;
+        }
+        // The reader first, so that an artifact that does not exist touches nothing on the disk.
         using var reader = artifactStore.OpenReader(artifactId);
-        using var writer = new FileStream(filePath, FileMode.CreateNew, FileAccess.Write);
-        reader.CopyTo(writer);
+        DurableFile.Publish(target, reader.CopyTo, overwrite: false, AlreadyExists);
     }
 
     /// <summary>

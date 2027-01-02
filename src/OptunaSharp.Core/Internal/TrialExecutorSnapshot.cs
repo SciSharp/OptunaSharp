@@ -98,6 +98,22 @@ internal readonly struct TrialExecutorSnapshot
         return new TrialExecutorSnapshot(kind, threadIdleTimeout, samplerConcurrency, blasThreads);
     }
 
+    /// <summary>Resolves the scheduler for a caller that blocks while its workers run.</summary>
+    /// <param name="workers">The most trials this call can submit concurrently.</param>
+    /// <returns>The original snapshot, or dedicated workers when the pool lacks capacity for this call.</returns>
+    internal TrialExecutorSnapshot ForBlockingCaller(int workers)
+    {
+        if (Kind != TrialExecutorKind.ThreadPool)
+            return this;
+
+        // Even a caller outside the pool can starve a group of cooperating
+        // trials when the pool's hard limit prevents the last one starting.
+        ThreadPool.GetAvailableThreads(out int available, out _);
+        return available < workers
+            ? new TrialExecutorSnapshot(TrialExecutorKind.DedicatedThreads, ThreadIdleTimeout, SamplerConcurrency, BlasThreads)
+            : this;
+    }
+
     /// <summary>Starts one n_jobs worker on this call's executor.</summary>
     /// <param name="worker">One <c>_optimize_sequential(n_trials=1)</c> call.</param>
     /// <returns>The worker's task; it completes when the trial and its callbacks are done.</returns>

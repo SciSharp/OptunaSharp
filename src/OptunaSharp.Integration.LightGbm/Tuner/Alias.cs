@@ -55,6 +55,11 @@ internal static class Alias
             .SelectMany(g => g.AliasNames.Select(a => (Alias: a, Canonical: g.MetricName)))
             .ToDictionary(x => x.Alias, x => x.Canonical);
 
+    /// <summary>One metric's main name, for a caller that has a single name at hand (<c>mse</c> becomes <c>l2</c>).</summary>
+    /// <param name="name">The metric as given.</param>
+    /// <returns>LightGBM's main name, or <paramref name="name" /> itself when it is no alias.</returns>
+    internal static string MetricName(string name) => AliasMetricMap.GetValueOrDefault(name) ?? name;
+
     /// <summary>Port of <c>_handling_alias_parameters</c> — rewrite aliases to canonical names in place.</summary>
     /// <param name="lgbmParams">The mutable ordered LightGBM parameter dictionary, shared with the current tuning step.</param>
     internal static void HandleAliasParameters(OrderedDict<string, object?> lgbmParams)

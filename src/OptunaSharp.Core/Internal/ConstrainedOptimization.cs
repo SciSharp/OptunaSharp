@@ -22,6 +22,15 @@ internal static class ConstrainedOptimization
     /// </remarks>
     internal static bool IsConstrainedOptimization(IEnumerable<FrozenTrial> trials)
     {
+        // Tournament selection checks the same parent population for each
+        // child. Walk the concrete list without boxing its enumerator.
+        if (trials is List<FrozenTrial> population)
+        {
+            foreach (var parent in population)
+                if (MayHaveConstraints(parent) && parent.Constraints.Count > 0)
+                    return true;
+            return false;
+        }
         foreach (FrozenTrial trial in trials)
         {
             if (MayHaveConstraints(trial) && trial.Constraints.Count > 0)

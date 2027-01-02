@@ -3,8 +3,10 @@
 // Reference:
 //   David Eriksson, Michael Pearce, Jacob Gardner, Ryan D. Turner, Matthias Poloczek.
 //     "Scalable Global Optimization via Local Bayesian Optimization." NeurIPS 2019 (arXiv:1910.01739), §2.
-//   Defaults pinned against the BoTorch TuRBO tutorial (the canonical reference implementation), except
-//   the success tolerance, which follows the paper supplement (τ_succ = 3).
+//   Defaults follow the paper's supplement (§D: τ_succ = 3, τ_fail = ⌈d/q⌉ = d for one trial at a time,
+//   L_init 0.8, L_min 2⁻⁷, L_max 1.6). The authors' reference implementation is uber-research/TuRBO (τ_succ = 3,
+//   τ_fail = ⌈max(4/q, d/q)⌉, a 1e-3 relative success margin); BoTorch's TuRBO tutorial, another implementation,
+//   uses τ_succ = 10 (paper audit PA-51).
 //
 // TuRBO abandons a single global GP surrogate — brittle in high dimension — for a LOCAL GP inside a
 // trust region (TR): a hyperrectangle centered on the incumbent whose per-dimension side lengths track
@@ -17,6 +19,7 @@
 // bit-matched to an upstream trajectory. RNG is NumSharp's MT19937 (never System.Random).
 
 using System;
+using System.Buffers;
 using NumSharp;
 using OptunaSharp.Internal;
 
@@ -119,7 +122,7 @@ internal sealed class TurboOptimizer
     ///     (a failed/blown-up trial) is treated as the worst possible score and never improves the incumbent.</param>
     /// <param name="nInit">Per-restart number of initialization trials before the local GP takes over.</param>
     /// <returns>The current base length, the current restart's start index, the resize counters, and the restart count.</returns>
-    internal TurboTrState ReconstructState(double[] scores, int nInit)
+    internal TurboTrState ReconstructState(ReadOnlySpan<double> scores, int nInit)
     {
         double length = _lengthInit;
         double best = double.NegativeInfinity;
@@ -220,7 +223,7 @@ internal sealed class TurboOptimizer
     /// <param name="length">The current base side length L.</param>
     /// <returns>The per-dimension lower and upper bounds of the trust region, each clipped to <c>[0, 1]</c>.</returns>
     /// <exception cref="System.ArgumentException">The center and length-scale lengths differ.</exception>
-    internal (double[] Lb, double[] Ub) TrustRegionBounds(double[] xCenter, double[] lengthScales, double length)
+    internal (double[] Lb, double[] Ub) TrustRegionBounds(ReadOnlySpan<double> xCenter, double[] lengthScales, double length)
     {
         int d = xCenter.Length;
         if (lengthScales.Length != d)
@@ -261,7 +264,7 @@ internal sealed class TurboOptimizer
     /// <returns>The <c>nCandidates × d</c> matrix of normalized candidate points inside the trust region.</returns>
     /// <exception cref="System.ArgumentException">The bound lengths differ from the center dimension, or the candidate count is non-positive.</exception>
     internal double[,] GenerateCandidates(
-        double[] xCenter, double[] lb, double[] ub, int nCandidates, NumPyRandom rng)
+        ReadOnlySpan<double> xCenter, double[] lb, double[] ub, int nCandidates, NumPyRandom rng)
     {
         int d = xCenter.Length;
         if (lb.Length != d || ub.Length != d)
@@ -271,36 +274,38 @@ internal sealed class TurboOptimizer
 
         // Draw order is fixed (Sobol seed, then the perturbation mask) so a per-trial seed reproduces the
         // whole candidate set. The Thompson z-draw (in ThompsonArgmax) continues on the same stream.
-        int sobolSeed = (int)rng.randint(0, int.MaxValue);
-        double[,] sobol = ScrambledSobol.Random(d, nCandidates, sobolSeed);   // [nCandidates, d] in [0,1)
-
+        int sobolSeed = (int)NumPyDraws.RandInt(rng, 0, int.MaxValue);
+        double[,] candidates = ScrambledSobol.Random(d, nCandidates, sobolSeed);
         double probPerturb = Math.Min(20.0 / d, 1.0);
-        double[] maskDraws = rng.uniform(0.0, 1.0, new Shape(nCandidates * d)).ToArray<double>();
 
-        var candidates = new double[nCandidates, d];
-        for (int i = 0; i < nCandidates; i++)
+        // Consume the full mask before drawing any forced indices. The Sobol
+        // matrix belongs to this call, so transform its rows in place.
+        int count = candidates.Length;
+        double[]? rented = null;
+        Span<double> mask = count <= 256 ? stackalloc double[count]
+            : (rented = ArrayPool<double>.Shared.Rent(count)).AsSpan(0, count);
+        try
         {
-            bool anyPerturbed = false;
-            for (int j = 0; j < d; j++)
+            NumPyDraws.RandomSample(rng, mask);
+            for (int i = 0; i < nCandidates; i++)
             {
-                bool perturb = maskDraws[i * d + j] <= probPerturb;
-                if (perturb)
+                Span<double> row = mask.Slice(i * d, d);
+                if (probPerturb < 1.0)
                 {
-                    candidates[i, j] = lb[j] + (ub[j] - lb[j]) * sobol[i, j];
-                    anyPerturbed = true;
+                    int j = 0;
+                    while (j < d && row[j] > probPerturb) j++;
+                    if (j == d)
+                        row[(int)NumPyDraws.RandInt(rng, 0, d)] = 0.0;
                 }
-                else
-                {
-                    candidates[i, j] = xCenter[j];
-                }
+                for (int j = 0; j < d; j++)
+                    candidates[i, j] = row[j] <= probPerturb
+                        ? lb[j] + (ub[j] - lb[j]) * candidates[i, j]
+                        : xCenter[j];
             }
-            // The tutorial forces at least one perturbed coordinate so no candidate is a pure copy of the
-            // incumbent (which would waste a candidate and cannot improve).
-            if (!anyPerturbed)
-            {
-                int jr = (int)rng.randint(0, d);
-                candidates[i, jr] = lb[jr] + (ub[jr] - lb[jr]) * sobol[i, jr];
-            }
+        }
+        finally
+        {
+            if (rented is not null) ArrayPool<double>.Shared.Return(rented);
         }
         return candidates;
     }
@@ -316,9 +321,12 @@ internal sealed class TurboOptimizer
     /// <param name="mean">The joint posterior mean at the candidates (maximization-oriented), length n.</param>
     /// <param name="cov">The joint posterior covariance at the candidates, <c>n × n</c> (symmetric PSD).</param>
     /// <param name="rng">The per-trial MT19937 stream (continues after the candidate generation).</param>
+    /// <param name="consumeCovariance">
+    ///     True to allow jitter to modify the covariance diagonal in place. False preserves the supplied matrix.
+    /// </param>
     /// <returns>The index of the argmax of the Thompson sample.</returns>
     /// <exception cref="System.ArgumentException">The covariance is not square or its size differs from the mean length.</exception>
-    internal static int ThompsonArgmax(double[] mean, double[,] cov, NumPyRandom rng)
+    internal static int ThompsonArgmax(double[] mean, double[,] cov, NumPyRandom rng, bool consumeCovariance = false)
     {
         int n = mean.Length;
         if (cov.GetLength(0) != n || cov.GetLength(1) != n)
@@ -328,32 +336,45 @@ internal sealed class TurboOptimizer
         // levels the Cholesky needs — keeping the result reproducible from the per-trial seed.
         double[] z = NumPyDraws.Randn(rng, n);
 
-        double[]? sample = null;
-        foreach (double jitter in JitterLevels)
-        {
-            try
-            {
-                var c = (double[,])cov.Clone();
-                for (int i = 0; i < n; i++) c[i, i] += jitter;
-                double[,] l = LinAlg.Cholesky(c);   // c = L·Lᵀ
-                double[] lz = LinAlg.Dot(l, z);     // L·z
-                sample = new double[n];
-                for (int i = 0; i < n; i++) sample[i] = mean[i] + lz[i];
-                break;
-            }
-            catch (NumSharp.LinAlgError)
-            {
-                // The jittered covariance was still not positive definite; escalate the jitter and retry.
-            }
-        }
-
-        // Fall back to pure exploitation (the posterior mean) if no jitter level produced a valid factor.
-        double[] scores = sample ?? mean;
+        double[] scores = ThompsonSample(mean, cov, z, consumeCovariance);
         int best = 0;
         double bestVal = double.NegativeInfinity;
         for (int i = 0; i < n; i++)
             if (scores[i] > bestVal) { bestVal = scores[i]; best = i; }
         return best;
+    }
+
+    /// <summary>Sample the posterior, using the mean if every factorization fails.</summary>
+    /// <param name="mean">Posterior means in candidate order.</param>
+    /// <param name="cov">Joint covariance in the same order as the means.</param>
+    /// <param name="z">Standard normal draw reused across all jitter attempts.</param>
+    /// <param name="consumeCovariance">Whether the caller allows the covariance diagonal to be overwritten.</param>
+    /// <returns>
+    ///     The correlated posterior draw, or the original mean array if no jitter level permits factorization.
+    /// </returns>
+    internal static double[] ThompsonSample(double[] mean, double[,] cov, double[] z, bool consumeCovariance)
+    {
+        // The sampler owns the fresh posterior and can reuse it. Other callers
+        // keep their matrix intact. Each retry uses the original diagonal.
+        int n = mean.Length;
+        var c = consumeCovariance ? cov : (double[,])cov.Clone();
+        Span<double> diagonal = n <= 512 ? stackalloc double[n] : new double[n];
+        for (int i = 0; i < n; i++) diagonal[i] = cov[i, i];
+        foreach (double jitter in JitterLevels)
+        {
+            try
+            {
+                for (int i = 0; i < n; i++) c[i, i] = diagonal[i] + jitter;
+                double[] sample = LinAlg.CholeskyMultiply(c, z);
+                for (int i = 0; i < n; i++) sample[i] = mean[i] + sample[i];
+                return sample;
+            }
+            catch (NumSharp.LinAlgError)
+            {
+                // Escalate without advancing the random stream.
+            }
+        }
+        return mean;
     }
 
     /// <summary>Escalating absolute jitter added to the covariance diagonal before Cholesky (standardized

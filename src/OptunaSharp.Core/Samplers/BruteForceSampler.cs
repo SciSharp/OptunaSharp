@@ -114,7 +114,10 @@ public class BruteForceSampler : BaseSampler
         var (trials, currentIdx) = GetNonWaitingTrialsAndCurrentTrialIndex(study, trial.Number);
         trials.RemoveAt(currentIdx);
         var pending = _pendingChoices.Resolve(study, static () => new());
-        WithPendingChoices(trials, pending);
+        // The current trial was removed above. Its own pending choices cannot
+        // modify any other path, which avoids a full scan on sequential asks.
+        if (pending.Count != 1 || !pending.ContainsKey(trial.Number))
+            WithPendingChoices(trials, pending);
         var tree = new TreeNode();
         var cArgs = ArgsForDistribution(paramDistribution);
         tree.Expand(paramName, cArgs);
@@ -205,11 +208,10 @@ public class BruteForceSampler : BaseSampler
         // does not have to be stopped yet. This search is much faster compared to a full tree build
         // because there are much fewer trials among all that take `{"a": 1, "b": 2}`. If such `X` is
         // already exhaustively searched, the condition is relaxed to `{"a": 1} | X`.
-        var @params = new OrderedDict<string, object?>(trial.ParamsDict);
-        var paramNames = new List<string>(trial.ParamsDict.Keys);
-        for (int i = paramNames.Count - 1; i >= 0; i--)
+        var @params = trial.ParamsDict.ShallowClone();
+        while (@params.Count > 0)
         {
-            @params.Remove(paramNames[i]);
+            @params.RemoveAt(@params.Count - 1);
             var tree = new TreeNode();
             PopulateTree(tree, trials, @params);
             if (tree.IsAnyExpandable(excludeRunning))
@@ -249,7 +251,7 @@ public class BruteForceSampler : BaseSampler
     /// <param name="trials">Trial history available to the operation, in its existing order.</param>
     /// <param name="params">External parameter values recorded along the objective path.</param>
     private static void PopulateTree(
-        TreeNode tree, IReadOnlyList<FrozenTrial> trials, IReadOnlyDictionary<string, object?> @params)
+        TreeNode tree, List<FrozenTrial> trials, IReadOnlyDictionary<string, object?> @params)
     {
         // name -> choices when categorical, else null (mirrors Optuna's cat_internal_repr_cache,
         // where the else branch stores an empty dict that reads as "not categorical").
@@ -257,6 +259,7 @@ public class BruteForceSampler : BaseSampler
 
         var nonNanParams = new List<KeyValuePair<string, object?>>();
         var nanParamNames = new List<string>();
+        bool hasPrefix = @params.Count != 0;
         foreach (var kv in @params)
         {
             if (IsNan(kv.Value))
@@ -273,16 +276,68 @@ public class BruteForceSampler : BaseSampler
         // Each new node used to enumerate its parameter's candidates again: Python-faithful decimal arithmetic (a float
         // repr, a decimal parse and a correctly rounded conversion per candidate) about a thousand times per rebuild,
         // for the handful of progressions a study has. One list per exact progression serves the whole rebuild (plan 15).
-        var candidatesCache = new Dictionary<(long, long, bool, long, bool), List<double>>();
+        var candidatesCache = new CandidateCache();
+
+        // Reuse the path descriptors across adjacent rows with the same
+        // numerical schema. Always reread the values, including repeated paths.
+        OrderedDict<string, BaseDistribution>? numericSchema = null;
+        bool TryRefreshValues(OrderedDict<string, BaseDistribution> schema,
+            OrderedDict<string, object?> values)
+        {
+            if (numericSchema is null || trialPath.Count != schema.Count)
+                return false;
+            var path = System.Runtime.InteropServices.CollectionsMarshal.AsSpan(trialPath);
+            for (int i = 0; i < path.Length; i++)
+            {
+                var (name, distribution) = schema.GetAt(i);
+                var value = values.GetAt(i);
+                if (!ReferenceEquals(name, path[i].Name) || !ReferenceEquals(name, value.Key) ||
+                    !ReferenceEquals(distribution, numericSchema.GetAt(i).Value))
+                    return false;
+                if (value.Value is long integer)
+                    path[i].Value = integer;
+                else if (value.Value is double real)
+                    path[i].Value = real;
+                else
+                    return false;
+            }
+            return true;
+        }
 
         List<(string Name, ChoicesArgs Args, double Value)> GetTrialPath(FrozenTrial trial)
         {
-            trialPath.Clear();
             var trialParams = trial.Params;
-            foreach (var (name, dist) in trial.Distributions)
+            // Avoid boxing the dictionary enumerator once per matching trial per rebuild.
+            // Compact records keep their read-only view.
+            if (trial.Distributions is OrderedDict<string, BaseDistribution> ordered
+                && trialParams is OrderedDict<string, object?> values && ordered.Count == values.Count)
             {
-                if (@params.ContainsKey(name))
-                    continue;
+                if (TryRefreshValues(ordered, values))
+                    return trialPath;
+                trialPath.Clear();
+                numericSchema = hasPrefix ? null : ordered;
+                for (int i = 0; i < ordered.Count; i++)
+                {
+                    var (name, dist) = ordered.GetAt(i);
+                    if (hasPrefix && @params.ContainsKey(name))
+                        continue;
+                    // In-memory suggestions append the same name to both dictionaries.
+                    // Imported records may order them differently, so check before pairing.
+                    var entry = values.GetAt(i);
+                    AddStep(name, dist, ReferenceEquals(entry.Key, name) ? entry.Value : values[name]);
+                }
+            }
+            else
+            {
+                numericSchema = null;
+                trialPath.Clear();
+                foreach (var (name, dist) in trial.Distributions)
+                    if (!hasPrefix || !@params.ContainsKey(name))
+                        AddStep(name, dist, trialParams[name]);
+            }
+
+            void AddStep(string name, BaseDistribution dist, object? paramVal)
+            {
                 if (!catCache.TryGetValue(name, out var choicesOrNull))
                 {
                     choicesOrNull = dist is CategoricalDistribution cd ? cd.Choices : null;
@@ -291,7 +346,7 @@ public class BruteForceSampler : BaseSampler
 
                 if (choicesOrNull is not null)
                 {
-                    var paramVal = trialParams[name];
+                    numericSchema = null;
                     // most likely param_val is nan when the cache lookup misses.
                     double value = CategoricalInternalRepr(choicesOrNull, paramVal) ?? dist.ToInternalRepr(paramVal);
                     trialPath.Add((name, new ChoicesArgs(0, choicesOrNull.Count - 1, 1, isInt: true), value));
@@ -307,7 +362,7 @@ public class BruteForceSampler : BaseSampler
                         args = new ChoicesArgs(fd.Low, fd.High, fd.Step, isInt: false);
                     }
 
-                    PyFloat.TryConvert(trialParams[name], out double numeric);
+                    PyFloat.TryConvert(paramVal, out double numeric);
                     trialPath.Add((name, args, numeric));
                 }
             }
@@ -317,14 +372,27 @@ public class BruteForceSampler : BaseSampler
 
         foreach (var trial in trials)
         {
-            if (@params.Count > 0)
+            if (hasPrefix)
             {
                 var trialParams = trial.Params;
                 // nonnan_params_items <= trial_params.items() (Python dict_items subset).
                 bool isSubset = true;
-                foreach (var kv in nonNanParams)
+                for (int i = 0; i < nonNanParams.Count; i++)
                 {
-                    if (!trialParams.TryGetValue(kv.Key, out var existing) || !PyJson.ValueEquals(kv.Value, existing))
+                    var kv = nonNanParams[i];
+                    object? existing;
+                    // Most trials suggest the same prefix in order. A different
+                    // order, omitted parameter or compact record still uses lookup.
+                    if (trialParams is OrderedDict<string, object?> ordered && i < ordered.Count
+                        && ReferenceEquals(ordered.GetAt(i).Key, kv.Key))
+                        existing = ordered.GetAt(i).Value;
+                    else if (!trialParams.TryGetValue(kv.Key, out existing))
+                    {
+                        isSubset = false;
+                        break;
+                    }
+                    if (kv.Value is long integer && existing is long other
+                        ? integer != other : !PyJson.ValueEquals(kv.Value, existing))
                     {
                         isSubset = false;
                         break;
@@ -348,15 +416,7 @@ public class BruteForceSampler : BaseSampler
                     continue;
             }
 
-            var leaf = tree.AddPath(GetTrialPath(trial), candidatesCache);
-            if (leaf is not null)
-            {
-                // The parameters are on the defined grid.
-                if (trial.State.IsFinished())
-                    leaf.SetLeaf();
-                else
-                    leaf.SetRunning();
-            }
+            tree.AddPath(GetTrialPath(trial), candidatesCache, trial.State.IsFinished());
         }
     }
 
@@ -428,6 +488,40 @@ public class BruteForceSampler : BaseSampler
             cache[key] = candidates;
         }
         return candidates;
+    }
+
+    /// <summary>One ordered lookup per exact progression during a tree rebuild.</summary>
+    private sealed class CandidateCache
+    {
+        private readonly Dictionary<(long, long, bool, long, bool), List<double>> _progressions = new();
+        private readonly Dictionary<List<double>, OrderedDict<double, byte>> _indices = new();
+
+        /// <summary>Caches an ordered membership index for a numeric candidate progression.</summary>
+        /// <param name="args">Distribution arguments identifying the progression.</param>
+        /// <returns>The index shared by queries for the same cached candidate list.</returns>
+        internal OrderedDict<double, byte> GetIndex(ChoicesArgs args)
+        {
+            // CandidatesFor returns the same list instance for the same bitwise key.
+            var values = CandidatesFor(args, _progressions);
+            if (!_indices.TryGetValue(values, out var index))
+                _indices.Add(values, index = Index(values));
+            return index;
+        }
+
+        /// <summary>
+        ///     Indexes distinct numerical candidates without moving equal values that recur after conversion.
+        /// </summary>
+        /// <param name="values">Candidate values in enumeration order.</param>
+        /// <returns>An ordered set represented by dictionary keys in first-occurrence order.</returns>
+        internal static OrderedDict<double, byte> Index(List<double> values)
+        {
+            // The indexer preserves the original first insertion position when
+            // distinct integer or decimal candidates convert to the same double.
+            var index = new OrderedDict<double, byte>(values.Count);
+            foreach (double value in values)
+                index[value] = 0;
+            return index;
+        }
     }
 
     /// <summary>
@@ -512,58 +606,11 @@ public class BruteForceSampler : BaseSampler
     private static bool ArgsEqual(ChoicesArgs? a, ChoicesArgs? b)
         => a is null || b is null ? a is null && b is null : a.Value.Equals(b.Value);
 
-    /// <summary>
-    ///     NumPy's <c>np.add.reduce</c> pairwise summation for a contiguous float64 array — the exact
-    ///     accumulation order of <c>ndarray.sum()</c>, so weight normalization stays bit-identical.
-    /// </summary>
-    /// <param name="a">First numerical array operand.</param>
-    /// <param name="offset">Zero-based start of the active vector slice.</param>
-    /// <param name="n">Number of entries in the active vector slice.</param>
-    /// <returns>The accumulated value using the reference pairwise reduction order.</returns>
-    private static double PairwiseSum(double[] a, int offset, int n)
-    {
-        if (n < 8)
-        {
-            double res = 0.0;
-            for (int i = 0; i < n; i++)
-                res += a[offset + i];
-            return res;
-        }
-
-        if (n <= 128)
-        {
-            double r0 = a[offset], r1 = a[offset + 1], r2 = a[offset + 2], r3 = a[offset + 3];
-            double r4 = a[offset + 4], r5 = a[offset + 5], r6 = a[offset + 6], r7 = a[offset + 7];
-            int i;
-            for (i = 8; i < n - n % 8; i += 8)
-            {
-                r0 += a[offset + i];
-                r1 += a[offset + i + 1];
-                r2 += a[offset + i + 2];
-                r3 += a[offset + i + 3];
-                r4 += a[offset + i + 4];
-                r5 += a[offset + i + 5];
-                r6 += a[offset + i + 6];
-                r7 += a[offset + i + 7];
-            }
-
-            double res = (r0 + r1 + (r2 + r3)) + (r4 + r5 + (r6 + r7));
-            for (; i < n; i++)
-                res += a[offset + i];
-            return res;
-        }
-
-        // divide by two but avoid non-multiples of unroll factor
-        int n2 = n / 2;
-        n2 -= n2 % 8;
-        return PairwiseSum(a, offset, n2) + PairwiseSum(a, offset + n2, n - n2);
-    }
-
     /// <summary>NumPy <c>searchsorted(cdf, v, side='right')</c> for an ascending array (bisect right).</summary>
     /// <param name="a">First numerical array operand.</param>
     /// <param name="v">Scalar operand used in the comparison or numerical transformation.</param>
     /// <returns>The insertion position after all entries equal to the target.</returns>
-    private static int BisectRight(double[] a, double v)
+    private static int BisectRight(ReadOnlySpan<double> a, double v)
     {
         int lo = 0, hi = a.Length;
         while (lo < hi)
@@ -694,11 +741,17 @@ public class BruteForceSampler : BaseSampler
     /// </summary>
     private sealed class TreeNode : TreeNodeBase
     {
+        // A finished point without a running evaluation has no branch-specific state.
+        // AddPath replaces this marker before setting any running state on the point.
+        private static readonly TreeNode Finished = new() { Children = Array.Empty<TreeNodeBase>() };
+
         /// <summary>Parameter assigned to this search-tree branch, or null for a terminal path.</summary>
         internal string? ParamName;
         // null => Running or Unexpanded; empty => Leaf; non-empty => Internal.
-        /// <summary>Expanded children indexed by encoded parameter value, or null before expansion.</summary>
-        internal OrderedDict<double, TreeNodeBase>? Children;
+        // A progression's key order is shared by all its branches. Only the
+        // child state differs from branch to branch.
+        private OrderedDict<double, byte>? _choices;
+        private TreeNodeBase[]? Children;
         /// <summary>Finite numerical progression associated with the expanded branch.</summary>
         internal ChoicesArgs? ChoicesArgsValue;
 
@@ -728,21 +781,20 @@ public class BruteForceSampler : BaseSampler
         /// <exception cref="NumSharp.ValueError">An expanded branch has incompatible metadata, or its numerical choices are not finite.</exception>
         internal void Expand(
             string? paramName, ChoicesArgs choicesArgs,
-            Dictionary<(long, long, bool, long, bool), List<double>>? candidatesCache = null)
+            CandidateCache? candidatesCache = null)
         {
             // If the node is unexpanded, expand it. Otherwise, check compatibility.
             if (Children is null)
             {
                 ParamName = paramName;
-                var choices = candidatesCache is null
-                    ? EnumerateCandidates(choicesArgs)
-                    : CandidatesFor(choicesArgs, candidatesCache);
-                Children = new OrderedDict<double, TreeNodeBase>(choices.Count);
-                foreach (var value in choices)
-                    Children[value] = UnexpandedTreeNode.Instance;
+                _choices = candidatesCache is null
+                    ? CandidateCache.Index(EnumerateCandidates(choicesArgs))
+                    : candidatesCache.GetIndex(choicesArgs);
+                Children = new TreeNodeBase[_choices.Count];
+                Array.Fill(Children, UnexpandedTreeNode.Instance);
                 ChoicesArgsValue = choicesArgs;
             }
-            else
+            else if (ParamName != paramName || ChoicesArgsValue is not { } known || !known.Equals(choicesArgs))
             {
                 ValidateSearchSpaceConsistency(paramName, choicesArgs);
             }
@@ -772,12 +824,15 @@ public class BruteForceSampler : BaseSampler
         /// <returns>The candidates to choose from, in enumeration order; all of them when no trial is running.</returns>
         internal List<double> ChoicesWithAFreeEnd(List<double> candidates)
         {
-            if (Children is null)
+            if (Children is null || Children.Length == 0)
                 return candidates;
             var free = new List<double>(candidates.Count);
             foreach (double value in candidates)
-                if (!Children.TryGetValue(value, out TreeNodeBase? child) || child.CountFreeEnds() > 0)
+            {
+                int index = _choices!.IndexOf(value);
+                if (index < 0 || Children[index].CountFreeEnds() > 0)
                     free.Add(value);
+            }
             return free.Count > 0 ? free : candidates;
         }
 
@@ -798,11 +853,8 @@ public class BruteForceSampler : BaseSampler
         {
             if (Children is null)
                 return false;
-            // The dictionary's own struct enumerator, in insertion order like Values: Values would allocate the
-            // dictionary's value-collection object on its first use, and every rebuild's nodes are new (2026-12-07 perf
-            // pass). The same holds for every walk over Children below.
-            foreach (var entry in Children)
-                if (entry.Value.CountFreeUnexplored() > 0)
+            foreach (var child in Children)
+                if (child.CountFreeUnexplored() > 0)
                     return true;
             return false;
         }
@@ -813,8 +865,8 @@ public class BruteForceSampler : BaseSampler
             if (Children is null)
                 return IsRunning ? 0 : 1;
             int total = 0;
-            foreach (var entry in Children)
-                total += entry.Value.CountFreeUnexplored();
+            foreach (var child in Children)
+                total += child.CountFreeUnexplored();
             // Each running trial whose path ends here is still choosing below and will take one of these points.
             return Math.Max(0, total - RunningEnds);
         }
@@ -824,11 +876,11 @@ public class BruteForceSampler : BaseSampler
         {
             // An unexpanded node is one point; an empty leaf is a finished one, free to evaluate again unless a running
             // trial does.
-            if (Children is null || Children.Count == 0)
+            if (Children is null || Children.Length == 0)
                 return IsRunning ? 0 : 1;
             int total = 0;
-            foreach (var entry in Children)
-                total += entry.Value.CountFreeEnds();
+            foreach (var child in Children)
+                total += child.CountFreeEnds();
             return Math.Max(0, total - RunningEnds);
         }
 
@@ -837,37 +889,53 @@ public class BruteForceSampler : BaseSampler
         {
             if (Children is not null)
                 ValidateSearchSpaceConsistency(null, null);
-            Children = new OrderedDict<double, TreeNodeBase>();
+            Children = Finished.Children;
         }
 
         /// <summary>Add a path (the suggested parameters of one trial) to the tree.</summary>
         /// <param name="trialPath">Ordered parameter names, progression descriptors, and internal values of the objective path.</param>
-        /// <param name="candidatesCache">The rebuild's candidate lists by exact progression, passed on to <see cref="Expand" />; or null.</param>
-        /// <returns>The resulting path node, or null if an already-finished prefix prevents expansion.</returns>
+        /// <param name="candidatesCache">Candidate lists shared by this rebuild.</param>
+        /// <param name="finished">Whether to mark a leaf or a running path end.</param>
         /// <exception cref="NumSharp.ValueError">A node on the path has incompatible metadata, or a progression is not finite.</exception>
-        internal TreeNode? AddPath(
+        internal void AddPath(
             List<(string Name, ChoicesArgs Args, double Value)> trialPath,
-            Dictionary<(long, long, bool, long, bool), List<double>>? candidatesCache = null)
+            CandidateCache candidatesCache, bool finished)
         {
             var currentNode = this;
-            foreach (var (paramName, choicesArgs, value) in trialPath)
+            for (int i = 0; i < trialPath.Count; i++)
             {
+                var (paramName, choicesArgs, value) = trialPath[i];
                 currentNode.Expand(paramName, choicesArgs, candidatesCache);
-                var children = currentNode.Children;
-                if (children is null || children.Count == 0)  // children is empty or None.
-                    return null;
-                if (!children.TryGetValue(value, out var nextNode))
-                    return null;
+                var children = currentNode.Children!;
+                int index = currentNode._choices!.IndexOf(value);
+                if (index < 0)
+                    return; // Outside the defined grid.
+                var nextNode = children[index];
+
                 if (ReferenceEquals(nextNode, UnexpandedTreeNode.Instance))
                 {
-                    nextNode = new TreeNode();
-                    children[value] = nextNode;
+                    if (finished && i == trialPath.Count - 1)
+                    {
+                        children[index] = Finished;
+                        return;
+                    }
+                    children[index] = nextNode = new TreeNode();
                 }
-
+                else if (ReferenceEquals(nextNode, Finished))
+                {
+                    if (finished && i == trialPath.Count - 1)
+                        return; // The same finished path again.
+                    // A running repeat needs its own counter. A longer path must still fail
+                    // the next Expand's consistency check against an existing empty leaf.
+                    children[index] = nextNode = new TreeNode { Children = Finished.Children };
+                }
                 currentNode = (TreeNode)nextNode;
             }
 
-            return currentNode;
+            if (finished)
+                currentNode.SetLeaf();
+            else
+                currentNode.SetRunning();
         }
 
         /// <inheritdoc />
@@ -875,9 +943,9 @@ public class BruteForceSampler : BaseSampler
         {
             if (Children is null)
                 return !excludeRunning || !IsRunning;
-            foreach (var entry in Children)
+            foreach (var child in Children)
             {
-                if (entry.Value.IsAnyExpandable(excludeRunning))
+                if (child.IsAnyExpandable(excludeRunning))
                     return true;
             }
 
@@ -891,8 +959,8 @@ public class BruteForceSampler : BaseSampler
             if (Children is null)
                 return excludeRunning && IsRunning ? 0 : 1;
             int total = 0;
-            foreach (var entry in Children)
-                total += entry.Value.CountUnexpanded(excludeRunning);
+            foreach (var child in Children)
+                total += child.CountUnexpanded(excludeRunning);
             return total;
         }
 
@@ -908,86 +976,56 @@ public class BruteForceSampler : BaseSampler
         /// <returns>The internal parameter value identifying the selected child.</returns>
         internal double SampleChild(NumPyRandom rng, bool excludeRunning, bool netOfRunningTrials = false)
         {
-            // The children's keys and nodes in insertion order, from one walk of the dictionary's struct enumerator
-            // (2026-12-07 perf pass: two list copies through the key and value collections before).
-            OrderedDict<double, TreeNodeBase> childNodes = Children!;
-            int n = childNodes.Count;
-            var keys = new double[n];
-            var children = new TreeNodeBase[n];
+            // The array stores the children in candidate order. Reuse one row
+            // for counts, weights and the CDF. Each positive count contributes exactly 1 to
+            // the flat sum, so even the largest possible child count is exactly representable.
+            var children = Children!;
+            int n = children.Length;
+            Span<double> row = n <= 128 ? stackalloc double[n] : new double[n];
+            int positive = 0;
+            bool preferIdle = false;
             int position = 0;
-            foreach (var entry in childNodes)
+            foreach (var child in children)
             {
-                keys[position] = entry.Key;
-                children[position] = entry.Value;
-                position++;
+                int count = netOfRunningTrials
+                    ? child.CountFreeUnexplored()
+                    : child.CountUnexpanded(excludeRunning);
+                row[position++] = count;
+                if (count > 0)
+                {
+                    positive++;
+                    preferIdle |= !child.IsRunning;
+                }
             }
 
-            var unexpandedCounts = new double[n];
-            for (int i = 0; i < n; i++)
-                unexpandedCounts[i] = netOfRunningTrials
-                    ? children[i].CountFreeUnexplored()
-                    : children[i].CountUnexpanded(excludeRunning);
-
-            // Blend exact uniform sampling with flat uniform sampling to prevent starvation of
-            // unexplored branches.
+            // Keep both divisions, the blend, the pairwise normalization and NumPy's
+            // sequential cumsum in the same order. Only the intermediate arrays go away.
             const double alpha = 0.5;
-            double countsSum = PairwiseSum(unexpandedCounts, 0, n);
-            var weightsOrig = new double[n];
-            for (int i = 0; i < n; i++)
-                weightsOrig[i] = unexpandedCounts[i] / countsSum;
-
-            var weightsFlat = new double[n];
-            for (int i = 0; i < n; i++)
-                weightsFlat[i] = unexpandedCounts[i] > 0 ? 1.0 : 0.0;
-            double flatSum = PairwiseSum(weightsFlat, 0, n);
-            for (int i = 0; i < n; i++)
-                weightsFlat[i] /= flatSum;
-
-            var weights = new double[n];
-            for (int i = 0; i < n; i++)
-                weights[i] = (1.0 - alpha) * weightsOrig[i] + alpha * weightsFlat[i];
-
-            bool anyNonRunningPositive = false;
+            double countsSum = MathUtil.PairwiseSum(row);
             for (int i = 0; i < n; i++)
             {
-                if (!children[i].IsRunning && weights[i] > 0)
-                {
-                    anyNonRunningPositive = true;
-                    break;
-                }
-            }
-            if (anyNonRunningPositive)
-            {
-                // Prioritize picking non-running and unexpanded nodes.
-                for (int i = 0; i < n; i++)
-                {
-                    if (children[i].IsRunning)
-                        weights[i] = 0.0;
-                }
+                double exact = row[i] / countsSum;
+                double flat = (row[i] > 0 ? 1.0 : 0.0) / positive;
+                row[i] = preferIdle && children[i].IsRunning
+                    ? 0.0
+                    : (1.0 - alpha) * exact + alpha * flat;
             }
 
-            double weightsSum = PairwiseSum(weights, 0, n);
-            for (int i = 0; i < n; i++)
-                weights[i] /= weightsSum;
-
-            // rng.choice(list(children.keys()), p=weights).item(): cdf = weights.cumsum();
-            // cdf /= cdf[-1]; idx = cdf.searchsorted(random_sample(), side='right').
-            var cdf = new double[n];
+            double weightsSum = MathUtil.PairwiseSum(row);
             double acc = 0.0;
             for (int i = 0; i < n; i++)
             {
-                acc += weights[i];
-                cdf[i] = acc;
+                acc += row[i] / weightsSum;
+                row[i] = acc;
             }
-            double last = cdf[n - 1];
             for (int i = 0; i < n; i++)
-                cdf[i] /= last;
+                row[i] /= acc;
 
             // random_sample(): one uniform draw, the value and generator state rng.random_sample(1) gives, read straight
             // from the bit generator instead of through a one-element NumSharp array (2026-12-07 perf pass: an array per
             // draw, each with a finalizer).
             double u = NumPyDraws.Rand(rng);
-            return keys[BisectRight(cdf, u)];
+            return _choices!.GetAt(BisectRight(row, u)).Key;
         }
     }
 }

@@ -2,6 +2,7 @@ using System;
 using System.Linq;
 using AwesomeAssertions;
 using NumSharp;
+using OptunaSharp.Internal;
 using OptunaSharp.Samplers.EvolutionStrategy;
 
 namespace OptunaSharp.Tests.Samplers;
@@ -17,6 +18,48 @@ namespace OptunaSharp.Tests.Samplers;
 [TestClass]
 public class EvolutionStrategyHelpersTests
 {
+    [TestMethod]
+    [DataRow(3, 5)]
+    [DataRow(4, 4)]
+    [DataRow(1, 17)]
+    [DataRow(13, 37)]
+    public void StandardNormalRow_PreservesEveryBitAndTheNextDraw(int rows, int cols)
+    {
+        for (int row = 0; row < rows; row++)
+        {
+            var expected = np.random.RandomState();
+            var actual = np.random.RandomState();
+            expected.seed(12345u);
+            actual.seed(12345u);
+            // Include a cached polar variate on entry as well as odd and even draw counts.
+            if (row % 2 != 0)
+            {
+                expected.randn<double>();
+                actual.randn<double>();
+            }
+            var matrix = EsSampling.StandardNormalMatrix(expected, rows, cols);
+            var result = EsSampling.StandardNormalRow(actual, rows, cols, row);
+            result.Select(BitConverter.DoubleToInt64Bits).Should()
+                .Equal(matrix[row].Select(BitConverter.DoubleToInt64Bits));
+            BitConverter.DoubleToInt64Bits(actual.randn<double>()).Should()
+                .Be(BitConverter.DoubleToInt64Bits(expected.randn<double>()));
+        }
+    }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public void FitnessOrder_MatchesStableSortForTiesAndSpecialValues(bool nanLast)
+    {
+        double[] values = { double.NaN, -0.0, 0.0, double.NegativeInfinity, 1, double.PositiveInfinity, double.NaN, 1 };
+        var input = Enumerable.Range(0, 137).Select(i => (Array.Empty<double>(), values[i % values.Length])).ToArray();
+        var order = new (double Value, int Index)[input.Length];
+        MathUtil.OrderByFitness(input, order, nanLast);
+        var expected = Enumerable.Range(0, input.Length).OrderBy(i =>
+            nanLast && double.IsNaN(input[i].Item2) ? double.PositiveInfinity : input[i].Item2);
+        order.Select(p => p.Index).Should().Equal(expected);
+    }
+
     // ---- centered ranks (OpenAI-ES) ---------------------------------------------------------------
 
     [TestMethod]

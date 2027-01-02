@@ -146,6 +146,16 @@ public class DistributionTests
     }
 
     [TestMethod]
+    public void Categorical_ShortAndLongListsAgreeOnAmbiguousIntegerAndFloatLookups()
+    {
+        const long limit = 1L << 53;
+        var small = new CategoricalDistribution(limit, limit + 1, true, 1L, double.NaN, "a");
+        var large = new CategoricalDistribution(limit, limit + 1, true, 1L, double.NaN, "a", "b", "c", "d");
+        foreach (var value in new object[] { "a", double.NaN, true, 1.0, (double)limit, limit, limit + 1 })
+            Assert.AreEqual(large.ToInternalRepr(value), small.ToInternalRepr(value));
+    }
+
+    [TestMethod]
     public void Categorical_InternalRepr_Is_Index_With_Python_Equality()
     {
         var d = new CategoricalDistribution(new CategoricalChoice[] { true, 2L, "x", double.NaN });

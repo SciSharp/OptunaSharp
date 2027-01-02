@@ -34,6 +34,32 @@ public class QmcSamplerTests
     }
 
     [TestMethod]
+    public void Sobol_GrayCodeMatchesScalarDirectionsAtVectorBoundaries()
+    {
+        const ulong capacity = 1UL << QuasiMonteCarlo.SobolBits;
+        foreach (int d in new[] { 1, 3, 4, 5, 7, 8, 9, 15, 16, 17, 41 })
+        {
+            var directions = QuasiMonteCarlo.SobolSv(d);
+            var point = new double[d + 1];
+            point[d] = -1;
+            foreach (ulong index in new ulong[] { 0, 1, 3, 63, 64, 13579, 0x2aaaaaaa, capacity - 1 })
+            {
+                QuasiMonteCarlo.FillSobolPoint(point.AsSpan(0, d), index);
+                ulong gray = index ^ (index >> 1);
+                for (int j = 0; j < d; j++)
+                {
+                    uint bits = 0;
+                    for (int k = 0; k < QuasiMonteCarlo.SobolBits; k++)
+                        if ((gray & (1UL << k)) != 0) bits ^= directions[j][k];
+                    Assert.AreEqual(BitConverter.DoubleToInt64Bits(bits / (double)capacity),
+                        BitConverter.DoubleToInt64Bits(point[j]));
+                }
+                Assert.AreEqual(-1.0, point[d]);
+            }
+        }
+    }
+
+    [TestMethod]
     public void Halton_FirstPoints_MatchScipy()
     {
         var expected = new[]

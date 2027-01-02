@@ -116,6 +116,46 @@ public class TurboOptimizerTests
     // ---- candidate generation ---------------------------------------------------------------------
 
     [TestMethod]
+    [DataRow(8, 32)]
+    [DataRow(37, 7)]
+    public void GenerateCandidates_RetainsSobolAndMaskDrawOrder(int d, int count)
+    {
+        var center = new double[d];
+        var lo = new double[d];
+        var hi = new double[d];
+        Array.Fill(center, 0.5);
+        Array.Fill(lo, 0.1);
+        Array.Fill(hi, 0.9);
+        var actual = np.random.RandomState();
+        var expected = np.random.RandomState();
+        actual.seed(917u);
+        expected.seed(917u);
+        var candidates = Make().GenerateCandidates(center, lo, hi, count, actual);
+        int seed = (int)NumPyDraws.RandInt(expected, 0, int.MaxValue);
+        var sobol = ScrambledSobol.Random(d, count, seed);
+        var mask = NumPyDraws.RandomSample(expected, count * d);
+        for (int i = 0; i < count; i++)
+        {
+            var row = (double[])center.Clone();
+            bool any = false;
+            for (int j = 0; j < d; j++)
+                if (mask[i * d + j] <= Math.Min(20.0 / d, 1.0))
+                {
+                    row[j] = lo[j] + (hi[j] - lo[j]) * sobol[i, j];
+                    any = true;
+                }
+            if (!any)
+            {
+                int j = (int)NumPyDraws.RandInt(expected, 0, d);
+                row[j] = lo[j] + (hi[j] - lo[j]) * sobol[i, j];
+            }
+            for (int j = 0; j < d; j++)
+                BitConverter.DoubleToInt64Bits(candidates[i, j]).Should().Be(BitConverter.DoubleToInt64Bits(row[j]));
+        }
+        NumPyDraws.Rand(actual).Should().Be(NumPyDraws.Rand(expected));
+    }
+
+    [TestMethod]
     public void GenerateCandidates_LowDimension_AllInsideTrustRegion()
     {
         var opt = Make();

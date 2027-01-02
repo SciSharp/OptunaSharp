@@ -73,9 +73,6 @@ Notes from running them:
 - A file-based app needs `#:property PublishAot=false`. The .NET 10 default (`PublishAot=true`) turns off
   dynamic code, and NumSharp's IL kernels then throw `PlatformNotSupportedException` on the first
   suggestion.
-- `0_LoanDefaultLightGbmTunerCv` sets LightGBM's `seed` explicitly. Without one, the ML.NET adapter is not
-  reproducible: native LightGBM falls back to fixed default seeds, the adapter draws a random one. That is
-  an open bug, tracked by `LightGbmRealWorldBugTests`.
 - The progress bar shows the best value as a full float repr (`0.9303817601391925`); Optuna prints it with
   `:.6g` (`0.930382`). Open bug, tracked by `QA/RealWorldExampleBugTests`.
 - `0_GpuFineTunePlanner` fails most of its trials on purpose. Samplers learn nothing from a FAIL trial, so
@@ -163,6 +160,13 @@ examples\optunahub\run-optunahub.bat       # Windows (or double-click; the suite
 
 The bridge (samplers, benchmarks **and** pruners) is covered by
 [`OptunaHubBridgeParityTests`](../test/OptunaSharp.Tests.Interop/OptunaHubBridgeParityTests.cs).
+
+## Code behind the Methods pages
+
+**[`examples/methods/`](methods/README.md)** keeps, one folder per page, the code behind every number and picture
+on the website's [Methods](https://scisharp.github.io/OptunaSharp/docs/methods/index.html) paper pages: the page's
+example, the measurement behind "What our runs show" and the picture script. Each page names these files in HTML
+comments above its numbers ([paper-page standard](../docs/METHOD_PAGES.md), section 4).
 
 ## Run them
 

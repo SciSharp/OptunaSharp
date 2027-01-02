@@ -5,7 +5,7 @@
 # Why a pin at all: OpenBLAS (a DYNAMIC_ARCH build, both in NumSharp.Interop.OpenBLAS and in NumPy's wheels) picks its
 # kernels per CPU. The committed linalg oracles (AGE-MOEA-2's operator parity, the CMA-ES state oracle, the xNES digest)
 # were captured on its Haswell kernels, and the other families (SkylakeX / Zen on AVX-512 hosts) land 1-2 ULP away, so
-# CI pins Haswell on x64; every x64 runner has the AVX2/FMA those kernels need.
+# CI pins Haswell on capable x64 hosts. Older Linux workers can lack the required AVX2/FMA.
 #
 # The one exception, Windows on an AMD CPU with AVX-512: NumSharp 0.81.0 bundles OpenBLAS 0.3.34.106.0, whose WINDOWS
 # build running FORCED Haswell kernels on Zen 4 / Zen 5 (the EPYC 9V74 and 9V45 runners) faults with an access violation
@@ -16,7 +16,7 @@
 # OpenBLAS chooses, and the oracle guards (OpenBlasEngine.CoreName must be "Haswell") report the Haswell-captured cases
 # Inconclusive instead of red.
 #
-# Linux keeps the pin on every CPU: the same console repro with Haswell forced passed on three Linux EPYC 9V74 (Zen 4)
+# Linux keeps the pin on capable CPUs: the same console repro with Haswell forced passed on three Linux EPYC 9V74 (Zen 4)
 # runners, both TFMs (run 43553335934, branch ci/linux-haswell-check), and leaving the pin off there broke a live
 # byte-for-byte gate (CmaEsSamplerParityTests.LongRun_40D_FullState_IsBitIdentical on an AMD AVX-512 runner,
 # rehearsal 43551908135), so the exception would cost a parity gate for nothing.
@@ -41,8 +41,13 @@ openblas_amd_avx512() {
 }
 
 if [[ "${RUNNER_ARCH:-}" == "X64" ]]; then
-  # The exception applies to Windows only (see above); Linux and any other x64 host keep the pin.
-  if [[ "${RUNNER_OS:-}" == "Windows" ]] && openblas_amd_avx512; then
+  # OpenBLAS dispatch is independent of DOTNET_EnableHWIntrinsic. Check the
+  # actual CPU before forcing native code that would fault on older workers.
+  if [[ "${RUNNER_OS:-}" == "Linux" && -r /proc/cpuinfo ]] &&
+     { ! grep -qw avx2 /proc/cpuinfo || ! grep -qw fma /proc/cpuinfo; }; then
+    unset OPENBLAS_CORETYPE
+    echo "OpenBLAS: Linux x64 without AVX2/FMA, using native kernel selection"
+  elif [[ "${RUNNER_OS:-}" == "Windows" ]] && openblas_amd_avx512; then
     unset OPENBLAS_CORETYPE
     echo "OpenBLAS: Windows on an AMD CPU with AVX-512, Haswell pin left off (OpenBLAS 0.3.34's forced Haswell kernels fault there); the Haswell-captured oracles report Inconclusive"
   else

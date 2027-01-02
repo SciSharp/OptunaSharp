@@ -68,9 +68,9 @@ Choose the bucket/container and the matching study storage together when restori
 
 ## Failure and lifetime behavior
 
-Uploads write metadata **before** opening and transferring the file. A file or network failure can leave metadata for an object that was never successfully stored; there is no transaction spanning study storage and object storage. Calling `UploadArtifact` again generates another ID. Removing an object through `store.Remove(id)` does not remove its study/trial metadata. [Core implementation](https://github.com/SciSharp/OptunaSharp/blob/main/src/OptunaSharp.Core/Artifacts/ArtifactFunctions.cs).
+Uploads save the bytes before publishing metadata. A failed transfer leaves no new metadata. If the metadata write itself fails, the object may already exist. Check both stores before removing an unreferenced object. Calling `UploadArtifact` again generates another ID. Removing an object through `store.Remove(id)` leaves its study or trial metadata intact. [Core implementation](https://github.com/SciSharp/OptunaSharp/blob/main/src/OptunaSharp.Core/Artifacts/ArtifactFunctions.cs).
 
-`DownloadArtifact` refuses to overwrite an existing local file, opens the destination with `FileMode.CreateNew`, and disposes its reader and writer. Create the destination directory first. A failed transfer can leave a partial destination file. Direct `OpenReader` callers must dispose the returned stream. The store interface is synchronous and has no cancellation, progress, listing, signed-URL, or disposal API. The cloud adapters neither create buckets/containers nor dispose their injected SDK clients. [Store interface](https://github.com/SciSharp/OptunaSharp/blob/main/src/OptunaSharp.Core/Artifacts/ArtifactStore.cs), [download implementation](https://github.com/SciSharp/OptunaSharp/blob/main/src/OptunaSharp.Core/Artifacts/ArtifactFunctions.cs).
+`DownloadArtifact` refuses to overwrite an existing local file. Create the destination directory first. Downloads and local artifact writes sync a temporary file in that directory before publishing it, so a failed transfer leaves nothing behind; in Python the part that arrived stays and blocks the next attempt. If the directory sync fails after publication, the new file may already be visible. Direct `OpenReader` callers must dispose the returned stream. The store interface is synchronous and has no cancellation, progress, listing, signed-URL, or disposal API. The cloud adapters neither create buckets/containers nor dispose their injected SDK clients. [Store interface](https://github.com/SciSharp/OptunaSharp/blob/main/src/OptunaSharp.Core/Artifacts/ArtifactStore.cs), [download implementation](https://github.com/SciSharp/OptunaSharp/blob/main/src/OptunaSharp.Core/Artifacts/ArtifactFunctions.cs).
 
 Missing-object behavior on reads is uniform; deletion differs:
 
@@ -84,11 +84,19 @@ Other SDK errors propagate. A translated 404 may also indicate a missing bucket 
 
 ## Retries
 
-The adapters add no retry policy of their own. Their SDK clients retain their configured behavior; Core offers an additional wrapper:
+Each store already does what its provider expects of a client:
+
+| Provider | A passing failure of the service | A server that falls silent |
+|---|---|---|
+| S3 / R2 | Repeated by the AWS client, three attempts unless you set `MaxErrorRetry` | Three attempts of 60 seconds (`Timeout` on the store); a download goes on where it broke |
+| GCS | Five attempts by the store | Five attempts of 60 seconds for downloads (`Timeout` on the store), of 100 seconds for uploads (the client's limit) |
+| Azure Blob | Repeated by the Azure client, six attempts unless you configure it | Six attempts of 100 seconds (`NetworkTimeout` of the client) |
+
+For more patience than that, and for the file system on a network drive, Core offers an additional wrapper:
 
 ```csharp
 IArtifactStore resilientStore = new Backoff(
     store, maxRetries: 4, multiplier: 2, minDelay: 0.1, maxDelay: 2);
 ```
 
-Despite its name, `maxRetries` is the total number of attempts, including the first, so it must be at least 1. Like Optuna's asserts, the constructor throws `ArgumentException` for a non-positive `maxRetries`, `multiplier` or `minDelay`, or a `maxDelay` not above `minDelay`. The wrapper catches every exception except `ArtifactNotFound`, sleeps synchronously between attempts, and rethrows on the final failure. For writes it seeks the input stream back to position zero, so a retry requires a seekable stream; the file stream used by `UploadArtifact` qualifies. `OpenReader` retries opening the stream, not a failure encountered while subsequently copying a streaming response. GCS's fully buffered read finishes inside `OpenReader`, so that download is within the retry boundary. GCS's unmapped 404 on deletion is retried like any other SDK exception. Account for both SDK and wrapper retries when choosing latency budgets. [Backoff implementation](https://github.com/SciSharp/OptunaSharp/blob/main/src/OptunaSharp.Core/Artifacts/Backoff.cs).
+Despite its name, `maxRetries` is the total number of attempts, including the first, so it must be at least 1. Like Optuna's asserts, the constructor throws `ArgumentException` for a non-positive `maxRetries`, `multiplier` or `minDelay`, or a `maxDelay` not above `minDelay`. The wrapper catches every exception except `ArtifactNotFound`, sleeps synchronously between attempts, and rethrows on the final failure. A write retry restores the stream's original position. Non-seekable streams get one attempt; the file stream used by `UploadArtifact` can seek. `DownloadArtifact` through the wrapper repeats a download that breaks half way, too; `OpenReader` alone retries opening the stream, not a failure while you read it. GCS's unmapped 404 on deletion is retried like any other SDK exception. The attempts multiply: account for those of the client, the store and the wrapper when choosing latency budgets. [Backoff implementation](https://github.com/SciSharp/OptunaSharp/blob/main/src/OptunaSharp.Core/Artifacts/Backoff.cs).

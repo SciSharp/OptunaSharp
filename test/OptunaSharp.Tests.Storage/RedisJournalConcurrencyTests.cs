@@ -213,6 +213,51 @@ public class RedisJournalConcurrencyTests
     }
 
     /// <summary>
+    ///     A container closes the connection of every journal storage it has built, also when nobody has asked for the backend itself. Two registrations are two
+    ///     journals.
+    /// </summary>
+    /// <param name="backendName">The client package.</param>
+    /// <param name="lifetime">The lifetime.</param>
+    /// <param name="async">Whether the scope is disposed asynchronously.</param>
+    /// <returns>The asynchronous test.</returns>
+    [TestMethod]
+    [DataRow("StackExchange", ServiceLifetime.Scoped, false)]
+    [DataRow("StackExchange", ServiceLifetime.Transient, true)]
+    [DataRow("NRedisStack", ServiceLifetime.Transient, false)]
+    [DataRow("ServiceStack", ServiceLifetime.Scoped, true)]
+    [DataRow("ServiceStack", ServiceLifetime.Transient, false)]
+    public async Task DiScope_ClosesTheConnectionsBehindTheStorages(string backendName, ServiceLifetime lifetime, bool async)
+    {
+        RedisSession.EnsureReachable();
+        var services = new ServiceCollection();
+        string[] prefixes = [RedisSession.UniquePrefix(), RedisSession.UniquePrefix()];
+        foreach (string prefix in prefixes)
+            _ = backendName switch
+            {
+                "StackExchange" => services.AddStackExchangeRedisJournalStorage(RedisSession.Url, prefix: prefix, lifetime: lifetime),
+                "NRedisStack" => services.AddNRedisStackJournalStorage(RedisSession.Url, prefix: prefix, lifetime: lifetime),
+                _ => services.AddServiceStackRedisJournalStorage(RedisSession.Url, prefix: prefix, lifetime: lifetime),
+            };
+        await using ServiceProvider provider = services.BuildServiceProvider(validateScopes: true);
+        AsyncServiceScope scope = provider.CreateAsyncScope();
+        BaseStorage[] storages = scope.ServiceProvider.GetServices<BaseStorage>().ToArray();
+        storages.Should().HaveCount(2).And.OnlyHaveUniqueItems();
+        Optuna.CreateStudy(studyName: "first", storage: storages[0]);
+        Optuna.CreateStudy(studyName: "second", storage: storages[1]);
+
+        if (async)
+            await scope.DisposeAsync();
+        else
+            scope.Dispose();
+
+        foreach (BaseStorage storage in storages)
+            storage.Invoking(s => s.GetAllStudies()).Should().Throw<ObjectDisposedException>("the scope closes what it has opened");
+        foreach (var (prefix, name) in prefixes.Zip(["first", "second"]))
+            new JournalStorage(RedisSession.Backends.Single(b => b.Name == "StackExchange").Create(prefix, false)).GetAllStudies()
+                .Select(s => s.StudyName).Should().Equal(name);
+    }
+
+    /// <summary>
     ///     <c>DisposeAsync</c> closes the connection a StackExchange-based backend opened, so later journal calls fail
     ///     with <see cref="ObjectDisposedException" />, and an <c>await using</c> leaves an injected multiplexer open:
     ///     the asynchronous twin of <see cref="Dispose_ClosesAnOwnedConnection_ButNotAnInjectedOne" />.

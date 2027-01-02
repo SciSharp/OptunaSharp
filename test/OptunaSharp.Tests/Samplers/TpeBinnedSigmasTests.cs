@@ -79,7 +79,8 @@ public class TpeBinnedSigmasTests
     {
         var rng = new Random(seed);
         int uniformCases = 0, uniformAnswered = 0, answered = 0, cases = 0;
-        int[] sizes = { 2, 3, 4, 5, 10, 25, 26, 97, 98, 99, 150, 500, 975, 1500 };
+        // Include both sides of the compaction and dense-gap thresholds.
+        int[] sizes = { 2, 3, 4, 5, 10, 15, 16, 25, 26, 97, 98, 99, 150, 199, 200, 300, 301, 500, 975, 1500 };
         foreach (var (low, high) in Domains())
         {
             foreach (int n in sizes)
@@ -166,10 +167,17 @@ public class TpeBinnedSigmasTests
     ///     sits, in a vector or in the scalar tail, and a refusal must leave the caller's buffer untouched.
     /// </summary>
     [TestMethod]
-    public void BinnedWidths_FallBack_WhereverTheRefusedCenterSits()
+    [DataRow(4)]
+    [DataRow(6)]
+    [DataRow(7)]
+    [DataRow(8)]
+    [DataRow(17)]
+    [DataRow(19)]
+    [DataRow(35)]
+    public void BinnedWidths_FallBack_WhereverTheRefusedCenterSits(int n)
     {
-        // 17 centers: whole vectors of every width up to 16, then a scalar tail; the bad center visits every position.
-        const int n = 17;
+        // On .NET 10 with AVX but no AVX2, 19 centers exercise the four-lane
+        // loop, a two-lane remainder and one scalar center in the same call.
         foreach (double bad in new[] { double.NaN, -0.01, 1.01, double.NegativeInfinity, double.PositiveInfinity })
         {
             for (int position = 0; position < n; position++)

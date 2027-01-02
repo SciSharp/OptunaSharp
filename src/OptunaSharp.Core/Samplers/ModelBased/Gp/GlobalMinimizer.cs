@@ -96,16 +96,18 @@ internal static class GlobalMinimizer
         }
 
         int popsize = cma.PopulationSize;
+        var solutions = new List<(double[] X, double Value)>(popsize);
         while (evals < maxEvals && !cma.ShouldStop())
         {
-            var solutions = new List<(double[] X, double Value)>(popsize);
+            solutions.Clear();
             for (int i = 0; i < popsize; i++)
             {
                 double[] unit = cma.Ask();
                 double val = Eval(unit);
                 evals++;
                 solutions.Add((unit, val));
-                if (val < bestF) { bestF = val; bestUnit = (double[])unit.Clone(); }
+                // Ask owns a fresh vector and Tell only reads it.
+                if (val < bestF) { bestF = val; bestUnit = unit; }
             }
             cma.Tell(solutions);
         }

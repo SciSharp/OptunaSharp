@@ -34,6 +34,21 @@ public class AgeMoea2OperatorParityTests
 {
     private static JsonElement _oracle;
 
+    [TestMethod]
+    public void TiedFrontOrder_MatchesNumPyScalarAndSimdArgsort()
+    {
+        // np.argsort(np.zeros(n))[::-1] with and without x86-v3 dispatch.
+        // The live 40-member driver at seed 2024 takes 15 of the 26 ties.
+        AgeMoeaSurvival.TiedFrontOrder(16, true).Should().Equal(Enumerable.Range(0, 16).Reverse());
+        AgeMoeaSurvival.TiedFrontOrder(26, false).Should().Equal(Enumerable.Range(0, 26).Reverse());
+        AgeMoeaSurvival.TiedFrontOrder(26, true).Should().Equal(
+            25, 24, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 0);
+        // Odd length and recursive partitions on both sides of the pivot.
+        AgeMoeaSurvival.TiedFrontOrder(35, true).Should().Equal(
+            34, 8, 14, 13, 12, 11, 10, 9, 7, 16, 6, 5, 4, 3, 2, 1, 15, 17,
+            33, 26, 32, 31, 30, 29, 28, 27, 25, 18, 24, 23, 22, 21, 20, 19, 0);
+    }
+
     /// <summary>
     ///     Skips (Inconclusive) a case whose oracle depends on the LAPACK solve in
     ///     <see cref="AgeMoeaSurvival" />'s normalization, unless the process runs on x64 AND OpenBLAS runs its

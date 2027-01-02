@@ -130,8 +130,8 @@ internal static class OptimMixed
         var bestXs = (double[,])xs0.Clone();
         double[] bestFvals = acqf.EvalAcqfNoGrad(bestXs);
 
-        var lastChangedDims = new List<int>();
-        var remainingInds = new List<int>();
+        var lastChangedDims = new List<int>(n);
+        var remainingInds = new List<int>(n);
         for (int i = 0; i < n; i++)
         {
             lastChangedDims.Add(Continuous);
@@ -209,9 +209,15 @@ internal static class OptimMixed
             bounds[j] = (0.0, 1.0 / lengthscales[j]);
 
         double pgtol = Math.Sqrt(tol);
+        // LogEI and LogPI read their input and supply fresh gradients. For an
+        // arbitrary acquisition preserve the separate per-call arrays.
+        bool reuseInput = acqf is LogEI or LogPI;
+        bool reuseGradient = reuseInput && nc == dim;
+        for (int j = 0; reuseGradient && j < nc; j++)
+            reuseGradient = continuousIndices[j] == j;
         var xsOpt = (double[,])initialParamsBatched.Clone();
         var fvalsOpt = new double[b];
-        var nIterations = new int[b];
+        var updated = new bool[b];
 
         for (int i = 0; i < b; i++)
         {
@@ -226,11 +232,11 @@ internal static class OptimMixed
             // minimizes) and chain the outer scale: dg/dz = df/dx * l.
             (double, double[]) FuncAndGrad(double[] scaledX)
             {
-                var nextParams = (double[])fixedParams.Clone();
+                var nextParams = reuseInput ? fixedParams : (double[])fixedParams.Clone();
                 for (int j = 0; j < nc; j++)
                     nextParams[continuousIndices[j]] = scaledX[j] * lengthscales[j];
                 (double val, double[] grad) = acqf.EvalAcqfWithGrad(nextParams);
-                var negGrad = new double[nc];
+                var negGrad = reuseGradient ? grad : new double[nc];
                 for (int j = 0; j < nc; j++)
                     negGrad[j] = -grad[continuousIndices[j]] * lengthscales[j];
                 return (-val, negGrad);
@@ -239,31 +245,15 @@ internal static class OptimMixed
             LBfgsB.Result res = LBfgsB.Minimize(
                 FuncAndGrad, x0, bounds, m: 10, factr: 1e7, pgtol: pgtol,
                 maxfun: 15000, maxiter: 200, maxls: 20);
-            for (int j = 0; j < nc; j++)
-                xsOpt[i, continuousIndices[j]] = res.X[j] * lengthscales[j];
-            fvalsOpt[i] = -res.F;
-            nIterations[i] = res.NumIterations;
-        }
-
-        // is_updated = (fvals_opt > initial_fvals) & (n_iterations > 0); return updated rows else initial.
-        var updated = new bool[b];
-        var outXs = (double[,])initialParamsBatched.Clone();
-        var outF = new double[b];
-        for (int i = 0; i < b; i++)
-        {
-            updated[i] = fvalsOpt[i] > initialFvals[i] && nIterations[i] > 0;
+            // The initial clone already holds every unchanged row.
+            double score = -res.F;
+            updated[i] = score > initialFvals[i] && res.NumIterations > 0;
             if (updated[i])
-            {
-                for (int d = 0; d < dim; d++)
-                    outXs[i, d] = xsOpt[i, d];
-                outF[i] = fvalsOpt[i];
-            }
-            else
-            {
-                outF[i] = initialFvals[i];
-            }
+                for (int j = 0; j < nc; j++)
+                    xsOpt[i, continuousIndices[j]] = res.X[j] * lengthscales[j];
+            fvalsOpt[i] = updated[i] ? score : initialFvals[i];
         }
-        return (outXs, outF, updated);
+        return (xsOpt, fvalsOpt, updated);
     }
 
     // ---- discrete searches -----------------------------------------------------------------------
@@ -448,22 +438,21 @@ internal static class OptimMixed
         if (nonzero < size)
             throw new ArgumentException("Fewer non-zero entries in p than size");
 
-        var pc = (double[])p.Clone();
         int nUniq = 0;
         var found = new int[size];
-        var seen = new HashSet<int>();
+        if (size == 0) return found;
+        Span<double> cdf = n <= 128 ? stackalloc double[n] : new double[n];
+        Span<double> x = size <= 128 ? stackalloc double[size] : new double[size];
+        Span<bool> seen = n <= 512 ? stackalloc bool[n] : new bool[n];
+        seen.Clear();
         while (nUniq < size)
         {
             int k = size - nUniq;
-            var x = rng.random_sample((long)k).ToArray<double>();
-            if (nUniq > 0)
-                for (int j = 0; j < nUniq; j++)
-                    pc[found[j]] = 0.0;
-            var cdf = new double[n];
+            NumPyDraws.RandomSample(rng, x[..k]);
             double acc = 0.0;
             for (int i = 0; i < n; i++)
             {
-                acc += pc[i];  // np.cumsum: sequential prefix sum.
+                acc += seen[i] ? 0.0 : p[i];  // np.cumsum: sequential prefix sum.
                 cdf[i] = acc;
             }
             double last = cdf[n - 1];
@@ -475,8 +464,9 @@ internal static class OptimMixed
             for (int j = 0; j < k; j++)
             {
                 int idx = BisectRight(cdf, x[j]);
-                if (seen.Add(idx))
+                if (!seen[idx])
                 {
+                    seen[idx] = true;
                     found[nUniq] = idx;
                     nUniq++;
                 }
@@ -535,7 +525,7 @@ internal static class OptimMixed
     /// <param name="a">The first numerical operand; its dimensions must agree with the operation described in the summary.</param>
     /// <param name="v">The values used by the numerical reduction or transformation.</param>
     /// <returns>The first insertion index after any equal elements.</returns>
-    private static int BisectRight(double[] a, double v)
+    private static int BisectRight(ReadOnlySpan<double> a, double v)
     {
         int lo = 0, hi = a.Length;
         while (lo < hi)

@@ -71,6 +71,13 @@ error messages follow Optuna. Where OptunaSharp and Optuna differ, Optuna is tre
 OptunaSharp is aligned to it. The test suite checks OptunaSharp against live Python Optuna, including
 seeded runs that must reproduce the values Optuna samples exactly.
 
+### Upgrading TPE from 1.2.0
+
+TPE now accelerates sampling automatically and preserves the previous default calculations.
+If your code referenced `OptunaSharp.FastMath`, remove those references and rebuild.
+The library ignores `OPTUNASHARP_FASTMATH`. Studies that used the optional approximations
+in 1.2.0 may produce different suggestions when replayed.
+
 ## Links
 
 - Documentation: <https://scisharp.github.io/OptunaSharp>

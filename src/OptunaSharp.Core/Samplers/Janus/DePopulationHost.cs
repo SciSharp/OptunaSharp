@@ -46,12 +46,8 @@ internal sealed class DePopulationHost : IPopulationHost
     /// <summary>Creates a differential-evolution host for JANUS using the transformed search-space box.</summary>
     internal DePopulationHost(SearchSpaceTransform trans, int? popsize, int seed, double f, double cr, DeStrategy strategy)
     {
-        double[] boundsFlat = trans.Bounds.ToArray<double>();
-        int d = boundsFlat.Length / 2;
-        _lo = new double[d];
-        _hi = new double[d];
-        for (int i = 0; i < d; i++) { _lo[i] = boundsFlat[i * 2]; _hi[i] = boundsFlat[i * 2 + 1]; }
-
+        (_lo, _hi) = trans.BoundsVectors();
+        int d = _lo.Length;
         int nPop = popsize ?? De.DefaultPopulationSize(d);
         if (nPop < 4) nPop = 4;
 
@@ -62,9 +58,8 @@ internal sealed class DePopulationHost : IPopulationHost
         var pop = new double[nPop][];
         for (int i = 0; i < nPop; i++)
         {
-            var row = new double[d];
-            double[] u = initRng.uniform(0.0, 1.0, new Shape(d)).ToArray<double>();
-            for (int j = 0; j < d; j++) row[j] = _lo[j] + u[j] * (_hi[j] - _lo[j]);
+            var row = NumPyDraws.RandomSample(initRng, d);
+            for (int j = 0; j < d; j++) row[j] = _lo[j] + row[j] * (_hi[j] - _lo[j]);
             pop[i] = row;
         }
         var vals = new double[nPop];

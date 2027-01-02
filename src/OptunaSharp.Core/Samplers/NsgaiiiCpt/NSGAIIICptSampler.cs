@@ -149,6 +149,7 @@ public class NSGAIIICptSampler : BaseGASampler
         _elitePopulationSelectionStrategy = elitePopulationSelectionStrategy
             ?? new NSGAIIIElitePopulationSelectionStrategy(
                 populationSize, _rng, constraintsFunc, referencePoints, dividingParameter).Select;
+        HasCustomChildGeneration = childGenerationStrategy is not null;
         _childGenerationStrategy = childGenerationStrategy
             ?? new NsgaiiiCptChildGenerationStrategy(
                 mutation, mutationProb, crossover, crossoverProb, swappingProb, constraintsFunc, _rng,
@@ -168,24 +169,13 @@ public class NSGAIIICptSampler : BaseGASampler
 
     /// <inheritdoc />
     public override OrderedDict<string, BaseDistribution> InferRelativeSearchSpace(Study study, FrozenTrial trial)
-    {
-        var searchSpace = new OrderedDict<string, BaseDistribution>();
-        foreach (var (name, distribution) in _searchSpace.Calculate(study))
-        {
-            // The untransform of _SearchSpaceTransform does not assume a single value, so single
-            // value objects are sampled via sample_independent, not sample_relative.
-            if (distribution.Single())
-                continue;
-            searchSpace[name] = distribution;
-        }
-        return searchSpace;
-    }
+        => RelativeSearchSpaceFilter.MultiValued(_searchSpace.Calculate(study));
 
     /// <inheritdoc />
     public override List<FrozenTrial> SelectParent(Study study, int generation)
     {
         var combined = GetPopulation(study, generation - 1);
-        combined.AddRange(GetParentPopulation(study, generation - 1));
+        combined.AddRange(ReadParents(study, generation - 1, copy: false));
         return _elitePopulationSelectionStrategy(study, combined);
     }
 
@@ -194,7 +184,7 @@ public class NSGAIIICptSampler : BaseGASampler
         Study study, FrozenTrial trial, OrderedDict<string, BaseDistribution> searchSpace)
     {
         int generation = GetTrialGeneration(study, trial);
-        var parentPopulation = GetParentPopulation(study, generation);
+        var parentPopulation = ReadParents(study, generation, copy: HasCustomChildGeneration);
         if (parentPopulation.Count == 0)
             return new OrderedDict<string, object?>();
         var child = _childGenerationStrategy(study, searchSpace, parentPopulation);
@@ -204,10 +194,11 @@ public class NSGAIIICptSampler : BaseGASampler
         // Two trials asked at once that draw the same parents and crossover mask, with no mutation, build one child;
         // generate (and carry) again while a running trial holds it. Never redraws sequentially, so seeded runs are
         // unchanged. When every redraw is held, the trial is sampled independently instead.
-        return HandedOutChildren.Claim(study, trial, child, () =>
+        return HandedOutChildren.Claim(study, trial, child,
+               (sampler: this, study, trial, searchSpace, parentPopulation), static s =>
                {
-                   var again = _childGenerationStrategy(study, searchSpace, parentPopulation);
-                   _conditionalParams?.ApplyDormantCarry(study, trial, again, parentPopulation, searchSpace);
+                   var again = s.sampler._childGenerationStrategy(s.study, s.searchSpace, s.parentPopulation);
+                   s.sampler._conditionalParams?.ApplyDormantCarry(s.study, s.trial, again, s.parentPopulation, s.searchSpace);
                    return again;
                })
                ?? new OrderedDict<string, object?>();

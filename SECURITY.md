@@ -52,9 +52,10 @@ not sandbox the code it is given. These are the trust boundaries to keep in mind
 - **The gRPC storage proxy is unauthenticated cleartext by default.** `GrpcProxyServer.RunGrpcProxyServer`
   and `MakeServer` listen with cleartext HTTP/2 on `localhost:13000`, like Optuna's
   `run_grpc_proxy_server` (`add_insecure_port`). Any client that can reach the port can read, change and
-  delete every study in the backing storage. Keep it on localhost or a private network, or add TLS and
-  authentication through the `configureBuilder` hook (Kestrel HTTPS, ASP.NET Core authentication) and
-  connect with `new GrpcStorageProxy("https://…", channelOptions)`.
+  delete every study in the backing storage. Keep it on localhost or a private network, or give the listener
+  TLS (`GrpcProxyServerOptions.ConfigureListener`) and the calls an interceptor that checks a token
+  (`ConfigureGrpc`), and connect with `new GrpcStorageProxy("https://…", channelOptions)`. A TLS endpoint added
+  through `ConfigureBuilder` instead leaves the cleartext port open beside it.
 - **Storages and artifact stores have no access control of their own.** Journal files, SQLite
   databases and `FileSystemArtifactStore` folders are protected only by filesystem permissions;
   PostgreSQL, MySQL, Redis and the cloud artifact stores only by their own credentials. Anyone who can

@@ -20,7 +20,6 @@
 using System;
 using System.Collections.Generic;
 using System.Globalization;
-using System.Linq;
 using NumSharp;
 using OptunaSharp.Collections;
 using OptunaSharp.Distributions;
@@ -93,6 +92,13 @@ public class SmsEmoaSampler : BaseSampler
         /// </remarks>
         public List<int>? SurvivorNumbers;
 
+        // Scratch rows for one μ + 1 survival step. Only used under _stateLock and
+        // overwritten from the current snapshot on every step. No trials are retained.
+        /// <summary>
+        ///     Reusable rows of minimization losses for the current survivors followed by the incoming offspring.
+        /// </summary>
+        public double[][] Losses = Array.Empty<double[]>();
+
         /// <summary>The next trial number to fold into the population.</summary>
         public int NextNumber;
 
@@ -155,17 +161,7 @@ public class SmsEmoaSampler : BaseSampler
 
     /// <inheritdoc />
     public override OrderedDict<string, BaseDistribution> InferRelativeSearchSpace(Study study, FrozenTrial trial)
-    {
-        var searchSpace = new OrderedDict<string, BaseDistribution>();
-        foreach (var (name, distribution) in _searchSpace.Calculate(study))
-        {
-            // Single-value distributions are sampled in Trial; the GA works on the multi-value space.
-            if (distribution.Single())
-                continue;
-            searchSpace[name] = distribution;
-        }
-        return searchSpace;
-    }
+        => RelativeSearchSpaceFilter.MultiValued(_searchSpace.Calculate(study));
 
     /// <inheritdoc />
     public override OrderedDict<string, object?> SampleRelative(
@@ -174,8 +170,7 @@ public class SmsEmoaSampler : BaseSampler
         if (searchSpace.Count == 0)
             return new OrderedDict<string, object?>();
 
-        var completed = study.GetTrialsInternal(
-            deepcopy: false, states: new[] { TrialState.Complete }, useCache: true);
+        var completed = study.GetTrialsCachedReadOnly(new[] { TrialState.Complete });
         if (completed.Count < _populationSize)
             return new OrderedDict<string, object?>();   // still filling the random initial population
 
@@ -192,7 +187,8 @@ public class SmsEmoaSampler : BaseSampler
         // generate again while a running trial holds it. Never redraws sequentially, so seeded runs are unchanged.
         // When every redraw is held (survivors collapsed onto one point), the trial is sampled independently.
         return _handedOutChildren.Claim(study, trial, child,
-                   () => _childGeneration.Generate(study, searchSpace, survivors))
+                   (strategy: _childGeneration, study, searchSpace, survivors),
+                   static s => s.strategy.Generate(s.study, s.searchSpace, s.survivors))
                ?? new OrderedDict<string, object?>();
     }
 
@@ -224,7 +220,7 @@ public class SmsEmoaSampler : BaseSampler
     /// <param name="study">Study supplying trial history, objective directions, and storage.</param>
     /// <param name="completed">Completed trial snapshots available for harvesting, in ascending trial-number order.</param>
     /// <returns>The incumbent trial population reconstructed from persisted replacement history.</returns>
-    private List<FrozenTrial> ReconstructPopulation(Study study, List<FrozenTrial> completed)
+    private List<FrozenTrial> ReconstructPopulation(Study study, IReadOnlyList<FrozenTrial> completed)
     {
         // A completed trial never stops being completed, so a population whose anchor is gone belongs to a study
         // that was deleted and recreated under the same id: start this one from its own initial population.
@@ -252,29 +248,47 @@ public class SmsEmoaSampler : BaseSampler
             population.Anchor = TrialAnchor.Of(first!);
         }
 
+        var merged = ResolveNumbers(population.SurvivorNumbers, byNumber);
         double[] signs = DirectionSigns(study);
         while (byNumber.TryGetValue(population.NextNumber, out var offspring))
         {
-            var survivorTrials = ResolveNumbers(population.SurvivorNumbers, byNumber);
-            var merged = new List<FrozenTrial>(survivorTrials) { offspring };   // μ + 1
-            var mergedLoss = merged.Select(t => Loss(t, signs)).ToArray();
-            var (ideal, nadir) = IdealNadir(survivorTrials, signs);
-
-            int[] keep = SmsEmoaSurvival.Select(mergedLoss, _populationSize, ideal, nadir, _hvReferenceEps);
-            population.SurvivorNumbers = keep.Select(i => merged[i].Number).ToList();
+            merged.Add(offspring);
+            var losses = population.Losses;
+            if (losses.Length != merged.Count || losses[0].Length != signs.Length)
+            {
+                losses = new double[merged.Count][];
+                for (int i = 0; i < losses.Length; i++)
+                    losses[i] = new double[signs.Length];
+                population.Losses = losses;
+            }
+            for (int i = 0; i < merged.Count; i++)
+            {
+                var values = merged[i].Values!;
+                for (int j = 0; j < signs.Length; j++)
+                    losses[i][j] = signs[j] * values[j];
+            }
+            var (ideal, nadir) = IdealNadir(losses);
+            int[] keep = SmsEmoaSurvival.Select(losses, _populationSize, ideal, nadir, _hvReferenceEps);
+            var survivors = new List<FrozenTrial>(keep.Length + 1);
+            population.SurvivorNumbers.Clear();
+            foreach (int i in keep)
+            {
+                survivors.Add(merged[i]);
+                population.SurvivorNumbers.Add(merged[i].Number);
+            }
+            merged = survivors;
             population.NextNumber++;
         }
 
-        return ResolveNumbers(population.SurvivorNumbers, byNumber);
+        return merged;
     }
-
     /// <summary>Resolves stored trial numbers against the available history, in the requested order.</summary>
     /// <param name="numbers">Stored trial numbers in requested order.</param>
     /// <param name="byNumber">The completed history, searchable by trial number.</param>
     /// <returns>Available trials corresponding to the numbers, in the numbers' order; a number not in the history is skipped.</returns>
     private static List<FrozenTrial> ResolveNumbers(List<int> numbers, TrialsByNumber byNumber)
     {
-        var result = new List<FrozenTrial>(numbers.Count);
+        var result = new List<FrozenTrial>(numbers.Count + 1);
         foreach (int number in numbers)
             if (byNumber.TryGetValue(number, out var t))
                 result.Add(t);
@@ -293,22 +307,8 @@ public class SmsEmoaSampler : BaseSampler
         return signs;
     }
 
-    /// <summary>Converts objective values into minimization-oriented losses using one sign per objective.</summary>
-    /// <param name="trial">Trial snapshot being examined; copy its contents before modifying them.</param>
-    /// <param name="signs">One multiplier per objective: +1 for minimization and -1 for maximization.</param>
-    /// <returns>Minimization-oriented objective values in study objective order.</returns>
-    private static double[] Loss(FrozenTrial trial, double[] signs)
-    {
-        var values = trial.Values!;
-        var loss = new double[signs.Length];
-        for (int j = 0; j < signs.Length; j++)
-            loss[j] = signs[j] * values[j];
-        return loss;
-    }
-
     /// <summary>ideal/nadir over the pre-merge parent population (pymoo estimates them here, adding 1e-32 to nadir).</summary>
-    /// <param name="parents">Selected parent individuals in crossover order.</param>
-    /// <param name="signs">One multiplier per objective: +1 for minimization and -1 for maximization.</param>
+    /// <param name="losses">Parent losses followed by the offspring, excluded from the bounds.</param>
     /// <returns>Coordinate-wise minimum and maximum of the finite objective values; an objective with no finite value
     ///     keeps <c>+inf</c>/<c>−inf</c>, which the survival's normalization treats as an empty range.</returns>
     /// <remarks>
@@ -318,9 +318,9 @@ public class SmsEmoaSampler : BaseSampler
     ///     <see cref="SmsEmoaSurvival" /> places the infinite values itself. With only finite values the bounds are the
     ///     same as before, so ordinary runs are unchanged.
     /// </remarks>
-    private static (double[] Ideal, double[] Nadir) IdealNadir(List<FrozenTrial> parents, double[] signs)
+    private static (double[] Ideal, double[] Nadir) IdealNadir(double[][] losses)
     {
-        int m = signs.Length;
+        int m = losses[0].Length;
         var ideal = new double[m];
         var nadir = new double[m];
         for (int j = 0; j < m; j++)
@@ -328,9 +328,9 @@ public class SmsEmoaSampler : BaseSampler
             ideal[j] = double.PositiveInfinity;
             nadir[j] = double.NegativeInfinity;
         }
-        foreach (var t in parents)
+        for (int i = 0; i < losses.Length - 1; i++)
         {
-            var loss = Loss(t, signs);
+            double[] loss = losses[i];
             for (int j = 0; j < m; j++)
             {
                 // Only finite values bound the box (see the remarks).
